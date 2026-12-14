@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "model_version": "2.1.0",
+  "model_version": "2.2.0",
   "baseline_version": "v1",
   "baseline_tag": "threat-model-baseline-v1",
   "baseline_date": "2026-12-14",
@@ -105,8 +105,8 @@
     "Validate C API inputs (null/UTF-8/indices/types/callbacks); do not use the builder after passing it to servo_builder_build and do not free it twice; the engine may panic when the contract is violated where catch_unwind_or does not wrap the entry point.",
     "Update vendored dependencies and system libraries; monitor CVEs in SpiderMonkey/GStreamer/fonts/images.",
     "For every release run cargo check --locked -p servo -p servo-capi, cargo test --locked -p servo-system-resolver -p servo-storage -p vedro, cargo test -p servo-sandbox, cargo test --locked -p servo-net -- --test-threads=1 and (if cargo-c is available) tests/capi; check git status and review the diff.",
-    "Do not rely on dom_permissions_enabled, dom_fontface_enabled, dom_offscreen_canvas_enabled, dom_gamepad_enabled, and dom_webxr_enabled prefs as API kill switches: they are not checked in code; use compile-time features and/or a separate policy for disabling.",
-    "If anti-fingerprinting is required, the embedder must restrict canvas/fonts/navigator/hardware/WebXR/WebGPU and history itself (T-24–T-31, T-33); there is no built-in protection."
+    "WebIDL [Pref] guards enforce dom_permissions_enabled, dom_fontface_enabled, dom_offscreen_canvas_enabled, dom_gamepad_enabled, dom_webxr_enabled, dom_webgl2_enabled, dom_webgpu_enabled, and dom_canvas_text_enabled when interface objects are created. Keep privacy-sensitive prefs off by default and treat enabling them as an explicit embedder decision.",
+    "If anti-fingerprinting is required beyond the default hardening, the embedder must restrict canvas/fonts/navigator/hardware/WebGL/WebGPU and history itself (T-24–T-27, T-29); WebXR/gamepad APIs are hidden by default (T-30), window.name is cleared on cross-origin navigation (T-31), and network online state is normalized by default (T-33)."
   ],
   "limitations": [
     "Internal memory and correctness of SpiderMonkey, Stylo, WebRender, gaol, surfman, ipc-channel, crossfont, resvg, SQLite, GStreamer, system TLS/font/GPU libraries, and WebCrypto crates were not audited.",
@@ -119,14 +119,14 @@
     "Windows, FreeBSD, and kernels without Landlock ABI v3+ have no sandbox backend and require external isolation; Android without Landlock relies on the app sandbox; AF_UNIX abstract sockets are reachable by local services.",
     "Live private SQLite stores remain on disk until Drop/sweep; engine-level profile encryption is not implemented.",
     "A full ICE/STUN/DTLS network policy for WebRTC is not implemented; network WebRTC remains disabled by default.",
-    "There are no global CPU/memory limits for JS/layout/media; WebCrypto CPU/script-thread fallback and HOST_FILE remain DoS vectors (T-19, T-18).",
+    "There are no global CPU/memory limits for JS/layout/media; WebCrypto CPU/script-thread fallback remains a DoS vector (T-19). The HOST_FILE/host_file path is bounded and no longer overridable by environment (T-18).",
     "Permissions-Policy is partially implemented and has open delegation gaps (T-20).",
     "Parts of the C API documentation diverge from the code (panics on invalid UTF-8), and catch_unwind is not wrapped around every extern C entry; violating ownership contracts remains UB.",
     "External components and vendored dependencies are outside the static audit and require separate updates/fuzzing.",
     "The working tree at review time contains uncommitted changes; review and commit are required before release.",
-    "No built-in anti-fingerprinting protection exists; open sub-threats T-24–T-27, T-29–T-31, and T-33 cover canvas/OffscreenCanvas, WebGL/WebGPU, fonts, navigator/locale/timezone/screen/hardwareConcurrency, Permissions API/Policy, WebXR/gamepad, window.name/history, and network state.",
-    "window.name is not cleared on cross-origin navigation (T-31); Referer defaults to strict-origin-when-cross-origin, and :visited styles are disabled.",
-    "Several prefs — dom_permissions_enabled, dom_fontface_enabled, dom_offscreen_canvas_enabled, dom_gamepad_enabled, and dom_webxr_enabled — are not checked in code; the corresponding APIs are available when compiled in regardless of these prefs (T-24, T-26, T-29, T-30)."
+    "No built-in anti-fingerprinting protection exists for canvas, fonts, navigator attributes, hardware, or GPU surfaces; open sub-threats T-24, T-25, T-26, T-27, and T-29 cover canvas/OffscreenCanvas, WebGL/WebGPU, fonts, navigator/locale/timezone/screen/hardwareConcurrency, and Permissions API/Policy. WebXR/gamepad are hidden by default prefs (T-30), window.name is cleared across cross-origin navigation (T-31), and network state is normalized by default (T-33).",
+    "window.name is cleared on cross-origin navigation (T-31); Referer defaults to strict-origin-when-cross-origin, and :visited styles are disabled.",
+    "WebIDL [Pref] guards are evaluated when interface objects are created for a realm; toggling a pref at runtime does not retrofit already-created realms. Defaults for dom_gamepad_enabled, dom_webxr_enabled, and dom_network_online_state_enabled are off."
   ],
   "threats": [
     {
@@ -333,8 +333,8 @@
       "asset": "Availability of CPU, memory, disk, file descriptors, and sockets of the host process and OS.",
       "boundary": "Web content and IPC → host resource limits.",
       "attacker_capability": "A site or compromised content process creates many requests/messages/tasks/timers, large bodies, heavy WebCrypto computations, or supplies a huge/special local file.",
-      "attack_path": "Exhaustion of storage/network/port quotas, CPU/memory hangs in JS/layout/CSS/media/WebCrypto, blocking the script thread with a heavy WebCrypto job when the queue overflows, unbounded HOST_FILE reads, or waiting for an estimate job during shutdown.",
-      "mitigation": "Cookies 150/host and 16 MiB profile; HTTP cache with accounting and eviction; Service Worker quotas 256 entries/64 MB per partition/256 MB per profile with totals migration and busy_timeout; MessagePort 1024/16384/512 MB/64 MiB; LocalTransfer 4096; keepalive 64 KiB/64 requests; DNS semaphores/timeouts; redirects ≤20; bounded JSON; WebCrypto worker queue 64 and 32 MiB byte budget; bounded timer tombstones; HSTS 16 MiB. Residual CPU/WebCrypto/HOST_FILE/client_storage issues are not closed.",
+      "attack_path": "Exhaustion of storage/network/port quotas, CPU/memory hangs in JS/layout/CSS/media/WebCrypto, blocking the script thread with a heavy WebCrypto job when the queue overflows, or waiting for an estimate job during shutdown.",
+      "mitigation": "Cookies 150/host and 16 MiB profile; HTTP cache with accounting and eviction; Service Worker quotas 256 entries/64 MB per partition/256 MB per profile with totals migration and busy_timeout; MessagePort 1024/16384/512 MB/64 MiB; LocalTransfer 4096; keepalive 64 KiB/64 requests; DNS semaphores/timeouts; redirects ≤20; bounded JSON; WebCrypto worker queue 64 and 32 MiB byte budget; bounded timer tombstones; HSTS 16 MiB. Residual CPU/WebCrypto/client_storage issues are not closed.",
       "test_ref": [
         "components/net/cookie_storage.rs::partitioned_cookie_identity_quota_and_profile_roundtrip",
         "components/net/tests/disk_cache_db.rs::disk_cache_prunes_oldest_entries_using_actual_blob_size",
@@ -347,7 +347,7 @@
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "There are no global CPU/memory quotas for JS/layout/CSS/media; the embedder may limit the process externally. HOST_FILE/host_file is trusted and points to a bounded regular file; profiling options and local files are trusted."
+      "assumption": "There are no global CPU/memory quotas for JS/layout/CSS/media; the embedder may limit the process externally. Hosts file configuration is trusted and bounded (T-18); profiling options and local files are trusted."
     },
     {
       "threat_id": "T-12",
@@ -366,7 +366,7 @@
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The umbrella category is split into sub-threats T-21–T-33, each audited separately. T-12 itself is out_of_scope; historical state is preserved in git history. Lack of anti-fingerprinting was previously treated as accepted; concrete exposures are now tracked in T-24–T-27, T-29–T-31, and T-33; network WebRTC remains disabled until a dedicated ICE/STUN/DTLS policy exists (T-23)."
+      "assumption": "The umbrella category is split into sub-threats T-21–T-33, each audited separately. T-12 itself is out_of_scope; historical state is preserved in git history. Lack of anti-fingerprinting was previously treated as accepted; concrete exposures are tracked in T-24–T-27 and T-29, while T-30, T-31, and T-33 have since been mitigated; network WebRTC remains disabled until a dedicated ICE/STUN/DTLS policy exists (T-23)."
     },
     {
       "threat_id": "T-13",
@@ -461,19 +461,22 @@
     {
       "threat_id": "T-18",
       "asset": "Network configuration and routing of the network process; availability of the network process and host.",
-      "boundary": "Trusted embedder/environment configuration (opts.host_file, HOST_FILE) → address resolution and network connections.",
-      "attacker_capability": "A misconfigured embedder or local attacker controlling the HOST_FILE/host_file path or file contents substitutes a hosts entry or supplies a symlink/FIFO/huge file.",
-      "attack_path": "HOST_FILE takes precedence over opts.host_file; create_host_table opens the file with File::open (follows symlinks) and reads it with unbounded read_to_string; lazy OnceLock initialization can block the thread; hosts substitution changes the destination before LNA classification, although LNA checks the new IP and HTTPS checks the certificate for the original authority.",
-      "mitigation": "LNA checks the rewritten IP and requires consent for non-public addresses; HTTPS verifies the certificate for the original host; however, bounded/no-follow HOST_FILE reads, file type checks, and an explicit limit on env override trust are missing.",
+      "boundary": "Trusted embedder configuration (opts.host_file) → address resolution and network connections.",
+      "attacker_capability": "A misconfigured embedder or local attacker controlling the host_file path or file contents substitutes a hosts entry or supplies a symlink/FIFO/huge file.",
+      "attack_path": "Before mitigation, HOST_FILE took precedence over opts.host_file, create_host_table opened the file with File::open (following symlinks) and read it with unbounded read_to_string, and lazy OnceLock initialization could block a runtime thread. Hosts substitution changes the destination before LNA classification, although LNA checks the new IP and HTTPS checks the certificate for the original authority.",
+      "mitigation": "Only trusted opts.host_file is read; the implicit HOST_FILE environment override was removed. servo_base::read_bounded_string_from_file opens with O_NOFOLLOW|O_NONBLOCK (Windows reparse-point flag), requires metadata.is_file(), and reads at most 1 MiB via take(max+1); failures leave the override table empty. LNA checks the rewritten IP and requires consent for non-public addresses; HTTPS verifies the certificate for the original host; blocking initialization is offloaded.",
       "test_ref": [
+        "components/shared/base/lib.rs::bounded_text_reads_reject_oversized_and_non_regular_files",
+        "components/shared/base/lib.rs::bounded_text_reads_do_not_follow_symlinks",
+        "components/net/hosts.rs::hosts_file_reader_limits_size_and_rejects_non_regular_files",
         "components/net/hosts.rs::hosts_override_preserves_address_family_port_and_request_path",
         "components/net/connector.rs::direct_socket_uses_the_ipv6_address_from_the_hosts_file"
       ],
-      "status": "open",
-      "status_commit": null,
+      "status": "mitigated",
+      "status_commit": "1db3959df7",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "HOST_FILE/host_file is set by a trusted embedder and points to a private regular file; the process environment is not attacker-controlled; HOST_FILE must not bypass LNA, which remains mandatory for localhost/LAN."
+      "assumption": "Only a trusted embedder sets opts.host_file to a private regular file with no final symlink and at most 1 MiB; the environment cannot override it. Hosts configuration must not bypass LNA, which remains mandatory for localhost/LAN."
     },
     {
       "threat_id": "T-19",
@@ -573,7 +576,7 @@
       "boundary": "Web content → Canvas 2D/OffscreenCanvas/ImageBitmap → readable pixels.",
       "attacker_capability": "A script draws fixed scenes and text, reads getImageData/toDataURL/toBlob/ImageBitmap, and obtains a stable rendering, font, and platform fingerprint.",
       "attack_path": "Drawing identical primitives and text and then extracting pixels; differences in anti-aliasing, vello_cpu, fonts, text shaping, and platform yield an identifier; OffscreenCanvas provides the same surface outside the visible page.",
-      "mitigation": "Only an origin-clean check exists: a tainted canvas with cross-origin images cannot be read via toDataURL/toBlob (SecurityError), which protects data but not fingerprinting. There is no randomization, noise, or restriction on reading same-origin canvas; dom_offscreen_canvas_enabled and dom_canvas_text_enabled are not checked in code (OffscreenCanvas and text are available regardless of prefs); there are no anti-fingerprinting tests.",
+      "mitigation": "Only an origin-clean check exists: a tainted canvas with cross-origin images cannot be read via toDataURL/toBlob (SecurityError), which protects data but not fingerprinting. dom_offscreen_canvas_enabled=false hides OffscreenCanvas by default and dom_canvas_text_enabled (default true) gates canvas text methods via WebIDL prefs. There is no randomization, noise, metric normalization, or restriction on reading same-origin canvas pixels; there are no anti-fingerprinting tests.",
       "test_ref": [],
       "status": "open",
       "status_commit": null,
@@ -604,13 +607,13 @@
       "boundary": "Web content → CSS/layout/fonts → measurable sizes and pixels.",
       "attacker_capability": "A site iterates font-family values, measures text width/height via DOM or canvas measureText, draws text to canvas, and uses the FontFace API to determine the installed font set and versions.",
       "attack_path": "CSS font-family with fallback and metric/screenshot measurement; canvas measureText; FontFace/font loading; differences in fallback fonts, fontconfig, and system font libraries.",
-      "mitigation": "dom_fontface_enabled=false is not checked in code (the pref is dead, FontFace is available); CSS @font-face and system fonts are not isolated; canvas measureText and text rendering are available; there is no randomization, metric normalization, or noise; there are no anti-fingerprinting tests.",
+      "mitigation": "dom_fontface_enabled=false hides the CSS Font Loading API/FontFace interface by default via WebIDL pref; CSS @font-face and system fonts remain available and are not isolated; canvas measureText and text rendering are available (dom_canvas_text_enabled defaults to true); there is no randomization, metric normalization, or noise; there are no anti-fingerprinting tests.",
       "test_ref": [],
       "status": "open",
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "System fonts, fontconfig, and font libraries are treated as trusted; anti-fingerprinting is not implemented, so the surface remains open."
+      "assumption": "FontFace is hidden by default, but system fonts, fontconfig, and font libraries are treated as trusted; font isolation and anti-fingerprinting are not implemented, so the surface remains open."
     },
     {
       "threat_id": "T-27",
@@ -618,13 +621,13 @@
       "boundary": "Web content → DOM/Navigator/JS environment.",
       "attacker_capability": "A script collects navigator.userAgent/platform/language/languages, Intl/Date timezone, screen/devicePixelRatio, hardwareConcurrency, and probes API/option availability to build a fingerprint.",
       "attack_path": "Combining standard APIs yields high entropy: hardwareConcurrency returns num_cpus::get() (including in workers), the default User-Agent depends on the platform, language and timezone come from the system locale/SpiderMonkey, and screen/viewport/DPR and the set of available features depend on the environment and build.",
-      "mitigation": "Partial: user_agent is configurable by the embedder and intl_locale_override exists; WebGPU/WebGL2/WebRTC are disabled by default, and webgl/webgpu/webxr/gamepad are not in the default features of the `servo` crate. However, there is no normalization/randomization of navigator, locale, timezone, screen, or hardwareConcurrency; dom_gamepad_enabled/dom_webxr_enabled are not checked; there are no anti-fingerprinting tests.",
+      "mitigation": "Partial: user_agent is configurable by the embedder and intl_locale_override exists; WebGPU/WebGL2/WebRTC are disabled by default, dom_gamepad_enabled and dom_webxr_enabled default to false (WebIDL prefs hide Gamepad/XR APIs), and webgl/webgpu/webxr/gamepad are not in the default features of the `servo` crate. However, there is no normalization/randomization of navigator, locale, timezone, screen, or hardwareConcurrency; there are no anti-fingerprinting tests.",
       "test_ref": [],
       "status": "open",
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The embedder can set user_agent and intl_locale_override but cannot disable/normalize most navigator attributes without a separate implementation; the environment is treated as platform-revealing."
+      "assumption": "The embedder can set user_agent and intl_locale_override, and WebXR/Gamepad are hidden by default, but most navigator attributes cannot be disabled or normalized without a separate implementation; the environment is treated as platform-revealing."
     },
     {
       "threat_id": "T-28",
@@ -648,8 +651,8 @@
       "asset": "Observability of permission policy and policy-controlled feature availability through the Permissions API, iframe allow, and feature detection.",
       "boundary": "Web content/iframe/worker → Permissions API and Permissions-Policy.",
       "attacker_capability": "A page, iframe, or worker calls navigator.permissions.query() and checks feature availability/state to infer the parent policy, build configuration, and distinguish environments.",
-      "attack_path": "Differences in policy container, iframe allow, and workers lead to different PermissionState values (Denied vs Prompt/Granted) or SecurityError; absence of policy_container is treated as allow, unknown features are allowed, workers skip document policy, and dom_permissions_enabled is not checked in code (Permissions API is always available).",
-      "mitigation": "Partial: PermissionsPolicy parses Permissions-Policy and iframe allow, performs intersection, and treats malformed input as deny_all (tests); Document::allowed_to_use_policy_feature checks browsing context and fully active; constellation checks camera/microphone/geolocation/notifications/screen-wake-lock; embedder prompts are document-bound. Gaps: only 16 features, no default directive, unknown features are allowed, workers skip policy, pipeline_allows_feature returns true when policy_container is absent, and dom_permissions_enabled is not enforced; T-20 must be closed.",
+      "attack_path": "Differences in policy container, iframe allow, and workers lead to different PermissionState values (Denied vs Prompt/Granted) or SecurityError; absence of policy_container is treated as allow, unknown features are allowed, and workers skip document policy. dom_permissions_enabled is enforced by a WebIDL pref and defaults to false, hiding the Permissions API.",
+      "mitigation": "Partial: PermissionsPolicy parses Permissions-Policy and iframe allow, performs intersection, and treats malformed input as deny_all (tests); Document::allowed_to_use_policy_feature checks browsing context and fully active; constellation checks camera/microphone/geolocation/notifications/screen-wake-lock; embedder prompts are document-bound; dom_permissions_enabled defaults to false via WebIDL pref. Gaps: only 16 features, no default directive, unknown features are allowed, workers skip policy, and pipeline_allows_feature returns true when policy_container is absent; T-20 must be closed.",
       "test_ref": [
         "components/shared/net/policy_container.rs::response_headers_narrow_features_and_deny_malformed_headers",
         "components/shared/net/policy_container.rs::iframe_allow_intersects_parent_policy_and_defaults_to_self",
@@ -660,38 +663,42 @@
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "Until T-20 is closed, policy handling is inconsistent and observable from iframes/workers; dom_permissions_enabled cannot be treated as a working API kill switch."
+      "assumption": "Until T-20 is closed, policy handling is inconsistent and observable from iframes/workers; dom_permissions_enabled hides the Permissions API by default via WebIDL pref but policy checks remain required when it is enabled."
     },
     {
       "threat_id": "T-30",
       "asset": "Availability and characteristics of XR/game devices, sensors, and input.",
       "boundary": "Web content → WebXR/Gamepad API → user devices.",
       "attacker_capability": "A site checks navigator.xr.isSessionSupported, requests an XR session, or calls navigator.getGamepads to obtain information about connected hardware.",
-      "attack_path": "Navigator.xr is exposed when built with the webxr feature; isSessionSupported queries the device registry without a user gesture; RequestSession for immersive mode requires user interaction only when the unsafe pref is not set. With the gamepad feature, GetGamepads checks the gamepad policy and has_gamepad_gesture, then exposes name/index; dom_gamepad_enabled and dom_webxr_enabled are not checked in code, and dom_webxr_sessionavailable=false only suppresses the sessionavailable event.",
-      "mitigation": "Partial: webxr/gamepad features are not in the default features of the `servo` crate and require an explicit build; immersive XR sessions require user interaction; gamepad requires a user gesture and gamepad policy. However, when features are enabled the API is available and dom_webxr_enabled/dom_gamepad_enabled do not disable it; there are no tests for fingerprinting/device enumeration.",
-      "test_ref": [],
-      "status": "open",
-      "status_commit": null,
+      "attack_path": "Navigator.xr and Navigator.getGamepads are exposed when built with webxr/gamepad features; their WebIDL [Pref] guards were evaluated when the realm was created and both prefs defaulted to true. isSessionSupported queries the device registry without a user gesture; immersive session requests require user interaction only when the unsafe pref is not set; GetGamepads can expose names/indices after gamepad policy and gesture checks. dom_webxr_sessionavailable=false only suppresses the sessionavailable event.",
+      "mitigation": "WebXR and Gamepad are not in the default features of the `servo` crate; dom_webxr_enabled and dom_gamepad_enabled now default to false and are enforced by WebIDL [Pref] guards when interface objects are created, so compiled APIs are hidden until an explicit embedder opt-in. Immersive XR sessions still require user interaction, and gamepad access still requires the gamepad policy and gesture; tests cover default hiding and opt-in exposure.",
+      "test_ref": [
+        "components/config/prefs.rs::privacy_sensitive_device_and_network_prefs_default_off",
+        "components/servo/tests/device_api_privacy.rs::device_apis_are_disabled_by_default_and_require_opt_in_pref"
+      ],
+      "status": "mitigated",
+      "status_commit": "1db3959df7",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The embedder does not enable webxr/gamepad features unless prepared for hardware and sensor disclosure; when features are enabled, existing prefs do not protect."
+      "assumption": "The default build does not compile webxr/gamepad. If the embedder enables those features, APIs remain hidden while dom_webxr_enabled/dom_gamepad_enabled are false; explicit opt-in is a trusted embedder decision accepting hardware and sensor disclosure."
     },
     {
       "threat_id": "T-31",
       "asset": "Navigation history and transition metadata: window.name, Referer/document.referrer, history.length, and visited links.",
       "boundary": "Web content → navigation/history → network requests and DOM.",
       "attacker_capability": "A site reads window.name, document.referrer, history.length, and :visited styles to link transitions and visits across sites.",
-      "attack_path": "window.name is stored in WindowProxy and is not cleared on cross-site navigation; Referer defaults to strict-origin-when-cross-origin, but a site can set unsafe-url; history.length returns the joint session history length; :visited could reveal visits through styles.",
-      "mitigation": "ReferrerPolicy defaults to strict-origin-when-cross-origin; determine_requests_referrer strips path/query for cross-origin and limits length to 4096; the policy container applies referrer policy. :visited styles are disabled (visited_styles_enabled=false, NonTSPseudoClass::Visited => false), so computed styles do not reveal visits; history.length is the standard joint history length. window.name is not cleared on cross-origin navigation — open gap.",
+      "attack_path": "Before mitigation, window.name was stored in WindowProxy and survived cross-origin navigation, including round-trips through another event loop and iframe replacement; Referer defaults to strict-origin-when-cross-origin, but a site can set unsafe-url; history.length returns the joint session history length; :visited could reveal visits through styles.",
+      "mitigation": "WindowProxy tracks the active document origin and clears name when activating a document with a different origin or switching to a remote pipeline. The constellation includes the replacement document's committed origin with UnloadDocument, and script clears name on unload when the origin changed (or is unknown) and the proxy still represents the old document; same-origin navigation is preserved. ReferrerPolicy defaults to strict-origin-when-cross-origin; determine_requests_referrer strips path/query for cross-origin and limits length to 4096; the policy container applies referrer policy. :visited styles are disabled (visited_styles_enabled=false, NonTSPseudoClass::Visited => false), and history.length is the standard joint history length.",
       "test_ref": [
         "components/net/tests/http_loader.rs::test_determine_requests_referrer_shorter_than_4k",
-        "components/net/tests/http_loader.rs::test_determine_requests_referrer_longer_than_4k"
+        "components/net/tests/http_loader.rs::test_determine_requests_referrer_longer_than_4k",
+        "components/servo/tests/window_name_privacy.rs::cross_origin_navigation_clears_window_name"
       ],
-      "status": "open",
-      "status_commit": null,
+      "status": "mitigated",
+      "status_commit": "1db3959df7",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The default Referrer-Policy is considered correct, visited styles remain disabled, and the embedder does not enable unsafe referrer policies; window.name clearing on cross-site transitions is not implemented."
+      "assumption": "Same-origin navigation preserves window.name and cross-origin navigation clears it, including iframe and site-isolated pipelines; Referrer-Policy defaults are correct, visited styles remain disabled, and the embedder does not enable unsafe referrer policies."
     },
     {
       "threat_id": "T-32",
@@ -715,17 +722,20 @@
       "asset": "Network state and resource cacheability: online/offline, network conditions, and cache presence.",
       "boundary": "Web content → navigator.onLine/network requests and HTTP cache.",
       "attacker_capability": "A site observes navigator.onLine and online/offline events, as well as response times and cache presence, to learn about network state and environment.",
-      "attack_path": "navigator.onLine returns ScriptThread::online (a boolean from the embedder); NetworkInformation/navigator.connection is not implemented; HTTP cache and connection pools are partitioned (T-21); timings are quantized (T-32). onLine remains a weak but unnormalized network-state signal.",
-      "mitigation": "Partial: NetworkInformation API is absent; onLine is only a boolean updated by embedder events; HTTP cache/connections are partitioned, and private cache is memory-only; timings are quantized to 100 µs. There is no explicit normalization/restriction of onLine; network state is considered standard platform behavior.",
+      "attack_path": "Before mitigation, navigator.onLine returned ScriptThread::online/worker online state from the embedder and online/offline events propagated to windows and workers. NetworkInformation/navigator.connection is not implemented; HTTP cache and connection pools are partitioned (T-21); timings are quantized (T-32).",
+      "mitigation": "New dom_network_online_state_enabled pref defaults to false: Navigator.onLine and WorkerNavigator.onLine return true and online/offline event delivery is suppressed in ScriptThread and WorkerGlobalScope while internal embedder state still updates; setting the pref to true restores real onLine values and events. NetworkInformation API is absent; HTTP cache/connections are partitioned, private cache is memory-only, and timings are quantized to 100 µs.",
       "test_ref": [
+        "components/config/prefs.rs::privacy_sensitive_device_and_network_prefs_default_off",
+        "components/servo/tests/network_online_privacy.rs::network_online_state_is_hidden_by_default_and_respects_opt_in_pref",
+        "components/servo/tests/network_manager.rs::test_set_network_online",
         "components/net/connector.rs::reuses_connections_only_in_the_same_partition_and_credentials_mode",
         "components/script/dom/performance/performance.rs::exposed_timestamps_have_one_hundred_microsecond_resolution"
       ],
-      "status": "open",
-      "status_commit": null,
+      "status": "mitigated",
+      "status_commit": "1db3959df7",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "Network state is not a stable identifier and is partially constrained by partitioning/quantization, but navigator.onLine remains observable without explicit protection; NetworkInformation is intentionally not implemented."
+      "assumption": "Web content observes a constant online state unless the trusted embedder explicitly sets dom_network_online_state_enabled=true to disclose real network state; NetworkInformation remains unimplemented, and cache/timing partitioning and quantization remain in effect."
     }
   ]
 }
