@@ -10,7 +10,7 @@
   "source_document": "SECURITY-AUDIT.md (legacy); legacy THREAT-MODEL.md removed",
   "status_definitions": {
     "open": "Threat is active; protection is missing or incomplete.",
-    "mitigated": "Protection is implemented; status_commit/status_history contain the fix commit.",
+    "mitigated": "Protection is implemented; status_commit contains the fix commit.",
     "accepted": "Residual risk is consciously accepted; acceptance conditions are recorded in assumption.",
     "retired": "Threat is retired or no longer applicable.",
     "out_of_scope": "Outside the threat model scope."
@@ -147,21 +147,7 @@
       "status_commit": "33c2ca2c94",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "Regular first-party and same-site cookies are still scoped within the registrable domain per RFC 6265bis; unpartitioned third-party cookies are prohibited. DNS/hosts configuration is trusted, and the application does not share a profile between different owners.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "64807338eb",
-          "date": "2026-12-14",
-          "note": "Original model: ordinary cookies and some contexts were not fully closed."
-        },
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "Added partition_only, CHIPS, cache/pool/CORS partitioning, and keepalive/beacon fixes."
-        }
-      ]
+      "assumption": "Regular first-party and same-site cookies are still scoped within the registrable domain per RFC 6265bis; unpartitioned third-party cookies are prohibited. DNS/hosts configuration is trusted, and the application does not share a profile between different owners."
     },
     {
       "threat_id": "T-02",
@@ -180,21 +166,7 @@
       "status_commit": "33c2ca2c94",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "Live private SQLite files remain on disk until Drop/sweep and are not encrypted at the engine level; at-rest protection relies on directory permissions and OS disk encryption. SiteDataManager/NetworkManager intentionally combine public and private data only for the trusted embedder.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "64807338eb",
-          "date": "2026-12-14",
-          "note": "Original model: private cookies/HSTS/cache and session cleanup needed hardening."
-        },
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "Separated HttpState, added sweep, ClearPrivateSession, and a private-network reset barrier; residual on-disk risk accepted."
-        }
-      ]
+      "assumption": "Live private SQLite files remain on disk until Drop/sweep and are not encrypted at the engine level; at-rest protection relies on directory permissions and OS disk encryption. SiteDataManager/NetworkManager intentionally combine public and private data only for the trusted embedder."
     },
     {
       "threat_id": "T-03",
@@ -216,21 +188,7 @@
       "status_commit": "33c2ca2c94",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The proxy is trusted for proxied traffic, but proxy DNS still requires LNA consent. A full ICE/STUN/DTLS network policy for WebRTC is not implemented, so dom_webrtc_network_enabled remains disabled; enabling it requires separate work.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "64807338eb",
-          "date": "2026-12-14",
-          "note": "Original model: incomplete non_public handling, cert-retry attribution, and WebRTC bypass."
-        },
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "Closed SEC-04/06/12: WebRTC fail-closed, fixed retry attribution, expanded non-public ranges and pinning."
-        }
-      ]
+      "assumption": "The proxy is trusted for proxied traffic, but proxy DNS still requires LNA consent. A full ICE/STUN/DTLS network policy for WebRTC is not implemented, so dom_webrtc_network_enabled remains disabled; enabling it requires separate work."
     },
     {
       "threat_id": "T-04",
@@ -250,21 +208,7 @@
       "status_commit": "33c2ca2c94",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "Only the known set of CoreResourceMsg types and Request fields is validated; new network commands must remain browser-only until the content paths are reviewed. Sandbox is treated as the active outer boundary for RCE in the content process.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "64807338eb",
-          "date": "2026-12-14",
-          "note": "Original model: SEC-05/14/15 and selective IPC coverage."
-        },
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "Blocked Navigate for custom schemes, strengthened sanitizer, FileScope, and IPC buffers."
-        }
-      ]
+      "assumption": "Only the known set of CoreResourceMsg types and Request fields is validated; new network commands must remain browser-only until the content paths are reviewed. Sandbox is treated as the active outer boundary for RCE in the content process."
     },
     {
       "threat_id": "T-05",
@@ -284,27 +228,7 @@
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The embedder denies by default, shows the requested origin, and does not auto-allow per webview. Until T-20 is closed, iframe/worker protection relies on constellation checks and is not a complete spec-compliant Permissions-Policy.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "64807338eb",
-          "date": "2026-12-14",
-          "note": "Original model: SEC-02/03/12 open."
-        },
-        {
-          "status": "open",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "Fixed SEC-03, added basic Permissions-Policy and document-bound prompts; SEC-02 remains partially open."
-        },
-        {
-          "status": "open",
-          "commit": "working-tree",
-          "date": "2026-12-14",
-          "note": "Removed legacy permission prompt paths, fixed policy intersection; remaining gaps are tracked in T-20."
-        }
-      ]
+      "assumption": "The embedder denies by default, shows the requested origin, and does not auto-allow per webview. Until T-20 is closed, iframe/worker protection relies on constellation checks and is not a complete spec-compliant Permissions-Policy."
     },
     {
       "threat_id": "T-06",
@@ -323,21 +247,7 @@
       "status_commit": "33c2ca2c94",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "Root certificates and the system clock are correct; certificate pinning is absent by design; debug/checked-release builds with debug_assertions may use the test ignore_certificate_errors, but production builds without debug_assertions ignore it.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "64807338eb",
-          "date": "2026-12-14",
-          "note": "Original model: SEC-06/13 and strictness of TLS override."
-        },
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "Strict verifier, exception binding, no ignore-errors in release, and HSTS learning only from successful responses."
-        }
-      ]
+      "assumption": "Root certificates and the system clock are correct; certificate pinning is absent by design; debug/checked-release builds with debug_assertions may use the test ignore_certificate_errors, but production builds without debug_assertions ignore it."
     },
     {
       "threat_id": "T-07",
@@ -357,21 +267,7 @@
       "status_commit": "33c2ca2c94",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The selected FileScope is granted by trusted UI and resides in a controlled directory; the OS and file system have no symlink-resolution bugs; profile directory permissions are restricted.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "64807338eb",
-          "date": "2026-12-14",
-          "note": "Original model: SEC-14 symlink in FileScope and opening without O_NOFOLLOW."
-        },
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "Added O_NOFOLLOW, symlink-root check, FileMetaData protection, and symlink tests."
-        }
-      ]
+      "assumption": "The selected FileScope is granted by trusted UI and resides in a controlled directory; the OS and file system have no symlink-resolution bugs; profile directory permissions are restricted."
     },
     {
       "threat_id": "T-08",
@@ -392,21 +288,7 @@
       "status_commit": "33c2ca2c94",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "Permanent profile permissions depend on the embedder and umask; the profile is not encrypted; the private session is protected by OS permissions and disk encryption. DevTools is enabled only explicitly and does not publish the token.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "64807338eb",
-          "date": "2026-12-14",
-          "note": "Original model: SEC-09/10/11/15 in the local profile and IPC."
-        },
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "Added NOFOLLOW/bounded HSTS, private-session sweep, and IPC buffer clearing; absence of profile encryption accepted."
-        }
-      ]
+      "assumption": "Permanent profile permissions depend on the embedder and umask; the profile is not encrypted; the private session is protected by OS permissions and disk encryption. DevTools is enabled only explicitly and does not publish the token."
     },
     {
       "threat_id": "T-09",
@@ -425,27 +307,7 @@
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "Internals of SpiderMonkey, Stylo, WebRender, GStreamer, resvg, decoders, and WebCrypto crates were not audited and are treated as trusted components. Sandbox limits RCE consequences to the content process but does not eliminate decoder vulnerabilities; OOM and hangs are possible. On iOS multiprocess/sandbox are disabled by default, and platforms without a sandbox backend require external isolation. The residual decoder vulnerability risk is not accepted: status is open pending a separate decision and audit.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "64807338eb",
-          "date": "2026-12-14",
-          "note": "Original model: sandbox was not enabled by default."
-        },
-        {
-          "status": "accepted",
-          "commit": "10922812c5",
-          "date": "2026-12-14",
-          "note": "Sandbox and multiprocess enabled by default; residual decoder vulnerability risk accepted."
-        },
-        {
-          "status": "open",
-          "commit": "working-tree",
-          "date": "2026-12-14",
-          "note": "Status changed from accepted to open: residual decoder risk is not accepted; sandbox limits impact, but decoder vulnerabilities, DoS, iOS, and platforms without a sandbox backend remain."
-        }
-      ]
+      "assumption": "Internals of SpiderMonkey, Stylo, WebRender, GStreamer, resvg, decoders, and WebCrypto crates were not audited and are treated as trusted components. Sandbox limits RCE consequences to the content process but does not eliminate decoder vulnerabilities; OOM and hangs are possible. On iOS multiprocess/sandbox are disabled by default, and platforms without a sandbox backend require external isolation. The residual decoder vulnerability risk is not accepted: status is open pending a separate decision and audit."
     },
     {
       "threat_id": "T-10",
@@ -464,27 +326,7 @@
       "status_commit": "33c2ca2c94",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The embedder follows ownership contracts: it does not use a handle after free/build and does not free the builder twice; violating the contract remains UB. catch_unwind is not wrapped around every extern C entry, so an internal panic in an unwrapped call can still terminate the process; parts of the C API documentation historically promise a panic on invalid UTF-8 even though the code now returns an error.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "64807338eb",
-          "date": "2026-12-14",
-          "note": "Original model: SEC-07/08/15 and panics at the C API boundary."
-        },
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "Removed explicit panics/leaks, added null/UTF-8 checks, and IPC buffer clearing."
-        },
-        {
-          "status": "mitigated",
-          "commit": "working-tree",
-          "date": "2026-12-14",
-          "note": "Clarified invalid-UTF-8 docs, fail-closed content-process entry, and ownership comments; catch_unwind still does not cover all entries."
-        }
-      ]
+      "assumption": "The embedder follows ownership contracts: it does not use a handle after free/build and does not free the builder twice; violating the contract remains UB. catch_unwind is not wrapped around every extern C entry, so an internal panic in an unwrapped call can still terminate the process; parts of the C API documentation historically promise a panic on invalid UTF-8 even though the code now returns an error."
     },
     {
       "threat_id": "T-11",
@@ -505,21 +347,7 @@
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "There are no global CPU/memory quotas for JS/layout/CSS/media; the embedder may limit the process externally. HOST_FILE/host_file is trusted and points to a bounded regular file; profiling options and local files are trusted.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "64807338eb",
-          "date": "2026-12-14",
-          "note": "Original model: unbounded HSTS, IPC high-water, IndexedDB unwrap, no CPU limits."
-        },
-        {
-          "status": "open",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "Closed HSTS/IndexedDB/IPC leaks and added quotas; global CPU limits and new WebCrypto/HOST_FILE risks remain."
-        }
-      ]
+      "assumption": "There are no global CPU/memory quotas for JS/layout/CSS/media; the embedder may limit the process externally. HOST_FILE/host_file is trusted and points to a bounded regular file; profiling options and local files are trusted."
     },
     {
       "threat_id": "T-12",
@@ -538,27 +366,7 @@
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The umbrella category is split into sub-threats T-21–T-33, each audited separately. T-12 itself is out_of_scope; historical fields and records are preserved. Lack of anti-fingerprinting was previously treated as accepted; concrete exposures are now tracked in T-24–T-27, T-29–T-31, and T-33; network WebRTC remains disabled until a dedicated ICE/STUN/DTLS policy exists (T-23).",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "64807338eb",
-          "date": "2026-12-14",
-          "note": "Original model: SEC-04/12 and absence of anti-fingerprinting."
-        },
-        {
-          "status": "accepted",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "WebRTC fail-closed, non-public ranges, and cookie partitioning strengthened; fingerprinting surface accepted."
-        },
-        {
-          "status": "out_of_scope",
-          "commit": "working-tree",
-          "date": "2026-12-14",
-          "note": "T-12 split into T-21–T-33 with individual audits; the umbrella threat is out_of_scope."
-        }
-      ]
+      "assumption": "The umbrella category is split into sub-threats T-21–T-33, each audited separately. T-12 itself is out_of_scope; historical state is preserved in git history. Lack of anti-fingerprinting was previously treated as accepted; concrete exposures are now tracked in T-24–T-27, T-29–T-31, and T-33; network WebRTC remains disabled until a dedicated ICE/STUN/DTLS policy exists (T-23)."
     },
     {
       "threat_id": "T-13",
@@ -577,27 +385,7 @@
       "status_commit": "33c2ca2c94",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The embedder honestly shows requesting_origin/requested_feature/local_network_message, denies by default, and does not spoof the native UI. Remaining Permissions-Policy delegation gaps are tracked in T-05/T-20.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "64807338eb",
-          "date": "2026-12-14",
-          "note": "Original model: SEC-02/03/06/14 and prompt attribution."
-        },
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "Fixed origin/focus binding, LNA attribution, and symlink grants; policy gaps are tracked separately."
-        },
-        {
-          "status": "mitigated",
-          "commit": "working-tree",
-          "date": "2026-12-14",
-          "note": "Legacy permission messages converted to fail-closed Deny."
-        }
-      ]
+      "assumption": "The embedder honestly shows requesting_origin/requested_feature/local_network_message, denies by default, and does not spoof the native UI. Remaining Permissions-Policy delegation gaps are tracked in T-05/T-20."
     },
     {
       "threat_id": "T-14",
@@ -617,33 +405,7 @@
       "status_commit": "10922812c5",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "A production embedder uses a platform with a working backend or provides external isolation; sandbox activation is never ignored; the profile does not enable allow_network; platform Seatbelt/Landlock/seccomp were not independently re-audited. On Android without Landlock, filesystem isolation depends on the app sandbox; AF_UNIX abstract sockets remain reachable by local services.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "64807338eb",
-          "date": "2026-12-14",
-          "note": "Original model: sandbox/multiprocess disabled by default."
-        },
-        {
-          "status": "open",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "Added the components/sandbox crate, but defaults were not yet enabled."
-        },
-        {
-          "status": "mitigated",
-          "commit": "10922812c5",
-          "date": "2026-12-14",
-          "note": "Enabled multiprocess/sandbox defaults, added fail-closed checks and the C API content-process entry point."
-        },
-        {
-          "status": "mitigated",
-          "commit": "working-tree",
-          "date": "2026-12-14",
-          "note": "Added pidfd_open/process_madvise to seccomp, an unsupported-arch stub, and a warning when filesystem isolation is unavailable."
-        }
-      ]
+      "assumption": "A production embedder uses a platform with a working backend or provides external isolation; sandbox activation is never ignored; the profile does not enable allow_network; platform Seatbelt/Landlock/seccomp were not independently re-audited. On Android without Landlock, filesystem isolation depends on the app sandbox; AF_UNIX abstract sockets remain reachable by local services."
     },
     {
       "threat_id": "T-15",
@@ -660,21 +422,7 @@
       "status_commit": "33c2ca2c94",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The file system and OS implement path resolution and O_NOFOLLOW correctly; the granted FileScope comes from trusted UI; a local attacker cannot modify engine code or bypass OS permissions.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "64807338eb",
-          "date": "2026-12-14",
-          "note": "Original model: SEC-14 symlink inside FileScope."
-        },
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "Added O_NOFOLLOW and symlink-root check, test local_links_stay_in_the_selected_directory."
-        }
-      ]
+      "assumption": "The file system and OS implement path resolution and O_NOFOLLOW correctly; the granted FileScope comes from trusted UI; a local attacker cannot modify engine code or bypass OS permissions."
     },
     {
       "threat_id": "T-16",
@@ -690,21 +438,7 @@
       "status_commit": "33c2ca2c94",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "Other copies of IPC messages and content-process memory are not treated as a trust-boundary leak; sandbox and OS prevent other processes from reading memory; MessagePort limits remain enabled.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "64807338eb",
-          "date": "2026-12-14",
-          "note": "Original model: SEC-15, buffer retained peak capacity and message bytes."
-        },
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "Buffer is zeroed, cleared, and reset above 64 KiB; test added."
-        }
-      ]
+      "assumption": "Other copies of IPC messages and content-process memory are not treated as a trust-boundary leak; sandbox and OS prevent other processes from reading memory; MessagePort limits remain enabled."
     },
     {
       "threat_id": "T-17",
@@ -712,7 +446,7 @@
       "boundary": "Build/release process → git, CI, and review.",
       "attacker_capability": "An accidental missing file, untracked source, or failing check masks a regression; stale internal reports create a false sense of security.",
       "attack_path": "A build from HEAD fails or builds from a different tree; a test fails but the release check misses it; the threat model remains ignored and diverges from the code.",
-      "mitigation": "components/script_webcrypto/worker.rs is tracked by git (33c2ca2c94); the disk_cache_db test helper initializes accounting; README contains verification commands; the model is maintained in JSON with model_version and status_history; git status and diff are checked before release.",
+      "mitigation": "components/script_webcrypto/worker.rs is tracked by git (33c2ca2c94); the disk_cache_db test helper initializes accounting; README contains verification commands; the model is maintained in JSON with model_version; status changes are tracked in git history; git status and diff are checked before release.",
       "test_ref": [
         "components/net/tests/disk_cache_db.rs::disk_cache_prunes_oldest_entries_using_actual_blob_size",
         "components/config/opts.rs::defaults_request_process_isolation",
@@ -722,27 +456,7 @@
       "status_commit": "33c2ca2c94",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "A release is built from a clean, verified commit rather than a dirty working tree. SECURITY-AUDIT.md remains ignored by project decision; the JSON model must be reviewed and committed as a tracked file, or model drift will recur.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "64807338eb",
-          "date": "2026-12-14",
-          "note": "Original model: SEC-16/17, worker.rs was untracked, disk_cache test failed."
-        },
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "worker.rs added to git, disk_cache_db initializes accounting, tests pass."
-        },
-        {
-          "status": "mitigated",
-          "commit": "working-tree",
-          "date": "2026-12-14",
-          "note": "Model converted to versioned JSON; the working tree still contains uncommitted changes."
-        }
-      ]
+      "assumption": "A release is built from a clean, verified commit rather than a dirty working tree. SECURITY-AUDIT.md remains ignored by project decision; the JSON model must be reviewed and committed as a tracked file, or model drift will recur."
     },
     {
       "threat_id": "T-18",
@@ -759,15 +473,7 @@
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "HOST_FILE/host_file is set by a trusted embedder and points to a private regular file; the process environment is not attacker-controlled; HOST_FILE must not bypass LNA, which remains mandatory for localhost/LAN.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "10922812c5",
-          "date": "2026-12-14",
-          "note": "Discovered during model review: unbounded read/symlink/lazy init and HOST_FILE env precedence were not described in the old model."
-        }
-      ]
+      "assumption": "HOST_FILE/host_file is set by a trusted embedder and points to a private regular file; the process environment is not attacker-controlled; HOST_FILE must not bypass LNA, which remains mandatory for localhost/LAN."
     },
     {
       "threat_id": "T-19",
@@ -785,15 +491,7 @@
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "WebCrypto is not treated as a DoS boundary; external CPU/memory limits must be provided by the embedder/OS. Heavy crypto operations may temporarily block the script thread until a CPU budget or rejection without fallback exists.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "10922812c5",
-          "date": "2026-12-14",
-          "note": "Discovered during model review: byte budget and fallback do not eliminate CPU/script-thread DoS."
-        }
-      ]
+      "assumption": "WebCrypto is not treated as a DoS boundary; external CPU/memory limits must be provided by the embedder/OS. Heavy crypto operations may temporarily block the script thread until a CPU budget or rejection without fallback exists."
     },
     {
       "threat_id": "T-20",
@@ -813,15 +511,7 @@
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The embedder denies by default and checks requesting_origin; a feature absent from policy is treated as allowed until default is implemented; prompts for affected features only use the document-bound flow, but iframe delegation and some APIs remain incomplete.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "10922812c5",
-          "date": "2026-12-14",
-          "note": "Discovered during model review; intersection/IPv6 was fixed and legacy prompts removed in the working tree, but the listed gaps remain."
-        }
-      ]
+      "assumption": "The embedder denies by default and checks requesting_origin; a feature absent from policy is treated as allowed until default is implemented; prompts for affected features only use the document-bound flow, but iframe delegation and some APIs remain incomplete."
     },
     {
       "threat_id": "T-21",
@@ -840,21 +530,7 @@
       "status_commit": "33c2ca2c94",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "Top-level site and partition are resolved correctly by constellation; same-site iframes share the partition, cross-site iframes are isolated; the embedder does not disable partitioning or mix public and private profiles.",
-      "status_history": [
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "Cookie/cache/connection/CORS partitioning and private profile implemented in sec work."
-        },
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "Split from T-12 and audited separately: cookie/cache/connection/CORS partitioning and private profile were already implemented."
-        }
-      ]
+      "assumption": "Top-level site and partition are resolved correctly by constellation; same-site iframes share the partition, cross-site iframes are isolated; the embedder does not disable partitioning or mix public and private profiles."
     },
     {
       "threat_id": "T-22",
@@ -873,21 +549,7 @@
       "status_commit": "33c2ca2c94",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The embedder shows local_network_message and does not auto-allow; LNA applies to all non-public addresses; the proxy is trusted for proxied traffic, but proxy DNS requires consent.",
-      "status_history": [
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "LNA, interface checks, route pinning, and cert-retry fixed in sec work."
-        },
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "Split from T-12 and audited separately: local address leakage via web requests is closed by LNA/pinning."
-        }
-      ]
+      "assumption": "The embedder shows local_network_message and does not auto-allow; LNA applies to all non-public addresses; the proxy is trusted for proxied traffic, but proxy DNS requires consent."
     },
     {
       "threat_id": "T-23",
@@ -903,21 +565,7 @@
       "status_commit": "33c2ca2c94",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The embedder does not enable dom_webrtc_network_enabled without its own ICE/STUN/DTLS policy and LNA filtering; with opt-in enabled the local-candidate leak risk returns.",
-      "status_history": [
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "RTCPeerConnection construction fail-closed without an explicit network policy; GStreamer webrtc-network opt-in."
-        },
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "Split from T-12 and audited separately: network WebRTC is fail-closed by default."
-        }
-      ]
+      "assumption": "The embedder does not enable dom_webrtc_network_enabled without its own ICE/STUN/DTLS policy and LNA filtering; with opt-in enabled the local-candidate leak risk returns."
     },
     {
       "threat_id": "T-24",
@@ -931,15 +579,7 @@
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "Same-origin canvas pixels are treated as a stable fingerprint; built-in anti-fingerprinting protection is absent and must be added by the embedder or a separate policy.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "working-tree",
-          "date": "2026-12-14",
-          "note": "Split from T-12 and audited separately: open canvas/OffscreenCanvas fingerprinting found; prefs are not enforced."
-        }
-      ]
+      "assumption": "Same-origin canvas pixels are treated as a stable fingerprint; built-in anti-fingerprinting protection is absent and must be added by the embedder or a separate policy."
     },
     {
       "threat_id": "T-25",
@@ -956,15 +596,7 @@
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The default build without webgl/webgpu and disabled diagnostic prefs reduce risk; if the embedder enables webgl/webgpu or default_web_features, the remaining GPU fingerprinting surface persists.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "working-tree",
-          "date": "2026-12-14",
-          "note": "Split from T-12 and audited separately: GPU identifiers are filtered, but WebGL1 and WebGPU rendering/parameters remain open when features are enabled."
-        }
-      ]
+      "assumption": "The default build without webgl/webgpu and disabled diagnostic prefs reduce risk; if the embedder enables webgl/webgpu or default_web_features, the remaining GPU fingerprinting surface persists."
     },
     {
       "threat_id": "T-26",
@@ -978,15 +610,7 @@
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "System fonts, fontconfig, and font libraries are treated as trusted; anti-fingerprinting is not implemented, so the surface remains open.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "working-tree",
-          "date": "2026-12-14",
-          "note": "Split from T-12 and audited separately: font fingerprinting is open, and dom_fontface_enabled is not a kill switch."
-        }
-      ]
+      "assumption": "System fonts, fontconfig, and font libraries are treated as trusted; anti-fingerprinting is not implemented, so the surface remains open."
     },
     {
       "threat_id": "T-27",
@@ -1000,15 +624,7 @@
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The embedder can set user_agent and intl_locale_override but cannot disable/normalize most navigator attributes without a separate implementation; the environment is treated as platform-revealing.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "working-tree",
-          "date": "2026-12-14",
-          "note": "Split from T-12 and audited separately: navigator/timezone/screen/hardwareConcurrency fingerprinting is open; dead gamepad/webxr prefs found."
-        }
-      ]
+      "assumption": "The embedder can set user_agent and intl_locale_override but cannot disable/normalize most navigator attributes without a separate implementation; the environment is treated as platform-revealing."
     },
     {
       "threat_id": "T-28",
@@ -1025,21 +641,7 @@
       "status_commit": "1d9e77e9c3",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The user/embedder does not auto-allow capture; labels and device count after explicit permission are considered expected disclosure; the media backend returns real devices only when a media stack is present.",
-      "status_history": [
-        {
-          "status": "mitigated",
-          "commit": "1d9e77e9c3",
-          "date": "2026-12-14",
-          "note": "Scoped device id, permission-gated enumeration, and top-level/focus checks are present from the initial commit."
-        },
-        {
-          "status": "mitigated",
-          "commit": "1d9e77e9c3",
-          "date": "2026-12-14",
-          "note": "Split from T-12 and audited separately: enumeration is bound to the document and permission, and deviceId is scoped with a random salt."
-        }
-      ]
+      "assumption": "The user/embedder does not auto-allow capture; labels and device count after explicit permission are considered expected disclosure; the media backend returns real devices only when a media stack is present."
     },
     {
       "threat_id": "T-29",
@@ -1058,15 +660,7 @@
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "Until T-20 is closed, policy handling is inconsistent and observable from iframes/workers; dom_permissions_enabled cannot be treated as a working API kill switch.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "working-tree",
-          "date": "2026-12-14",
-          "note": "Split from T-12 and audited separately: Permissions API/Policy observability is open; T-20 gaps and the dead dom_permissions_enabled pref confirmed."
-        }
-      ]
+      "assumption": "Until T-20 is closed, policy handling is inconsistent and observable from iframes/workers; dom_permissions_enabled cannot be treated as a working API kill switch."
     },
     {
       "threat_id": "T-30",
@@ -1080,15 +674,7 @@
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The embedder does not enable webxr/gamepad features unless prepared for hardware and sensor disclosure; when features are enabled, existing prefs do not protect.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "working-tree",
-          "date": "2026-12-14",
-          "note": "Split from T-12 and audited separately: WebXR/Gamepad device surface is open when compile-time features are enabled; prefs do not work."
-        }
-      ]
+      "assumption": "The embedder does not enable webxr/gamepad features unless prepared for hardware and sensor disclosure; when features are enabled, existing prefs do not protect."
     },
     {
       "threat_id": "T-31",
@@ -1105,15 +691,7 @@
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The default Referrer-Policy is considered correct, visited styles remain disabled, and the embedder does not enable unsafe referrer policies; window.name clearing on cross-site transitions is not implemented.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "working-tree",
-          "date": "2026-12-14",
-          "note": "Split from T-12 and audited separately: referrer and :visited are closed, while window.name remains an open cross-site linkability vector."
-        }
-      ]
+      "assumption": "The default Referrer-Policy is considered correct, visited styles remain disabled, and the embedder does not enable unsafe referrer policies; window.name clearing on cross-site transitions is not implemented."
     },
     {
       "threat_id": "T-32",
@@ -1130,21 +708,7 @@
       "status_commit": "33c2ca2c94",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "100 µs quantization is considered sufficient to reduce timer fingerprinting; TAO policy is enforced; side-channel and hardware timing attacks are outside the model scope.",
-      "status_history": [
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "100 µs DOMHighResTimeStamp quantization and TAO clearing of restricted attributes implemented in sec work."
-        },
-        {
-          "status": "mitigated",
-          "commit": "33c2ca2c94",
-          "date": "2026-12-14",
-          "note": "Split from T-12 and audited separately: performance/Resource Timing are protected by quantization and TAO."
-        }
-      ]
+      "assumption": "100 µs quantization is considered sufficient to reduce timer fingerprinting; TAO policy is enforced; side-channel and hardware timing attacks are outside the model scope."
     },
     {
       "threat_id": "T-33",
@@ -1161,15 +725,7 @@
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "Network state is not a stable identifier and is partially constrained by partitioning/quantization, but navigator.onLine remains observable without explicit protection; NetworkInformation is intentionally not implemented.",
-      "status_history": [
-        {
-          "status": "open",
-          "commit": "working-tree",
-          "date": "2026-12-14",
-          "note": "Split from T-12 and audited separately: onLine is a limited but unnormalized network signal; the rich NetworkInformation API is absent."
-        }
-      ]
+      "assumption": "Network state is not a stable identifier and is partially constrained by partitioning/quantization, but navigator.onLine remains observable without explicit protection; NetworkInformation is intentionally not implemented."
     }
   ]
 }
