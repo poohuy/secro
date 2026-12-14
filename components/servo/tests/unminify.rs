@@ -25,7 +25,7 @@ fn test_unminify_script() {
         let opts = opts::Opts {
             unminify_js: true,
             unminification_output_directory: Some(temp_dir.path().to_owned()),
-            ..Default::default()
+            ..crate::common::test_opts()
         };
         builder.opts(opts)
     });

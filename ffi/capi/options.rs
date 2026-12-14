@@ -25,6 +25,14 @@ pub use servo::DiagnosticsLoggingOption;
 /// Creates a handle to new [`ServoOptions`] object populated with
 /// the default values.
 ///
+/// By default both multiprocess content processes and the OS content-process
+/// sandbox are enabled except on iOS. C embedders using multiprocess mode must
+/// dispatch the `--content-process <token>` child invocation to
+/// [`crate::servo_run_content_process`] before creating any Servo instance.
+/// Building Servo fails closed (`servo_builder_build` returns `NULL`) when the
+/// sandbox backend is unavailable or when `sandbox` is enabled without
+/// multiprocess.
+///
 /// Returns a newly allocated `ServoOptions` handle.
 /// The ownership of the returned handle is transferred to the caller, who
 /// must free it using [`servo_options_free`].
@@ -170,7 +178,13 @@ pub unsafe extern "C" fn servo_options_set_hard_fail(options: *mut ServoOptions,
     unsafe { &mut *options }.hard_fail = hard_fail;
 }
 
-/// Enabled or disables the multiprocess mode.
+/// Enables or disables the multiprocess mode.
+///
+/// Multiprocess mode is enabled by default. Disabling it requires also
+/// disabling `sandbox` (see [`servo_options_set_sandbox`]); otherwise
+/// [`crate::servo_builder_build`] refuses to start and returns `NULL`.
+/// C embedders that keep multiprocess enabled must handle the child
+/// `--content-process <token>` invocation with [`crate::servo_run_content_process`].
 ///
 /// `options` is a handle to a `ServoOptions` object.
 /// The ownership of `options` remains with the caller after the call.
@@ -245,6 +259,13 @@ pub unsafe extern "C" fn servo_options_set_background_hang_monitor(
 }
 
 /// Enables or disables Servo's sandbox.
+///
+/// The sandbox is enabled by default and requires multiprocess mode. If the
+/// sandbox is requested without multiprocess mode, or on a platform/kernel
+/// where no sandbox backend is available (for example Windows, FreeBSD, or
+/// Linux without Landlock ABI v3+), [`crate::servo_builder_build`] fails closed
+/// and returns `NULL`. Only disable the sandbox when the embedder provides
+/// another isolation boundary.
 ///
 /// `options` is a handle to a `ServoOptions` object.
 /// The ownership of `options` remains with the caller after the call.

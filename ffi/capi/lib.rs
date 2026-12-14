@@ -297,6 +297,10 @@ pub unsafe extern "C" fn servo_builder_add_protocol_handler(
 /// [`servo_free`]. The resulting `Servo` instance is tied to the thread
 /// that called this function and must only be used from that thread.
 ///
+/// Returns `NULL` if the options fail validation or the requested sandbox
+/// is unavailable (for example `sandbox=true` with `multiprocess=false`, or
+/// a sandbox request on a platform/kernel without a sandbox backend).
+///
 /// # Safety
 ///
 /// The caller must ensure that `builder` was previously returned by
@@ -326,7 +330,13 @@ pub unsafe extern "C" fn servo_builder_build(builder: *mut ServoBuilder) -> *mut
         rust_builder = rust_builder.event_loop_waker(Box::new(builder.event_loop_waker));
         rust_builder = rust_builder.protocol_registry(std::mem::take(&mut builder.protocol_registry));
 
-        let servo = rust_builder.build();
+        let servo = match rust_builder.try_build() {
+            Ok(servo) => servo,
+            Err(error) => {
+                eprintln!("Secro: failed to build Servo: {error}");
+                return std::ptr::null_mut();
+            },
+        };
         Box::into_raw(Box::new(servo))
     })
 }

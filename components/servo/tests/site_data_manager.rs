@@ -143,7 +143,7 @@ fn list_and_clear_report_each_failed_store_and_profile() {
     let fixture = ServoTest::new_with_builder(|builder| {
         builder.opts(Opts {
             storage_directory: Some(directory.path().to_owned()),
-            ..Default::default()
+            ..crate::common::test_opts()
         })
     });
     let manager = fixture.servo.site_data_manager();

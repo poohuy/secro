@@ -24,6 +24,15 @@ use webrender_api::units::DevicePoint;
 #[allow(dead_code)] // Only integration tests with real loopback listeners use this budget.
 pub(crate) const LOOPBACK_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Options for standard libtest binaries, which cannot act as a multiprocess
+/// `--content-process` child. Multiprocess coverage uses `tests/multiprocess.rs`.
+pub(crate) fn test_opts() -> servo::Opts {
+    let mut opts = servo::Opts::default();
+    opts.multiprocess = false;
+    opts.sandbox = false;
+    opts
+}
+
 pub struct ServoTest {
     pub servo: Servo,
     pub rendering_context: Rc<dyn RenderingContext>,
@@ -69,6 +78,7 @@ impl ServoTest {
         };
 
         let builder = ServoBuilder::default()
+            .opts(test_opts())
             .preferences(preferences)
             .event_loop_waker(Box::new(EventLoopWakerImpl(user_event_triggered)));
         let builder = customize(builder);

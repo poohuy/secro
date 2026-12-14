@@ -40,7 +40,7 @@ fn cache_fixture(profile: &std::path::Path) -> (ServoTest, url::Url, std::thread
     let servo = ServoTest::new_with_builder(|b| {
         b.opts(Opts {
             storage_directory: Some(profile.into()),
-            ..Default::default()
+            ..crate::common::test_opts()
         })
         .preferences(Preferences {
             network_http_proxy_uri: proxy,
@@ -105,7 +105,7 @@ fn certificate_warning_requires_trusted_input_and_stays_profile_scoped() -> Resu
     let servo = ServoTest::new_with_builder(|b| {
         b.opts(Opts {
             storage_directory: Some(profile.path().to_owned()),
-            ..Default::default()
+            ..crate::common::test_opts()
         })
         .preferences(Preferences {
             network_http_proxy_uri: String::new(),
@@ -290,7 +290,7 @@ fn webdriver_cookies_use_the_active_document_and_keep_http_only_values_out_of_sc
         builder
             .opts(Opts {
                 storage_directory: Some(profile.path().to_owned()),
-                ..Default::default()
+                ..crate::common::test_opts()
             })
             .preferences(Preferences {
                 network_http_proxy_uri: String::new(),
@@ -435,7 +435,7 @@ fn blank_start_and_connectivity_changes_make_no_http_proxy_connection() {
         builder
             .opts(Opts {
                 storage_directory: Some(profile.path().into()),
-                ..Default::default()
+                ..crate::common::test_opts()
             })
             .preferences(Preferences {
                 network_http_proxy_uri: proxy.clone(),

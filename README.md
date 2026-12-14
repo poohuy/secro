@@ -31,9 +31,10 @@ feature and refuses to construct without a local-network/proxy/TLS policy.
 
 ## Content process sandbox
 
-Sandboxing requires multiprocess mode. Set `multiprocess` and `sandbox` in
-`Opts` to isolate renderer processes from the host. Sandboxed content
-processes are currently supported on:
+Content-process isolation is enabled by default: `Opts::default()` and the C
+API's `servo_options_create()` enable both `multiprocess` and `sandbox` on all
+platforms except iOS (where content processes are unavailable). Sandboxed
+content processes are currently supported on:
 
 - macOS (Seatbelt): deny-by-default profile with read-only access to system
   fonts/frameworks and embedder resources; no network access.
@@ -47,14 +48,26 @@ processes are currently supported on:
   `servo_sandbox::filesystem_isolation_supported()` reports whether the
   filesystem allowlist is active.
 
-On Windows, FreeBSD, iOS and unsupported kernels or architectures, spawning a
-sandboxed content process fails closed with `Unsupported`; such embedders must
-provide external isolation instead of disabling `sandbox`.
+Startup fails closed if `sandbox=true` is combined with `multiprocess=false`
+or if the sandbox is requested on an unsupported platform/kernel or
+architecture: `ServoBuilder::build()` panics, `ServoBuilder::try_build()`
+returns an error, and the C API's `servo_builder_build()` returns `NULL`.
+Such embedders must provide external isolation instead of disabling `sandbox`.
+Explicitly setting `sandbox=false` (and `multiprocess=false` for
+single-process mode) is allowed but prints a warning to stderr. C embedders
+that keep multiprocess enabled must detect the `--content-process <token>`
+child invocation and call `servo_run_content_process(token)` before creating a
+Servo instance.
 
 A sandboxed content process starts with a cleared environment (only
 `RUST_BACKTRACE` and `RUST_LOG` are forwarded), read-only access to system
 fonts, shared libraries and embedder resources, and no network access.
 Sandbox activation failure terminates the content process.
+
+Standard Rust test binaries and the C API test programs set both
+`multiprocess=false` and `sandbox=false` because their harnesses cannot act as
+a `--content-process` child; multiprocess and Seatbelt coverage live in
+`components/servo/tests/multiprocess.rs`.
 
 ## Checking the engine
 

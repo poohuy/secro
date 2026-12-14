@@ -14,7 +14,7 @@ use accesskit::{Action, ActionRequest, Affine, NodeId, Rect, Role, TreeId, TreeU
 use accesskit_consumer::TreeChangeHandler;
 use euclid::Scale;
 use servo::{
-    DiagnosticsLoggingOption, InputEvent, Key, KeyState, KeyboardEvent, LoadStatus, NamedKey, Opts,
+    DiagnosticsLoggingOption, InputEvent, Key, KeyState, KeyboardEvent, LoadStatus, NamedKey,
     Preferences, Scroll, WebView, WebViewBuilder, WebViewPoint, WebViewVector,
 };
 use url::Url;
@@ -2170,7 +2170,7 @@ fn build_test() -> ServoTest {
             expensive_accessibility_test_assertions_enabled: true,
             ..Preferences::default()
         };
-        let mut opts = Opts::default();
+        let mut opts = crate::common::test_opts();
         opts.debug
             .toggle_option(DiagnosticsLoggingOption::AccessibilityTree, true);
         builder.preferences(preferences).opts(opts)

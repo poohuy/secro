@@ -39,6 +39,9 @@ pub struct Opts {
     pub debug: DiagnosticsLogging,
 
     /// Whether we're running in multiprocess mode.
+    ///
+    /// Enabled by default on all platforms except iOS. `sandbox` requires this to be
+    /// enabled; `sandbox=true` with `multiprocess=false` is rejected at startup.
     pub multiprocess: bool,
 
     /// Whether to force using ipc_channel instead of crossbeam_channel in singleprocess mode. Does
@@ -48,9 +51,13 @@ pub struct Opts {
     /// Whether we want background hang monitor enabled or not
     pub background_hang_monitor: bool,
 
-    /// Whether the OS content-process sandbox is activated. Only effective when `multiprocess` is
-    /// enabled. Spawning a sandboxed content process fails with `Unsupported` on platforms or
-    /// kernels without a sandbox backend.
+    /// Whether the OS content-process sandbox is activated.
+    ///
+    /// Enabled by default on all platforms except iOS. Requires `multiprocess`; startup fails
+    /// closed if `multiprocess` is disabled or if the platform/kernel has no working sandbox
+    /// backend (macOS, Linux 6.2+/Landlock ABI v3+, and Android are supported; Windows and
+    /// FreeBSD currently fail closed). Set both `sandbox` and `multiprocess` to `false` only when
+    /// the embedder provides another isolation boundary.
     pub sandbox: bool,
 
     /// Probability of randomly closing a pipeline,
@@ -258,12 +265,12 @@ impl Default for Opts {
             time_profiling: None,
             time_profiler_trace_path: None,
             hard_fail: true,
-            multiprocess: false,
+            multiprocess: cfg!(not(target_os = "ios")),
             force_ipc: false,
             background_hang_monitor: false,
             random_pipeline_closure_probability: None,
             random_pipeline_closure_seed: None,
-            sandbox: false,
+            sandbox: cfg!(not(target_os = "ios")),
             debug: Default::default(),
             storage_directory: None,
             cache_directory: None,
@@ -289,22 +296,50 @@ static OPTIONS: OnceLock<Opts> = OnceLock::new();
 /// Should only be called once at process startup.
 /// Must be called before the first call to [`get`].
 pub fn initialize_options(opts: Opts) {
-    OPTIONS.set(opts).expect("Already initialized");
+    if try_initialize_options(opts).is_err() {
+        panic!("Already initialized");
+    }
+}
+
+/// Attempts to initialize options, returning an error if they were already set.
+pub fn try_initialize_options(opts: Opts) -> Result<(), ()> {
+    OPTIONS.set(opts).map_err(|_| ())
 }
 
 /// Get the servo options
 ///
-/// If the servo options have not been initialized by calling [`initialize_options`], then the
-/// options will be initialized to default values. Outside of tests the options should be
-/// explicitly initialized.
+/// If the servo options have not been initialized by calling [`initialize_options`], the
+/// single-process, sandbox-disabled fallback used by component unit tests is initialized.
+/// Production embedders must initialize options through `ServoBuilder` or the C API so the
+/// secure defaults are applied.
 #[inline]
 pub fn get() -> &'static Opts {
     // In unit-tests using default options reduces boilerplate.
     // We can't use `cfg(test)` since that only is enabled when this crate
-    // is compiled in test mode.
+    // is compiled in test mode. Keep the implicit fallback single-process so
+    // component tests are not forced to spawn content processes; production
+    // embedders initialize the secure defaults through `ServoBuilder` / the C API.
     // We rely on the `expect` in `initialize_options` to inform us if refactoring
     // causes a `get` call to move before `initialize_options`.
-    OPTIONS.get_or_init(Default::default)
+    OPTIONS.get_or_init(uninitialized_fallback_options)
+}
+
+fn uninitialized_fallback_options() -> Opts {
+    Opts {
+        multiprocess: false,
+        sandbox: false,
+        ..Opts::default()
+    }
+}
+
+#[test]
+fn defaults_request_process_isolation() {
+    let opts = Opts::default();
+    assert_eq!(opts.multiprocess, cfg!(not(target_os = "ios")));
+    assert_eq!(opts.sandbox, cfg!(not(target_os = "ios")));
+    let fallback = uninitialized_fallback_options();
+    assert!(!fallback.multiprocess);
+    assert!(!fallback.sandbox);
 }
 
 #[test]

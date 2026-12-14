@@ -367,7 +367,7 @@ fn revoked_notification_permission_stays_revoked_after_profile_restart() {
     let servo = ServoTest::new_with_builder(|b| {
         b.opts(servo::Opts {
             storage_directory: Some(directory.into()),
-            ..Default::default()
+            ..crate::common::test_opts()
         })
         .preferences(Preferences {
             dom_notification_enabled: true,

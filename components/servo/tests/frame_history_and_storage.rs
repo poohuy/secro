@@ -423,7 +423,7 @@ fn check_navigation_cookies(tls: bool) {
     let servo = ServoTest::new_with_builder(|b| {
         b.opts(servo::Opts {
             ignore_certificate_errors: tls, // This listener uses the in-tree test certificate.
-            ..Default::default()
+            ..crate::common::test_opts()
         })
         .preferences(servo::Preferences {
             network_http_proxy_uri: String::new(),
@@ -595,7 +595,7 @@ fn partitioned_client_storage_survives_restart_and_isolates_private_views() {
     let servo = ServoTest::new_with_builder(|b| {
         b.opts(servo::Opts {
             storage_directory: Some(directory.into()),
-            ..Default::default()
+            ..crate::common::test_opts()
         })
         .preferences(servo::Preferences {
             dom_indexeddb_enabled: true,

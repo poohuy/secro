@@ -29,7 +29,7 @@ fn test_crash_in_webview() {
         };
         let opts = Opts {
             hard_fail: false,
-            ..Default::default()
+            ..crate::common::test_opts()
         };
         builder.preferences(preferences).opts(opts)
     });

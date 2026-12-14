@@ -223,6 +223,7 @@ int test_webview_evaluate_javascript(void)
 
     ServoOptions* options = servo_options_create();
     servo_options_set_multiprocess(options, false);
+    servo_options_set_sandbox(options, false);
     servo_builder_set_options(builder, options);
 
     servo = servo_builder_build(builder);

@@ -69,6 +69,7 @@ int test_refresh_driver(void)
     servo_builder_set_event_loop_waker(builder, waker);
     ServoOptions* options = servo_options_create();
     servo_options_set_multiprocess(options, false);
+    servo_options_set_sandbox(options, false);
     servo_builder_set_options(builder, options);
     servo = servo_builder_build(builder);
 

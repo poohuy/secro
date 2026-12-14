@@ -36,7 +36,7 @@ fn timing_trace_records_public_origins_and_omits_private_navigation() {
             builder.opts(Opts {
                 storage_directory: Some(directory.path().to_owned()),
                 time_profiler_trace_path: Some(path.to_str().unwrap().to_owned()),
-                ..Default::default()
+                ..crate::common::test_opts()
             })
         });
         let delegate = Rc::new(TestPage);

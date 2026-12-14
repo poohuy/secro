@@ -979,7 +979,7 @@ fn document_preload_serves_only_one_consumer() {
     let servo = ServoTest::new_with_builder(|builder| {
         builder.opts(servo::Opts {
             storage_directory: Some(profile.path().to_owned()),
-            ..Default::default()
+            ..crate::common::test_opts()
         })
     });
     let hits = Arc::new(AtomicUsize::new(0));
@@ -1054,7 +1054,7 @@ fn service_worker_capabilities_across_process_restart() {
         let servo = ServoTest::new_with_builder(|b| {
             b.opts(servo::Opts {
                 storage_directory: Some(directory.clone()),
-                ..Default::default()
+                ..crate::common::test_opts()
             })
             .preferences(Preferences {
                 dom_serviceworker_enabled: true,

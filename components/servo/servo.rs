@@ -1157,21 +1157,63 @@ type DevtoolsMessage = ();
 #[derive(Clone)]
 pub struct Servo(Rc<ServoInner>);
 
+fn validate_options(opts: &Opts) -> Result<(), String> {
+    if opts.sandbox && !opts.multiprocess {
+        return Err(
+            "sandbox=true requires multiprocess=true; refusing to start without OS isolation \
+             (set sandbox=false only when an external isolation boundary is provided)"
+                .into(),
+        );
+    }
+    #[cfg(not(feature = "multiprocess"))]
+    if opts.multiprocess {
+        return Err(
+            "multiprocess=true requires the `multiprocess` Cargo feature; disable `multiprocess` \
+             and `sandbox` explicitly to run in single-process mode"
+                .into(),
+        );
+    }
+    #[cfg(feature = "multiprocess")]
+    if opts.sandbox && !servo_sandbox::is_supported() {
+        let reason = servo_sandbox::unsupported_reason()
+            .unwrap_or("content process sandbox is unavailable on this platform or kernel");
+        return Err(format!(
+            "sandbox=true is unavailable: {reason}; set sandbox=false only when an external \
+             isolation boundary is provided"
+        ));
+    }
+    Ok(())
+}
+
 impl Servo {
     #[servo_tracing::instrument(name = "Servo::new", skip(builder))]
     fn new(builder: ServoBuilder) -> Self {
+        Self::try_new(builder)
+            .unwrap_or_else(|error| panic!("Failed to build Servo: {error}"))
+    }
+
+    fn try_new(builder: ServoBuilder) -> Result<Self, String> {
         // Global configuration options, parsed from the command line.
         let opts = builder.opts.map(|opts| *opts).unwrap_or_default();
-        opts::initialize_options(opts);
+        validate_options(&opts)?;
+        if opts::try_initialize_options(opts).is_err() {
+            return Err(
+                "Servo options were already initialized; only one Servo instance can be built \
+                 per process"
+                    .into(),
+            );
+        }
         let opts = opts::get();
 
-        if opts.sandbox && !opts.multiprocess {
-            warn!(
-                "sandbox=true requires multiprocess=true; content will run unsandboxed in the host process"
+        if opts.multiprocess && !opts.sandbox {
+            eprintln!(
+                "Secro: warning: multiprocess content processes are running without OS sandboxing \
+                 (sandbox=false)"
             );
-        } else if opts.multiprocess && !opts.sandbox {
-            warn!(
-                "multiprocess content processes are running without OS sandboxing (sandbox=false)"
+        } else if !opts.multiprocess {
+            eprintln!(
+                "Secro: warning: single-process mode is running without OS content-process \
+                 isolation; enable multiprocess and sandbox for untrusted content"
             );
         }
 
@@ -1310,7 +1352,7 @@ impl Servo {
             prefs::add_observer(Box::new(constellation_proxy.clone()));
         }
 
-        Servo(Rc::new(ServoInner {
+        Ok(Servo(Rc::new(ServoInner {
             delegate: RefCell::new(Rc::new(DefaultServoDelegate)),
             paint,
             network_manager: Rc::new(RefCell::new(NetworkManager::new(
@@ -1344,7 +1386,7 @@ impl Servo {
             pending_handled_input_events: Default::default(),
             event_loop_waker,
             geolocation_watches: Default::default(),
-        }))
+        })))
     }
 
     pub fn delegate(&self) -> Rc<dyn ServoDelegate> {
@@ -1750,8 +1792,22 @@ impl Default for ServoBuilder {
 }
 
 impl ServoBuilder {
+    /// Consumes the builder and creates a new `Servo` instance.
+    ///
+    /// Panics if `Opts` fail validation or the requested sandbox is unavailable on this
+    /// platform/kernel. Use [`ServoBuilder::try_build`] to handle configuration errors.
     pub fn build(self) -> Servo {
         Servo::new(self)
+    }
+
+    /// Consumes the builder and attempts to create a new `Servo` instance.
+    ///
+    /// Returns an error when the configuration violates security invariants (for example
+    /// `sandbox=true` with `multiprocess=false`), when the configured sandbox is unavailable
+    /// on this platform or kernel, or when options were already initialized by another
+    /// `Servo` instance in this process.
+    pub fn try_build(self) -> Result<Servo, String> {
+        Servo::try_new(self)
     }
 
     pub fn opts(mut self, opts: Opts) -> Self {
@@ -1795,6 +1851,50 @@ fn register_system_memory_reporter_for_event_loop(
             format!("system-content-{}", std::process::id()),
             Reporter(callback),
         ));
+}
+
+#[cfg(test)]
+mod option_validation_tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_without_multiprocess_is_rejected() {
+        let mut opts = Opts::default();
+        opts.multiprocess = false;
+        opts.sandbox = true;
+        let error = validate_options(&opts).unwrap_err();
+        assert!(error.contains("requires multiprocess"), "{error}");
+    }
+
+    #[test]
+    fn explicit_single_process_without_sandbox_is_allowed() {
+        let mut opts = Opts::default();
+        opts.multiprocess = false;
+        opts.sandbox = false;
+        assert!(validate_options(&opts).is_ok());
+    }
+
+    #[test]
+    fn try_build_rejects_sandbox_without_multiprocess() {
+        let mut opts = Opts::default();
+        opts.multiprocess = false;
+        opts.sandbox = true;
+        let error = ServoBuilder::default()
+            .opts(opts)
+            .try_build()
+            .err()
+            .expect("configuration must be rejected");
+        assert!(error.contains("requires multiprocess"), "{error}");
+    }
+
+    #[test]
+    #[should_panic(expected = "requires multiprocess")]
+    fn build_panics_for_sandbox_without_multiprocess() {
+        let mut opts = Opts::default();
+        opts.multiprocess = false;
+        opts.sandbox = true;
+        let _ = ServoBuilder::default().opts(opts).build();
+    }
 }
 
 #[cfg(test)]
@@ -1883,7 +1983,11 @@ mod message_routing_tests {
 
     #[test]
     fn notifications_console_and_pending_loads_stay_with_their_owning_view() {
-        let servo = ServoBuilder::default().build();
+        let mut opts = Opts::default();
+        // The libtest harness cannot act as a multiprocess content-process child.
+        opts.multiprocess = false;
+        opts.sandbox = false;
+        let servo = ServoBuilder::default().opts(opts).build();
         let engine = Rc::new(Recorder::default());
         servo.set_delegate(engine.clone());
         let context =

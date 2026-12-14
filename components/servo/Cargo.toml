@@ -79,7 +79,8 @@ js_backtrace = ["script/js_backtrace"]
 js_jit = ["script/js_jit"]
 media-gstreamer = ["dep:servo-media-gstreamer", "dep:gstreamer"]
 
-# Allows multiprocess and ipc mode. If enabled this still needs the correct preference flags to use multi process mode.
+# Enables multiprocess content processes and IPC. `Opts` enables multiprocess and sandbox by default;
+# disable both explicitly only when an external isolation boundary is provided.
 multiprocess = ["servo-base/multiprocess", "servo-constellation/multiprocess"]
 
 native-bluetooth = ["servo-bluetooth/native-bluetooth"]

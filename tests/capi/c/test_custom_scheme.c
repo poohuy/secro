@@ -121,6 +121,7 @@ int test_webview_custom_scheme(void)
 
     ServoOptions* options = servo_options_create();
     servo_options_set_multiprocess(options, false);
+    servo_options_set_sandbox(options, false);
     servo_builder_set_options(builder, options);
 
     if (servo_builder_add_protocol_handler(builder, "test", on_protocol_request, NULL, true) != 0) {

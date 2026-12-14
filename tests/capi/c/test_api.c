@@ -73,6 +73,28 @@ int test_builder_set_event_loop_waker(void)
     return 0;
 }
 
+int test_builder_build_rejects_sandbox_without_multiprocess(void)
+{
+    ServoBuilder* builder = servo_builder_create();
+    if (builder == NULL)
+        return 1;
+    ServoOptions* options = servo_options_create();
+    if (options == NULL) {
+        servo_builder_free(builder);
+        return 1;
+    }
+    servo_options_set_multiprocess(options, false);
+    servo_options_set_sandbox(options, true);
+    servo_builder_set_options(builder, options);
+
+    struct Servo* servo = servo_builder_build(builder);
+    if (servo != NULL) {
+        servo_free(servo);
+        return 1;
+    }
+    return 0;
+}
+
 int test_options_create_and_free(void)
 {
     ServoOptions* options = servo_options_create();
@@ -279,6 +301,7 @@ static struct Servo* create_test_servo(void)
     ServoOptions* options = servo_options_create();
     if (options != NULL) {
         servo_options_set_multiprocess(options, false);
+        servo_options_set_sandbox(options, false);
         servo_builder_set_options(builder, options);
     }
 
@@ -414,6 +437,7 @@ int run_c_api_tests(void)
     RUN_TEST(test_builder_set_options);
     RUN_TEST(test_builder_set_preferences);
     RUN_TEST(test_builder_set_event_loop_waker);
+    RUN_TEST(test_builder_build_rejects_sandbox_without_multiprocess);
     RUN_TEST(test_options_create_and_free);
     RUN_TEST(test_options_setters);
     RUN_TEST(test_preferences_create_and_free);
