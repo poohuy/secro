@@ -95,13 +95,11 @@ def main() -> None:
         prefix = "Bindings/%sBinding" % webidl[:-len(".webidl")]
         module = CGBindingRoot(config, prefix, filename).define()
         if module:
-            with open(os.path.join(out_dir, prefix + ".rs"), "wb") as f:
-                f.write(module.encode("utf-8"))
+            write_if_changed(os.path.join(out_dir, prefix + ".rs"), module.encode("utf-8"))
         prefix = "ConcreteBindings/%sBinding" % webidl[:-len(".webidl")]
         module = CGConcreteBindingRoot(config, prefix, filename, only_interfaces = all_interface_descriptors - excluding).define()
         if module:
-            with open(os.path.join(out_dir, prefix + ".rs"), "wb") as f:
-                f.write(module.encode("utf-8"))
+            write_if_changed(os.path.join(out_dir, prefix + ".rs"), module.encode("utf-8"))
 
     for webidl in webidls:
         filename = os.path.join(webidls_dir, webidl)
@@ -109,8 +107,7 @@ def main() -> None:
         module = CGConcreteBindingRoot(config, prefix, filename, only_interfaces = webcrypto_interface_descriptors, generic=True).define()
         prefix = "WebCryptoConcreteBindings/%sBinding" % webidl[:-len(".webidl")]
         if module:
-            with open(os.path.join(out_dir, prefix + ".rs"), "wb") as f:
-                f.write(module.encode("utf-8"))
+            write_if_changed(os.path.join(out_dir, prefix + ".rs"), module.encode("utf-8"))
 
     for webidl in webidls:
         filename = os.path.join(webidls_dir, webidl)
@@ -118,26 +115,34 @@ def main() -> None:
         module = CGConcreteBindingRoot(config, prefix, filename, only_interfaces = webgpu_interface_descriptors, generic=True).define()
         prefix = "WebGPUConcreteBindings/%sBinding" % webidl[:-len(".webidl")]
         if module:
-            with open(os.path.join(out_dir, prefix + ".rs"), "wb") as f:
-                f.write(module.encode("utf-8"))
+            write_if_changed(os.path.join(out_dir, prefix + ".rs"), module.encode("utf-8"))
 
 
     from codegen import GlobalGenRoots
     root = GlobalGenRoots.ConcreteInheritTypes(config, webcrypto_interface_descriptors, generic = True)
     code = root.define()
-    with open(os.path.join(out_dir, "WebCryptoConcreteInheritTypes.rs"), "wb") as f:
-        f.write(code.encode("utf-8"))
+    write_if_changed(os.path.join(out_dir, "WebCryptoConcreteInheritTypes.rs"), code.encode("utf-8"))
 
     from codegen import GlobalGenRoots
     root = GlobalGenRoots.ConcreteInheritTypes(config, webgpu_interface_descriptors, generic = True)
     code = root.define()
-    with open(os.path.join(out_dir, "WebGPUConcreteInheritTypes.rs"), "wb") as f:
-        f.write(code.encode("utf-8"))
+    write_if_changed(os.path.join(out_dir, "WebGPUConcreteInheritTypes.rs"), code.encode("utf-8"))
 
     root = GlobalGenRoots.ConcreteInheritTypes(config, all_interface_descriptors - excluding, generic = False)
     code = root.define()
-    with open(os.path.join(out_dir, "ConcreteInheritTypes.rs"), "wb") as f:
-        f.write(code.encode("utf-8"))
+    write_if_changed(os.path.join(out_dir, "ConcreteInheritTypes.rs"), code.encode("utf-8"))
+
+
+def write_if_changed(filename: str, data: bytes) -> None:
+    """Preserve mtimes of unchanged generated files to keep incremental builds warm."""
+    try:
+        with open(filename, "rb") as f:
+            if f.read() == data:
+                return
+    except FileNotFoundError:
+        pass
+    with open(filename, "wb") as f:
+        f.write(data)
 
 
 def make_dir(path: str)-> str:
@@ -170,8 +175,7 @@ def generate(config: Configuration, name: str, filename: str) -> None:
     from codegen import GlobalGenRoots
     root = getattr(GlobalGenRoots, name)(config)
     code = root.define()
-    with open(filename, "wb") as f:
-        f.write(code.encode("utf-8"))
+    write_if_changed(filename, code.encode("utf-8"))
 
 
 def add_css_properties_attributes(css_properties_json: str, parser: Parser) -> None:

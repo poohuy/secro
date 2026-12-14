@@ -110,6 +110,8 @@ pub(crate) trait GenericDrawTarget {
         &mut self,
     ) -> (ImageDescriptor, SerializableImageData);
     fn snapshot(&mut self) -> Snapshot;
+    /// Snapshots only `rect` of the target without materializing the whole surface.
+    fn snapshot_rect(&mut self, rect: Rect<u32>) -> Snapshot;
 }
 
 /// A version of the `Into<T>` trait from the standard library that can be used

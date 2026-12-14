@@ -11,16 +11,16 @@ use script_bindings::root::DomRoot;
 use sha1::Sha1;
 use sha2::{Sha256, Sha384, Sha512};
 
-use crate::cryptokey::{CryptoKey, Handle, KeyUsageSliceHelper};
+use crate::cryptokey::{CryptoKeyData, CryptoKey, Handle, KeyUsageSliceHelper};
 use crate::subtlecrypto::{
     CryptoAlgorithm, HkdfParams, KeyAlgorithm, KeyAlgorithmAndDerivatives, NormalizedAlgorithm,
 };
 use crate::traits::Equivalence;
 
 /// <https://w3c.github.io/webcrypto/#hkdf-operations-derive-bits>
-pub(crate) fn derive_bits<D: Equivalence>(
+pub(crate) fn derive_bits(
     normalized_algorithm: &HkdfParams,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     length: Option<u32>,
 ) -> Result<Vec<u8>, Error> {
     // Step 1. If length is null or is not a multiple of 8, then throw an OperationError.

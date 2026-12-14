@@ -70,6 +70,7 @@ impl From<RequestOptions> for GeolocationRequestOptions {
     fn from(val: RequestOptions) -> Self {
         GeolocationRequestOptions {
             high_accuracy: val.enable_high_accuracy,
+            requesting_origin: None,
         }
     }
 }
@@ -594,13 +595,21 @@ impl Geolocation {
         })
         .expect("Could not create callback in script.");
 
+        let origin = global.origin();
+        let mut request_options: GeolocationRequestOptions = options.into();
+        request_options.requesting_origin =
+            Some(origin.immutable().ascii_serialization().into_owned());
         Some(match watch_id {
             Some(watch_id) => EmbedderMsg::StartGeolocationWatch(
                 self.embedder_watch_id(watch_id)?,
-                options.into(),
+                request_options,
                 callback,
             ),
-            None => EmbedderMsg::RequestGeolocationPosition(webview_id, options.into(), callback),
+            None => EmbedderMsg::RequestGeolocationPosition(
+                webview_id,
+                request_options,
+                callback,
+            ),
         })
     }
 

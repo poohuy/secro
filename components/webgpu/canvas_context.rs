@@ -108,14 +108,20 @@ impl MappedBuffer {
         let padded_byte_width = stride(self.image_size, self.image_format) as usize;
         let bytes_per_pixel = self.image_format.bytes_per_pixel() as usize;
         let unpadded_byte_width = self.image_size.width as usize * bytes_per_pixel;
-        let mut data = vec![0; self.image_size.height as usize * unpadded_byte_width];
         let read_slice = mapping.read_slice();
-        for row in 0..self.image_size.height {
-            let data_start = row as usize * unpadded_byte_width;
-            let read_start = row as usize * padded_byte_width;
-            data[data_start..data_start + unpadded_byte_width]
-                .copy_from_slice(&read_slice[read_start..read_start + unpadded_byte_width]);
-        }
+        let data = if padded_byte_width == unpadded_byte_width {
+            let len = self.image_size.height as usize * unpadded_byte_width;
+            read_slice[..len].to_vec()
+        } else {
+            let mut data = vec![0; self.image_size.height as usize * unpadded_byte_width];
+            for row in 0..self.image_size.height {
+                let data_start = row as usize * unpadded_byte_width;
+                let read_start = row as usize * padded_byte_width;
+                data[data_start..data_start + unpadded_byte_width]
+                    .copy_from_slice(&read_slice[read_start..read_start + unpadded_byte_width]);
+            }
+            data
+        };
         let format = match self.image_format {
             ImageFormat::RGBA8 => SnapshotPixelFormat::RGBA,
             ImageFormat::BGRA8 => SnapshotPixelFormat::BGRA,

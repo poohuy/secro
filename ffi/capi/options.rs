@@ -58,15 +58,19 @@ pub unsafe extern "C" fn servo_options_enable_time_profiling_to_file(
     options: *mut ServoOptions,
     file_path: *const c_char,
 ) {
-    assert!(!options.is_null(), "options pointer must not be null");
-    assert!(!file_path.is_null(), "file_path pointer must not be null");
+    if options.is_null() {
+        return;
+    }
+    if file_path.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `file_path` documented above.
-    let filename = unsafe { CStr::from_ptr(file_path) }
-        .to_str()
-        .expect("invalid time profiler file path")
-        .to_string();
+    let Ok(filename) = (unsafe { CStr::from_ptr(file_path) }).to_str() else {
+        return;
+    };
+    let filename = filename.to_string();
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
@@ -98,15 +102,19 @@ pub unsafe extern "C" fn servo_options_set_time_profiler_trace_path(
     options: *mut ServoOptions,
     trace_path: *const c_char,
 ) {
-    assert!(!options.is_null(), "options pointer must not be null");
-    assert!(!trace_path.is_null(), "trace_path pointer must not be null");
+    if options.is_null() {
+        return;
+    }
+    if trace_path.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `trace_path` documented above.
-    let trace_path = unsafe { CStr::from_ptr(trace_path) }
-        .to_str()
-        .expect("invalid time profiler trace path")
-        .to_string();
+    let Ok(trace_path) = (unsafe { CStr::from_ptr(trace_path) }).to_str() else {
+        return;
+    };
+    let trace_path = trace_path.to_string();
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
@@ -130,7 +138,9 @@ pub unsafe extern "C" fn servo_options_enable_time_profiling_to_stdout(
     options: *mut ServoOptions,
     interval_seconds: f64,
 ) {
-    assert!(!options.is_null(), "options pointer must not be null");
+    if options.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
@@ -151,7 +161,9 @@ pub unsafe extern "C" fn servo_options_enable_time_profiling_to_stdout(
 /// it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_options_set_hard_fail(options: *mut ServoOptions, hard_fail: bool) {
-    assert!(!options.is_null(), "options pointer must not be null");
+    if options.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
@@ -174,7 +186,9 @@ pub unsafe extern "C" fn servo_options_set_multiprocess(
     options: *mut ServoOptions,
     multiprocess: bool,
 ) {
-    assert!(!options.is_null(), "options pointer must not be null");
+    if options.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
@@ -196,7 +210,9 @@ pub unsafe extern "C" fn servo_options_set_multiprocess(
 /// it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_options_set_force_ipc(options: *mut ServoOptions, force_ipc: bool) {
-    assert!(!options.is_null(), "options pointer must not be null");
+    if options.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
@@ -219,7 +235,9 @@ pub unsafe extern "C" fn servo_options_set_background_hang_monitor(
     options: *mut ServoOptions,
     background_hang_monitor: bool,
 ) {
-    assert!(!options.is_null(), "options pointer must not be null");
+    if options.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
@@ -239,7 +257,9 @@ pub unsafe extern "C" fn servo_options_set_background_hang_monitor(
 /// it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_options_set_sandbox(options: *mut ServoOptions, sandbox: bool) {
-    assert!(!options.is_null(), "options pointer must not be null");
+    if options.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
@@ -263,7 +283,9 @@ pub unsafe extern "C" fn servo_options_set_ignore_certificate_errors(
     options: *mut ServoOptions,
     ignore_certificate_errors: bool,
 ) {
-    assert!(!options.is_null(), "options pointer must not be null");
+    if options.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
@@ -286,7 +308,9 @@ pub unsafe extern "C" fn servo_options_set_unminify_js(
     options: *mut ServoOptions,
     unminify_js: bool,
 ) {
-    assert!(!options.is_null(), "options pointer must not be null");
+    if options.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
@@ -309,7 +333,9 @@ pub unsafe extern "C" fn servo_options_set_unminify_css(
     options: *mut ServoOptions,
     unminify_css: bool,
 ) {
-    assert!(!options.is_null(), "options pointer must not be null");
+    if options.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
@@ -340,18 +366,19 @@ pub unsafe extern "C" fn servo_options_set_certificate_path(
     options: *mut ServoOptions,
     certificate_path: *const c_char,
 ) {
-    assert!(!options.is_null(), "options pointer must not be null");
-    assert!(
-        !certificate_path.is_null(),
-        "certificate_path pointer must not be null"
-    );
+    if options.is_null() {
+        return;
+    }
+    if certificate_path.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `certificate_path` documented above.
-    let path = unsafe { CStr::from_ptr(certificate_path) }
-        .to_str()
-        .expect("invalid certificate path")
-        .to_string();
+    let Ok(path) = (unsafe { CStr::from_ptr(certificate_path) }).to_str() else {
+        return;
+    };
+    let path = path.to_string();
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
@@ -382,18 +409,19 @@ pub unsafe extern "C" fn servo_options_set_local_script_source(
     options: *mut ServoOptions,
     local_script_source: *const c_char,
 ) {
-    assert!(!options.is_null(), "options pointer must not be null");
-    assert!(
-        !local_script_source.is_null(),
-        "local_script_source pointer must not be null"
-    );
+    if options.is_null() {
+        return;
+    }
+    if local_script_source.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `local_script_source` documented above.
-    let path = unsafe { CStr::from_ptr(local_script_source) }
-        .to_str()
-        .expect("invalid local script source path")
-        .to_string();
+    let Ok(path) = (unsafe { CStr::from_ptr(local_script_source) }).to_str() else {
+        return;
+    };
+    let path = path.to_string();
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
@@ -423,18 +451,19 @@ pub unsafe extern "C" fn servo_options_set_shaders_path(
     options: *mut ServoOptions,
     shaders_path: *const c_char,
 ) {
-    assert!(!options.is_null(), "options pointer must not be null");
-    assert!(
-        !shaders_path.is_null(),
-        "shaders_path pointer must not be null"
-    );
+    if options.is_null() {
+        return;
+    }
+    if shaders_path.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `shaders_path` documented above.
-    let path = unsafe { CStr::from_ptr(shaders_path) }
-        .to_str()
-        .expect("invalid shaders path")
-        .to_string();
+    let Ok(path) = (unsafe { CStr::from_ptr(shaders_path) }).to_str() else {
+        return;
+    };
+    let path = path.to_string();
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
@@ -464,18 +493,19 @@ pub unsafe extern "C" fn servo_options_set_storage_dir(
     options: *mut ServoOptions,
     storage_directory: *const c_char,
 ) {
-    assert!(!options.is_null(), "options pointer must not be null");
-    assert!(
-        !storage_directory.is_null(),
-        "storage_directory pointer must not be null"
-    );
+    if options.is_null() {
+        return;
+    }
+    if storage_directory.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `storage_directory` documented above.
-    let path = unsafe { CStr::from_ptr(storage_directory) }
-        .to_str()
-        .expect("invalid storage directory path")
-        .to_string();
+    let Ok(path) = (unsafe { CStr::from_ptr(storage_directory) }).to_str() else {
+        return;
+    };
+    let path = path.to_string();
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
@@ -505,18 +535,19 @@ pub unsafe extern "C" fn servo_options_set_cache_dir(
     options: *mut ServoOptions,
     cache_directory: *const c_char,
 ) {
-    assert!(!options.is_null(), "options pointer must not be null");
-    assert!(
-        !cache_directory.is_null(),
-        "cache_directory pointer must not be null"
-    );
+    if options.is_null() {
+        return;
+    }
+    if cache_directory.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `cache_directory` documented above.
-    let path = unsafe { CStr::from_ptr(cache_directory) }
-        .to_str()
-        .expect("invalid cache directory path")
-        .to_string();
+    let Ok(path) = (unsafe { CStr::from_ptr(cache_directory) }).to_str() else {
+        return;
+    };
+    let path = path.to_string();
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
@@ -540,7 +571,9 @@ pub unsafe extern "C" fn servo_options_set_random_pipeline_closure_probability(
     options: *mut ServoOptions,
     probability: f32,
 ) {
-    assert!(!options.is_null(), "options pointer must not be null");
+    if options.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
@@ -565,7 +598,9 @@ pub unsafe extern "C" fn servo_options_set_random_pipeline_closure_seed(
     options: *mut ServoOptions,
     seed: usize,
 ) {
-    assert!(!options.is_null(), "options pointer must not be null");
+    if options.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
@@ -591,7 +626,9 @@ pub unsafe extern "C" fn servo_options_set_debug_option(
     option: c_int,
     enabled: bool,
 ) {
-    assert!(!options.is_null(), "options pointer must not be null");
+    if options.is_null() {
+        return;
+    }
     let Ok(diagnostics_option) = DiagnosticsLoggingOption::try_from(option) else {
         warn!("invalid diagnostics option value: {option}");
         return;
@@ -617,10 +654,9 @@ pub unsafe extern "C" fn servo_options_set_debug_option(
 /// another API that takes ownership of it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_options_free(servo_options: *mut ServoOptions) {
-    assert!(
-        !servo_options.is_null(),
-        "servo_options pointer must not be null"
-    );
+    if servo_options.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `servo_options` documented above.

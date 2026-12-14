@@ -671,8 +671,9 @@ fn keepalive_fetch_releases_its_body_budget_and_handles_missing_fetch_groups() {
         .body(Some(create_request_body_with_content("x".into())))
         .build();
     assert!(fetch_with_context(no_group, &mut context).is_network_error());
-    assert!(!fetch_with_context(unattributed.build(), &mut context).is_network_error());
-    assert_eq!(received.load(Ordering::SeqCst), 3);
+    // Even bodyless keepalive requests require an attributed fetch group.
+    assert!(fetch_with_context(unattributed.build(), &mut context).is_network_error());
+    assert_eq!(received.load(Ordering::SeqCst), 2);
     server.close();
 }
 

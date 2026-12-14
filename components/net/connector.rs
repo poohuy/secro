@@ -3,7 +3,6 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::collections::hash_map::HashMap;
 use std::convert::TryFrom;
 use std::error::Error;
@@ -29,6 +28,7 @@ use log::warn;
 use net_traits::pub_domains::Site;
 use net_traits::request::NetworkPartitionKey;
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::{ClientConnection, EchStatus, Resumption};
 use rustls::crypto::CryptoProvider;
@@ -455,6 +455,7 @@ pub fn create_tls_config(
     ignore_certificate_errors: bool,
     override_manager: CertificateErrorOverrideManager,
 ) -> TlsConfig {
+    let ignore_certificate_errors = crate::effective_ignore_certificate_errors(ignore_certificate_errors);
     let verifier = CertificateVerificationOverrideVerifier::new(
         ca_certificates,
         ignore_certificate_errors,
@@ -927,7 +928,7 @@ pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
 // Bound the number of idle partition pools retained by each HTTP state.
 const MAX_HTTP_CONNECTION_POOLS: usize = 32;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct PoolKey {
     site: Site,
     include_credentials: bool,
@@ -935,11 +936,22 @@ struct PoolKey {
     route: Option<NetworkRoute>,
 }
 
+struct PoolEntry {
+    last_used: u64,
+    client: ServoClient,
+}
+
+#[derive(Default)]
+struct ConnectionPools {
+    entries: FxHashMap<PoolKey, PoolEntry>,
+    clock: u64,
+}
+
 pub struct HttpConnectionPools {
     tls_config: TlsConfig,
     strict_tls_config: TlsConfig,
     proxy_connector: ProxyConnector,
-    pools: Mutex<VecDeque<(PoolKey, ServoClient)>>,
+    pools: Mutex<ConnectionPools>,
 }
 
 impl HttpConnectionPools {
@@ -957,7 +969,7 @@ impl HttpConnectionPools {
             tls_config: create_tls_config(ca.clone(), ignore_certificate_errors, exceptions),
             strict_tls_config: create_tls_config(ca, false, CertificateErrorOverrideManager::new()),
             proxy_connector,
-            pools: Mutex::new(VecDeque::new()),
+            pools: Mutex::new(ConnectionPools::default()),
         }
     }
 
@@ -979,20 +991,41 @@ impl HttpConnectionPools {
             route: route.clone(),
         };
         let mut pools = self.pools.lock();
-        if let Some(index) = pools.iter().position(|(existing, _)| *existing == key) {
-            let entry = pools
-                .remove(index)
-                .expect("pool index came from this queue");
-            let client = entry.1.clone();
-            pools.push_back(entry);
-            return client;
+        pools.clock = pools.clock.wrapping_add(1);
+        let tick = pools.clock;
+        if let Some(entry) = pools.entries.get_mut(&key) {
+            entry.last_used = tick;
+            return entry.client.clone();
         }
+        drop(pools);
 
+        // Build the client outside the pool lock so one slow construction does
+        // not serialize unrelated partitions.
         let client = self.new_client(strict_tls, route);
-        if pools.len() == MAX_HTTP_CONNECTION_POOLS {
-            pools.pop_front();
+
+        let mut pools = self.pools.lock();
+        pools.clock = pools.clock.wrapping_add(1);
+        let tick = pools.clock;
+        if let Some(entry) = pools.entries.get_mut(&key) {
+            entry.last_used = tick;
+            return entry.client.clone();
         }
-        pools.push_back((key, client.clone()));
+        if pools.entries.len() >= MAX_HTTP_CONNECTION_POOLS
+            && let Some(least_recent) = pools
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+        {
+            pools.entries.remove(&least_recent);
+        }
+        pools.entries.insert(
+            key,
+            PoolEntry {
+                last_used: tick,
+                client: client.clone(),
+            },
+        );
         client
     }
 

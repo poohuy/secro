@@ -10,7 +10,7 @@ use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use rsa::traits::{PrivateKeyParts, PublicKeyParts};
 use rsa::{BoxedUint, PrivateKey, PublicKey};
 use script_bindings::codegen::GenericBindings::CryptoKeyBinding::{
-    CryptoKeyMethods, CryptoKeyPair, KeyType, KeyUsage,
+    CryptoKeyPair, KeyType, KeyUsage,
 };
 use script_bindings::codegen::GenericBindings::SubtleCryptoBinding::{
     AlgorithmIdentifier, JsonWebKey, KeyFormat, RsaOtherPrimesInfo,
@@ -20,7 +20,7 @@ use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
 use script_bindings::trace::RootedTraceableBox;
 
-use crate::cryptokey::{CryptoKey, Handle, KeyUsageSliceHelper};
+use crate::cryptokey::{CryptoKeyData, CryptoKey, Handle, KeyUsageSliceHelper};
 use crate::subtlecrypto::{
     CryptoAlgorithm, DigestOperation, ExportedKey, JsonWebKeyHelper, JwkStringField,
     KeyAlgorithmAndDerivatives, NormalizedAlgorithm, RsaHashedImportParams, RsaHashedKeyAlgorithm,
@@ -608,10 +608,10 @@ pub(crate) fn import_key<D: Equivalence>(
 /// <https://w3c.github.io/webcrypto/#rsassa-pkcs1-operations-export-key>
 /// <https://w3c.github.io/webcrypto/#rsa-pss-operations-export-key>
 /// <https://w3c.github.io/webcrypto/#rsa-oaep-operations-export-key>
-pub(crate) fn export_key<D: Equivalence>(
+pub(crate) fn export_key(
     rsa_algorithm: RsaAlgorithm,
     format: KeyFormat,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
 ) -> Result<ExportedKey, Error> {
     // Step 1. Let key be the key to be exported.
 
@@ -816,7 +816,7 @@ pub(crate) fn export_key<D: Equivalence>(
             jwk.encode_string_field(JwkStringField::E, &e.to_be_bytes_trimmed_vartime());
 
             // Step 3.6. If the [[type]] internal slot of key is "private":
-            if key.Type() == KeyType::Private {
+            if key.key_type() == KeyType::Private {
                 // Step 3.6.1. Set the attributes named d, p, q, dp, dq, and qi of jwk according to
                 // the corresponding definitions in JSON Web Algorithms [JWA], Section 6.3.2.
                 let Handle::RsaPrivateKey(private_key) = key.handle() else {
@@ -902,7 +902,7 @@ pub(crate) fn export_key<D: Equivalence>(
             jwk.set_key_ops(key.usages());
 
             // Step 3.8. Set the ext attribute of jwk to the [[extractable]] internal slot of key.
-            jwk.ext = Some(key.Extractable());
+            jwk.ext = Some(key.extractable());
 
             // Step 3.9. Let result be jwk.
             ExportedKey::new_jwk(jwk)
@@ -926,7 +926,7 @@ pub(crate) fn get_public_key<D: Equivalence>(
     cx: &mut JSContext,
     global: &D::GlobalScope,
     rsa_algorithm: RsaAlgorithm,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     algorithm: &KeyAlgorithmAndDerivatives,
     usages: Vec<KeyUsage>,
 ) -> Result<DomRoot<CryptoKey<D>>, Error> {

@@ -526,18 +526,18 @@ mod tests {
                     index: Index::new(1).expect("nonzero test index"),
                 },
                 data: StructuredSerializedData {
-                    serialized: b"entry".to_vec(),
+                    serialized: b"entry".to_vec().into(),
                     ..Default::default()
                 },
             }),
         };
         assert_eq!(
-            state
+            &*state
                 .restore_for(&owner, None)
                 .expect("authorized state restoration")
                 .data
                 .serialized,
-            b"entry"
+            &b"entry"[..]
         );
         assert_eq!(
             state

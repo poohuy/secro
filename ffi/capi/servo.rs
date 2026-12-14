@@ -22,7 +22,9 @@ use servo_api::Servo;
 ///   `Servo` instance via `servo_builder_build`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_free(servo: *mut Servo) {
-    assert!(!servo.is_null(), "servo pointer must not be null");
+    if servo.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `servo` documented above.
@@ -49,7 +51,9 @@ pub unsafe extern "C" fn servo_free(servo: *mut Servo) {
 ///   `Servo` instance via `servo_builder_build`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_spin_event_loop(servo: *mut Servo) {
-    assert!(!servo.is_null(), "servo pointer must not be null");
+    if servo.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `servo` documented above.
@@ -74,7 +78,9 @@ pub unsafe extern "C" fn servo_spin_event_loop(servo: *mut Servo) {
 ///   `Servo` instance via `servo_builder_build`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_setup_logging(servo: *mut Servo) {
-    assert!(!servo.is_null(), "servo pointer must not be null");
+    if servo.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `servo` documented above.

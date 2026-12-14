@@ -33,6 +33,10 @@ pub type NetworkPartitionKey = Option<Site>;
 /// Aggregate HTTP keepalive body budget for one fetch group.
 pub const MAX_KEEPALIVE_BYTES: u64 = 64 * 1024;
 
+/// Maximum number of concurrent HTTP keepalive requests for one fetch group.
+/// This also bounds empty or bodiless keepalive requests that consume no bytes.
+pub const MAX_KEEPALIVE_REQUESTS: u32 = 64;
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
 /// An id to differentiate one network request from another.
 pub struct RequestId(pub Uuid);
@@ -81,7 +85,7 @@ impl std::fmt::Debug for PageMetadataToken {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
 pub struct NetworkClientContext {
     pub origin: ImmutableOrigin,
     pub top_level_site: Site,
@@ -1054,6 +1058,11 @@ pub struct Request {
     pub target_webview_id: Option<WebViewId>,
     /// <https://fetch.spec.whatwg.org/#request-keepalive-flag>
     pub keep_alive: bool,
+    /// Servo internal: set by the receiving network profile after a keepalive
+    /// request was authorized while its client was live.
+    pub authorized_keepalive: bool,
+    /// Servo internal: network context captured at keepalive authorization time.
+    pub authorized_keepalive_client: Option<NetworkClientContext>,
     /// <https://fetch.spec.whatwg.org/#request-service-workers-mode>
     pub service_workers_mode: ServiceWorkersMode,
     /// <https://fetch.spec.whatwg.org/#concept-request-initiator>
@@ -1134,6 +1143,8 @@ impl Request {
             file_navigation: false,
             traversable_for_user_prompts: TraversableForUserPrompts::Client,
             keep_alive: false,
+            authorized_keepalive: false,
+            authorized_keepalive_client: None,
             service_workers_mode: ServiceWorkersMode::All,
             initiator: Initiator::None,
             destination: Destination::None,
@@ -1161,6 +1172,28 @@ impl Request {
             is_internal_request: Default::default(),
             crash: None,
             backpressure_mode: BackpressureMode::Disabled,
+        }
+    }
+
+    /// Whether this keepalive request was authorized while its client was live
+    /// and still matches that authorization snapshot. The snapshot is created
+    /// only by the network profile and never crosses the content IPC boundary.
+    pub fn has_valid_keepalive_authorization(&self) -> bool {
+        if !self.keep_alive || !self.authorized_keepalive {
+            return false;
+        }
+        match &self.authorized_keepalive_client {
+            Some(client) => {
+                self.origin == Origin::Origin(client.origin.clone()) &&
+                    self.client.as_ref().is_some_and(|request_client| {
+                        request_client.origin == self.origin &&
+                            request_client.network_partition_key.as_ref() ==
+                                Some(&client.top_level_site)
+                    })
+            },
+            // Opaque origins never had a tuple network client context; their
+            // initial authorization already stripped credentials and headers.
+            None => self.origin.is_opaque(),
         }
     }
 

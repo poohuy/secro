@@ -8,7 +8,7 @@ use ctutils::CtEq;
 use js::context::JSContext;
 use rand::TryRng;
 use script_bindings::codegen::GenericBindings::CryptoKeyBinding::{
-    CryptoKeyMethods, KeyType, KeyUsage,
+    KeyType, KeyUsage,
 };
 use script_bindings::codegen::GenericBindings::SubtleCryptoBinding::{JsonWebKey, KeyFormat};
 use script_bindings::error::Error;
@@ -16,7 +16,7 @@ use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
 use zeroize::Zeroizing;
 
-use crate::cryptokey::{CryptoKey, Handle, KeyUsageSliceHelper};
+use crate::cryptokey::{CryptoKeyData, CryptoKey, Handle, KeyUsageSliceHelper};
 use crate::subtlecrypto::{
     CryptoAlgorithm, ExportedKey, JsonWebKeyHelper, JwkStringField, KeyAlgorithmAndDerivatives,
     KmacImportParams, KmacKeyAlgorithm, KmacKeyGenParams, KmacParams, truncate_keccak_bit_string,
@@ -24,9 +24,9 @@ use crate::subtlecrypto::{
 use crate::traits::Equivalence;
 
 /// <https://wicg.github.io/webcrypto-modern-algos/#kmac-operations-sign>
-pub(crate) fn sign<D: Equivalence>(
+pub(crate) fn sign(
     normalized_algorithm: &KmacParams,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     message: &[u8],
 ) -> Result<Vec<u8>, Error> {
     // Step 1. Let customization be the Keccak decoding of the customization member of
@@ -88,9 +88,9 @@ pub(crate) fn sign<D: Equivalence>(
 }
 
 /// <https://wicg.github.io/webcrypto-modern-algos/#kmac-operations-verify>
-pub(crate) fn verify<D: Equivalence>(
+pub(crate) fn verify(
     normalized_algorithm: &KmacParams,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     message: &[u8],
     signature: &[u8],
 ) -> Result<bool, Error> {
@@ -375,9 +375,9 @@ pub(crate) fn import_key<D: Equivalence>(
 }
 
 /// <https://wicg.github.io/webcrypto-modern-algos/#kmac-operations-export-key>
-pub(crate) fn export_key<D: Equivalence>(
+pub(crate) fn export_key(
     format: KeyFormat,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
 ) -> Result<ExportedKey, Error> {
     // Step 1. If the underlying cryptographic key material represented by the [[handle]] internal
     // slot of key cannot be accessed, then throw an OperationError.
@@ -435,7 +435,7 @@ pub(crate) fn export_key<D: Equivalence>(
 
             // Step 4.7. Set the ext attribute of jwk to equal the [[extractable]] internal slot of
             // key.
-            jwk.ext = Some(key.Extractable());
+            jwk.ext = Some(key.extractable());
 
             // Step 4.8. Let result be jwk.
             ExportedKey::new_jwk(jwk)

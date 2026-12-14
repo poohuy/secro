@@ -21,8 +21,6 @@ use servo::{PrefValue, Preferences};
 // cbindgen:no-export
 pub type ServoPreferences = servo::Preferences;
 
-const INVALID_PREFERENCE_NAME_MSG: &str = "Preference name must be a valid UTF8 string";
-
 /// Creates a handle to a new [`ServoPreferences`] object populated with
 /// the default values.
 #[unsafe(no_mangle)]
@@ -44,10 +42,9 @@ pub extern "C" fn servo_preferences_create() -> *mut ServoPreferences {
 /// another API that takes ownership of it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_preferences_free(preferences: *mut ServoPreferences) {
-    assert!(
-        !preferences.is_null(),
-        "preferences pointer must not be null"
-    );
+    if preferences.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `preferences` documented above.
@@ -80,23 +77,24 @@ pub unsafe extern "C" fn servo_preferences_set_bool(
     name: *const c_char,
     value: bool,
 ) {
-    assert!(
-        !preferences.is_null(),
-        "preferences pointer must not be null"
-    );
-    assert!(!name.is_null(), "name pointer must not be null");
+    if preferences.is_null() {
+        return;
+    }
+    if name.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `name` documented above.
-    let name = unsafe { CStr::from_ptr(name) }
-        .to_str()
-        .expect(INVALID_PREFERENCE_NAME_MSG);
-    assert!(Preferences::exists(name), "unknown preference: {name}");
-    assert_eq!(
-        Preferences::type_of(name),
-        "bool",
-        "preference '{name}' is not a bool"
-    );
+    let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+        return;
+    };
+    if !Preferences::exists(name) {
+        return;
+    }
+    if Preferences::type_of(name) != "bool" {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `preferences` documented above.
@@ -126,29 +124,30 @@ pub unsafe extern "C" fn servo_preferences_get_bool(
     preferences: *const ServoPreferences,
     name: *const c_char,
 ) -> bool {
-    assert!(
-        !preferences.is_null(),
-        "preferences pointer must not be null"
-    );
-    assert!(!name.is_null(), "name pointer must not be null");
+    if preferences.is_null() {
+        return false;
+    }
+    if name.is_null() {
+        return false;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `name` documented above.
-    let name = unsafe { CStr::from_ptr(name) }
-        .to_str()
-        .expect(INVALID_PREFERENCE_NAME_MSG);
-    assert!(Preferences::exists(name), "unknown preference: {name}");
-    assert_eq!(
-        Preferences::type_of(name),
-        "bool",
-        "preference '{name}' is not a bool"
-    );
+    let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+        return false;
+    };
+    if !Preferences::exists(name) {
+        return false;
+    }
+    if Preferences::type_of(name) != "bool" {
+        return false;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `preferences` documented above.
     match unsafe { &*preferences }.get_value(name) {
         PrefValue::Bool(value) => value,
-        _ => unreachable!(),
+        _ => false,
     }
 }
 
@@ -180,31 +179,34 @@ pub unsafe extern "C" fn servo_preferences_set_string(
     name: *const c_char,
     value: *const c_char,
 ) {
-    assert!(
-        !preferences.is_null(),
-        "preferences pointer must not be null"
-    );
-    assert!(!name.is_null(), "name pointer must not be null");
-    assert!(!value.is_null(), "value pointer must not be null");
+    if preferences.is_null() {
+        return;
+    }
+    if name.is_null() {
+        return;
+    }
+    if value.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `name` documented above.
-    let name = unsafe { CStr::from_ptr(name) }
-        .to_str()
-        .expect(INVALID_PREFERENCE_NAME_MSG);
+    let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+        return;
+    };
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `value` documented above.
-    let value = unsafe { CStr::from_ptr(value) }
-        .to_str()
-        .expect("invalid string value")
-        .to_string();
-    assert!(Preferences::exists(name), "unknown preference: {name}");
-    assert_eq!(
-        Preferences::type_of(name),
-        "alloc::string::String",
-        "preference '{name}' is not a string"
-    );
+    let Ok(value) = (unsafe { CStr::from_ptr(value) }).to_str() else {
+        return;
+    };
+    let value = value.to_string();
+    if !Preferences::exists(name) {
+        return;
+    }
+    if Preferences::type_of(name) != "alloc::string::String" {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `preferences` documented above.
@@ -240,29 +242,30 @@ pub unsafe extern "C" fn servo_preferences_get_string(
     preferences: *const ServoPreferences,
     name: *const c_char,
 ) -> *mut c_char {
-    assert!(
-        !preferences.is_null(),
-        "preferences pointer must not be null"
-    );
-    assert!(!name.is_null(), "name pointer must not be null");
+    if preferences.is_null() {
+        return std::ptr::null_mut();
+    }
+    if name.is_null() {
+        return std::ptr::null_mut();
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `name` documented above.
-    let name = unsafe { CStr::from_ptr(name) }
-        .to_str()
-        .expect(INVALID_PREFERENCE_NAME_MSG);
-    assert!(Preferences::exists(name), "unknown preference: {name}");
-    assert_eq!(
-        Preferences::type_of(name),
-        "alloc::string::String",
-        "preference '{name}' is not a string"
-    );
+    let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+        return std::ptr::null_mut();
+    };
+    if !Preferences::exists(name) {
+        return std::ptr::null_mut();
+    }
+    if Preferences::type_of(name) != "alloc::string::String" {
+        return std::ptr::null_mut();
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `preferences` documented above.
     match unsafe { &*preferences }.get_value(name) {
         PrefValue::Str(value) => create_libc_string(&value),
-        _ => unreachable!(),
+        _ => std::ptr::null_mut(),
     }
 }
 
@@ -321,23 +324,24 @@ pub unsafe extern "C" fn servo_preferences_set_i64(
     name: *const c_char,
     value: i64,
 ) {
-    assert!(
-        !preferences.is_null(),
-        "preferences pointer must not be null"
-    );
-    assert!(!name.is_null(), "name pointer must not be null");
+    if preferences.is_null() {
+        return;
+    }
+    if name.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `name` documented above.
-    let name = unsafe { CStr::from_ptr(name) }
-        .to_str()
-        .expect(INVALID_PREFERENCE_NAME_MSG);
-    assert!(Preferences::exists(name), "unknown preference: {name}");
-    assert_eq!(
-        Preferences::type_of(name),
-        "i64",
-        "preference '{name}' is not an i64"
-    );
+    let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+        return;
+    };
+    if !Preferences::exists(name) {
+        return;
+    }
+    if Preferences::type_of(name) != "i64" {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `preferences` documented above.
@@ -367,29 +371,30 @@ pub unsafe extern "C" fn servo_preferences_get_i64(
     preferences: *const ServoPreferences,
     name: *const c_char,
 ) -> i64 {
-    assert!(
-        !preferences.is_null(),
-        "preferences pointer must not be null"
-    );
-    assert!(!name.is_null(), "name pointer must not be null");
+    if preferences.is_null() {
+        return 0;
+    }
+    if name.is_null() {
+        return 0;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `name` documented above.
-    let name = unsafe { CStr::from_ptr(name) }
-        .to_str()
-        .expect(INVALID_PREFERENCE_NAME_MSG);
-    assert!(Preferences::exists(name), "unknown preference: {name}");
-    assert_eq!(
-        Preferences::type_of(name),
-        "i64",
-        "preference '{name}' is not an i64"
-    );
+    let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+        return 0;
+    };
+    if !Preferences::exists(name) {
+        return 0;
+    }
+    if Preferences::type_of(name) != "i64" {
+        return 0;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `preferences` documented above.
     match unsafe { &*preferences }.get_value(name) {
         PrefValue::Int(value) => value,
-        _ => unreachable!(),
+        _ => 0,
     }
 }
 
@@ -417,23 +422,24 @@ pub unsafe extern "C" fn servo_preferences_set_u64(
     name: *const c_char,
     value: u64,
 ) {
-    assert!(
-        !preferences.is_null(),
-        "preferences pointer must not be null"
-    );
-    assert!(!name.is_null(), "name pointer must not be null");
+    if preferences.is_null() {
+        return;
+    }
+    if name.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `name` documented above.
-    let name = unsafe { CStr::from_ptr(name) }
-        .to_str()
-        .expect(INVALID_PREFERENCE_NAME_MSG);
-    assert!(Preferences::exists(name), "unknown preference: {name}");
-    assert_eq!(
-        Preferences::type_of(name),
-        "u64",
-        "preference '{name}' is not a u64"
-    );
+    let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+        return;
+    };
+    if !Preferences::exists(name) {
+        return;
+    }
+    if Preferences::type_of(name) != "u64" {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `preferences` documented above.
@@ -463,29 +469,30 @@ pub unsafe extern "C" fn servo_preferences_get_u64(
     preferences: *const ServoPreferences,
     name: *const c_char,
 ) -> u64 {
-    assert!(
-        !preferences.is_null(),
-        "preferences pointer must not be null"
-    );
-    assert!(!name.is_null(), "name pointer must not be null");
+    if preferences.is_null() {
+        return 0;
+    }
+    if name.is_null() {
+        return 0;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `name` documented above.
-    let name = unsafe { CStr::from_ptr(name) }
-        .to_str()
-        .expect(INVALID_PREFERENCE_NAME_MSG);
-    assert!(Preferences::exists(name), "unknown preference: {name}");
-    assert_eq!(
-        Preferences::type_of(name),
-        "u64",
-        "preference '{name}' is not a u64"
-    );
+    let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+        return 0;
+    };
+    if !Preferences::exists(name) {
+        return 0;
+    }
+    if Preferences::type_of(name) != "u64" {
+        return 0;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `preferences` documented above.
     match unsafe { &*preferences }.get_value(name) {
         PrefValue::UInt(value) => value,
-        _ => unreachable!(),
+        _ => 0,
     }
 }
 
@@ -513,23 +520,24 @@ pub unsafe extern "C" fn servo_preferences_set_f64(
     name: *const c_char,
     value: f64,
 ) {
-    assert!(
-        !preferences.is_null(),
-        "preferences pointer must not be null"
-    );
-    assert!(!name.is_null(), "name pointer must not be null");
+    if preferences.is_null() {
+        return;
+    }
+    if name.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `name` documented above.
-    let name = unsafe { CStr::from_ptr(name) }
-        .to_str()
-        .expect(INVALID_PREFERENCE_NAME_MSG);
-    assert!(Preferences::exists(name), "unknown preference: {name}");
-    assert_eq!(
-        Preferences::type_of(name),
-        "f64",
-        "preference '{name}' is not an f64"
-    );
+    let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+        return;
+    };
+    if !Preferences::exists(name) {
+        return;
+    }
+    if Preferences::type_of(name) != "f64" {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `preferences` documented above.
@@ -559,29 +567,30 @@ pub unsafe extern "C" fn servo_preferences_get_f64(
     preferences: *const ServoPreferences,
     name: *const c_char,
 ) -> f64 {
-    assert!(
-        !preferences.is_null(),
-        "preferences pointer must not be null"
-    );
-    assert!(!name.is_null(), "name pointer must not be null");
+    if preferences.is_null() {
+        return 0.0;
+    }
+    if name.is_null() {
+        return 0.0;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `name` documented above.
-    let name = unsafe { CStr::from_ptr(name) }
-        .to_str()
-        .expect(INVALID_PREFERENCE_NAME_MSG);
-    assert!(Preferences::exists(name), "unknown preference: {name}");
-    assert_eq!(
-        Preferences::type_of(name),
-        "f64",
-        "preference '{name}' is not an f64"
-    );
+    let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+        return 0.0;
+    };
+    if !Preferences::exists(name) {
+        return 0.0;
+    }
+    if Preferences::type_of(name) != "f64" {
+        return 0.0;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `preferences` documented above.
     match unsafe { &*preferences }.get_value(name) {
         PrefValue::Float(value) => value,
-        _ => unreachable!(),
+        _ => 0.0,
     }
 }
 
@@ -616,38 +625,40 @@ pub unsafe extern "C" fn servo_preferences_set_f64_array(
     values: *const f64,
     count: usize,
 ) {
-    assert!(
-        !preferences.is_null(),
-        "preferences pointer must not be null"
-    );
-    assert!(!name.is_null(), "name pointer must not be null");
-    assert!(!values.is_null(), "values pointer must not be null");
+    if preferences.is_null() {
+        return;
+    }
+    if name.is_null() {
+        return;
+    }
+    if values.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `name` documented above.
-    let name = unsafe { CStr::from_ptr(name) }
-        .to_str()
-        .expect(INVALID_PREFERENCE_NAME_MSG);
-    assert!(Preferences::exists(name), "unknown preference: {name}");
+    let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+        return;
+    };
+    if !Preferences::exists(name) {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `preferences` documented above.
     let preferences = unsafe { &mut *preferences };
     let PrefValue::Array(current) = preferences.get_value(name) else {
-        panic!("preference '{name}' is not an array");
+        return;
     };
-    assert!(
-        current
-            .iter()
-            .all(|value| matches!(value, PrefValue::Float(_))),
-        "preference '{name}' is not an f64 array"
-    );
-    assert_eq!(
-        current.len(),
-        count,
-        "preference '{name}' has {} values",
-        current.len()
-    );
+    if !current
+        .iter()
+        .all(|value| matches!(value, PrefValue::Float(_)))
+    {
+        return;
+    }
+    if current.len() != count {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `values` documented above.
@@ -689,31 +700,33 @@ pub unsafe extern "C" fn servo_preferences_get_f64_array(
     values: *mut f64,
     capacity: usize,
 ) -> usize {
-    assert!(
-        !preferences.is_null(),
-        "preferences pointer must not be null"
-    );
-    assert!(!name.is_null(), "name pointer must not be null");
-    assert!(
-        !values.is_null() || capacity == 0,
-        "values pointer must not be null"
-    );
+    if preferences.is_null() {
+        return 0;
+    }
+    if name.is_null() {
+        return 0;
+    }
+    if values.is_null() && capacity != 0 {
+        return 0;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `name` documented above.
-    let name = unsafe { CStr::from_ptr(name) }
-        .to_str()
-        .expect(INVALID_PREFERENCE_NAME_MSG);
-    assert!(Preferences::exists(name), "unknown preference: {name}");
+    let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
+        return 0;
+    };
+    if !Preferences::exists(name) {
+        return 0;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `preferences` documented above.
     let PrefValue::Array(current) = unsafe { &*preferences }.get_value(name) else {
-        panic!("preference '{name}' is not an array");
+        return 0;
     };
     for (index, value) in current.iter().enumerate() {
         let PrefValue::Float(value) = value else {
-            panic!("preference '{name}' is not an f64 array");
+            return 0;
         };
         if index < capacity {
             // SAFETY: The caller is assumed to uphold the safety requirements

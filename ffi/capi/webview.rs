@@ -64,8 +64,9 @@ pub unsafe extern "C" fn servo_webview_builder_create(
     servo: *mut Servo,
     context: *mut RenderingContext,
 ) -> *mut ServoWebViewBuilder {
-    assert!(!servo.is_null(), "servo pointer must not be null");
-    assert!(!context.is_null(), "context pointer must not be null");
+    if servo.is_null() || context.is_null() {
+        return std::ptr::null_mut();
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `servo` documented above.
@@ -109,8 +110,9 @@ pub unsafe extern "C" fn servo_webview_builder_set_url(
     builder: *mut ServoWebViewBuilder,
     url: *const c_char,
 ) -> i32 {
-    assert!(!builder.is_null(), "builder pointer must not be null");
-    assert!(!url.is_null(), "url pointer must not be null");
+    if builder.is_null() || url.is_null() {
+        return -1;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `builder` documented above.
@@ -118,7 +120,9 @@ pub unsafe extern "C" fn servo_webview_builder_set_url(
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `url` documented above.
-    let url_str = unsafe { CStr::from_ptr(url) }.to_str().unwrap();
+    let Ok(url_str) = (unsafe { CStr::from_ptr(url) }).to_str() else {
+        return -1;
+    };
 
     match url::Url::parse(url_str) {
         Ok(parsed) => {
@@ -155,7 +159,9 @@ pub unsafe extern "C" fn servo_webview_builder_set_delegate(
     builder: *mut ServoWebViewBuilder,
     delegate: ServoWebViewDelegate,
 ) {
-    assert!(!builder.is_null(), "builder pointer must not be null");
+    if builder.is_null() {
+        return;
+    }
     let builder = unsafe { &mut *builder };
     builder.delegate = Some(delegate);
 }
@@ -182,23 +188,27 @@ pub unsafe extern "C" fn servo_webview_builder_set_delegate(
 pub unsafe extern "C" fn servo_webview_builder_build(
     builder: *mut ServoWebViewBuilder,
 ) -> *mut WebView {
-    assert!(!builder.is_null(), "builder pointer must not be null");
-
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `builder` documented above. We take ownership here.
-    let builder = unsafe { Box::from_raw(builder) };
-
-    let mut webview_builder = WebViewBuilder::new(&builder.servo, builder.rendering_context);
-
-    if let Some(url) = builder.url {
-        webview_builder = webview_builder.url(url);
+    if builder.is_null() {
+        return std::ptr::null_mut();
     }
 
-    if let Some(delegate) = builder.delegate {
-        webview_builder = webview_builder.delegate(std::rc::Rc::new(delegate));
-    }
+    crate::catch_unwind_or(std::ptr::null_mut(), || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `builder` documented above. We take ownership here.
+        let builder = unsafe { Box::from_raw(builder) };
 
-    Box::into_raw(Box::new(webview_builder.build()))
+        let mut webview_builder = WebViewBuilder::new(&builder.servo, builder.rendering_context);
+
+        if let Some(url) = builder.url {
+            webview_builder = webview_builder.url(url);
+        }
+
+        if let Some(delegate) = builder.delegate {
+            webview_builder = webview_builder.delegate(std::rc::Rc::new(delegate));
+        }
+
+        Box::into_raw(Box::new(webview_builder.build()))
+    })
 }
 
 /// Destroys `builder` and frees its memory.
@@ -216,7 +226,9 @@ pub unsafe extern "C" fn servo_webview_builder_build(
 ///   ownership of it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_webview_builder_free(builder: *mut ServoWebViewBuilder) {
-    assert!(!builder.is_null(), "builder pointer must not be null");
+    if builder.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `builder` documented above.
@@ -247,7 +259,9 @@ pub unsafe extern "C" fn servo_webview_builder_free(builder: *mut ServoWebViewBu
 ///   `WebView` via `servo_webview_builder_build`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_webview_paint(webview: *mut WebView) {
-    assert!(!webview.is_null(), "webview pointer must not be null");
+    if webview.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `webview` documented above.
@@ -277,7 +291,9 @@ pub unsafe extern "C" fn servo_webview_set_hidpi_scale_factor(
     webview: *mut WebView,
     scale_factor: f32,
 ) {
-    assert!(!webview.is_null(), "webview pointer must not be null");
+    if webview.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `webview` documented above.
@@ -304,7 +320,9 @@ pub unsafe extern "C" fn servo_webview_set_hidpi_scale_factor(
 ///   `WebView` via `servo_webview_builder_build`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_webview_get_hidpi_scale_factor(webview: *mut WebView) -> f32 {
-    assert!(!webview.is_null(), "webview pointer must not be null");
+    if webview.is_null() {
+        return 1.0;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `webview` documented above.
@@ -334,7 +352,9 @@ pub unsafe extern "C" fn servo_webview_get_hidpi_scale_factor(webview: *mut WebV
 ///   `WebView` via `servo_webview_builder_build`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_webview_resize(webview: *mut WebView, width: u32, height: u32) {
-    assert!(!webview.is_null(), "webview pointer must not be null");
+    if webview.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `webview` documented above.
@@ -368,8 +388,9 @@ pub unsafe extern "C" fn servo_webview_resize(webview: *mut WebView, width: u32,
 ///   `WebView` via `servo_webview_builder_build`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_webview_load(webview: *mut WebView, url: *const c_char) -> i32 {
-    assert!(!webview.is_null(), "webview pointer must not be null");
-    assert!(!url.is_null(), "url pointer must not be null");
+    if webview.is_null() || url.is_null() {
+        return -1;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `webview` documented above.
@@ -377,7 +398,9 @@ pub unsafe extern "C" fn servo_webview_load(webview: *mut WebView, url: *const c
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `url` documented above.
-    let url_str = unsafe { CStr::from_ptr(url) }.to_str().unwrap();
+    let Ok(url_str) = (unsafe { CStr::from_ptr(url) }).to_str() else {
+        return -1;
+    };
 
     match url::Url::parse(url_str) {
         Ok(parsed) => {
@@ -448,7 +471,9 @@ pub unsafe extern "C" fn servo_webview_take_screenshot(
     >,
     user_data: *mut c_void,
 ) {
-    assert!(!webview.is_null(), "webview pointer must not be null");
+    if webview.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `webview` documented above.
@@ -544,8 +569,9 @@ pub unsafe extern "C" fn servo_webview_evaluate_javascript(
     >,
     user_data: *mut c_void,
 ) {
-    assert!(!webview.is_null(), "webview pointer must not be null");
-    assert!(!script.is_null(), "script pointer must not be null");
+    if webview.is_null() || script.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `webview` documented above.
@@ -553,7 +579,20 @@ pub unsafe extern "C" fn servo_webview_evaluate_javascript(
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `script` documented above.
-    let script = unsafe { CStr::from_ptr(script) }.to_str().unwrap();
+    let Ok(script) = (unsafe { CStr::from_ptr(script) }).to_str() else {
+        if let Some(callback) = callback {
+            // SAFETY: The caller is assumed to uphold the safety requirements
+            // for `callback` documented above.
+            unsafe {
+                callback(
+                    std::ptr::null(),
+                    ServoJavaScriptEvaluationError::InternalError as i32,
+                    user_data,
+                );
+            }
+        }
+        return;
+    };
 
     webview.evaluate_javascript(script, move |result| {
         let Some(callback) = callback else {
@@ -599,7 +638,9 @@ pub unsafe extern "C" fn servo_webview_evaluate_javascript(
 ///   `WebView` via `servo_webview_builder_build`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_webview_free(webview: *mut WebView) {
-    assert!(!webview.is_null(), "webview pointer must not be null");
+    if webview.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `webview` documented above.

@@ -98,10 +98,13 @@ impl MediaStreamMethods<crate::DomTypeHolder> for MediaStream {
         tracks: Vec<DomRoot<MediaStreamTrack>>,
     ) -> Fallible<DomRoot<MediaStream>> {
         let new = MediaStream::new_with_proto(cx, &global.global(), proto);
+        // Preserve AddTrack's duplicate suppression while avoiding an O(n)
+        // membership scan for every input track.
+        let mut seen = rustc_hash::FxHashSet::default();
         for track in tracks {
-            // this is quadratic, but shouldn't matter much
-            // if this becomes a problem we can use a hash map
-            new.AddTrack(&track)
+            if seen.insert(&*track as *const MediaStreamTrack) {
+                new.add_track(&track);
+            }
         }
         Ok(new)
     }

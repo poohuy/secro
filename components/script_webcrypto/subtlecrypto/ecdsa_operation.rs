@@ -16,7 +16,7 @@ use script_bindings::error::Error;
 use script_bindings::root::DomRoot;
 use script_bindings::trace::RootedTraceableBox;
 
-use crate::cryptokey::{CryptoKey, Handle};
+use crate::cryptokey::{CryptoKeyData, CryptoKey, Handle};
 use crate::subtlecrypto::ec_common::EcAlgorithm;
 use crate::subtlecrypto::{
     EcKeyGenParams, EcKeyImportParams, EcdsaParams, ExportedKey, KeyAlgorithmAndDerivatives,
@@ -25,9 +25,9 @@ use crate::subtlecrypto::{
 use crate::traits::Equivalence;
 
 /// <https://w3c.github.io/webcrypto/#ecdsa-operations-sign>
-pub(crate) fn sign<D: Equivalence>(
+pub(crate) fn sign(
     normalized_algorithm: &EcdsaParams,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     message: &[u8],
 ) -> Result<Vec<u8>, Error> {
     // Step 1. If the [[type]] internal slot of key is not "private", then throw an
@@ -116,9 +116,9 @@ pub(crate) fn sign<D: Equivalence>(
 }
 
 /// <https://w3c.github.io/webcrypto/#ecdsa-operations-verify>
-pub(crate) fn verify<D: Equivalence>(
+pub(crate) fn verify(
     normalized_algorithm: &EcdsaParams,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     message: &[u8],
     signature: &[u8],
 ) -> Result<bool, Error> {
@@ -254,9 +254,9 @@ pub(crate) fn import_key<D: Equivalence>(
 }
 
 /// <https://w3c.github.io/webcrypto/#ecdsa-operations-export-key>
-pub(crate) fn export_key<D: Equivalence>(
+pub(crate) fn export_key(
     format: KeyFormat,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
 ) -> Result<ExportedKey, Error> {
     ec_common::export_key(format, key)
 }
@@ -266,7 +266,7 @@ pub(crate) fn export_key<D: Equivalence>(
 pub(crate) fn get_public_key<D: Equivalence>(
     cx: &mut JSContext,
     global: &D::GlobalScope,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     algorithm: &KeyAlgorithmAndDerivatives,
     usages: Vec<KeyUsage>,
 ) -> Result<DomRoot<CryptoKey<D>>, Error> {

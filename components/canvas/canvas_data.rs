@@ -444,13 +444,9 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
 
         if let Some(read_rect) = read_rect {
             let canvas_rect = Rect::from_size(canvas_size);
-            if canvas_rect
-                .intersection(&read_rect)
-                .is_none_or(|rect| rect.is_empty())
-            {
-                Snapshot::empty()
-            } else {
-                self.draw_target.snapshot().get_rect(read_rect)
+            match canvas_rect.intersection(&read_rect) {
+                Some(rect) if !rect.is_empty() => self.draw_target.snapshot_rect(rect),
+                _ => Snapshot::empty(),
             }
         } else {
             self.draw_target.snapshot()

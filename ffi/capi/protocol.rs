@@ -70,7 +70,9 @@ pub type ServoProtocolHandlerCallback = unsafe extern "C" fn(
 pub unsafe extern "C" fn servo_protocol_request_url(
     request: *const ServoProtocolRequest,
 ) -> *const c_char {
-    assert!(!request.is_null(), "request pointer must not be null");
+    if request.is_null() {
+        return std::ptr::null();
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `request` documented above.
@@ -91,7 +93,9 @@ pub unsafe extern "C" fn servo_protocol_request_url(
 pub unsafe extern "C" fn servo_protocol_request_method(
     request: *const ServoProtocolRequest,
 ) -> *const c_char {
-    assert!(!request.is_null(), "request pointer must not be null");
+    if request.is_null() {
+        return std::ptr::null();
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `request` documented above.
@@ -110,7 +114,9 @@ pub unsafe extern "C" fn servo_protocol_response_set_status(
     response: *mut ServoProtocolResponse,
     status: u16,
 ) {
-    assert!(!response.is_null(), "response pointer must not be null");
+    if response.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `response` documented above.
@@ -144,9 +150,12 @@ pub unsafe extern "C" fn servo_protocol_response_add_header(
     name: *const c_char,
     value: *const c_char,
 ) {
-    assert!(!response.is_null(), "response pointer must not be null");
-    assert!(!name.is_null(), "name pointer must not be null");
-    assert!(!value.is_null(), "value pointer must not be null");
+    if response.is_null() {
+        return;
+    }
+    if name.is_null() || value.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `response` documented above.
@@ -155,8 +164,12 @@ pub unsafe extern "C" fn servo_protocol_response_add_header(
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `name` and `value` documented above.
     let (name, value) = unsafe { (CStr::from_ptr(name), CStr::from_ptr(value)) };
-    let name = HeaderName::from_bytes(name.to_bytes()).expect("invalid header name");
-    let value = HeaderValue::from_bytes(value.to_bytes()).expect("invalid header value");
+    let Ok(name) = HeaderName::from_bytes(name.to_bytes()) else {
+        return;
+    };
+    let Ok(value) = HeaderValue::from_bytes(value.to_bytes()) else {
+        return;
+    };
     response.response.headers.append(name, value);
 }
 
@@ -177,11 +190,12 @@ pub unsafe extern "C" fn servo_protocol_response_set_body(
     data: *const u8,
     length: usize,
 ) {
-    assert!(!response.is_null(), "response pointer must not be null");
-    assert!(
-        !data.is_null() || length == 0,
-        "data pointer must not be null unless length is 0"
-    );
+    if response.is_null() {
+        return;
+    }
+    if data.is_null() && length != 0 {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `response` documented above.

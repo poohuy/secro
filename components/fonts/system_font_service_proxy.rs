@@ -9,7 +9,7 @@ use fonts_traits::{SystemFontServiceMessage, SystemFontServiceProxySender};
 use hashlink::LruCache;
 use log::debug;
 use malloc_size_of_derive::MallocSizeOf;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use servo_base::generic_channel::{self, GenericSender};
 use servo_base::id::PainterId;
 use style::values::computed::font::SingleFontFamily;
@@ -23,7 +23,7 @@ use crate::{FontDescriptor, FontIdentifier, FontRef, FontTemplateRef, SkrifaFont
 
 const SYSTEM_FONT_CACHE_CAPACITY: usize = 256;
 
-#[derive(Debug, Eq, Hash, MallocSizeOf, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
 struct FontTemplateCacheKey {
     font_descriptor: Option<FontDescriptor>,
     family_descriptor: SingleFontFamily,
@@ -64,12 +64,22 @@ impl From<Option<&Arc<SkrifaFont>>> for SkrifaFontCacheEntry {
     }
 }
 
+/// One in-flight template lookup shared by concurrent identical misses.
+#[derive(Default)]
+struct PendingTemplateRequest {
+    result: Mutex<Option<Result<Vec<FontTemplateRef>, &'static str>>>,
+    condvar: Condvar,
+}
+
 /// The public interface to the [`SystemFontService`], used by per-Document
 /// `FontContext` instances.
 #[derive(MallocSizeOf)]
 pub struct SystemFontServiceProxy {
     sender: GenericSender<SystemFontServiceMessage>,
     templates: RwLock<HashMap<FontTemplateCacheKey, Vec<FontTemplateRef>>>,
+    #[ignore_malloc_size_of = "Transient request coalescing map"]
+    pending_template_requests:
+        Mutex<HashMap<FontTemplateCacheKey, Weak<PendingTemplateRequest>>>,
     system_font_cache: Mutex<LruCache<FontCacheKey, Option<FontRef>>>,
     skrifa_fonts: RwLock<HashMap<FontIdentifier, SkrifaFontCacheEntry>>,
 }
@@ -79,6 +89,7 @@ impl SystemFontServiceProxy {
         Self {
             sender: sender.0.clone(),
             templates: Default::default(),
+            pending_template_requests: Default::default(),
             system_font_cache: Mutex::new(LruCache::new(SYSTEM_FONT_CACHE_CAPACITY)),
             skrifa_fonts: Default::default(),
         }
@@ -143,38 +154,81 @@ impl SystemFontServiceProxy {
             font_descriptor: descriptor_to_match.cloned(),
             family_descriptor: family_descriptor.clone(),
         };
-        if let Some(templates) = self.templates.read().get(&cache_key).cloned() {
-            return templates;
-        }
+        loop {
+            if let Some(templates) = self.templates.read().get(&cache_key).cloned() {
+                return templates;
+            }
 
-        debug!(
-            "SystemFontServiceProxy: cache miss for template_descriptor={:?} family_descriptor={:?}",
-            descriptor_to_match, family_descriptor
-        );
+            // Coalesce concurrent misses for the same descriptor so only one
+            // request crosses the system font service boundary.
+            let pending = {
+                let mut requests = self.pending_template_requests.lock();
+                requests.retain(|_, request| request.upgrade().is_some());
+                match requests.get(&cache_key).and_then(Weak::upgrade) {
+                    Some(existing) => (existing, false),
+                    None => {
+                        let request = Arc::new(PendingTemplateRequest::default());
+                        requests.insert(cache_key.clone(), Arc::downgrade(&request));
+                        (request, true)
+                    },
+                }
+            };
+            let (request, owner) = pending;
+            if !owner {
+                let mut result = request.result.lock();
+                while result.is_none() {
+                    request.condvar.wait(&mut result);
+                }
+                match result.as_ref().expect("completed pending request") {
+                    Ok(templates) => return templates.clone(),
+                    Err(_) => continue,
+                }
+            }
 
-        let (response_chan, response_port) =
-            generic_channel::channel().expect("failed to create IPC channel");
-        self.sender
-            .send(SystemFontServiceMessage::GetFontTemplates(
-                descriptor_to_match.cloned(),
-                family_descriptor.clone(),
-                response_chan,
-            ))
-            .expect("failed to send message to system font service");
-
-        let Ok(templates) = response_port.recv() else {
-            let font_thread_has_closed = self.sender.send(SystemFontServiceMessage::Ping).is_err();
-            assert!(
-                font_thread_has_closed,
-                "Failed to receive a response from live font cache"
+            debug!(
+                "SystemFontServiceProxy: cache miss for template_descriptor={:?} family_descriptor={:?}",
+                descriptor_to_match, family_descriptor
             );
-            panic!("SystemFontService has already exited.");
-        };
+            let outcome: Result<Vec<FontTemplateRef>, &'static str> = (|| {
+                let (response_chan, response_port) = generic_channel::channel()
+                    .ok_or("failed to create IPC channel")?;
+                self.sender
+                    .send(SystemFontServiceMessage::GetFontTemplates(
+                        descriptor_to_match.cloned(),
+                        family_descriptor.clone(),
+                        response_chan,
+                    ))
+                    .map_err(|_| "failed to send message to system font service")?;
 
-        let templates: Vec<_> = templates.into_iter().map(FontTemplateRef::new).collect();
-        self.templates.write().insert(cache_key, templates.clone());
+                let Ok(templates) = response_port.recv() else {
+                    let font_thread_has_closed =
+                        self.sender.send(SystemFontServiceMessage::Ping).is_err();
+                    if !font_thread_has_closed {
+                        return Err("Failed to receive a response from live font cache");
+                    }
+                    return Err("SystemFontService has already exited.");
+                };
+                Ok(templates.into_iter().map(FontTemplateRef::new).collect())
+            })();
 
-        templates
+            match outcome {
+                Ok(templates) => {
+                    self.templates
+                        .write()
+                        .insert(cache_key.clone(), templates.clone());
+                    self.pending_template_requests.lock().remove(&cache_key);
+                    *request.result.lock() = Some(Ok(templates.clone()));
+                    request.condvar.notify_all();
+                    return templates;
+                },
+                Err(message) => {
+                    self.pending_template_requests.lock().remove(&cache_key);
+                    *request.result.lock() = Some(Err(message));
+                    request.condvar.notify_all();
+                    panic!("{message}");
+                },
+            }
+        }
     }
 
     pub fn generate_font_key(&self, painter_id: PainterId) -> FontKey {
@@ -225,6 +279,9 @@ impl SystemFontServiceProxy {
             return font;
         }
 
+        // Parse outside the write lock. If another thread inserted the same
+        // font meanwhile, use its entry and discard this parse.
+        let font = create_function();
         let mut cache = self.skrifa_fonts.write();
         if let Some(font) = cache
             .get(font_identifier)
@@ -233,7 +290,6 @@ impl SystemFontServiceProxy {
             return font;
         }
 
-        let font = create_function();
         cache.retain(|_, entry| !entry.is_stale());
         cache.insert(font_identifier.clone(), font.as_ref().into());
         font

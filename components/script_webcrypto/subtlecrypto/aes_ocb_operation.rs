@@ -18,7 +18,7 @@ use script_bindings::codegen::GenericBindings::SubtleCryptoBinding::KeyFormat;
 use script_bindings::error::Error;
 use script_bindings::root::DomRoot;
 
-use crate::cryptokey::{CryptoKey, Handle};
+use crate::cryptokey::{CryptoKeyData, CryptoKey, Handle};
 use crate::subtlecrypto::aes_common::AesAlgorithm;
 use crate::subtlecrypto::{
     AeadParams, AesDerivedKeyParams, AesKeyGenParams, ExportedKey, aes_common,
@@ -26,9 +26,9 @@ use crate::subtlecrypto::{
 use crate::traits::Equivalence;
 
 /// <https://wicg.github.io/webcrypto-modern-algos/#aes-ocb-operations-encrypt>
-pub(crate) fn encrypt<D: Equivalence>(
+pub(crate) fn encrypt(
     normalized_algorithm: &AeadParams,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, Error> {
     // Step 1. If the iv member of normalizedAlgorithm has a length greater than 15 bytes, then
@@ -243,9 +243,9 @@ where
 }
 
 /// <https://wicg.github.io/webcrypto-modern-algos/#aes-ocb-operations-decrypt>
-pub(crate) fn decrypt<D: Equivalence>(
+pub(crate) fn decrypt(
     normalized_algorithm: &AeadParams,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, Error> {
     // Step 1. If the iv member of normalizedAlgorithm has a length greater than 15 bytes, then
@@ -510,9 +510,9 @@ pub(crate) fn import_key<D: Equivalence>(
 }
 
 /// <https://wicg.github.io/webcrypto-modern-algos/#aes-ocb-operations-export-key>
-pub(crate) fn export_key<D: Equivalence>(
+pub(crate) fn export_key(
     format: KeyFormat,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
 ) -> Result<ExportedKey, Error> {
     aes_common::export_key(AesAlgorithm::AesOcb, format, key)
 }

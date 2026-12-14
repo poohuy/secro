@@ -38,6 +38,13 @@ struct DiskCacheDatabase {
     usable: bool,
 }
 
+struct EncodedWrite {
+    key: String,
+    footprint: i64,
+    timestamp: u64,
+    data: Vec<u8>,
+}
+
 /// Registered before the write task is spawned to preserve eviction order.
 pub(crate) struct PendingDiskWrite {
     cache: Arc<DiskCache>,
@@ -168,6 +175,10 @@ impl DiskCache {
             error!("Could not create table. DB Error {:?}", e);
             return None;
         }
+        if let Err(err) = disk_cache_db::initialize(&database) {
+            error!("Could not prepare disk cache accounting: {err}");
+            return None;
+        }
 
         let prune = (|| {
             let transaction = database.transaction()?;
@@ -237,26 +248,93 @@ impl DiskCache {
         publish: impl FnOnce(CacheEntry) -> T,
     ) -> Option<T> {
         let key = key.disk_key()?;
+        // Consume the row under the database lock, but deserialize without it:
+        // a large payload must not block unrelated cache keys.
+        let (bytes, generation) = {
+            let db = self.db.lock().await;
+            if !db.usable {
+                return None;
+            }
+            let generation = self.generation();
+            let bytes = disk_cache_db::take(&db.connection, &key, self.max_size).ok()??;
+            (bytes, generation)
+        };
+        let value = {
+            let _span = profile_traits::trace_span!("deserialize cache request").entered();
+            let Ok(value) = postcard::from_bytes(&bytes) else {
+                error!("Could not deserialize cached resource");
+                return None;
+            };
+            value
+        };
+        // A clear or invalidation while deserializing must prevent publication
+        // of the entry that was consumed from disk before it.
         let db = self.db.lock().await;
-        if !db.usable {
+        if !db.usable || self.generation() != generation {
             return None;
         }
-        let bytes = disk_cache_db::take(&db.connection, &key, self.max_size).ok()??;
-        let _span = profile_traits::trace_span!("deserialize cache request").entered();
-        let Ok(value) = postcard::from_bytes(&bytes) else {
-            error!("Could not deserialize cached resource");
+        Some(publish(Arc::new(TokioRwLock::new(value))))
+    }
+
+    /// Encodes an entry for storage without holding the database lock.
+    async fn encode_write(
+        write: &PendingDiskWrite,
+        entry: CacheEntry,
+        max_size: i64,
+    ) -> Option<EncodedWrite> {
+        let entry = entry.read().await;
+        // A large number of variants is still usable in memory. Bound the
+        // bookkeeping for a single disk entry and serialize one writer at a time.
+        if entry.len() > 128 {
+            return None;
+        }
+        let resources: Vec<&CachedResource> =
+            entry.iter().filter(|r| r.can_store_on_disk()).collect();
+        if resources.is_empty() {
+            return None;
+        }
+        let Ok(size) = postcard::experimental::serialized_size(&resources) else {
             return None;
         };
-        Some(publish(Arc::new(TokioRwLock::new(value))))
+        let Ok(footprint) = i64::try_from(size.saturating_add(write.key.len())) else {
+            return None;
+        };
+        if footprint > max_size {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(size).is_err() {
+            return None;
+        }
+        bytes.resize(size, 0);
+        let written = match postcard::to_slice(&resources, &mut bytes) {
+            Ok(data) => data.len(),
+            Err(_) => return None,
+        };
+        drop(resources);
+        drop(entry);
+        bytes.truncate(written);
+        Some(EncodedWrite {
+            key: write.key.clone(),
+            footprint,
+            timestamp: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            data: bytes,
+        })
     }
 
     /// Stores a cache entry unless an intervening clear or invalidation cancelled the write.
     #[servo_tracing::instrument(skip(self, write, entry))]
     async fn store(&self, write: &PendingDiskWrite, entry: CacheEntry) {
-        let entry = entry.read().await;
-        // A large number of variants is still usable in memory. Bound the
-        // bookkeeping for a single disk entry and serialize one writer at a time.
-        if entry.len() > 128 {
+        if write.generation != self.generation() || write.superseded.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(encoded) = Self::encode_write(write, entry, self.max_size).await else {
+            return;
+        };
+        if write.generation != self.generation() || write.superseded.load(Ordering::Acquire) {
             return;
         }
         let mut db = self.db.lock().await;
@@ -266,39 +344,10 @@ impl DiskCache {
         {
             return;
         }
-        let resources: Vec<&CachedResource> =
-            entry.iter().filter(|r| r.can_store_on_disk()).collect();
-        if resources.is_empty() {
-            return;
-        }
-        let Ok(size) = postcard::experimental::serialized_size(&resources) else {
-            return;
-        };
-        let Ok(footprint) = i64::try_from(size.saturating_add(write.key.len())) else {
-            return;
-        };
-        if footprint > self.max_size {
-            return;
-        }
-        let mut bytes = Vec::new();
-        if bytes.try_reserve_exact(size).is_err() {
-            return;
-        }
-        bytes.resize(size, 0);
-        let Ok(data) = postcard::to_slice(&resources, &mut bytes) else {
-            return;
-        };
-        drop(entry);
-        if write.generation != self.generation() || write.superseded.load(Ordering::Acquire) {
-            return;
-        }
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let timestamp = i64::try_from(encoded.timestamp).unwrap_or(i64::MAX);
         let mut insert = |reclaim_pages: bool| -> rusqlite::Result<()> {
             let tx = db.connection.transaction()?;
-            disk_cache_db::remove(&tx, &write.key)?;
+            disk_cache_db::remove(&tx, &encoded.key)?;
             if reclaim_pages {
                 // Indexes and row headers can fill the physical file before its
                 // logical byte budget. Roll eviction back if the retry also fails.
@@ -309,14 +358,14 @@ impl DiskCache {
                     [],
                 )?;
             }
-            disk_cache_db::prune(&tx, self.max_size - footprint)?;
+            disk_cache_db::prune(&tx, self.max_size - encoded.footprint)?;
             tx.execute(
                 "INSERT INTO disk_cache (key,data,size,insertion_timestamp) VALUES (?1,?2,?3,?4)",
                 (
-                    &write.key,
-                    &*data,
-                    data.len() as i64,
-                    i64::try_from(timestamp).unwrap_or(i64::MAX),
+                    &encoded.key,
+                    &*encoded.data,
+                    encoded.data.len() as i64,
+                    timestamp,
                 ),
             )?;
             tx.commit()
@@ -330,6 +379,74 @@ impl DiskCache {
         });
         if let Err(err) = result {
             error!("Could not store disk cache entry: {err}");
+        }
+    }
+
+    /// Stores a batch of entries in one transaction so shutdown drains share a
+    /// single durability barrier while keeping per-entry eviction order.
+    #[servo_tracing::instrument(skip(self, writes))]
+    pub(crate) async fn store_batch(&self, writes: Vec<(PendingDiskWrite, CacheEntry)>) {
+        let mut jobs = Vec::with_capacity(writes.len());
+        for (write, entry) in writes {
+            if write.generation != self.generation() || write.superseded.load(Ordering::Acquire) {
+                continue;
+            }
+            let Some(encoded) = Self::encode_write(&write, entry, self.max_size).await else {
+                continue;
+            };
+            if write.generation != self.generation() || write.superseded.load(Ordering::Acquire) {
+                continue;
+            }
+            jobs.push((write, encoded));
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let mut db = self.db.lock().await;
+        if !db.usable {
+            return;
+        }
+        jobs.retain(|(write, _)| {
+            write.generation == self.generation() && !write.superseded.load(Ordering::Acquire)
+        });
+        if jobs.is_empty() {
+            return;
+        }
+        let mut insert = |reclaim_pages: bool| -> rusqlite::Result<()> {
+            let tx = db.connection.transaction()?;
+            for (_, encoded) in &jobs {
+                let timestamp = i64::try_from(encoded.timestamp).unwrap_or(i64::MAX);
+                disk_cache_db::remove(&tx, &encoded.key)?;
+                if reclaim_pages {
+                    tx.execute(
+                        "DELETE FROM disk_cache WHERE rowid IN (
+                        SELECT rowid FROM disk_cache ORDER BY insertion_timestamp, rowid
+                        LIMIT (SELECT max(1, count(*) / 4) FROM disk_cache))",
+                        [],
+                    )?;
+                }
+                disk_cache_db::prune(&tx, self.max_size - encoded.footprint)?;
+                tx.execute(
+                    "INSERT INTO disk_cache (key,data,size,insertion_timestamp) VALUES (?1,?2,?3,?4)",
+                    (
+                        &encoded.key,
+                        &*encoded.data,
+                        encoded.data.len() as i64,
+                        timestamp,
+                    ),
+                )?;
+            }
+            tx.commit()
+        };
+        let result = insert(false).or_else(|error| {
+            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+                insert(true)
+            } else {
+                Err(error)
+            }
+        });
+        if let Err(err) = result {
+            error!("Could not store disk cache batch: {err}");
         }
     }
 

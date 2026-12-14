@@ -25,13 +25,30 @@ use crate::display_list::clip::{Clip, ClipId};
 use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler};
 use crate::display_list::{StackingContext, StackingContextTree, ToWebRender, TraversalState};
 use crate::fragment_tree::{BoxFragmentWithStyle, Fragment, FragmentFlags, TextFragment};
-use crate::geom::PhysicalRect;
+use crate::geom::{PhysicalPoint, PhysicalRect};
 use crate::style_ext::ComputedValuesExt;
 
 struct DomPositionCandidate {
     fragment: Fragment,
     node: OpaqueNode,
     point_in_target: Point2D<f32, CSSPixel>,
+}
+
+/// A fragment that survived clip testing during the paint traversal. Hit testing
+/// happens after the traversal, in reverse paint order, so single-hit queries can
+/// stop as soon as the front-most hit is found.
+struct HitTestCandidate {
+    state: HitTestState,
+    fragment: Fragment,
+}
+
+/// The subset of [`TraversalState`] needed to hit test a fragment. It is `Copy`
+/// so candidates do not clone the `Rc`-backed paint-only state.
+#[derive(Clone, Copy)]
+pub(crate) struct HitTestState {
+    spatial_id: ScrollTreeNodeId,
+    clip_id: ClipId,
+    origin: PhysicalPoint<Au>,
 }
 
 pub(crate) struct HitTest<'a> {
@@ -54,6 +71,8 @@ pub(crate) struct HitTest<'a> {
     /// by enclosing reference frames in stacking contexts, but we don't have that option
     /// here, so we must handle them manually.
     collected_reference_frame_clips: Vec<ClipId>,
+    /// Fragments collected by the traversal in back-to-front paint order.
+    candidates: Vec<HitTestCandidate>,
 }
 
 impl<'a> HitTest<'a> {
@@ -71,17 +90,28 @@ impl<'a> HitTest<'a> {
             dom_position_candidate: None,
             clip_hit_test_results: FxHashMap::default(),
             collected_reference_frame_clips: Default::default(),
+            candidates: Vec::new(),
         };
 
+        // PaintTraversal::traverse visits fragments in back-to-front paint order, and
+        // reference frame clips are only known while the traversal is running. Collect
+        // the clip-tested candidates first, then test them from front to back so that
+        // single-hit queries can stop after the first hit.
         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut hit_test);
 
-        // PaintTraversal::traverse walks forward through all fragments via the stacking
-        // context tree, so results will be in back-to-front order. We want results to be
-        // front-to-back order, so reverse them.
-        //
-        // TODO: Eventually PaintTraversal should support walking backward through
-        // fragments.
-        hit_test.items.reverse();
+        let find_all = flags.contains(HitTestFlags::FindAll);
+        let include_dom_position = flags.contains(HitTestFlags::IncludeDomPosition);
+        while let Some(candidate) = hit_test.candidates.pop() {
+            candidate
+                .fragment
+                .hit_test(&candidate.state, &mut hit_test);
+            if !find_all &&
+                !hit_test.items.is_empty() &&
+                (!include_dom_position || hit_test.dom_position_candidate.is_some())
+            {
+                break;
+            }
+        }
 
         let dom_position_for_selection = if flags.contains(HitTestFlags::IncludeDomPosition) {
             hit_test
@@ -204,7 +234,20 @@ impl PaintTraversalHandler for HitTest<'_> {
     }
 
     fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>) {
-        Fragment::Box(fragment.box_fragment.clone()).hit_test(state, self);
+        // Test clips while the traversal still tracks the reference frame clips of
+        // enclosing stacking contexts. This also fills the clip cache used by the
+        // reverse hit test pass.
+        if !self.hit_test_clip_id(state.clip_id) {
+            return;
+        }
+        self.candidates.push(HitTestCandidate {
+            state: HitTestState {
+                spatial_id: state.spatial_id,
+                clip_id: state.clip_id,
+                origin: state.origin,
+            },
+            fragment: Fragment::Box(fragment.box_fragment.clone()),
+        });
     }
 
     fn visit_text(
@@ -213,7 +256,17 @@ impl PaintTraversalHandler for HitTest<'_> {
         _line_box_rect: PhysicalRect<Au>,
         fragment: &Arc<TextFragment>,
     ) {
-        Fragment::Text(fragment.clone()).hit_test(state, self);
+        if !self.hit_test_clip_id(state.clip_id) {
+            return;
+        }
+        self.candidates.push(HitTestCandidate {
+            state: HitTestState {
+                spatial_id: state.spatial_id,
+                clip_id: state.clip_id,
+                origin: state.origin,
+            },
+            fragment: Fragment::Text(fragment.clone()),
+        });
     }
 }
 
@@ -224,7 +277,7 @@ impl Clip {
 }
 
 impl Fragment {
-    pub(crate) fn hit_test(&self, state: &TraversalState, hit_test: &mut HitTest) -> bool {
+    pub(crate) fn hit_test(&self, state: &HitTestState, hit_test: &mut HitTest) -> bool {
         let Some(tag) = self.tag() else {
             return false;
         };
@@ -294,8 +347,9 @@ impl Fragment {
 
                 // Selection boundaries cannot intersect generated content, which is what
                 // the pseudo_element_chain check does here.
-                if hit_test.flags.intersects(HitTestFlags::IncludeDomPosition)
-                    && tag.pseudo_element_chain.is_empty()
+                if hit_test.flags.intersects(HitTestFlags::IncludeDomPosition) &&
+                    tag.pseudo_element_chain.is_empty() &&
+                    hit_test.dom_position_candidate.is_none()
                 {
                     hit_test.dom_position_candidate = Some(DomPositionCandidate {
                         fragment: self.clone(),

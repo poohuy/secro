@@ -107,6 +107,9 @@ impl FetchContext {
     }
 
     pub(crate) fn client_was_revoked(&self, request: &Request) -> bool {
+        if request.has_valid_keepalive_authorization() {
+            return false;
+        }
         request.require_network_client
             && !self
                 .preloaded_resources
@@ -226,6 +229,7 @@ fn authorize_network_request(request: &mut Request, context: &FetchContext) -> b
     }
     !request.require_network_client
         || !matches!(request.current_url().scheme(), "http" | "https")
+        || request.has_valid_keepalive_authorization()
         || context
             .preloaded_resources
             .lock()
@@ -273,6 +277,20 @@ pub async fn fetch(request: Request, target: Target<'_>, context: &FetchContext)
         target.process_response(request, &response);
         target.process_response_eof(request, &response);
         return response;
+    }
+
+    // Keepalive requests may outlive their document. Pin the already verified
+    // network context so revocation cannot cancel them mid-flight or strip
+    // their cookies, while new requests still require a live client.
+    if request.keep_alive {
+        let authorized_client = context
+            .preloaded_resources
+            .lock()
+            .unwrap()
+            .network_client(request)
+            .cloned();
+        request.authorized_keepalive = true;
+        request.authorized_keepalive_client = authorized_client;
     }
 
     // Step 5. If request’s client is non-null, then:
@@ -632,8 +650,8 @@ pub async fn main_fetch(
                 // request's mode is "navigate" or "websocket"
                 matches!(
                     request.mode,
-                    RequestMode::Navigate | RequestMode::WebSocket { .. }
-                )
+                    RequestMode::WebSocket { .. }
+                ) || (request.mode == RequestMode::Navigate && !request.require_network_client)
             {
                 // Substep 1. Set request's response tainting to "basic".
                 request.response_tainting = ResponseTainting::Basic;

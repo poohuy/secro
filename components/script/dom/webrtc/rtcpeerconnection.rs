@@ -193,9 +193,11 @@ impl RTCPeerConnection {
             window,
             proto,
         );
-        let signaller = peer_connection.make_signaller();
-        *peer_connection.controller.safe_borrow_mut(cx) =
-            Some(ServoMedia::get().create_webrtc(signaller));
+        if servo_config::pref!(dom_webrtc_network_enabled) {
+            let signaller = peer_connection.make_signaller();
+            *peer_connection.controller.safe_borrow_mut(cx) =
+                Some(ServoMedia::get().create_webrtc(signaller));
+        }
         peer_connection
     }
 
@@ -585,6 +587,15 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
     ) -> Fallible<DomRoot<RTCPeerConnection>> {
         // Step 1. If any of the steps enumerated below fails for a reason not specified here, throw
         // an UnknownError with the message attribute set to an appropriate description.
+
+        // SEC-04: ICE/STUN/DTLS do not yet pass through the local-network,
+        // proxy and TLS policy of the network process. Keep the API fail-closed
+        // until an explicit network policy is implemented.
+        if !servo_config::pref!(dom_webrtc_network_enabled) {
+            return Err(Error::NotSupported(Some(
+                "WebRTC network access is disabled without an explicit network policy".into(),
+            )));
+        }
 
         // Step 2. Let connection be a newly created RTCPeerConnection object.
         let connection = RTCPeerConnection::new(cx, window, proto);

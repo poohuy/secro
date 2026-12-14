@@ -10,9 +10,51 @@ prompts.
 The source is derived from Servo revision
 `b26e81f4f32e7cd643887098132c3dfa87e592fb` and incorporates selected engine updates
 through `70d181a98ecbac4f3b3e7f31f6d60b4e877b489c`. Fork changes include partitioning
-of cookies and the HTTP cache by top-level site, isolation of private-profile
-storage, and permission checks for connections to local network addresses.
+of the HTTP cache by top-level site, CHIPS partitioning for `Partitioned`
+cookies in cross-site contexts (unpartitioned third-party cookies are blocked;
+first-party and same-site cookies follow RFC 6265bis and SameSite rules),
+isolation of private-profile storage, and permission checks for connections to
+local network addresses. HTTP keepalive requests (including `sendBeacon`) are
+bounded per fetch group to 64 KiB of body data and 64 concurrent requests.
 Give each application its own profile and cache directories when embedding.
+Private-profile IndexedDB, CacheStorage and Service Worker databases are kept
+in an owner-only (0700) session directory that is removed on clean shutdown and
+swept at the next private session creation (including at engine startup) after
+a crash; in-memory private cookies, HSTS, caches and connection pools are reset
+when the last private WebView closes. Protect the cache and temporary
+directories with OS permissions and disk encryption.
+
+Network WebRTC is fail-closed: `RTCPeerConnection` is rejected unless the
+embedder explicitly enables `dom_webrtc_network_enabled` (off by default), and
+the GStreamer `webrtcbin` backend is only built with the opt-in `webrtc-network`
+feature and refuses to construct without a local-network/proxy/TLS policy.
+
+## Content process sandbox
+
+Sandboxing requires multiprocess mode. Set `multiprocess` and `sandbox` in
+`Opts` to isolate renderer processes from the host. Sandboxed content
+processes are currently supported on:
+
+- macOS (Seatbelt): deny-by-default profile with read-only access to system
+  fonts/frameworks and embedder resources; no network access.
+- Linux (Landlock ABI v3+ and seccomp; kernel 6.2 or newer, on
+  x86/x86_64/ARM/aarch64/riscv64/powerpc64): read-only filesystem allowlist,
+  no non-UNIX sockets, no process creation/exec/ptrace, and no signals to
+  other processes.
+- Android: seccomp restrictions for network, process creation and signals;
+  filesystem access is additionally restricted by the Android application
+  sandbox. If the kernel provides Landlock ABI v3+, it is applied as well;
+  `servo_sandbox::filesystem_isolation_supported()` reports whether the
+  filesystem allowlist is active.
+
+On Windows, FreeBSD, iOS and unsupported kernels or architectures, spawning a
+sandboxed content process fails closed with `Unsupported`; such embedders must
+provide external isolation instead of disabling `sandbox`.
+
+A sandboxed content process starts with a cleared environment (only
+`RUST_BACKTRACE` and `RUST_LOG` are forwarded), read-only access to system
+fonts, shared libraries and embedder resources, and no network access.
+Sandbox activation failure terminates the content process.
 
 ## Checking the engine
 
@@ -22,6 +64,7 @@ your desktop platform. From the repository root, run
 ```sh
 cargo check --locked -p servo -p servo-capi
 cargo test --locked -p servo-system-resolver -p servo-storage -p vedro
+cargo test -p servo-sandbox
 ```
 
 The network test suite uses local sockets. Run it with

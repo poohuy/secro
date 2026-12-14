@@ -2329,16 +2329,9 @@ impl GlobalScope {
             .is_some_and(|window| !window.is_top_level())
     }
 
-    /// Bytes reserved by active HTTP keepalive requests in this fetch group.
-    pub(crate) fn total_size_of_in_flight_keep_alive_records(&self) -> Option<u64> {
-        let (sender, receiver) = generic_channel::channel()?;
-        self.core_resource_thread()
-            .send(CoreResourceMsg::TotalSizeOfInFlightKeepAliveRecords(
-                self.pipeline_id(),
-                sender,
-            ))
-            .ok()?;
-        receiver.recv().ok()
+    /// Whether the script-side keepalive quota allows another request of `bytes`.
+    pub(crate) fn can_send_keepalive(&self, bytes: u64) -> bool {
+        self.fetch_group().can_send_keepalive(bytes)
     }
 
     pub(crate) fn network_partition_key(&self) -> NetworkPartitionKey {

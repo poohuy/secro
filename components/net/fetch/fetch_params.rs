@@ -8,8 +8,8 @@ use content_security_policy as csp;
 use http::header::{self, HeaderMap, HeaderName};
 use net_traits::fetch::fetch_controller::{FetchController, FetchControllerState};
 use net_traits::request::{
-    MAX_KEEPALIVE_BYTES, NetworkClientContext, NetworkDocumentContext, NetworkDocumentToken,
-    NetworkWorkerToken, Origin, PreloadId, PreloadKey, Request, RequestClient,
+    MAX_KEEPALIVE_BYTES, MAX_KEEPALIVE_REQUESTS, NetworkClientContext, NetworkDocumentContext,
+    NetworkDocumentToken, NetworkWorkerToken, Origin, PreloadId, PreloadKey, Request, RequestClient,
     get_cors_unsafe_header_names,
 };
 use net_traits::response::Response;
@@ -35,29 +35,54 @@ impl CorsRequestHeaders {
     }
 }
 
-/// Byte totals for HTTP keepalive requests in this network profile.
+/// Network-attested identity of a keepalive fetch group. Content-supplied
+/// pipeline ids are only used for trusted internal requests that carry no
+/// document or worker token.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum KeepAliveQuotaKey {
+    Document(NetworkDocumentToken),
+    Worker(NetworkWorkerToken),
+    Pipeline(PipelineId),
+}
+
+/// Byte and request totals for HTTP keepalive requests in this network profile.
 #[derive(Clone, Default)]
-pub struct InFlightKeepAliveBytes(Arc<parking_lot::Mutex<FxHashMap<PipelineId, u64>>>);
+pub struct InFlightKeepAliveBytes(Arc<parking_lot::Mutex<FxHashMap<KeepAliveQuotaKey, KeepAliveUsage>>>);
+
+#[derive(Clone, Copy, Default)]
+struct KeepAliveUsage {
+    bytes: u64,
+    requests: u32,
+}
 
 impl InFlightKeepAliveBytes {
-    pub(crate) fn total(&self, pipeline: PipelineId) -> u64 {
-        self.0.lock().get(&pipeline).copied().unwrap_or(0)
+    #[cfg(test)]
+    pub(crate) fn total(&self, key: KeepAliveQuotaKey) -> u64 {
+        self.0.lock().get(&key).map_or(0, |usage| usage.bytes)
     }
 
     fn reserve(
         &self,
-        pipeline: PipelineId,
+        key: KeepAliveQuotaKey,
         bytes: u64,
     ) -> Result<KeepAliveReservation, NetworkError> {
         let mut totals = self.0.lock();
-        let existing = totals.get(&pipeline).copied().unwrap_or(0);
-        if bytes > MAX_KEEPALIVE_BYTES - existing {
+        let existing = totals.get(&key).copied().unwrap_or_default();
+        if bytes > MAX_KEEPALIVE_BYTES.saturating_sub(existing.bytes) ||
+            existing.requests >= MAX_KEEPALIVE_REQUESTS
+        {
             return Err(NetworkError::TooManyInFlightKeepAliveRequests);
         }
-        totals.insert(pipeline, existing + bytes);
+        totals.insert(
+            key,
+            KeepAliveUsage {
+                bytes: existing.bytes + bytes,
+                requests: existing.requests + 1,
+            },
+        );
         Ok(KeepAliveReservation {
             totals: self.clone(),
-            pipeline,
+            key,
             bytes,
         })
     }
@@ -66,21 +91,40 @@ impl InFlightKeepAliveBytes {
 /// Released on completion, cancellation or destruction of the fetch future.
 struct KeepAliveReservation {
     totals: InFlightKeepAliveBytes,
-    pipeline: PipelineId,
+    key: KeepAliveQuotaKey,
     bytes: u64,
 }
 
 impl Drop for KeepAliveReservation {
     fn drop(&mut self) {
         let mut totals = self.totals.0.lock();
-        if let std::collections::hash_map::Entry::Occupied(mut entry) = totals.entry(self.pipeline)
-        {
-            *entry.get_mut() -= self.bytes;
-            if *entry.get() == 0 {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = totals.entry(self.key) {
+            let usage = entry.get_mut();
+            usage.bytes = usage.bytes.saturating_sub(self.bytes);
+            usage.requests = usage.requests.saturating_sub(1);
+            if usage.bytes == 0 && usage.requests == 0 {
                 entry.remove();
             }
         }
     }
+}
+
+fn keepalive_quota_key(request: &Request) -> Option<KeepAliveQuotaKey> {
+    if let Some(client) = request.client.as_ref() {
+        if let Some(token) = client.network_document_token {
+            return Some(KeepAliveQuotaKey::Document(token));
+        }
+        if let Some(token) = client.network_worker_token {
+            return Some(KeepAliveQuotaKey::Worker(token));
+        }
+    }
+    // Content-originated keepalive requests must present a verified document
+    // or worker token. Other requests are browser/internal and may fall back
+    // to their pipeline id, but a missing group is always rejected.
+    if request.require_network_client {
+        return None;
+    }
+    request.pipeline_id.map(KeepAliveQuotaKey::Pipeline)
 }
 
 /// <https://fetch.spec.whatwg.org/#fetch-params>
@@ -125,28 +169,28 @@ impl FetchParams {
         &mut self,
         totals: &InFlightKeepAliveBytes,
     ) -> Result<(), NetworkError> {
-        if !self.request.keep_alive || self.request.body.is_none() {
+        if !self.request.keep_alive {
             self.keepalive = None;
             return Ok(());
         }
-        let bytes = self
-            .request
-            .body
-            .as_ref()
-            .and_then(|body| body.len())
-            .ok_or_else(|| {
+        // The reservation covers the whole fetch, including every redirect hop.
+        if self.keepalive.is_some() {
+            return Ok(());
+        }
+        let bytes = match self.request.body.as_ref() {
+            Some(body) => body.len().ok_or_else(|| {
                 NetworkError::ResourceLoadError(
                     "Keepalive request needs a body of known length".into(),
                 )
-            })? as u64;
-        if bytes == 0 {
-            self.keepalive = None;
-        } else if self.keepalive.is_none() {
-            let pipeline = self.request.pipeline_id.ok_or_else(|| {
-                NetworkError::ResourceLoadError("Keepalive request needs a fetch group".into())
-            })?;
-            self.keepalive = Some(totals.reserve(pipeline, bytes)?);
-        }
+            })? as u64,
+            None => 0,
+        };
+        let key = keepalive_quota_key(&self.request).ok_or_else(|| {
+            NetworkError::ResourceLoadError(
+                "Keepalive request needs an authorized fetch group".into(),
+            )
+        })?;
+        self.keepalive = Some(totals.reserve(key, bytes)?);
         Ok(())
     }
 
@@ -838,22 +882,118 @@ mod keepalive_tests {
 
     use super::*;
 
+    fn test_key() -> KeepAliveQuotaKey {
+        KeepAliveQuotaKey::Pipeline(TEST_PIPELINE_ID)
+    }
+
     #[test]
     fn simultaneous_reservations_share_one_budget_and_release_it() {
         let totals = InFlightKeepAliveBytes::default();
+        let key = test_key();
         let reservation = totals
-            .reserve(TEST_PIPELINE_ID, MAX_KEEPALIVE_BYTES - 1)
+            .reserve(key, MAX_KEEPALIVE_BYTES - 1)
             .unwrap();
         let concurrent = totals.clone();
-        let last = std::thread::spawn(move || concurrent.reserve(TEST_PIPELINE_ID, 1).unwrap())
+        let last = std::thread::spawn(move || concurrent.reserve(key, 1).unwrap())
             .join()
             .unwrap();
-        assert!(totals.reserve(TEST_PIPELINE_ID, 1).is_err());
-        assert!(totals.reserve(TEST_PIPELINE_ID, u64::MAX).is_err());
-        assert_eq!(totals.total(TEST_PIPELINE_ID), MAX_KEEPALIVE_BYTES);
+        assert!(totals.reserve(key, 1).is_err());
+        assert!(totals.reserve(key, u64::MAX).is_err());
+        assert_eq!(totals.total(key), MAX_KEEPALIVE_BYTES);
         drop(reservation);
-        assert_eq!(totals.total(TEST_PIPELINE_ID), 1);
+        assert_eq!(totals.total(key), 1);
         drop(last);
         assert!(totals.0.lock().is_empty());
+    }
+
+    #[test]
+    fn empty_beacons_and_fetch_requests_share_the_request_limit() {
+        let totals = InFlightKeepAliveBytes::default();
+        let key = test_key();
+        let reservations: Vec<_> = (0..MAX_KEEPALIVE_REQUESTS)
+            .map(|_| totals.reserve(key, 0).unwrap())
+            .collect();
+        assert_eq!(totals.total(key), 0);
+        assert!(matches!(
+            totals.reserve(key, 0),
+            Err(NetworkError::TooManyInFlightKeepAliveRequests)
+        ));
+        assert!(matches!(
+            totals.reserve(key, 1),
+            Err(NetworkError::TooManyInFlightKeepAliveRequests)
+        ));
+        drop(reservations);
+        assert!(totals.0.lock().is_empty());
+        assert!(totals.reserve(key, 0).is_ok());
+    }
+
+    #[test]
+    fn keepalive_quota_requires_authorized_tokens_and_rejects_missing_groups() {
+        use net_traits::blob_url_store::UrlWithBlobClaim;
+        use net_traits::request::{
+            InsecureRequestsPolicy, NetworkDocumentToken, Origin, Referrer, RequestBuilder,
+            RequestClient,
+        };
+        use net_traits::{ResourceFetchTiming, ResourceTimingType};
+        use servo_url::ServoUrl;
+
+        let totals = InFlightKeepAliveBytes::default();
+        let url = ServoUrl::parse("https://worker.test/upload").unwrap();
+        let origin = url.origin();
+        let site = net_traits::pub_domains::Site::from_origin(&origin);
+        let token = NetworkDocumentToken::issue();
+        let client = RequestClient {
+            network_worker_token: None,
+            network_document_token: Some(token),
+            preloaded_resources: Default::default(),
+            policy_container: Default::default(),
+            origin: Origin::Origin(origin.clone()),
+            is_nested_browsing_context: false,
+            insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+            upgrade_insecure_navigations_set: Default::default(),
+            has_trustworthy_ancestor_origin: false,
+            network_partition_key: Some(site),
+        };
+        let make_request = |client: Option<RequestClient>,
+                            require_network_client: bool,
+                            pipeline_id: Option<servo_base::id::PipelineId>| {
+            let mut request = RequestBuilder::new(
+                None,
+                UrlWithBlobClaim::new(url.clone(), None),
+                Referrer::NoReferrer,
+            )
+            .origin(origin.clone())
+            .keep_alive(true)
+            .pipeline_id(pipeline_id)
+            .build();
+            request.client = client;
+            request.require_network_client = require_network_client;
+            request
+        };
+
+        let mut params = FetchParams::new(
+            make_request(Some(client), true, None),
+            ResourceFetchTiming::new(ResourceTimingType::Resource).into(),
+        );
+        params.reserve_keepalive_body(&totals).unwrap();
+        assert!(matches!(
+            totals.0.lock().get(&KeepAliveQuotaKey::Document(token)),
+            Some(usage) if usage.bytes == 0 && usage.requests == 1
+        ));
+        drop(params);
+        assert!(totals.0.lock().is_empty());
+
+        let mut missing_token = FetchParams::new(
+            make_request(None, true, Some(TEST_PIPELINE_ID)),
+            ResourceFetchTiming::new(ResourceTimingType::Resource).into(),
+        );
+        assert!(missing_token.reserve_keepalive_body(&totals).is_err());
+        assert!(totals.0.lock().is_empty());
+
+        let mut missing_group = FetchParams::new(
+            make_request(None, false, None),
+            ResourceFetchTiming::new(ResourceTimingType::Resource).into(),
+        );
+        assert!(missing_group.reserve_keepalive_body(&totals).is_err());
     }
 }

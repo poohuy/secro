@@ -86,10 +86,13 @@ impl CorsCache {
         let Some(scope) = PreflightScope::for_request(request) else {
             return false;
         };
-        self.cleanup();
+        let now = Instant::now();
         let with_credentials = request.credentials_mode == CredentialsMode::Include;
+        // Check expiry inline instead of compacting the whole cache on every
+        // lookup; stale entries are swept during updates and explicit cleanup.
         self.0.iter().any(|entry| {
-            entry.scope == scope
+            now.duration_since(entry.created) < entry.max_age
+                && entry.scope == scope
                 && (entry.credentials || !with_credentials)
                 && (&entry.header_or_method == item
                     || !entry.credentials && entry.header_or_method.allows_wildcard_match(item))

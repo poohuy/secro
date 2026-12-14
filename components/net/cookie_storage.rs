@@ -155,18 +155,45 @@ impl CookieStorage {
     }
 
     /// Serialize a profile without persisting or removing live session cookies.
+    /// The snapshot is built separately so callers can drop the write guard
+    /// before the bounded JSON write and its durability barrier.
+    pub(crate) fn persistent_snapshot(&self) -> Self {
+        let now = SystemTime::now();
+        let mut snapshot = Self::new(self.max_per_host);
+        snapshot.version = self.version;
+        snapshot.unreadable_profile = self.unreadable_profile;
+        snapshot.cookies_map = self
+            .cookies_map
+            .iter()
+            .filter_map(|(bucket, cookies)| {
+                if !Self::valid_persistent_bucket(bucket) {
+                    return None;
+                }
+                let kept: Vec<ServoCookie> = cookies
+                    .iter()
+                    .filter(|cookie| Self::is_persistent_cookie(cookie, now))
+                    .cloned()
+                    .collect();
+                (!kept.is_empty()).then(|| (bucket.clone(), kept))
+            })
+            .collect();
+        snapshot
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn persist(&self, directory: &Path) -> std::io::Result<()> {
         if self.unreadable_profile {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
-        let mut snapshot = Self {
-            version: self.version,
-            cookies_map: self.cookies_map.clone(),
-            ..Self::new(self.max_per_host)
-        };
-        snapshot.retain_persistent_cookies();
+        self.persistent_snapshot().write_profile(directory)
+    }
+
+    pub(crate) fn write_profile(&self, directory: &Path) -> std::io::Result<()> {
+        if self.unreadable_profile {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
         servo_base::try_write_bounded_json_to_file(
-            &snapshot,
+            self,
             directory,
             "cookie_jar.json",
             Self::PROFILE_BYTES,
@@ -184,30 +211,37 @@ impl CookieStorage {
         }
     }
 
+    fn valid_persistent_bucket(bucket: &CookieBucket) -> bool {
+        if let Some(key) = &bucket.partition {
+            let net_traits::pub_domains::Site::Tuple { scheme, host } = &key.top_level_site else {
+                return false;
+            };
+            if !matches!(scheme.as_str(), "http" | "https") ||
+                !ServoUrl::parse(&format!("{scheme}://{host}/")).is_ok_and(|url| {
+                    net_traits::pub_domains::Site::from_origin(&url.origin()) == key.top_level_site
+                })
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_persistent_cookie(cookie: &ServoCookie, now: SystemTime) -> bool {
+        cookie.persistent &&
+            cookie.expiry_time.is_some_and(|expiry| expiry > now) &&
+            ServoCookie::valid_storage_attributes(&cookie.cookie) &&
+            (cookie.cookie.partitioned() == Some(true)) == cookie.partition_key.is_some()
+    }
+
     /// Apply the same session boundary to old profile files and to a clean shutdown.
     pub(crate) fn retain_persistent_cookies(&mut self) {
         let now = SystemTime::now();
         self.cookies_map.retain(|bucket, cookies| {
-            if let Some(key) = &bucket.partition {
-                let net_traits::pub_domains::Site::Tuple { scheme, host } = &key.top_level_site
-                else {
-                    return false;
-                };
-                if !matches!(scheme.as_str(), "http" | "https") ||
-                    !ServoUrl::parse(&format!("{scheme}://{host}/")).is_ok_and(|url| {
-                        net_traits::pub_domains::Site::from_origin(&url.origin()) ==
-                            key.top_level_site
-                    })
-                {
-                    return false;
-                }
+            if !Self::valid_persistent_bucket(bucket) {
+                return false;
             }
-            cookies.retain(|cookie| {
-                cookie.persistent &&
-                    cookie.expiry_time.is_some_and(|expiry| expiry > now) &&
-                    ServoCookie::valid_storage_attributes(&cookie.cookie) &&
-                    (cookie.cookie.partitioned() == Some(true)) == cookie.partition_key.is_some()
-            });
+            cookies.retain(|cookie| Self::is_persistent_cookie(cookie, now));
             !cookies.is_empty()
         });
     }
@@ -588,6 +622,7 @@ impl CookieStorage {
             !ServoCookie::valid_storage_attributes(&cookie.cookie) ||
             (cookie.cookie.partitioned() == Some(true)) != cookie.partition_key.is_some() ||
             (cookie.partition_key.is_some() && cookie.partition_key != access.partition) ||
+            (access.partition_only && cookie.partition_key.is_none()) ||
             (cookie.cookie.secure().unwrap_or(false) && !url.is_secure_scheme())
         {
             return false;
@@ -740,26 +775,25 @@ impl CookieStorage {
         url: &ServoUrl,
         access: impl Into<CookieAccess>,
     ) -> Option<String> {
-        // Let cookie-list be the set of cookies from the cookie store
-        let cookie_list = self.cookies_data_for_url(url, access.into());
+        let access = access.into();
+        // Let cookie-list be the set of cookies from the cookie store.
+        let cookie_list = self.sorted_cookies_for_url(url, &access);
 
-        let reducer = |acc: String, cookie: Cookie<'static>| -> String {
+        let mut result = String::new();
+        for cookie in cookie_list {
             // Serialize the cookie-list into a cookie-string by processing each cookie in the cookie-list in order:
             // If the cookies' name is not empty, output the cookie's name followed by the %x3D ("=") character.
             // If the cookies' value is not empty, output the cookie's value.
             // If there is an unprocessed cookie in the cookie-list, output the characters %x3B and %x20 ("; ").
             // Security: the above steps allow for "nameless" cookies which have proved to be a security footgun
             // especially with the new cookie name prefix proposals
-            (match acc.len() {
-                0 => acc,
-                _ => acc + "; ",
-            }) + cookie.name() +
-                "=" +
-                cookie.value()
-        };
-
-        // Serialize the cookie-list into a cookie-string by processing each cookie in the cookie-list in order
-        let result = cookie_list.fold(String::new(), reducer);
+            if !result.is_empty() {
+                result.push_str("; ");
+            }
+            result.push_str(cookie.cookie.name());
+            result.push('=');
+            result.push_str(cookie.cookie.value());
+        }
 
         match result.len() {
             0 => None,
@@ -806,8 +840,20 @@ impl CookieStorage {
         &'a mut self,
         url: &'a ServoUrl,
         access: impl Into<CookieAccess>,
-    ) -> impl Iterator<Item = cookie::Cookie<'static>> + 'a {
+    ) -> impl Iterator<Item = Cookie<'static>> + 'a {
         let access = access.into();
+        let cookies = self.sorted_cookies_for_url(url, &access);
+        cookies.into_iter().map(|cookie| cookie.cookie.clone())
+    }
+
+    /// Returns matching cookies in header order and updates their last-access
+    /// time without cloning every cookie. Shared by the header writer and the
+    /// owned accessors.
+    fn sorted_cookies_for_url<'a>(
+        &'a mut self,
+        url: &ServoUrl,
+        access: &CookieAccess,
+    ) -> Vec<&'a ServoCookie> {
         let plain = CookieBucket {
             domain: reg_host(url.host_str().unwrap_or("")),
             partition: None,
@@ -818,25 +864,32 @@ impl CookieStorage {
                 partition: access.partition.clone(),
             };
             self.remove_expired_from_bucket(bucket.clone());
-            let [ordinary, partitioned] = self.cookies_map.get_disjoint_mut([&plain, &bucket]);
-            (ordinary, partitioned)
+            if access.partition_only {
+                (None, self.cookies_map.get_mut(&bucket))
+            } else {
+                let [ordinary, partitioned] = self.cookies_map.get_disjoint_mut([&plain, &bucket]);
+                (ordinary, partitioned)
+            }
+        } else if access.partition_only {
+            (None, None)
         } else {
             (self.cookies_map.get_mut(&plain), None)
         };
-        ordinary
+        let mut cookies: Vec<&'a mut ServoCookie> = ordinary
             .into_iter()
             .chain(partitioned)
             .flatten()
-            .filter(move |c| c.appropriate_for_access(url, &access))
-            .sorted_by(|a: &&mut ServoCookie, b: &&mut ServoCookie| {
-                // The user agent SHOULD sort the cookie-list
-                CookieStorage::cookie_comparator(a, b)
-            })
-            .map(|c| {
+            .filter(|c| c.appropriate_for_access(url, access))
+            .collect();
+        cookies.sort_by(|a, b| CookieStorage::cookie_comparator(a, b));
+        cookies
+            .into_iter()
+            .map(|cookie| {
                 // Update the last-access-time of each cookie in the cookie-list to the current date and time
-                c.touch();
-                c.cookie.clone()
+                cookie.touch();
+                &*cookie
             })
+            .collect()
     }
 
     pub fn cookie_site_descriptors(&self) -> Vec<SiteDescriptor> {
@@ -1012,10 +1065,12 @@ mod subscription_tests {
         assert!(
             ServoCookie::from_cookie_string("bad=v; Secure; Partitioned", &url, &plain).is_none()
         );
-        assert_eq!(values(&mut jar, &a), ["a", "plain"]);
-        assert_eq!(values(&mut jar, &b), ["b", "plain"]);
+        // Third-party contexts only see partitioned cookies; unpartitioned
+        // cookies remain accessible in first-party or same-site contexts.
+        assert_eq!(values(&mut jar, &a), ["a"]);
+        assert_eq!(values(&mut jar, &b), ["b"]);
         assert_eq!(values(&mut jar, &same_site), ["first-party", "plain"]);
-        assert_eq!(values(&mut jar, &http_top), ["http-top", "plain"]);
+        assert_eq!(values(&mut jar, &http_top), ["http-top"]);
         assert_eq!(values(&mut jar, &plain), ["plain"]);
         let profile = tempfile::tempdir().unwrap();
         servo_base::try_write_json_to_file(&jar, profile.path(), "cookies.json").unwrap();
@@ -1023,8 +1078,8 @@ mod subscription_tests {
             servo_base::read_json_from_file(profile.path(), "cookies.json")
                 .unwrap_or_else(|_| panic!("read saved cookie profile"));
         restored.restore_persistent_cookies(4);
-        assert_eq!(values(&mut restored, &a), ["a", "plain"]);
-        assert_eq!(values(&mut restored, &b), ["b", "plain"]);
+        assert_eq!(values(&mut restored, &a), ["a"]);
+        assert_eq!(values(&mut restored, &b), ["b"]);
         assert_eq!(values(&mut restored, &same_site), ["first-party", "plain"]);
         store(
             &mut restored,
@@ -1048,14 +1103,14 @@ mod subscription_tests {
                 .count(),
             2
         );
-        assert_eq!(values(&mut restored, &a), ["plain"]);
-        assert_eq!(values(&mut restored, &b), ["b", "plain"]);
+        assert!(values(&mut restored, &a).is_empty());
+        assert_eq!(values(&mut restored, &b), ["b"]);
         assert_eq!(values(&mut restored, &same_site), ["first-party", "plain"]);
         restored.delete_cookies_for_sites(&["shop.example".to_owned()]);
         restored.remove_all_expired_cookies();
-        assert_eq!(values(&mut restored, &a), ["plain"]);
-        assert_eq!(values(&mut restored, &http_top), ["plain"]);
-        assert_eq!(values(&mut restored, &b), ["b", "plain"]);
+        assert!(values(&mut restored, &a).is_empty());
+        assert!(values(&mut restored, &http_top).is_empty());
+        assert_eq!(values(&mut restored, &b), ["b"]);
         restored.clear_storage(Some(&url));
         assert!(values(&mut restored, &b).is_empty());
     }
@@ -1176,7 +1231,9 @@ mod subscription_tests {
             &mut jar,
             "shared=public; SameSite=None; Secure; Path=/store/",
         );
-        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), ["shared"]);
+        // A cross-site CookieStore listener must not observe unpartitioned
+        // cookie changes; only partitioned cookies in its partition are visible.
+        assert!(rx.try_recv().is_err());
         for (partition, name) in [(&key, "first-partition"), (&other, "subscribed-partition")] {
             let access = CookieAccess::for_script(&partition.top_level_site, partition.cross_site);
             let cookie = ServoCookie::from_cookie_string(
@@ -1192,5 +1249,53 @@ mod subscription_tests {
             ["subscribed-partition"]
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn third_party_access_never_reads_or_stores_unpartitioned_cookies() {
+        let url = ServoUrl::parse("https://tracker.test/pixel").unwrap();
+        let top = Site::from_origin(&ServoUrl::parse("https://shop.example").unwrap().origin());
+        let plain = CookieAccess::from(CookieSource::HTTP);
+        let third_party = CookieAccess::for_script(&top, true);
+        let mut jar = CookieStorage::new(10);
+        let first_party = ServoCookie::from_cookie_string(
+            "first=1; Secure; SameSite=None",
+            &url,
+            &plain,
+        )
+        .unwrap();
+        assert!(jar.push(first_party, &url, &plain));
+        assert!(jar.cookies_for_url(&url, &third_party).is_none());
+
+        let rejected = ServoCookie::from_cookie_string(
+            "unpartitioned=1; Secure; SameSite=None",
+            &url,
+            &plain,
+        )
+        .unwrap();
+        assert!(!jar.push(rejected, &url, &third_party));
+
+        let partitioned = ServoCookie::from_cookie_string(
+            "partitioned=1; Secure; SameSite=None; Partitioned",
+            &url,
+            &third_party,
+        )
+        .unwrap();
+        assert!(jar.push(partitioned, &url, &third_party));
+        assert_eq!(
+            jar.cookies_for_url(&url, &third_party).as_deref(),
+            Some("partitioned=1")
+        );
+        assert_eq!(
+            jar.cookies_for_url(&url, &plain).as_deref(),
+            Some("first=1")
+        );
+
+        // Same-site contexts still see unpartitioned cookies.
+        let same_site = CookieAccess::for_script(&top, false);
+        assert_eq!(
+            jar.cookies_for_url(&url, &same_site).as_deref(),
+            Some("first=1")
+        );
     }
 }

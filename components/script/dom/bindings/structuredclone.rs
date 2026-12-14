@@ -667,7 +667,7 @@ pub(crate) fn write(
         data.set_len(nbytes);
 
         let data = StructuredSerializedData {
-            serialized: data,
+            serialized: data.into(),
             ports: sc_writer.ports.take(),
             transform_streams: sc_writer.transform_streams_port.take(),
             points: sc_writer.points.take(),

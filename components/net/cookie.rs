@@ -59,6 +59,9 @@ pub struct CookieAccess {
     pub(crate) source: CookieSource,
     same_site: SameSiteAccess,
     pub(crate) partition: Option<CookiePartitionKey>,
+    /// Whether only partitioned cookies in `partition` may be accessed.
+    /// Unpartitioned third-party cookies are never read or written.
+    pub(crate) partition_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,6 +83,7 @@ impl CookieAccess {
         Self {
             source: CookieSource::NonHTTP,
             partition: None,
+            partition_only: cross_site,
             same_site: if cross_site {
                 SameSiteAccess::NoneOnly
             } else {
@@ -104,12 +108,21 @@ impl CookieAccess {
         let target_site = Site::from_origin(&request.current_url().origin());
         let mut partition = None;
         let cross_site_client = if needs_authority {
-            let registry = documents.lock().unwrap();
-            let Some(client) = registry.network_client(request) else {
+            let client = {
+                let registry = documents.lock().unwrap();
+                registry.network_client(request).cloned().or_else(|| {
+                    request
+                        .has_valid_keepalive_authorization()
+                        .then(|| request.authorized_keepalive_client.clone())
+                        .flatten()
+                })
+            };
+            let Some(client) = client else {
                 return Self {
                     source: CookieSource::HTTP,
                     same_site: SameSiteAccess::Denied,
                     partition: None,
+                    partition_only: true,
                 };
             };
             partition = CookiePartitionKey::new(
@@ -154,10 +167,14 @@ impl CookieAccess {
             },
             _ => SameSiteAccess::NoneOnly,
         };
+        // Third-party contexts may only use partitioned cookies (CHIPS).
+        // Unpartitioned SameSite=None cookies are first-party/same-site only.
+        let partition_only = crossed_site && !top_level;
         Self {
             source: CookieSource::HTTP,
             same_site,
             partition,
+            partition_only,
         }
     }
 
@@ -182,6 +199,7 @@ impl From<CookieSource> for CookieAccess {
             source,
             same_site: SameSiteAccess::All,
             partition: None,
+            partition_only: false,
         }
     }
 }
@@ -497,6 +515,9 @@ impl ServoCookie {
     }
 
     pub(crate) fn appropriate_for_access(&self, url: &ServoUrl, access: &CookieAccess) -> bool {
+        if access.partition_only && self.partition_key.is_none() {
+            return false;
+        }
         if self.partition_key.is_some() && self.partition_key != access.partition {
             return false;
         }

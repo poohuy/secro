@@ -19,7 +19,7 @@ use script_bindings::error::Error;
 use script_bindings::root::DomRoot;
 use script_bindings::trace::RootedTraceableBox;
 
-use crate::cryptokey::{CryptoKey, Handle};
+use crate::cryptokey::{CryptoKeyData, CryptoKey, Handle};
 use crate::subtlecrypto::ec_common::EcAlgorithm;
 use crate::subtlecrypto::{
     EcKeyGenParams, EcKeyImportParams, EcdhKeyDeriveParams, ExportedKey,
@@ -49,11 +49,12 @@ pub(crate) fn generate_key<D: Equivalence>(
 /// <https://w3c.github.io/webcrypto/#ecdh-operations-derive-bits>
 pub(crate) fn derive_bits<D: Equivalence>(
     normalized_algorithm: &EcdhKeyDeriveParams<D>,
-    key: &CryptoKey<D>,
+    public_key: &CryptoKeyData,
+    key: &CryptoKeyData,
     length: Option<u32>,
 ) -> Result<Vec<u8>, Error> {
     // Step 1. Let publicKey be the public member of normalizedAlgorithm.
-    let public_key = normalized_algorithm.public.root();
+    // The caller resolved the peer key into a shareable snapshot on the script thread.
 
     // Step 2. If the [[type]] internal slot of publicKey is not "public", then throw an
     // InvalidAccessError.
@@ -72,7 +73,7 @@ pub(crate) fn derive_bits<D: Equivalence>(
     // Step 4. Let maximumLength be the length in bits of the output of the field element to octet
     // string conversion defined in Section 6.2 of [RFC6090] for the EC domain parameters associated
     // with publicKey.
-    let maximum_length = maximum_length(&public_key)?;
+    let maximum_length = maximum_length(public_key)?;
 
     // Step 5. If length is not null and is greater than maximumLength, then throw an
     // OperationError.
@@ -236,9 +237,9 @@ pub(crate) fn import_key<D: Equivalence>(
 }
 
 /// <https://w3c.github.io/webcrypto/#ecdh-operations-export-key>
-pub(crate) fn export_key<D: Equivalence>(
+pub(crate) fn export_key(
     format: KeyFormat,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
 ) -> Result<ExportedKey, Error> {
     ec_common::export_key(format, key)
 }
@@ -248,7 +249,7 @@ pub(crate) fn export_key<D: Equivalence>(
 pub(crate) fn get_public_key<D: Equivalence>(
     cx: &mut JSContext,
     global: &D::GlobalScope,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     algorithm: &KeyAlgorithmAndDerivatives,
     usages: Vec<KeyUsage>,
 ) -> Result<DomRoot<CryptoKey<D>>, Error> {
@@ -258,7 +259,7 @@ pub(crate) fn get_public_key<D: Equivalence>(
 /// Given an elliptic curve key, returns the length in bits of the output of the field element to
 /// octet string conversion defined in Section 6.2 of [RFC6090] for the EC domain parameters
 /// associated with key.
-pub(crate) fn maximum_length<D: Equivalence>(key: &CryptoKey<D>) -> Result<u32, Error> {
+pub(crate) fn maximum_length(key: &CryptoKeyData) -> Result<u32, Error> {
     let KeyAlgorithmAndDerivatives::EcKeyAlgorithm(algorithm) = key.algorithm() else {
         return Err(Error::Operation(Some(
             "The key is not an elliptic curve algorithm key".to_string(),

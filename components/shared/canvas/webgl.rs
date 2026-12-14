@@ -1176,15 +1176,25 @@ impl TexFormat {
 
     /// Returns whether this format is a known texture compression format.
     pub fn is_compressed(&self) -> bool {
-        let gl_const = self.as_gl_constant();
-        matches!(
-            gl_const,
-            gl::COMPRESSED_RGB_S3TC_DXT1_EXT
-                | gl::COMPRESSED_RGBA_S3TC_DXT1_EXT
-                | gl::COMPRESSED_RGBA_S3TC_DXT3_EXT
-                | gl::COMPRESSED_RGBA_S3TC_DXT5_EXT
-                | gl_ext_constants::COMPRESSED_RGB_ETC1_WEBGL
-        )
+        self.compressed_block_layout().is_some()
+    }
+
+    /// Returns the `(block_width, block_height, bytes_per_block)` layout of a
+    /// block-compressed texture format, or `None` for an uncompressed format.
+    ///
+    /// This is the single source of truth for whether a format is compressed, so
+    /// every compressed format accepted by WebGL also has a known block layout for
+    /// zero-initializing `texStorage` allocations.
+    pub fn compressed_block_layout(&self) -> Option<(u32, u32, u32)> {
+        match self {
+            TexFormat::CompressedRgbS3tcDxt1
+            | TexFormat::CompressedRgbaS3tcDxt1
+            | TexFormat::CompressedRgbEtc1 => Some((4, 4, 8)),
+            TexFormat::CompressedRgbaS3tcDxt3 | TexFormat::CompressedRgbaS3tcDxt5 => {
+                Some((4, 4, 16))
+            },
+            _ => None,
+        }
     }
 
     /// Returns whether this format is a known sized or unsized format.

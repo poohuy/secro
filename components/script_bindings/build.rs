@@ -55,13 +55,14 @@ fn main() {
         );
     }
     let phf = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("InterfaceObjectMapPhf.rs");
-    let mut phf = File::create(phf).unwrap();
-    writeln!(
-        &mut phf,
-        "pub(crate) static MAP: phf::Map<&'static [u8], Interface> = {};",
-        map.build(),
-    )
-    .unwrap();
+    let contents = format!(
+        "pub(crate) static MAP: phf::Map<&'static [u8], Interface> = {};\n",
+        map.build()
+    );
+    if std::fs::read_to_string(&phf).ok().as_deref() != Some(contents.as_str()) {
+        let mut phf = File::create(phf).unwrap();
+        phf.write_all(contents.as_bytes()).unwrap();
+    }
 }
 
 #[derive(Eq, Hash, PartialEq)]

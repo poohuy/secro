@@ -182,6 +182,7 @@ pub fn new_core_resource_channels(
     ignore_certificate_errors: bool,
     protocols: Arc<ProtocolRegistry>,
 ) -> (BrowserResourceThreads, BrowserResourceThreads) {
+    let ignore_certificate_errors = crate::effective_ignore_certificate_errors(ignore_certificate_errors);
     let (public_setup_chan, public_setup_port) = generic_channel::channel().unwrap();
     let (private_setup_chan, private_setup_port) = generic_channel::channel().unwrap();
     let (public_content, public_content_port) = generic_channel::channel().unwrap();
@@ -297,13 +298,23 @@ impl RequestControls {
         self.backpressure_channels.get(&request_id)
     }
 
+    fn remove_backpressure_channel(&mut self, request_id: RequestId) {
+        self.backpressure_channels.remove(&request_id);
+    }
+
     fn create_backpressure_channel(
         &mut self,
         request_id: RequestId,
         initial: u64,
     ) -> watch::Receiver<u64> {
-        self.backpressure_channels
-            .retain(|_, sender| !sender.is_closed());
+        // Closed senders are accumulated and swept at doubling sizes, making
+        // cleanup amortized constant instead of scanning the whole map for
+        // every new stream.
+        let len = self.backpressure_channels.len();
+        if len >= 16 && len.is_power_of_two() {
+            self.backpressure_channels
+                .retain(|_, sender| !sender.is_closed());
+        }
 
         let (sender, receiver) = watch::channel(initial);
         self.backpressure_channels.insert(request_id, sender);
@@ -316,17 +327,54 @@ fn delete_and_persist_cookies(
     directory: &std::path::Path,
     delete: impl FnOnce(&mut CookieStorage),
 ) -> Result<(), net_traits::SiteDataError> {
-    let mut cookies = state.cookie_jar.write();
-    delete(&mut cookies);
-    if !state.private_profile {
-        cookies
-            .persist(directory)
+    // Build the immutable persistent snapshot while holding the write guard,
+    // then release it before the bounded JSON write and its durability barrier.
+    let snapshot = {
+        let mut cookies = state.cookie_jar.write();
+        delete(&mut cookies);
+        if state.private_profile {
+            None
+        } else {
+            Some(cookies.persistent_snapshot())
+        }
+    };
+    if let Some(snapshot) = snapshot {
+        snapshot
+            .write_profile(directory)
             .map_err(|_| net_traits::SiteDataError::Storage)?;
     }
     Ok(())
 }
 
 /// This returns a tuple HttpState and a private HttpState.
+const HSTS_PROFILE_BYTES: u64 = 16 * 1024 * 1024;
+const COOKIES_PER_HOST: usize = 150;
+
+fn create_private_http_state(
+    ca_certificates: CACertificates<'static>,
+    ignore_certificate_errors: bool,
+    embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+) -> HttpState {
+    let override_manager = CertificateErrorOverrideManager::new();
+    HttpState {
+        private_profile: true,
+        preloaded_resources: Default::default(),
+        in_flight_keep_alive_records: Default::default(),
+        hsts_list: RwLock::new(HstsList::default()),
+        cookie_jar: RwLock::new(CookieStorage::new(COOKIES_PER_HOST)),
+        cors_cache: RwLock::new(CorsCache::default()),
+        http_cache: HttpCache::new(HttpCacheAssignment::Private),
+        connection_pools: HttpConnectionPools::new(
+            ca_certificates,
+            ignore_certificate_errors,
+            override_manager.clone(),
+            ProxyConnector::from_preferences(),
+        ),
+        override_manager,
+        embedder_proxy,
+    }
+}
+
 fn create_http_states(
     storage_directory: PathBuf,
     cache_directory: PathBuf,
@@ -334,9 +382,21 @@ fn create_http_states(
     ignore_certificate_errors: bool,
     embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
 ) -> (Arc<HttpState>, Arc<HttpState>) {
-    let hsts_list =
-        servo_base::read_json_from_file(&storage_directory, "hsts_list.json").unwrap_or_default();
-    const COOKIES_PER_HOST: usize = 150;
+    let hsts_list: HstsList = match servo_base::read_bounded_json_from_file(
+        &storage_directory,
+        "hsts_list.json",
+        HSTS_PROFILE_BYTES,
+    ) {
+        Ok(hsts_list) => hsts_list,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => HstsList::default(),
+        Err(error) => {
+            log::warn!(
+                "HSTS profile could not be read ({:?}); keeping the saved file",
+                error.kind()
+            );
+            HstsList::default()
+        }
+    };
     let cookie_jar = CookieStorage::load(&storage_directory, COOKIES_PER_HOST);
 
     let proxy_connector = ProxyConnector::from_preferences();
@@ -353,31 +413,14 @@ fn create_http_states(
             ca_certificates.clone(),
             ignore_certificate_errors,
             override_manager.clone(),
-            proxy_connector.clone(),
+            proxy_connector,
         ),
         override_manager,
         embedder_proxy: embedder_proxy.clone(),
     };
 
-    let override_manager = CertificateErrorOverrideManager::new();
-    let private_http_state = HttpState {
-        private_profile: true,
-        preloaded_resources: Default::default(),
-        in_flight_keep_alive_records: Default::default(),
-        hsts_list: RwLock::new(HstsList::default()),
-        cookie_jar: RwLock::new(CookieStorage::new(COOKIES_PER_HOST)),
-        cors_cache: RwLock::new(CorsCache::default()),
-        http_cache: HttpCache::new(HttpCacheAssignment::Private),
-        connection_pools: HttpConnectionPools::new(
-            ca_certificates,
-            ignore_certificate_errors,
-            override_manager.clone(),
-            proxy_connector,
-        ),
-        override_manager,
-        embedder_proxy,
-    };
-
+    let private_http_state =
+        create_private_http_state(ca_certificates, ignore_certificate_errors, embedder_proxy);
     (Arc::new(http_state), Arc::new(private_http_state))
 }
 
@@ -453,6 +496,15 @@ fn prepare_content_message(message: &mut CoreResourceMsg) -> bool {
             FetchChannels::ResponseMsg(_, Some(_)) => return false,
             FetchChannels::ResponseMsg(_, None) | FetchChannels::Prefetch => {},
         }
+        let keepalive_without_fetch_group = request.keep_alive &&
+            (request.pipeline_id.is_none()
+                || request
+                    .client
+                    .as_ref()
+                    .is_none_or(|client| {
+                        client.network_document_token.is_none()
+                            && client.network_worker_token.is_none()
+                    }));
         // The browser starts HTTP navigations and attaches their own response observer.
         // A WebSocket handshake has a separate typed reply channel.
         if matches!(request.mode, RequestMode::WebSocket { .. })
@@ -462,8 +514,13 @@ fn prepare_content_message(message: &mut CoreResourceMsg) -> bool {
             || (request.mode == RequestMode::NoCors && !is_cors_safelisted_method(&request.method))
             || (request.cache_mode == CacheMode::OnlyIfCached
                 && request.mode != RequestMode::SameOrigin)
+            || keepalive_without_fetch_group
+            // Document navigations are started by the browser, not by content.
+            // Content may only keep the inert about:blank replacement used for
+            // crash pages; custom schemes must never reach the unfiltered
+            // Navigate path in `main_fetch`.
             || (request.mode == RequestMode::Navigate
-                && matches!(request.url.scheme(), "http" | "https" | "file" | "blob"))
+                && !matches!(request.url.scheme(), "about"))
         {
             return false;
         }
@@ -486,7 +543,6 @@ fn prepare_content_message(message: &mut CoreResourceMsg) -> bool {
             | CoreResourceMsg::SetResponseBackpressure(..)
             | CoreResourceMsg::CookieStore(..)
             | CoreResourceMsg::RemoveCookieListener(..)
-            | CoreResourceMsg::TotalSizeOfInFlightKeepAliveRecords(..)
             | CoreResourceMsg::ClientFileManager(
                 _,
                 FileManagerThreadMsg::ReadFile(..)
@@ -523,7 +579,8 @@ impl ResourceChannelManager {
         embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
         cache_directory: PathBuf,
     ) {
-        let (public_http_state, private_http_state) = create_http_states(
+        let private_embedder_proxy = embedder_proxy.clone();
+        let (public_http_state, mut private_http_state) = create_http_states(
             self.storage_directory.clone(),
             cache_directory,
             self.ca_certificates.clone(),
@@ -632,6 +689,24 @@ impl ResourceChannelManager {
                             }
                             let is_private = id == private_id || id == private_content_id;
                             debug_assert!(is_private || id == public_id || id == public_content_id);
+                            // A new private session replaces the entire in-memory state,
+                            // isolating it from any late messages or in-flight tasks of
+                            // the previous private session. Only the private browser
+                            // port can issue this command; content ports never reach here.
+                            if is_private && id == private_id
+                                && let CoreResourceMsg::ClearPrivateSession(reply) = msg
+                            {
+                                private_http_state = Arc::new(create_private_http_state(
+                                    self.ca_certificates.clone(),
+                                    self.ignore_certificate_errors,
+                                    private_embedder_proxy.clone(),
+                                ));
+                                private_controls = RequestControls::default();
+                                if let Some(reply) = reply {
+                                    let _ = reply.send(());
+                                }
+                                continue;
+                            }
                             // Shutdown persists the ordinary profile, even when requested by
                             // the trusted private browser port. Private state is memory-only.
                             let (group, controls, manager) =
@@ -762,11 +837,11 @@ impl CoreResourceManager {
                     .lock()
                     .unwrap()
                     .cancel_navigations(&request_ids);
-                for cancellation_listener in request_ids
-                    .into_iter()
-                    .filter_map(|request_id| controls.cancellation_listener(request_id))
-                {
-                    cancellation_listener.cancel();
+                for request_id in request_ids {
+                    controls.remove_backpressure_channel(request_id);
+                    if let Some(cancellation_listener) = controls.cancellation_listener(request_id) {
+                        cancellation_listener.cancel();
+                    }
                 }
             },
             CoreResourceMsg::SetResponseBackpressure(request_id, num_bytes) => {
@@ -1044,6 +1119,11 @@ impl CoreResourceManager {
             CoreResourceMsg::GetCacheEntries(sender) => {
                 sender.send_or_ignore(http_state.http_cache.cache_entry_descriptors());
             },
+            CoreResourceMsg::ClearPrivateSession(_) => {
+                // Only the private browser port resets private state; it is
+                // handled in the channel loop before manager dispatch.
+                log::warn!("Ignoring private network reset on a non-private port");
+            },
             CoreResourceMsg::ClearCache(sender) => {
                 let result = http_state.http_cache.clear();
                 if let Some(sender) = sender {
@@ -1068,16 +1148,20 @@ impl CoreResourceManager {
                     self.filemanager.deny(msg);
                 }
             },
-            CoreResourceMsg::TotalSizeOfInFlightKeepAliveRecords(pipeline_id, sender) => {
-                let total = http_state.in_flight_keep_alive_records.total(pipeline_id);
-                sender.send_or_ignore(total);
-            },
             CoreResourceMsg::Exit(sender) => {
-                if let Err(error) = http_state.cookie_jar.read().persist(storage_directory) {
+                let snapshot = http_state.cookie_jar.read().persistent_snapshot();
+                if let Err(error) = snapshot.write_profile(storage_directory) {
                     log::warn!("Could not save cookie profile ({:?})", error.kind());
                 }
                 let hsts = http_state.hsts_list.read();
-                servo_base::write_json_to_file(&*hsts, storage_directory, "hsts_list.json");
+                if let Err(error) = servo_base::try_write_bounded_json_to_file(
+                    &*hsts,
+                    storage_directory,
+                    "hsts_list.json",
+                    HSTS_PROFILE_BYTES,
+                ) {
+                    log::warn!("Could not save HSTS profile ({:?})", error.kind());
+                }
 
                 self.exit();
 
@@ -1592,6 +1676,44 @@ mod profile_control_tests {
             .headers
             .insert("x-application", "fixture".parse().unwrap());
         assert!(prepare(report).is_none());
+    }
+
+    #[test]
+    fn content_keepalive_requires_pipeline_and_token_presence() {
+        use net_traits::request::{
+            InsecureRequestsPolicy, NetworkDocumentToken, Origin, Referrer, RequestClient,
+        };
+
+        let url = ServoUrl::parse("https://request.test/upload").unwrap();
+        let origin = url.origin();
+        let site = net_traits::pub_domains::Site::from_origin(&origin);
+        let base = RequestBuilder::new(
+            None,
+            net_traits::blob_url_store::UrlWithBlobClaim::for_url(url).unwrap(),
+            Referrer::NoReferrer,
+        )
+        .method(http::Method::POST)
+        .keep_alive(true);
+        let prepare = |request: RequestBuilder| {
+            let mut msg = CoreResourceMsg::Fetch(Box::new(request), FetchChannels::Prefetch);
+            prepare_content_message(&mut msg)
+        };
+        assert!(!prepare(base.clone()));
+        let with_pipeline = base.pipeline_id(Some(servo_base::id::TEST_PIPELINE_ID));
+        assert!(!prepare(with_pipeline.clone()));
+        let with_token = with_pipeline.client(RequestClient {
+            network_worker_token: None,
+            network_document_token: Some(NetworkDocumentToken::issue()),
+            preloaded_resources: Default::default(),
+            policy_container: Default::default(),
+            origin: Origin::Origin(origin),
+            is_nested_browsing_context: false,
+            insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+            upgrade_insecure_navigations_set: Default::default(),
+            has_trustworthy_ancestor_origin: false,
+            network_partition_key: Some(site),
+        });
+        assert!(prepare(with_token));
     }
 
     #[test]

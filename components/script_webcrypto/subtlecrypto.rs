@@ -89,8 +89,9 @@ use servo_constellation_traits::{
 use strum::{EnumString, IntoStaticStr, VariantArray};
 use zeroize::Zeroizing;
 
-use crate::cryptokey::{CryptoKey, CryptoKeyOrCryptoKeyPair};
+use crate::cryptokey::{CryptoKey, CryptoKeyData, CryptoKeyOrCryptoKeyPair};
 use crate::traits::{Equivalence, WebCryptoGlobalTrait};
+use crate::worker;
 
 // Named elliptic curves
 const NAMED_CURVE_P256: &str = "P-256";
@@ -401,6 +402,90 @@ where
             }),
         );
     }
+
+    /// Imports a derived key with `normalized_derived_key_algorithm_import` and
+    /// resolves `promise` with the resulting DOM key. Runs on the script thread.
+    fn import_derived_key_and_resolve(
+        &self,
+        cx: &mut JSContext,
+        promise: &<D::Promise as PromiseHelpers<D>>::StackRoot,
+        normalized_derived_key_algorithm_import: &ImportKeyAlgorithm,
+        secret: &[u8],
+        extractable: bool,
+        usages: &[KeyUsage],
+    ) {
+        let result = match normalized_derived_key_algorithm_import.import_key(
+            cx,
+            &*self.global_from_reflector(),
+            KeyFormat::Raw_secret,
+            secret,
+            extractable,
+            usages.to_vec(),
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                self.reject_promise_with_error(promise, error);
+                return;
+            },
+        };
+
+        // Step 17. If the [[type]] internal slot of result is "secret" or "private" and
+        // usages is empty, then throw a SyntaxError.
+        if matches!(result.Type(), KeyType::Secret | KeyType::Private) && usages.is_empty() {
+            self.reject_promise_with_error(
+                promise,
+                Error::Syntax(Some("Key usages is empty".into())),
+            );
+            return;
+        }
+
+        self.resolve_promise_with_key(promise, &result);
+    }
+
+    /// Runs `operation` on a WebCrypto worker thread when one is available,
+    /// then queues a crypto task that settles `promise` with its result. If the
+    /// bounded worker queue is full, the operation runs from a DOM manipulation
+    /// task instead so the script thread is not blocked synchronously.
+    fn run_worker_operation<T, F, S>(
+        &self,
+        promise: &<D::Promise as PromiseHelpers<D>>::StackRoot,
+        operation: F,
+        settle: S,
+    ) where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, Error> + Send + 'static,
+        S: FnOnce(
+                &SubtleCrypto<D>,
+                &mut JSContext,
+                &<D::Promise as PromiseHelpers<D>>::StackRoot,
+                Result<T, Error>,
+            ) + Send
+            + 'static,
+    {
+        let trusted_subtle = Trusted::new(self);
+        let trusted_promise = promise.to_trusted();
+        let task_source = self.global_from_reflector().sendable_crypto_task_source();
+        let job: worker::Job = Box::new(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation))
+                .unwrap_or_else(|_| {
+                    Err(Error::Operation(Some(
+                        "WebCrypto operation failed".to_string(),
+                    )))
+                });
+            task_source.queue(task!(settle_crypto_operation: move |cx| {
+                let subtle = trusted_subtle.root();
+                let promise = trusted_promise.root(cx);
+                settle(&subtle, cx, &promise, result);
+            }));
+        });
+
+        if let Err(job) = worker::submit(job) {
+            self.global_from_reflector()
+                .queue_dom_manipulation_task_source(task!(run_crypto_operation: move |_cx| {
+                    job();
+                }));
+        }
+    }
 }
 
 impl<D> SubtleCryptoMethods<D> for SubtleCrypto<D>
@@ -441,57 +526,52 @@ where
         let promise = D::Promise::new_in_realm(cx);
 
         // Step 7. Return promise and perform the remaining steps in parallel.
-        let this = Trusted::new(self);
-        let trusted_promise = promise.to_trusted();
-        let trusted_key = Trusted::new(key);
-        self.global_from_reflector()
-            .queue_dom_manipulation_task_source(task!(encrypt: move |cx| {
-                let subtle = this.root();
-                let promise = &trusted_promise.root(cx);
-                let key = trusted_key.root();
+        //
+        // Step 8. If the following steps or referenced procedures say to throw an error,
+        // queue a global task on the crypto task source, given realm's global object, to
+        // reject promise with the returned error; and then terminate the algorithm.
 
-                // Step 8. If the following steps or referenced procedures say to throw an error,
-                // queue a global task on the crypto task source, given realm's global object, to
-                // reject promise with the returned error; and then terminate the algorithm.
+        // Step 9. If the name member of normalizedAlgorithm is not equal to the name
+        // attribute of the [[algorithm]] internal slot of key then throw an
+        // InvalidAccessError.
+        if normalized_algorithm.name() != key.algorithm().name() {
+            self.reject_promise_with_error(
+                &promise,
+                Error::InvalidAccess(Some(
+                    "Algorithm's name does not equal key algorithm name".into(),
+                )),
+            );
+            return promise;
+        }
 
-                // Step 9. If the name member of normalizedAlgorithm is not equal to the name
-                // attribute of the [[algorithm]] internal slot of key then throw an
-                // InvalidAccessError.
-                if normalized_algorithm.name() != key.algorithm().name() {
-                    subtle.reject_promise_with_error(promise,
-                        Error::InvalidAccess(Some(
-                            "Algorithm's name does not equal key algorithm name".into()
-                        )));
-                    return;
-                }
+        // Step 10. If the [[usages]] internal slot of key does not contain an entry that
+        // is "encrypt", then throw an InvalidAccessError.
+        if !key.usages().contains(&KeyUsage::Encrypt) {
+            self.reject_promise_with_error(
+                &promise,
+                Error::InvalidAccess(Some(
+                    "Key usages does not contain 'encrypt' entry".into(),
+                )),
+            );
+            return promise;
+        }
 
-                // Step 10. If the [[usages]] internal slot of key does not contain an entry that
-                // is "encrypt", then throw an InvalidAccessError.
-                if !key.usages().contains(&KeyUsage::Encrypt) {
-                    subtle.reject_promise_with_error(promise, Error::InvalidAccess(Some(
-                        "Key usages does not contain 'encrypt' entry".into()
-                    )));
-                    return;
-                }
+        // Step 11. Let ciphertext be the result of performing the encrypt operation
+        // specified by normalizedAlgorithm using algorithm and key and with data as
+        // plaintext. This runs on a worker when one is available.
+        let key_data = key.data_arc();
+        self.run_worker_operation(
+            &promise,
+            move || normalized_algorithm.encrypt(key_data.as_ref(), &data),
+            |subtle, _cx, promise, result| match result {
+                Ok(ciphertext) => {
+                    subtle.resolve_promise_with_data(promise, ciphertext.into())
+                },
+                Err(error) => subtle.reject_promise_with_error(promise, error),
+            },
+        );
 
-                // Step 11. Let ciphertext be the result of performing the encrypt operation
-                // specified by normalizedAlgorithm using algorithm and key and with data as
-                // plaintext.
-                let ciphertext = match normalized_algorithm.encrypt(&key, &data) {
-                    Ok(ciphertext) => ciphertext,
-                    Err(error) => {
-                        subtle.reject_promise_with_error(promise, error);
-                        return;
-                    },
-                };
-
-                // Step 12. Queue a global task on the crypto task source, given realm's global
-                // object, to perform the remaining steps.
-                // Step 13. Let result be the result of creating an ArrayBuffer in realm,
-                // containing ciphertext.
-                // Step 14. Resolve promise with result.
-                subtle.resolve_promise_with_data(promise, ciphertext.into());
-            }));
+        // Steps 12-14 are performed by the crypto task queued above.
         promise
     }
 
@@ -528,56 +608,52 @@ where
         let promise = D::Promise::new_in_realm(cx);
 
         // Step 7. Return promise and perform the remaining steps in parallel.
-        let this = Trusted::new(self);
-        let trusted_promise = promise.to_trusted();
-        let trusted_key = Trusted::new(key);
-        self.global_from_reflector()
-            .queue_dom_manipulation_task_source(task!(decrypt: move |cx| {
-                let subtle = this.root();
-                let promise = &trusted_promise.root(cx);
-                let key = trusted_key.root();
+        //
+        // Step 8. If the following steps or referenced procedures say to throw an error,
+        // queue a global task on the crypto task source, given realm's global object, to
+        // reject promise with the returned error; and then terminate the algorithm.
 
-                // Step 8. If the following steps or referenced procedures say to throw an error,
-                // queue a global task on the crypto task source, given realm's global object, to
-                // reject promise with the returned error; and then terminate the algorithm.
+        // Step 9. If the name member of normalizedAlgorithm is not equal to the name
+        // attribute of the [[algorithm]] internal slot of key then throw an
+        // InvalidAccessError.
+        if normalized_algorithm.name() != key.algorithm().name() {
+            self.reject_promise_with_error(
+                &promise,
+                Error::InvalidAccess(Some(
+                    "Normalized algorithm name does not equal key algorithm name".into(),
+                )),
+            );
+            return promise;
+        }
 
-                // Step 9. If the name member of normalizedAlgorithm is not equal to the name
-                // attribute of the [[algorithm]] internal slot of key then throw an
-                // InvalidAccessError.
-                if normalized_algorithm.name() != key.algorithm().name() {
-                    subtle.reject_promise_with_error(promise, Error::InvalidAccess(Some(
-                        "Normalized algorithm name does not equal key algorithm name".into()
-                    )));
-                    return;
-                }
+        // Step 10. If the [[usages]] internal slot of key does not contain an entry that
+        // is "decrypt", then throw an InvalidAccessError.
+        if !key.usages().contains(&KeyUsage::Decrypt) {
+            self.reject_promise_with_error(
+                &promise,
+                Error::InvalidAccess(Some(
+                    "Key usages does not contain 'decrypt' entry".into(),
+                )),
+            );
+            return promise;
+        }
 
-                // Step 10. If the [[usages]] internal slot of key does not contain an entry that
-                // is "decrypt", then throw an InvalidAccessError.
-                if !key.usages().contains(&KeyUsage::Decrypt) {
-                    subtle.reject_promise_with_error(promise, Error::InvalidAccess(Some(
-                        "Key usages does not contain 'decrypt' entry".into()
-                    )));
-                    return;
-                }
+        // Step 11. Let plaintext be the result of performing the decrypt operation
+        // specified by normalizedAlgorithm using key and algorithm and with data as
+        // ciphertext. This runs on a worker when one is available.
+        let key_data = key.data_arc();
+        self.run_worker_operation(
+            &promise,
+            move || normalized_algorithm.decrypt(key_data.as_ref(), &data),
+            |subtle, _cx, promise, result| match result {
+                Ok(plaintext) => {
+                    subtle.resolve_promise_with_data(promise, Zeroizing::new(plaintext))
+                },
+                Err(error) => subtle.reject_promise_with_error(promise, error),
+            },
+        );
 
-                // Step 11. Let plaintext be the result of performing the decrypt operation
-                // specified by normalizedAlgorithm using key and algorithm and with data as
-                // ciphertext.
-                let plaintext = match normalized_algorithm.decrypt(&key, &data) {
-                    Ok(plaintext) => Zeroizing::new(plaintext),
-                    Err(error) => {
-                        subtle.reject_promise_with_error(promise, error);
-                        return;
-                    },
-                };
-
-                // Step 12. Queue a global task on the crypto task source, given realm's global
-                // object, to perform the remaining steps.
-                // Step 13. Let result be the result of creating an ArrayBuffer in realm,
-                // containing plaintext.
-                // Step 14. Resolve promise with result.
-                subtle.resolve_promise_with_data(promise, plaintext);
-            }));
+        // Steps 12-14 are performed by the crypto task queued above.
         promise
     }
 
@@ -614,55 +690,52 @@ where
         let promise = D::Promise::new_in_realm(cx);
 
         // Step 7. Return promise and perform the remaining steps in parallel.
-        let this = Trusted::new(self);
-        let trusted_promise = promise.to_trusted();
-        let trusted_key = Trusted::new(key);
-        self.global_from_reflector()
-            .queue_dom_manipulation_task_source(task!(sign: move |cx| {
-                let subtle = this.root();
-                let promise = &trusted_promise.root(cx);
-                let key = trusted_key.root();
+        //
+        // Step 8. If the following steps or referenced procedures say to throw an error,
+        // queue a global task on the crypto task source, given realm's global object, to
+        // reject promise with the returned error; and then terminate the algorithm.
 
-                // Step 8. If the following steps or referenced procedures say to throw an error,
-                // queue a global task on the crypto task source, given realm's global object, to
-                // reject promise with the returned error; and then terminate the algorithm.
+        // Step 9. If the name member of normalizedAlgorithm is not equal to the name
+        // attribute of the [[algorithm]] internal slot of key then throw an
+        // InvalidAccessError.
+        if normalized_algorithm.name() != key.algorithm().name() {
+            self.reject_promise_with_error(
+                &promise,
+                Error::InvalidAccess(Some(
+                    "Normalized algorithm name does not equal key algorithm name".into(),
+                )),
+            );
+            return promise;
+        }
 
-                // Step 9. If the name member of normalizedAlgorithm is not equal to the name
-                // attribute of the [[algorithm]] internal slot of key then throw an
-                // InvalidAccessError.
-                if normalized_algorithm.name() != key.algorithm().name() {
-                    subtle.reject_promise_with_error(promise,Error::InvalidAccess(Some(
-                        "Normalized algorithm name does not equal key algorithm name".into()
-                    )));
-                    return;
-                }
+        // Step 10. If the [[usages]] internal slot of key does not contain an entry that
+        // is "sign", then throw an InvalidAccessError.
+        if !key.usages().contains(&KeyUsage::Sign) {
+            self.reject_promise_with_error(
+                &promise,
+                Error::InvalidAccess(Some(
+                    "Key usages does not contain 'sign' entry".into(),
+                )),
+            );
+            return promise;
+        }
 
-                // Step 10. If the [[usages]] internal slot of key does not contain an entry that
-                // is "sign", then throw an InvalidAccessError.
-                if !key.usages().contains(&KeyUsage::Sign) {
-                    subtle.reject_promise_with_error(promise, Error::InvalidAccess(Some(
-                        "Key usages does not contain 'sign' entry".into()
-                    )));
-                    return;
-                }
+        // Step 11. Let signature be the result of performing the sign operation specified
+        // by normalizedAlgorithm using key and algorithm and with data as message. This
+        // runs on a worker when one is available.
+        let key_data = key.data_arc();
+        self.run_worker_operation(
+            &promise,
+            move || normalized_algorithm.sign(key_data.as_ref(), &data),
+            |subtle, _cx, promise, result| match result {
+                Ok(signature) => {
+                    subtle.resolve_promise_with_data(promise, signature.into())
+                },
+                Err(error) => subtle.reject_promise_with_error(promise, error),
+            },
+        );
 
-                // Step 11. Let signature be the result of performing the sign operation specified
-                // by normalizedAlgorithm using key and algorithm and with data as message.
-                let signature = match normalized_algorithm.sign(&key, &data) {
-                    Ok(signature) => signature,
-                    Err(error) => {
-                        subtle.reject_promise_with_error(promise, error);
-                        return;
-                    },
-                };
-
-                // Step 12. Queue a global task on the crypto task source, given realm's global
-                // object, to perform the remaining steps.
-                // Step 13. Let result be the result of creating an ArrayBuffer in realm,
-                // containing signature.
-                // Step 14. Resolve promise with result.
-                subtle.resolve_promise_with_data(promise, signature.into());
-            }));
+        // Steps 12-14 are performed by the crypto task queued above.
         promise
     }
 
@@ -704,54 +777,50 @@ where
         let promise = D::Promise::new_in_realm(cx);
 
         // Step 8. Return promise and perform the remaining steps in parallel.
-        let this = Trusted::new(self);
-        let trusted_promise = promise.to_trusted();
-        let trusted_key = Trusted::new(key);
-        self.global_from_reflector()
-            .queue_dom_manipulation_task_source(task!(sign: move |cx| {
-                let subtle = this.root();
-                let promise = &trusted_promise.root(cx);
-                let key = trusted_key.root();
+        //
+        // Step 9. If the following steps or referenced procedures say to throw an error,
+        // queue a global task on the crypto task source, given realm's global object, to
+        // reject promise with the returned error; and then terminate the algorithm.
 
-                // Step 9. If the following steps or referenced procedures say to throw an error,
-                // queue a global task on the crypto task source, given realm's global object, to
-                // reject promise with the returned error; and then terminate the algorithm.
+        // Step 10. If the name member of normalizedAlgorithm is not equal to the name
+        // attribute of the [[algorithm]] internal slot of key then throw an
+        // InvalidAccessError.
+        if normalized_algorithm.name() != key.algorithm().name() {
+            self.reject_promise_with_error(
+                &promise,
+                Error::InvalidAccess(Some(
+                    "Normalized algorithm name does not equal key algorithm name".into(),
+                )),
+            );
+            return promise;
+        }
 
-                // Step 10. If the name member of normalizedAlgorithm is not equal to the name
-                // attribute of the [[algorithm]] internal slot of key then throw an
-                // InvalidAccessError.
-                if normalized_algorithm.name() != key.algorithm().name() {
-                    subtle.reject_promise_with_error(promise, Error::InvalidAccess(Some(
-                        "Normalized algorithm name does not equal key algorithm name".into()
-                    )));
-                    return;
-                }
+        // Step 11. If the [[usages]] internal slot of key does not contain an entry that
+        // is "verify", then throw an InvalidAccessError.
+        if !key.usages().contains(&KeyUsage::Verify) {
+            self.reject_promise_with_error(
+                &promise,
+                Error::InvalidAccess(Some(
+                    "Key usages does not contain 'verify' entry".into(),
+                )),
+            );
+            return promise;
+        }
 
-                // Step 11. If the [[usages]] internal slot of key does not contain an entry that
-                // is "verify", then throw an InvalidAccessError.
-                if !key.usages().contains(&KeyUsage::Verify) {
-                    subtle.reject_promise_with_error(promise, Error::InvalidAccess(Some(
-                        "Key usages does not contain 'verify' entry".into()
-                    )));
-                    return;
-                }
+        // Step 12. Let result be the result of performing the verify operation specified
+        // by normalizedAlgorithm using key, algorithm and signature and with data as
+        // message. This runs on a worker when one is available.
+        let key_data = key.data_arc();
+        self.run_worker_operation(
+            &promise,
+            move || normalized_algorithm.verify(key_data.as_ref(), &data, &signature),
+            |subtle, _cx, promise, result| match result {
+                Ok(result) => subtle.resolve_promise_with_bool(promise, result),
+                Err(error) => subtle.reject_promise_with_error(promise, error),
+            },
+        );
 
-                // Step 12. Let result be the result of performing the verify operation specified
-                // by normalizedAlgorithm using key, algorithm and signature and with data as
-                // message.
-                let result = match normalized_algorithm.verify(&key, &data, &signature) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        subtle.reject_promise_with_error(promise, error);
-                        return;
-                    },
-                };
-
-                // Step 13. Queue a global task on the crypto task source, given realm's global
-                // object, to perform the remaining steps.
-                // Step 14. Resolve promise with result.
-                subtle.resolve_promise_with_bool(promise, result);
-            }));
+        // Steps 13-14 are performed by the crypto task queued above.
         promise
     }
 
@@ -786,34 +855,24 @@ where
         let promise = D::Promise::new_in_realm(cx);
 
         // Step 7. Return promise and perform the remaining steps in parallel.
-        let this = Trusted::new(self);
-        let trusted_promise = promise.to_trusted();
-        self.global_from_reflector()
-            .queue_dom_manipulation_task_source(task!(digest_: move |cx| {
-                let subtle = this.root();
-                let promise = &trusted_promise.root(cx);
+        //
+        // Step 8. If the following steps or referenced procedures say to throw an error,
+        // queue a global task on the crypto task source, given realm's global object, to
+        // reject promise with the returned error; and then terminate the algorithm.
 
-                // Step 8. If the following steps or referenced procedures say to throw an error,
-                // queue a global task on the crypto task source, given realm's global object, to
-                // reject promise with the returned error; and then terminate the algorithm.
+        // Step 9. Let digest be the result of performing the digest operation specified by
+        // normalizedAlgorithm using algorithm, with data as message. This runs on a worker
+        // when one is available.
+        self.run_worker_operation(
+            &promise,
+            move || normalized_algorithm.digest(&data),
+            |subtle, _cx, promise, result| match result {
+                Ok(digest) => subtle.resolve_promise_with_data(promise, digest.into()),
+                Err(error) => subtle.reject_promise_with_error(promise, error),
+            },
+        );
 
-                // Step 9. Let digest be the result of performing the digest operation specified by
-                // normalizedAlgorithm using algorithm, with data as message.
-                let digest = match normalized_algorithm.digest(&data) {
-                    Ok(digest) => digest,
-                    Err(error) => {
-                        subtle.reject_promise_with_error(promise, error);
-                        return;
-                    }
-                };
-
-                // Step 10. Queue a global task on the crypto task source, given realm's global
-                // object, to perform the remaining steps.
-                // Step 11. Let result be the result of creating an ArrayBuffer in realm,
-                // containing digest.
-                // Step 12. Resolve promise with result.
-                subtle.resolve_promise_with_data(promise, digest.into());
-            }));
+        // Steps 10-12 are performed by the crypto task queued above.
         promise
     }
 
@@ -983,100 +1042,82 @@ where
         // NOTE: We did that in preparation of Step 3.
 
         // Step 10. Return promise and perform the remaining steps in parallel.
-        let trusted_subtle = Trusted::new(self);
-        let trusted_base_key = Trusted::new(base_key);
-        let trusted_promise = promise.to_trusted();
-        self.global_from_reflector().queue_dom_manipulation_task_source(
-            task!(derive_key: move |cx| {
-                let subtle = trusted_subtle.root();
-                let base_key = trusted_base_key.root();
-                let promise = &trusted_promise.root(cx);
+        //
+        // Validations are cheap and stay on the script thread so invalid calls
+        // reject without scheduling work. Only the expensive deriveBits step is
+        // eligible to run on a worker.
+        //
+        // Step 11. If the following steps or referenced procedures say to throw an error,
+        // queue a global task on the crypto task source, given realm's global object, to
+        // reject promise with the returned error; and then terminate the algorithm.
 
-                // Step 11. If the following steps or referenced procedures say to throw an error,
-                // queue a global task on the crypto task source, given realm's global object, to
-                // reject promise with the returned error; and then terminate the algorithm.
+        // Step 12. If the name member of normalizedAlgorithm is not equal to the name
+        // attribute of the [[algorithm]] internal slot of baseKey then throw an
+        // InvalidAccessError.
+        if normalized_algorithm.name() != base_key.algorithm().name() {
+            self.reject_promise_with_error(
+                &promise,
+                Error::InvalidAccess(Some(
+                    "Normalized algorithm name does not equal name of base key algorithm".into(),
+                )),
+            );
+            return promise;
+        }
 
-                // Step 12. If the name member of normalizedAlgorithm is not equal to the name
-                // attribute of the [[algorithm]] internal slot of baseKey then throw an
-                // InvalidAccessError.
-                if normalized_algorithm.name() != base_key.algorithm().name() {
-                    subtle.reject_promise_with_error(promise, Error::InvalidAccess(Some(
-                        "Normalized algorithm name does not equal name of base key algorithm".into()
-                    )));
-                    return;
-                }
+        // Step 13. If the [[usages]] internal slot of baseKey does not contain an entry
+        // that is "deriveKey", then throw an InvalidAccessError.
+        if !base_key.usages().contains(&KeyUsage::DeriveKey) {
+            self.reject_promise_with_error(
+                &promise,
+                Error::InvalidAccess(Some(
+                    "Key usages does not contain 'deriveKey' entry".into(),
+                )),
+            );
+            return promise;
+        }
 
-                // Step 13. If the [[usages]] internal slot of baseKey does not contain an entry
-                // that is "deriveKey", then throw an InvalidAccessError.
-                if !base_key.usages().contains(&KeyUsage::DeriveKey) {
-                    subtle.reject_promise_with_error(promise, Error::InvalidAccess(Some(
-                        "Key usages does not contain 'deriveKey' entry".into()
-                    )));
-                    return;
-                }
+        // Step 14. Let length be the result of performing the get key length algorithm
+        // specified by normalizedDerivedKeyAlgorithmLength using derivedKeyType.
+        let length = match normalized_derived_key_algorithm_length.get_key_length() {
+            Ok(length) => length,
+            Err(error) => {
+                self.reject_promise_with_error(&promise, error);
+                return promise;
+            },
+        };
 
-                // Step 14. Let length be the result of performing the get key length algorithm
-                // specified by normalizedDerivedKeyAlgorithmLength using derivedKeyType.
-                let length = match normalized_derived_key_algorithm_length.get_key_length() {
-                    Ok(length) => length,
-                    Err(error) => {
-                        subtle.reject_promise_with_error(promise, error);
-                        return;
-                    }
-                };
-
-                // Step 15. Let secret be the result of performing the derive bits operation
-                // specified by normalizedAlgorithm using key, algorithm and length.
-                let secret = match normalized_algorithm.derive_bits(&base_key, length) {
-                    Ok(secret) => Zeroizing::new(secret),
-                    Err(error) => {
-                        subtle.reject_promise_with_error(promise, error);
-                        return;
-                    }
-                };
-
-                // Step 16. Let result be the result of performing the import key operation
-                // specified by normalizedDerivedKeyAlgorithmImport using "raw" as format, secret
-                // as keyData, derivedKeyType as algorithm and using extractable and usages.
-                // NOTE: Use "raw-secret" instead, according to
-                // <https://wicg.github.io/webcrypto-modern-algos/#subtlecrypto-interface-keyformat>.
-                let result = match normalized_derived_key_algorithm_import.import_key(
-                    cx,
-                    &*subtle.global_from_reflector(),
-                    KeyFormat::Raw_secret,
-                    &secret,
-                    extractable,
-                    usages.clone(),
-                ) {
-                    Ok(algorithm) => algorithm,
+        // Step 15. Let secret be the result of performing the derive bits operation
+        // specified by normalizedAlgorithm using key, algorithm and length.
+        let key_data = base_key.data_arc();
+        let public_key_data = normalized_algorithm.public_key_data();
+        self.run_worker_operation(
+            &promise,
+            move || {
+                normalized_algorithm
+                    .derive_bits(key_data.as_ref(), public_key_data.as_deref(), length)
+                    .map(Zeroizing::new)
+            },
+            move |subtle, cx, promise, result| {
+                let secret = match result {
+                    Ok(secret) => secret,
                     Err(error) => {
                         subtle.reject_promise_with_error(promise, error);
                         return;
                     },
                 };
-
-                // Step 17. If the [[type]] internal slot of result is "secret" or "private" and
-                // usages is empty, then throw a SyntaxError.
-                if matches!(result.Type(), KeyType::Secret | KeyType::Private) && usages.is_empty() {
-                    subtle.reject_promise_with_error(promise, Error::Syntax(Some(
-                        "Key usages is empty".into()
-                    )));
-                    return;
-                }
-
-                // Step 18. Set the [[extractable]] internal slot of result to extractable.
-                // Step 19. Set the [[usages]] internal slot of result to the normalized value of
-                // usages.
-                // NOTE: Done by the importKey operation in Step 16.
-
-                // Step 20. Queue a global task on the crypto task source, given realm's global
-                // object, to perform the remaining steps.
-                // Step 20. Let result be the result of converting result to an ECMAScript Object
-                // in realm, as defined by [WebIDL].
-                // Step 20. Resolve promise with result.
-                subtle.resolve_promise_with_key(promise, &result);
-            }),
+                subtle.import_derived_key_and_resolve(
+                    cx,
+                    promise,
+                    &normalized_derived_key_algorithm_import,
+                    &secret,
+                    extractable,
+                    &usages,
+                );
+            },
         );
+
+        // Steps 16-20 are performed when the crypto task queued above runs.
+
         promise
     }
 
@@ -1110,55 +1151,54 @@ where
         // NOTE: We did that in preparation of Step 3.
 
         // Step 5. Return promise and perform the remaining steps in parallel.
-        let trsuted_subtle = Trusted::new(self);
-        let trusted_base_key = Trusted::new(base_key);
-        let trusted_promise = promise.to_trusted();
-        self.global_from_reflector()
-            .queue_dom_manipulation_task_source(task!(import_key: move |cx| {
-                let subtle = trsuted_subtle.root();
-                let base_key = trusted_base_key.root();
-                let promise = &trusted_promise.root(cx);
 
-                // Step 7. If the following steps or referenced procedures say to throw an error,
-                // queue a global task on the crypto task source, given realm's global object, to
-                // reject promise with the returned error; and then terminate the algorithm.
+        // Step 7. If the following steps or referenced procedures say to throw an error,
+        // queue a global task on the crypto task source, given realm's global object, to
+        // reject promise with the returned error; and then terminate the algorithm.
 
-                // Step 8. If the name member of normalizedAlgorithm is not equal to the name
-                // attribute of the [[algorithm]] internal slot of baseKey then throw an
-                // InvalidAccessError.
-                if normalized_algorithm.name() != base_key.algorithm().name() {
-                    subtle.reject_promise_with_error(promise, Error::InvalidAccess(Some(
-                        "Normalized algorithm name does not equal name of base key algorithm".into()
-                    )));
-                    return;
-                }
+        // Step 8. If the name member of normalizedAlgorithm is not equal to the name
+        // attribute of the [[algorithm]] internal slot of baseKey then throw an
+        // InvalidAccessError.
+        if normalized_algorithm.name() != base_key.algorithm().name() {
+            self.reject_promise_with_error(
+                &promise,
+                Error::InvalidAccess(Some(
+                    "Normalized algorithm name does not equal name of base key algorithm".into(),
+                )),
+            );
+            return promise;
+        }
 
-                // Step 9. If the [[usages]] internal slot of baseKey does not contain an entry
-                // that is "deriveBits", then throw an InvalidAccessError.
-                if !base_key.usages().contains(&KeyUsage::DeriveBits) {
-                    subtle.reject_promise_with_error(promise, Error::InvalidAccess(Some(
-                        "Key usages does not contain 'deriveBits' entry".into()
-                    )));
-                    return;
-                }
+        // Step 9. If the [[usages]] internal slot of baseKey does not contain an entry
+        // that is "deriveBits", then throw an InvalidAccessError.
+        if !base_key.usages().contains(&KeyUsage::DeriveBits) {
+            self.reject_promise_with_error(
+                &promise,
+                Error::InvalidAccess(Some(
+                    "Key usages does not contain 'deriveBits' entry".into(),
+                )),
+            );
+            return promise;
+        }
 
-                // Step 10. Let bits be the result of performing the derive bits operation
-                // specified by normalizedAlgorithm using baseKey, algorithm and length.
-                let bits = match normalized_algorithm.derive_bits(&base_key, length) {
-                    Ok(bits) => Zeroizing::new(bits),
-                    Err(error) => {
-                        subtle.reject_promise_with_error(promise, error);
-                        return;
-                    }
-                };
+        // Step 10. Let bits be the result of performing the derive bits operation
+        // specified by normalizedAlgorithm using baseKey, algorithm and length.
+        let key_data = base_key.data_arc();
+        let public_key_data = normalized_algorithm.public_key_data();
+        self.run_worker_operation(
+            &promise,
+            move || {
+                normalized_algorithm
+                    .derive_bits(key_data.as_ref(), public_key_data.as_deref(), length)
+                    .map(Zeroizing::new)
+            },
+            |subtle, _cx, promise, result| match result {
+                Ok(bits) => subtle.resolve_promise_with_data(promise, bits),
+                Err(error) => subtle.reject_promise_with_error(promise, error),
+            },
+        );
 
-                // Step 11. Queue a global task on the crypto task source, given realm's global
-                // object, to perform the remaining steps.
-                // Step 12. Let result be the result of creating an ArrayBuffer in realm,
-                // containing bits.
-                // Step 13. Resolve promise with result.
-                subtle.resolve_promise_with_data(promise, bits);
-            }));
+        // Steps 11-13 are performed by the crypto task queued above.
         promise
     }
 
@@ -1328,76 +1368,77 @@ where
         let promise = D::Promise::new_in_realm(cx);
 
         // Step 4. Return promise and perform the remaining steps in parallel.
-        let trusted_subtle = Trusted::new(self);
-        let trusted_promise = promise.to_trusted();
-        let trusted_key = Trusted::new(key);
-        self.global_from_reflector()
-            .queue_dom_manipulation_task_source(task!(export_key: move |cx| {
-                let subtle = trusted_subtle.root();
-                let promise = &trusted_promise.root(cx);
-                let key = trusted_key.root();
+        //
+        // Step 5. If the following steps or referenced procedures say to throw an error,
+        // queue a global task on the crypto task source, given realm's global object, to
+        // reject promise with the returned error; and then terminate the algorithm.
 
-                // Step 5. If the following steps or referenced procedures say to throw an error,
-                // queue a global task on the crypto task source, given realm's global object, to
-                // reject promise with the returned error; and then terminate the algorithm.
+        // Step 6. If the name member of the [[algorithm]] internal slot of key does not
+        // identify a registered algorithm that supports the export key operation, then
+        // throw a NotSupportedError.
+        let export_key_algorithm = match normalize_algorithm::<ExportKeyOperation>(
+            cx,
+            &AlgorithmIdentifier::String(DOMString::from(key.algorithm().name().as_str())),
+        ) {
+            Ok(normalized_algorithm) => normalized_algorithm,
+            Err(error) => {
+                self.reject_promise_with_error(&promise, error);
+                return promise;
+            },
+        };
 
-                // Step 6. If the name member of the [[algorithm]] internal slot of key does not
-                // identify a registered algorithm that supports the export key operation, then
-                // throw a NotSupportedError.
-                //
-                // NOTE: We rely on [`normalize_algorithm`] to check whether the algorithm supports
-                // the export key operation.
-                let export_key_algorithm = match normalize_algorithm::<ExportKeyOperation>(
-                    cx,
-                    &AlgorithmIdentifier::String(DOMString::from(key.algorithm().name().as_str())),
-                ) {
-                    Ok(normalized_algorithm) => normalized_algorithm,
-                    Err(error) => {
-                        subtle.reject_promise_with_error(promise, error);
-                        return;
-                    },
-                };
+        // Step 7. If the [[extractable]] internal slot of key is false, then throw an
+        // InvalidAccessError.
+        if !key.Extractable() {
+            self.reject_promise_with_error(
+                &promise,
+                Error::InvalidAccess(Some("Key is not extractable".into())),
+            );
+            return promise;
+        }
 
-                // Step 7. If the [[extractable]] internal slot of key is false, then throw an
-                // InvalidAccessError.
-                if !key.Extractable() {
-                    subtle.reject_promise_with_error(promise, Error::InvalidAccess(Some(
-                        "Key is not extractable".into()
-                    )));
-                    return;
-                }
+        // Step 8. Let result be the result of performing the export key operation
+        // specified by the [[algorithm]] internal slot of key using key and format.
+        if format == KeyFormat::Jwk {
+            // `JsonWebKey` contains DOM strings and must be converted on the script thread.
+            let trusted_subtle = Trusted::new(self);
+            let trusted_promise = promise.to_trusted();
+            let trusted_key = Trusted::new(key);
+            self.global_from_reflector()
+                .queue_dom_manipulation_task_source(task!(export_key_jwk: move |cx| {
+                    let subtle = trusted_subtle.root();
+                    let promise = &trusted_promise.root(cx);
+                    let key = trusted_key.root();
+                    match export_key_algorithm.export_key(format, key.data()) {
+                        Ok(ExportedKey::Jwk(jwk)) => {
+                            subtle.resolve_promise_with_jwk(cx, promise, jwk)
+                        },
+                        Ok(ExportedKey::Bytes(bytes)) => {
+                            subtle.resolve_promise_with_data(promise, bytes)
+                        },
+                        Err(error) => subtle.reject_promise_with_error(promise, error),
+                    }
+                }));
+        } else {
+            let key_data = key.data_arc();
+            self.run_worker_operation(
+                &promise,
+                move || {
+                    match export_key_algorithm.export_key(format, key_data.as_ref())? {
+                        ExportedKey::Bytes(bytes) => Ok(bytes),
+                        ExportedKey::Jwk(_) => Err(Error::Operation(Some(
+                            "Unexpected JWK export result".into(),
+                        ))),
+                    }
+                },
+                |subtle, _cx, promise, result| match result {
+                    Ok(bytes) => subtle.resolve_promise_with_data(promise, bytes),
+                    Err(error) => subtle.reject_promise_with_error(promise, error),
+                },
+            );
+        }
 
-                // Step 8. Let result be the result of performing the export key operation
-                // specified by the [[algorithm]] internal slot of key using key and format.
-                let result = match export_key_algorithm.export_key(format, &key) {
-                    Ok(exported_key) => exported_key,
-                    Err(error) => {
-                        subtle.reject_promise_with_error(promise, error);
-                        return;
-                    },
-                };
-
-                // Step 9. Queue a global task on the crypto task source, given realm's global
-                // object, to perform the remaining steps.
-                // Step 10.
-                // If format is equal to the string "jwk":
-                //     Let result be the result of converting result to an ECMAScript Object in
-                //     realm, as defined by [WebIDL].
-                // Otherwise:
-                //     Let result be the result of creating an ArrayBuffer in realm, containing
-                //     result.
-                // Step 11. Resolve promise with result.
-                // NOTE: We determine the format by pattern matching on result, which is an
-                // ExportedKey enum.
-                match result {
-                    ExportedKey::Bytes(bytes) => {
-                        subtle.resolve_promise_with_data(promise, bytes);
-                    },
-                    ExportedKey::Jwk(jwk) => {
-                        subtle.resolve_promise_with_jwk(cx, promise, jwk);
-                    },
-                }
-            }));
+        // Steps 9-11 are performed by the crypto task queued above.
         promise
     }
 
@@ -1513,7 +1554,7 @@ where
 
                 // Step 13. Let exportedKey be the result of performing the export key operation
                 // specified by the [[algorithm]] internal slot of key using key and format.
-                let exported_key = match export_key_algorithm.export_key(format, &key) {
+                let exported_key = match export_key_algorithm.export_key(format, key.data()) {
                     Ok(exported_key) => exported_key,
                     Err(error) => {
                         subtle.reject_promise_with_error(promise, error);
@@ -1558,10 +1599,10 @@ where
                 //     throw a NotSupportedError.
                 let result = match normalized_algorithm {
                     WrapKeyAlgorithmOrEncryptAlgorithm::WrapKeyAlgorithm(algorithm) => {
-                        algorithm.wrap_key(&wrapping_key, &bytes)
+                        algorithm.wrap_key(wrapping_key.data(), &bytes)
                     },
                     WrapKeyAlgorithmOrEncryptAlgorithm::EncryptAlgorithm(algorithm) => {
-                        algorithm.encrypt(&wrapping_key, &bytes)
+                        algorithm.encrypt(wrapping_key.data(), &bytes)
                     },
                 };
                 let result = match result {
@@ -1699,10 +1740,10 @@ where
                 //     throw a NotSupportedError.
                 let bytes = match normalized_algorithm {
                     UnwrapKeyAlgorithmOrDecryptAlgorithm::UnwrapKeyAlgorithm(algorithm) => {
-                        algorithm.unwrap_key(&unwrapping_key, &wrapped_key)
+                        algorithm.unwrap_key(unwrapping_key.data(), &wrapped_key)
                     },
                     UnwrapKeyAlgorithmOrDecryptAlgorithm::DecryptAlgorithm(algorithm) => {
-                        algorithm.decrypt(&unwrapping_key, &wrapped_key)
+                        algorithm.decrypt(unwrapping_key.data(), &wrapped_key)
                     },
                 };
                 let bytes = match bytes {
@@ -1861,7 +1902,7 @@ where
                 // NOTE: Step 10 guarantees normalizedEncapsulationAlgorithm specifies the same
                 // algorithm as the [[algorithm]] internal slot of encapsulationKey.
                 let encapsulated_bits_result =
-                    normalized_encapsulation_algorithm.encapsulate(&encapsulation_key);
+                    normalized_encapsulation_algorithm.encapsulate(encapsulation_key.data());
                 let encapsulated_bits = match encapsulated_bits_result {
                     Ok(encapsulated_bits) => encapsulated_bits,
                     Err(error) => {
@@ -1958,62 +1999,56 @@ where
         // NOTE: We did that in preparation of Step 3.
 
         // Step 6. Return promise and perform the remaining steps in parallel.
-        let trusted_subtle = Trusted::new(self);
-        let trusted_encapsulation_key = Trusted::new(encapsulation_key);
-        let trusted_promise = promise.to_trusted();
-        self.global_from_reflector().queue_dom_manipulation_task_source(
-            task!(derive_key: move |cx| {
-                let subtle = trusted_subtle.root();
-                let encapsulation_key = trusted_encapsulation_key.root();
-                let promise = &trusted_promise.root(cx);
+        //
+        // Step 7. If the following steps or referenced procedures say to throw an error,
+        // queue a global task on the crypto task source, given realm's global object, to
+        // reject promise with the returned error; and then terminate the algorithm.
 
-                // Step 7. If the following steps or referenced procedures say to throw an error,
-                // queue a global task on the crypto task source, given realm's global object, to
-                // reject promise with the returned error; and then terminate the algorithm.
+        // Step 8. If the name member of normalizedEncapsulationAlgorithm is not equal to
+        // the name attribute of the [[algorithm]] internal slot of encapsulationKey then
+        // throw an InvalidAccessError.
+        if normalized_encapsulation_algorithm.name() != encapsulation_key.algorithm().name() {
+            self.reject_promise_with_error(
+                &promise,
+                Error::InvalidAccess(Some(
+                    "[[algorithm]] internal slot of encapsulationKey is not equal to \
+                    normalizedEncapsulationAlgorithm"
+                        .to_string(),
+                )),
+            );
+            return promise;
+        }
 
-                // Step 8. If the name member of normalizedEncapsulationAlgorithm is not equal to
-                // the name attribute of the [[algorithm]] internal slot of encapsulationKey then
-                // throw an InvalidAccessError.
-                if normalized_encapsulation_algorithm.name() != encapsulation_key.algorithm().name() {
-                    subtle.reject_promise_with_error(promise, Error::InvalidAccess(Some(
-                        "[[algorithm]] internal slot of encapsulationKey is not equal to \
-                        normalizedEncapsulationAlgorithm".to_string(),
-                    )));
-                    return;
-                }
+        // Step 9. If the [[usages]] internal slot of encapsulationKey does not contain an
+        // entry that is "encapsulateBits", then throw an InvalidAccessError.
+        if !encapsulation_key.usages().contains(&KeyUsage::EncapsulateBits) {
+            self.reject_promise_with_error(
+                &promise,
+                Error::InvalidAccess(Some(
+                    "[[usages]] internal slot of encapsulationKey does not contain an \
+                    entry that is \"encapsulateBits\""
+                        .to_string(),
+                )),
+            );
+            return promise;
+        }
 
-                // Step 9. If the [[usages]] internal slot of encapsulationKey does not contain an
-                // entry that is "encapsulateBits", then throw an InvalidAccessError.
-                if !encapsulation_key.usages().contains(&KeyUsage::EncapsulateBits) {
-                    subtle.reject_promise_with_error(promise, Error::InvalidAccess(Some(
-                        "[[usages]] internal slot of encapsulationKey does not contain an \
-                        entry that is \"encapsulateBits\"".to_string(),
-                    )));
-                    return;
-                }
-
-                // Step 10. Let encapsulatedBits be the result of performing the encapsulate
-                // operation specified by the [[algorithm]] internal slot of encapsulationKey using
-                // encapsulationKey.
-                // NOTE: Step 8 guarantees normalizedEncapsulationAlgorithm specifies the same
-                // algorithm as the [[algorithm]] internal slot of encapsulationKey.
-                let encapsulated_bits =
-                    match normalized_encapsulation_algorithm.encapsulate(&encapsulation_key) {
-                        Ok(encapsulated_bits) => encapsulated_bits,
-                        Err(error) => {
-                            subtle.reject_promise_with_error(promise, error);
-                            return;
-                        },
-                    };
-
-                // Step 11. Queue a global task on the crypto task source, given realm's global
-                // object, to perform the remaining steps.
-                // Step 12. Let result be the result of converting encapsulatedBits to an
-                // ECMAScript Object in realm, as defined by [WebIDL].
-                // Step 13. Resolve promise with result.
-                subtle.resolve_promise_with_encapsulated_bits(promise, encapsulated_bits);
-            }),
+        // Step 10. Let encapsulatedBits be the result of performing the encapsulate
+        // operation specified by the [[algorithm]] internal slot of encapsulationKey using
+        // encapsulationKey.
+        let key_data = encapsulation_key.data_arc();
+        self.run_worker_operation(
+            &promise,
+            move || normalized_encapsulation_algorithm.encapsulate(key_data.as_ref()),
+            |subtle, _cx, promise, result| match result {
+                Ok(encapsulated_bits) => {
+                    subtle.resolve_promise_with_encapsulated_bits(promise, encapsulated_bits)
+                },
+                Err(error) => subtle.reject_promise_with_error(promise, error),
+            },
         );
+
+        // Steps 11-13 are performed by the crypto task queued above.
         promise
     }
 
@@ -2110,7 +2145,7 @@ where
                 // NOTE: Step 11 guarantees normalizedDecapsulationAlgorithm specifies the same
                 // algorithm as the [[algorithm]] internal slot of decapsulationKey.
                 let decapsulated_bits_result =
-                    normalized_decapsulation_algorithm.decapsulate(&decapsulation_key, &ciphertext);
+                    normalized_decapsulation_algorithm.decapsulate(decapsulation_key.data(), &ciphertext);
                 let decapsulated_bits = match decapsulated_bits_result {
                     Ok(decapsulated_bits) => Zeroizing::new(decapsulated_bits),
                     Err(error) => {
@@ -2196,62 +2231,60 @@ where
         let promise = D::Promise::new_in_realm(cx);
 
         // Step 7. Return promise and perform the remaining steps in parallel.
-        let trusted_subtle = Trusted::new(self);
-        let trusted_decapsulation_key = Trusted::new(decapsulation_key);
-        let trusted_promise = promise.to_trusted();
-        self.global_from_reflector()
-            .queue_dom_manipulation_task_source(task!(decapsulate_bits: move |cx| {
-                let subtle = trusted_subtle.root();
-                let promise = &trusted_promise.root(cx);
-                let decapsulation_key = trusted_decapsulation_key.root();
+        //
+        // Step 8. If the following steps or referenced procedures say to throw an error,
+        // queue a global task on the crypto task source, given realm's global object, to
+        // reject promise with the returned error; and then terminate the algorithm.
 
-                // Step 8. If the following steps or referenced procedures say to throw an error,
-                // queue a global task on the crypto task source, given realm's global object, to
-                // reject promise with the returned error; and then terminate the algorithm.
+        // Step 9. If the name member of normalizedDecapsulationAlgorithm is not equal to
+        // the name attribute of the [[algorithm]] internal slot of decapsulationKey then
+        // throw an InvalidAccessError.
+        if normalized_decapsulation_algorithm.name() != decapsulation_key.algorithm().name() {
+            self.reject_promise_with_error(
+                &promise,
+                Error::InvalidAccess(Some(
+                    "[[algorithm]] internal slot of decapsulationKey is not equal to \
+                    normalizedDecapsulationAlgorithm"
+                        .to_string(),
+                )),
+            );
+            return promise;
+        }
 
-                // Step 9. If the name member of normalizedDecapsulationAlgorithm is not equal to
-                // the name attribute of the [[algorithm]] internal slot of decapsulationKey then
-                // throw an InvalidAccessError.
-                if normalized_decapsulation_algorithm.name() != decapsulation_key.algorithm().name() {
-                    subtle.reject_promise_with_error(promise, Error::InvalidAccess(Some(
-                        "[[algorithm]] internal slot of decapsulationKey is not equal to \
-                        normalizedDecapsulationAlgorithm".to_string()
-                    )));
-                    return;
-                }
+        // Step 10. If the [[usages]] internal slot of decapsulationKey does not contain an
+        // entry that is "decapsulateBits", then throw an InvalidAccessError.
+        if !decapsulation_key.usages().contains(&KeyUsage::DecapsulateBits) {
+            self.reject_promise_with_error(
+                &promise,
+                Error::InvalidAccess(Some(
+                    "[[usages]] internal slot of decapsulationKey does not contain an \
+                    entry that is \"decapsulateBits\""
+                        .to_string(),
+                )),
+            );
+            return promise;
+        }
 
-                // Step 10. If the [[usages]] internal slot of decapsulationKey does not contain an
-                // entry that is "decapsulateBits", then throw an InvalidAccessError.
-                if !decapsulation_key.usages().contains(&KeyUsage::DecapsulateBits) {
-                    subtle.reject_promise_with_error(promise, Error::InvalidAccess(Some(
-                        "[[usages]] internal slot of decapsulationKey does not contain an \
-                        entry that is \"decapsulateBits\"".to_string(),
-                    )));
-                    return;
-                }
+        // Step 11. Let decapsulatedBits be the result of performing the decapsulate
+        // operation specified by the [[algorithm]] internal slot of decapsulationKey using
+        // decapsulationKey and ciphertext.
+        let key_data = decapsulation_key.data_arc();
+        self.run_worker_operation(
+            &promise,
+            move || {
+                normalized_decapsulation_algorithm
+                    .decapsulate(key_data.as_ref(), &ciphertext)
+                    .map(Zeroizing::new)
+            },
+            |subtle, _cx, promise, result| match result {
+                Ok(decapsulated_bits) => {
+                    subtle.resolve_promise_with_data(promise, decapsulated_bits)
+                },
+                Err(error) => subtle.reject_promise_with_error(promise, error),
+            },
+        );
 
-                // Step 11. Let decapsulatedBits be the result of performing the decapsulate
-                // operation specified by the [[algorithm]] internal slot of decapsulationKey using
-                // decapsulationKey and ciphertext.
-                // NOTE: Step 9 guarantees normalizedDecapsulationAlgorithm specifies the same
-                // algorithm as the [[algorithm]] internal slot of decapsulationKey.
-                let decapsulated_bits_result =
-                    normalized_decapsulation_algorithm.decapsulate(&decapsulation_key, &ciphertext);
-                let decapsulated_bits = match decapsulated_bits_result {
-                    Ok(decapsulated_bits) => Zeroizing::new(decapsulated_bits),
-                    Err(error) => {
-                        subtle.reject_promise_with_error(promise, error);
-                        return;
-                    },
-                };
-
-                // Step 12. Queue a global task on the crypto task source, given realm's global
-                // object, to perform the remaining steps.
-                // Step 13. Let result be the result of creating an ArrayBuffer in realm,
-                // containing decapsulatedBits.
-                // Step 14. Resolve promise with result.
-                subtle.resolve_promise_with_data(promise, decapsulated_bits);
-            }));
+        // Steps 12-14 are performed by the crypto task queued above.
         promise
     }
 
@@ -2327,7 +2360,7 @@ where
                 let result = match get_public_key_algorithm.get_public_key(
                     cx,
                     &*subtle.global_from_reflector(),
-                    &key,
+                    key.data(),
                     key.algorithm(),
                     usages.clone(),
                 ) {
@@ -4983,9 +5016,9 @@ impl NormalizedAlgorithm for EncryptAlgorithm {
 }
 
 impl EncryptAlgorithm {
-    fn encrypt<D: Equivalence>(
+    fn encrypt(
         &self,
-        key: &CryptoKey<D>,
+        key: &CryptoKeyData,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, Error> {
         match self {
@@ -5111,9 +5144,9 @@ impl NormalizedAlgorithm for DecryptAlgorithm {
 }
 
 impl DecryptAlgorithm {
-    fn decrypt<D: Equivalence>(
+    fn decrypt(
         &self,
-        key: &CryptoKey<D>,
+        key: &CryptoKeyData,
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, Error> {
         match self {
@@ -5231,7 +5264,7 @@ impl NormalizedAlgorithm for SignAlgorithm {
 }
 
 impl SignAlgorithm {
-    fn sign<D: Equivalence>(&self, key: &CryptoKey<D>, message: &[u8]) -> Result<Vec<u8>, Error> {
+    fn sign(&self, key: &CryptoKeyData, message: &[u8]) -> Result<Vec<u8>, Error> {
         match self {
             SignAlgorithm::RsassaPkcs1V1_5(_algorithm) => {
                 rsassa_pkcs1_v1_5_operation::sign(key, message)
@@ -5339,9 +5372,9 @@ impl NormalizedAlgorithm for VerifyAlgorithm {
 }
 
 impl VerifyAlgorithm {
-    fn verify<D: Equivalence>(
+    fn verify(
         &self,
-        key: &CryptoKey<D>,
+        key: &CryptoKeyData,
         message: &[u8],
         signature: &[u8],
     ) -> Result<bool, Error> {
@@ -5573,7 +5606,7 @@ impl<D: Equivalence> NormalizedAlgorithm for DeriveBitsAlgorithm<D> {
         match self {
             DeriveBitsAlgorithm::Ecdh(normalized_algorithm) => {
                 let public_key = normalized_algorithm.public.root();
-                let Ok(maximum_length) = ecdh_operation::maximum_length(&public_key) else {
+                let Ok(maximum_length) = ecdh_operation::maximum_length(public_key.data()) else {
                     return false;
                 };
                 public_key.Type() == KeyType::Public &&
@@ -5617,17 +5650,50 @@ impl<D: Equivalence> NormalizedAlgorithm for DeriveBitsAlgorithm<D> {
 }
 
 impl<D: Equivalence> DeriveBitsAlgorithm<D> {
-    fn derive_bits(&self, key: &CryptoKey<D>, length: Option<u32>) -> Result<Vec<u8>, Error> {
+    /// Resolve the peer public key for ECDH-like algorithms on the script thread so
+    /// the key exchange itself can run on a worker.
+    fn public_key_data(&self) -> Option<std::sync::Arc<CryptoKeyData>> {
         match self {
-            DeriveBitsAlgorithm::Ecdh(algorithm) => {
-                ecdh_operation::derive_bits(algorithm, key, length)
-            },
-            DeriveBitsAlgorithm::X25519(algorithm) => {
-                x25519_operation::derive_bits(algorithm, key, length)
-            },
-            DeriveBitsAlgorithm::X448(algorithm) => {
-                x448_operation::derive_bits(algorithm, key, length)
-            },
+            DeriveBitsAlgorithm::Ecdh(algorithm) => Some(algorithm.public.root().data_arc()),
+            DeriveBitsAlgorithm::X25519(algorithm) => Some(algorithm.public.root().data_arc()),
+            DeriveBitsAlgorithm::X448(algorithm) => Some(algorithm.public.root().data_arc()),
+            DeriveBitsAlgorithm::Hkdf(_) |
+            DeriveBitsAlgorithm::Pbkdf2(_) |
+            DeriveBitsAlgorithm::Argon2(_) => None,
+        }
+    }
+
+    fn derive_bits(
+        &self,
+        key: &CryptoKeyData,
+        public_key: Option<&CryptoKeyData>,
+        length: Option<u32>,
+    ) -> Result<Vec<u8>, Error> {
+        match self {
+            DeriveBitsAlgorithm::Ecdh(algorithm) => ecdh_operation::derive_bits(
+                algorithm,
+                public_key.ok_or_else(|| {
+                    Error::Operation(Some("Missing ECDH peer public key".into()))
+                })?,
+                key,
+                length,
+            ),
+            DeriveBitsAlgorithm::X25519(algorithm) => x25519_operation::derive_bits(
+                algorithm,
+                public_key.ok_or_else(|| {
+                    Error::Operation(Some("Missing X25519 peer public key".into()))
+                })?,
+                key,
+                length,
+            ),
+            DeriveBitsAlgorithm::X448(algorithm) => x448_operation::derive_bits(
+                algorithm,
+                public_key.ok_or_else(|| {
+                    Error::Operation(Some("Missing X448 peer public key".into()))
+                })?,
+                key,
+                length,
+            ),
             DeriveBitsAlgorithm::Hkdf(algorithm) => {
                 hkdf_operation::derive_bits(algorithm, key, length)
             },
@@ -5685,9 +5751,9 @@ impl NormalizedAlgorithm for WrapKeyAlgorithm {
 }
 
 impl WrapKeyAlgorithm {
-    fn wrap_key<D: Equivalence>(
+    fn wrap_key(
         &self,
-        key: &CryptoKey<D>,
+        key: &CryptoKeyData,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, Error> {
         match self {
@@ -5740,9 +5806,9 @@ impl NormalizedAlgorithm for UnwrapKeyAlgorithm {
 }
 
 impl UnwrapKeyAlgorithm {
-    fn unwrap_key<D: Equivalence>(
+    fn unwrap_key(
         &self,
-        key: &CryptoKey<D>,
+        key: &CryptoKeyData,
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, Error> {
         match self {
@@ -6555,10 +6621,10 @@ impl NormalizedAlgorithm for ExportKeyAlgorithm {
 }
 
 impl ExportKeyAlgorithm {
-    fn export_key<D: Equivalence>(
+    fn export_key(
         &self,
         format: KeyFormat,
-        key: &CryptoKey<D>,
+        key: &CryptoKeyData,
     ) -> Result<ExportedKey, Error> {
         match self {
             ExportKeyAlgorithm::RsassaPkcs1V1_5(_algorithm) => {
@@ -6782,7 +6848,7 @@ impl NormalizedAlgorithm for EncapsulateAlgorithm {
 }
 
 impl EncapsulateAlgorithm {
-    fn encapsulate<D: Equivalence>(&self, key: &CryptoKey<D>) -> Result<EncapsulatedBits, Error> {
+    fn encapsulate(&self, key: &CryptoKeyData) -> Result<EncapsulatedBits, Error> {
         match self {
             EncapsulateAlgorithm::MlKem(algorithm) => ml_kem_operation::encapsulate(algorithm, key),
             EncapsulateAlgorithm::HybridKem(algorithm) => {
@@ -6843,9 +6909,9 @@ impl NormalizedAlgorithm for DecapsulateAlgorithm {
 }
 
 impl DecapsulateAlgorithm {
-    fn decapsulate<D: Equivalence>(
+    fn decapsulate(
         &self,
-        key: &CryptoKey<D>,
+        key: &CryptoKeyData,
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, Error> {
         match self {
@@ -7015,7 +7081,7 @@ impl GetPublicKeyAlgorithm {
         &self,
         cx: &mut JSContext,
         global: &D::GlobalScope,
-        key: &CryptoKey<D>,
+        key: &CryptoKeyData,
         algorithm: &KeyAlgorithmAndDerivatives,
         usages: Vec<KeyUsage>,
     ) -> Result<DomRoot<CryptoKey<D>>, Error> {

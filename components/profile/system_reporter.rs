@@ -290,7 +290,7 @@ fn resident_segments() -> Vec<(String, usize)> {
         };
         if looking_for == LookingFor::Segment {
             // Look for a segment info line.
-            let cap = match seg_re.captures(&line) {
+            let cap = match SEG_RE.captures(&line) {
                 Some(cap) => cap,
                 None => continue,
             };

@@ -71,7 +71,7 @@ mod layout;
 use std::ops::Range;
 
 use app_units::Au;
-use atomic_refcell::AtomicRef;
+use atomic_refcell::{AtomicRef, AtomicRefCell};
 pub use construct::TableBuilder;
 pub(crate) use construct::{AnonymousTableContent, AnonymousTableContentElement};
 use euclid::{Point2D, Size2D, UnknownUnit, Vector2D};
@@ -90,7 +90,7 @@ use crate::formatting_contexts::{
     IndependentFormattingContext, IndependentFormattingContextContents,
 };
 use crate::fragment_tree::{BaseFragmentInfo, Fragment};
-use crate::geom::PhysicalVec;
+use crate::geom::{LogicalSides, PhysicalVec};
 use crate::layout_box_base::LayoutBoxBase;
 use crate::style_ext::BorderStyleColor;
 use crate::table::layout::TableLayout;
@@ -140,6 +140,11 @@ pub struct Table {
 
     /// Whether percentage columns are taken into account during inline content sizes calculation.
     percentage_columns_allowed_for_inline_content_sizes: bool,
+
+    /// Cached collapsed border widths for the whole table grid.
+    #[ignore_malloc_size_of = "Cached derived values"]
+    pub(crate) collapsed_border_widths_cache:
+        AtomicRefCell<Option<(style::logical_geometry::WritingMode, LogicalSides<Au>)>>,
 }
 
 impl Table {
@@ -162,6 +167,7 @@ impl Table {
             size: TableSize::zero(),
             anonymous: false,
             percentage_columns_allowed_for_inline_content_sizes,
+            collapsed_border_widths_cache: AtomicRefCell::default(),
         }
     }
 

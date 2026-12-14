@@ -131,19 +131,41 @@ fn lang_matches(context_lang: Option<&str>, target_lang: &str) -> bool {
 /// <https://www.w3.org/TR/1999/REC-xpath-19991116/#function-translate>
 fn translate(input: &str, from: &str, to: &str) -> String {
     let mut result = String::with_capacity(input.len());
+    let from_len = from.chars().count();
+    // Short alphabets are cheaper to scan than to index; longer alphabets
+    // use a first-occurrence lookup so input work does not multiply by the
+    // alphabet length.
+    if from_len <= 8 {
+        for character in input.chars() {
+            let Some(replacement_index) =
+                from.chars().position(|to_replace| to_replace == character)
+            else {
+                result.push(character);
+                continue;
+            };
 
-    for character in input.chars() {
-        let Some(replacement_index) = from.chars().position(|to_replace| to_replace == character)
-        else {
-            result.push(character);
-            continue;
-        };
-
-        if let Some(replace_with) = to.chars().nth(replacement_index) {
-            result.push(replace_with);
+            if let Some(replace_with) = to.chars().nth(replacement_index) {
+                result.push(replace_with);
+            }
         }
+        return result;
     }
 
+    let to_chars: Vec<char> = to.chars().collect();
+    let mut replacements: std::collections::HashMap<char, Option<char>> =
+        std::collections::HashMap::with_capacity(from_len);
+    for (index, source) in from.chars().enumerate() {
+        replacements
+            .entry(source)
+            .or_insert_with(|| to_chars.get(index).copied());
+    }
+    for character in input.chars() {
+        match replacements.get(&character) {
+            Some(Some(replacement)) => result.push(*replacement),
+            Some(None) => {},
+            None => result.push(character),
+        }
+    }
     result
 }
 

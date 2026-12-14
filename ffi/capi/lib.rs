@@ -22,6 +22,16 @@ use preferences::ServoPreferences;
 use protocol::{CallbackProtocolHandler, ServoProtocolHandlerCallback};
 use servo_api::protocol_handler::ProtocolRegistry;
 
+fn catch_unwind_or<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(value) => value,
+        Err(_) => {
+            eprintln!("Secro: caught panic at C API boundary");
+            fallback
+        },
+    }
+}
+
 /// An opaque struct representing builder for a `Servo` instance.
 /// Refer to the documentation of the corresponding
 /// [servo::ServoBuilder] struct in Rust API for more information.
@@ -123,11 +133,9 @@ pub unsafe extern "C" fn servo_builder_set_preferences(
     builder: *mut ServoBuilder,
     preferences: *mut ServoPreferences,
 ) {
-    assert!(!builder.is_null(), "builder pointer must not be null");
-    assert!(
-        !preferences.is_null(),
-        "preferences pointer must not be null"
-    );
+    if builder.is_null() || preferences.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `builder` and `preferences` documented above.
@@ -161,8 +169,9 @@ pub unsafe extern "C" fn servo_builder_set_options(
     builder: *mut ServoBuilder,
     options: *mut ServoOptions,
 ) {
-    assert!(!builder.is_null(), "builder pointer must not be null");
-    assert!(!options.is_null(), "options pointer must not be null");
+    if builder.is_null() || options.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `builder` and `options` documented above.
@@ -195,7 +204,9 @@ pub unsafe extern "C" fn servo_builder_set_event_loop_waker(
     builder: *mut ServoBuilder,
     event_loop_waker: ServoEventLoopWaker,
 ) {
-    assert!(!builder.is_null(), "builder pointer must not be null");
+    if builder.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `builder` documented above.
@@ -252,8 +263,9 @@ pub unsafe extern "C" fn servo_builder_add_protocol_handler(
     user_data: *mut c_void,
     is_fetchable: bool,
 ) -> i32 {
-    assert!(!builder.is_null(), "builder pointer must not be null");
-    assert!(!scheme.is_null(), "scheme pointer must not be null");
+    if builder.is_null() || scheme.is_null() || (callback as usize) == 0 {
+        return -1;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `builder` documented above.
@@ -261,7 +273,9 @@ pub unsafe extern "C" fn servo_builder_add_protocol_handler(
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `scheme` documented above.
-    let scheme = unsafe { CStr::from_ptr(scheme) }.to_str().unwrap();
+    let Ok(scheme) = (unsafe { CStr::from_ptr(scheme) }).to_str() else {
+        return -1;
+    };
 
     match builder.protocol_registry.register(
         scheme,
@@ -290,26 +304,31 @@ pub unsafe extern "C" fn servo_builder_add_protocol_handler(
 /// another API that takes ownership of it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_builder_build(builder: *mut ServoBuilder) -> *mut servo_api::Servo {
-    assert!(!builder.is_null(), "builder pointer must not be null");
-    let mut rust_builder = servo_api::ServoBuilder::default();
-
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `builder` documented above.
-    let builder = unsafe { &mut *builder };
-
-    if let Some(options) = builder.options.take() {
-        rust_builder = rust_builder.opts(*options);
+    if builder.is_null() {
+        return std::ptr::null_mut();
     }
+    catch_unwind_or(std::ptr::null_mut(), || {
+        let mut rust_builder = servo_api::ServoBuilder::default();
 
-    if let Some(preferences) = builder.preferences.take() {
-        rust_builder = rust_builder.preferences(*preferences);
-    }
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `builder` documented above. Taking ownership here both honours the
+        // documented ownership transfer and frees the builder after it is built.
+        let mut builder = unsafe { Box::from_raw(builder) };
 
-    rust_builder = rust_builder.event_loop_waker(Box::new(builder.event_loop_waker));
-    rust_builder = rust_builder.protocol_registry(std::mem::take(&mut builder.protocol_registry));
+        if let Some(options) = builder.options.take() {
+            rust_builder = rust_builder.opts(*options);
+        }
 
-    let servo = rust_builder.build();
-    Box::into_raw(Box::new(servo))
+        if let Some(preferences) = builder.preferences.take() {
+            rust_builder = rust_builder.preferences(*preferences);
+        }
+
+        rust_builder = rust_builder.event_loop_waker(Box::new(builder.event_loop_waker));
+        rust_builder = rust_builder.protocol_registry(std::mem::take(&mut builder.protocol_registry));
+
+        let servo = rust_builder.build();
+        Box::into_raw(Box::new(servo))
+    })
 }
 
 /// Destroys `builder` and frees its memory.
@@ -325,7 +344,9 @@ pub unsafe extern "C" fn servo_builder_build(builder: *mut ServoBuilder) -> *mut
 /// another API that takes ownership of it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_builder_free(builder: *mut ServoBuilder) {
-    assert!(!builder.is_null(), "builder pointer must not be null");
+    if builder.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `builder` documented above.

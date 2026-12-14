@@ -4218,6 +4218,7 @@ impl ScriptThread {
             incomplete.target_snapshot_params,
             source_origin,
         );
+        context.set_policy_container(incomplete.load_data.policy_container.clone());
         context.framing_checked_by_network = incomplete.navigation_request.is_some();
         self.incomplete_parser_contexts
             .0

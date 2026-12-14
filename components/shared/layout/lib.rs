@@ -282,6 +282,10 @@ bitflags! {
     pub struct HitTestFlags: u8 {
         /// Whether to populate [`HitTestResult::dom_position_for_selection`]
         const IncludeDomPosition = 0b0000_0001;
+        /// Whether to return every hit in front-to-back order. When this flag is not
+        /// set, hit testing may stop after finding the front-most hit and only return
+        /// that hit.
+        const FindAll = 0b0000_0010;
     }
 }
 

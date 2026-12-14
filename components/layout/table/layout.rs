@@ -2831,21 +2831,28 @@ impl TableLayoutStyle<'_> {
 
     pub(crate) fn halved_collapsed_border_widths(&self) -> LogicalSides<Au> {
         debug_assert!(self.collapses_borders());
+        let writing_mode = self.style().writing_mode;
+        if let Some((cached_writing_mode, widths)) = *self.table.collapsed_border_widths_cache.borrow() &&
+            cached_writing_mode == writing_mode
+        {
+            return widths;
+        }
         let area = LogicalSides {
             inline_start: 0,
             inline_end: self.table.size.width,
             block_start: 0,
             block_end: self.table.size.height,
         };
-        if let Some(layout) = self.layout {
+        let widths = if let Some(layout) = self.layout {
             layout.get_collapsed_border_widths_for_area(area)
         } else {
-            // TODO: this should be cached.
             let mut layout = TableLayout::new(self.table);
-            layout.compute_border_collapse(self.style().writing_mode);
+            layout.compute_border_collapse(writing_mode);
             layout.get_collapsed_border_widths_for_area(area)
         }
-        .expect("Collapsed borders should be computed")
+        .expect("Collapsed borders should be computed");
+        *self.table.collapsed_border_widths_cache.borrow_mut() = Some((writing_mode, widths));
+        widths
     }
 }
 

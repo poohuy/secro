@@ -14,6 +14,10 @@ pub mod player;
 mod registry_scanner;
 mod render;
 mod source;
+/// The GStreamer `webrtcbin` backend is fail-closed and left out of default
+/// builds: ICE/STUN/DTLS bypass the local-network policy, proxy and TLS policy
+/// of the network process (SEC-04) until that policy is enforced.
+#[cfg(feature = "webrtc-network")]
 pub mod webrtc;
 
 use std::collections::HashMap;
@@ -354,6 +358,8 @@ impl WebRtcBackend for GStreamerBackend {
         signaller: Box<dyn WebRtcSignaller>,
         controller: WebRtcController,
     ) -> Self::Controller {
+        // The no-op controller is the only WebRTC backend available by default;
+        // the GStreamer `webrtcbin` path is feature-gated and fail-closed.
         ::webrtc::construct(signaller, controller).expect("WebRTC creation failed")
     }
 }

@@ -640,6 +640,8 @@ impl ServoInner {
                         | embedder_traits::PermissionFeature::Camera
                         | embedder_traits::PermissionFeature::Microphone
                         | embedder_traits::PermissionFeature::CameraAndMicrophone
+                        | embedder_traits::PermissionFeature::Geolocation
+                        | embedder_traits::PermissionFeature::ScreenWakeLock(_)
                 ) {
                     let _ = response_sender.send(AllowOrDeny::Deny);
                     return;
@@ -670,6 +672,8 @@ impl ServoInner {
                         | embedder_traits::PermissionFeature::Camera
                         | embedder_traits::PermissionFeature::Microphone
                         | embedder_traits::PermissionFeature::CameraAndMicrophone
+                        | embedder_traits::PermissionFeature::Geolocation
+                        | embedder_traits::PermissionFeature::ScreenWakeLock(_)
                 ) {
                     let _ = callback.send(AllowOrDeny::Deny);
                     return;
@@ -1160,6 +1164,16 @@ impl Servo {
         let opts = builder.opts.map(|opts| *opts).unwrap_or_default();
         opts::initialize_options(opts);
         let opts = opts::get();
+
+        if opts.sandbox && !opts.multiprocess {
+            warn!(
+                "sandbox=true requires multiprocess=true; content will run unsandboxed in the host process"
+            );
+        } else if opts.multiprocess && !opts.sandbox {
+            warn!(
+                "multiprocess content processes are running without OS sandboxing (sandbox=false)"
+            );
+        }
 
         // Set the preferences globally.
         // TODO: It would be better to make these private to a particular Servo instance.
@@ -1695,47 +1709,15 @@ pub fn run_content_process(token: String) {
     }
 }
 
-#[cfg(all(
-    feature = "multiprocess",
-    any(
-        target_os = "macos",
-        all(
-            not(target_os = "windows"),
-            not(target_os = "ios"),
-            not(target_os = "android"),
-            not(target_arch = "arm"),
-            not(target_arch = "aarch64"),
-            not(target_arch = "riscv32"),
-            not(target_arch = "riscv64"),
-            not(target_env = "ohos"),
-        )
-    ),
-))]
+#[cfg(feature = "multiprocess")]
 fn create_sandbox() {
-    use gaol::sandbox::{ChildSandbox, ChildSandboxMethods};
-    use servo_constellation::content_process_sandbox_profile;
-
-    ChildSandbox::new(content_process_sandbox_profile())
-        .activate()
-        .expect("Failed to activate sandbox!");
-}
-
-#[cfg(all(
-    feature = "multiprocess",
-    not(target_os = "macos"),
-    any(
-        target_os = "windows",
-        target_os = "ios",
-        target_os = "android",
-        target_arch = "arm",
-        target_arch = "aarch64",
-        target_arch = "riscv32",
-        target_arch = "riscv64",
-        target_env = "ohos",
-    )
-))]
-fn create_sandbox() {
-    panic!("Content process sandboxing is unavailable on this target.");
+    let profile = servo_constellation::content_process_sandbox_profile();
+    if let Err(error) = servo_sandbox::activate_in_child(&profile) {
+        // Continuing without the sandbox would silently weaken the security
+        // boundary, so activation failures are fatal (fail closed).
+        eprintln!("Failed to activate content process sandbox: {error}");
+        std::process::exit(1);
+    }
 }
 
 struct DefaultEventLoopWaker;

@@ -230,6 +230,8 @@ mod from_script {
                 Self::EditClipboard(..) => target!("EditClipboard"),
                 Self::RequestMediaCapture(..) => target!("RequestMediaCapture"),
                 Self::RequestNotificationPermission(..) => target!("RequestNotificationPermission"),
+                Self::RequestGeolocationPermission(..) => target!("RequestGeolocationPermission"),
+                Self::RequestWakeLockPermission(..) => target!("RequestWakeLockPermission"),
                 Self::RequestClipboardText(..) => target!("RequestClipboardText"),
                 Self::AddTupleToUpgradeInsecureNavigationsSet(..) => {
                     target!("AddTupleToUpgradeInsecureNavigationsSet")

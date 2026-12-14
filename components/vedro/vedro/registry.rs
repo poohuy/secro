@@ -49,7 +49,14 @@ pub trait RegistryEngine {
     ) -> Result<i64, ClientStorageError<Self::Error>>;
     fn persisted(&mut self, origin: &str) -> Result<bool, String>;
     fn persist(&mut self, origin: &str, permission_granted: bool) -> Result<bool, String>;
-    fn estimate(&mut self, origin: &str) -> Result<(u64, u64), String>;
+    fn estimate(&mut self, origin: &str) -> Result<(u64, u64), String> {
+        let (job, quota) = self.prepare_estimate(origin)?;
+        Ok((job.usage()?, quota))
+    }
+
+    /// Captures the database directory identifiers for an estimate without
+    /// walking the filesystem, so the caller can perform the walk off-thread.
+    fn prepare_estimate(&mut self, origin: &str) -> Result<(EstimateJob, u64), String>;
 }
 
 /// Only a UUID from the registry may select a directory. Legacy profiles
@@ -77,6 +84,13 @@ struct DatabaseDirectories {
 }
 
 impl DatabaseDirectories {
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            path: self.path.clone(),
+            root: self.root.try_clone()?,
+        })
+    }
+
     fn open(path: &Path) -> io::Result<Self> {
         let parent = path
             .parent()
@@ -481,18 +495,31 @@ fn set_bucket_mode(bucket_id: i64, mode: BucketMode, tx: &Transaction) -> rusqli
     Ok(())
 }
 
-/// <https://storage.spec.whatwg.org/#storage-usage>
-///
-/// The storage usage of a storage shelf is an implementation-defined rough estimate of the amount
-/// of bytes used by it.
-///
-/// This cannot be an exact amount as user agents might, and are encouraged to, use deduplication,
-/// compression, and other techniques that obscure exactly how much bytes a storage shelf uses.
-fn storage_usage_for_bucket(
+/// A bounded filesystem usage calculation captured from a coherent registry
+/// snapshot. The job only owns directory capabilities and UUIDs, so it can run
+/// on a worker without holding the registry transaction or message loop.
+pub struct EstimateJob {
+    directories: Option<DatabaseDirectories>,
+    ids: Vec<Uuid>,
+}
+
+impl EstimateJob {
+    pub fn usage(self) -> Result<u64, String> {
+        if self.ids.is_empty() {
+            return Ok(0);
+        }
+        let directories = self
+            .directories
+            .as_ref()
+            .ok_or("database directory unavailable")?;
+        usage_for_ids(directories, &self.ids)
+    }
+}
+
+fn database_directory_ids_for_bucket(
     bucket_id: i64,
     tx: &Transaction,
-    directories: Option<&DatabaseDirectories>,
-) -> Result<u64, String> {
+) -> Result<Vec<Uuid>, String> {
     let mut stmt = tx
         .prepare(
             "SELECT CASE WHEN length(CAST(directories.path AS BLOB))=36 THEN directories.path END
@@ -502,21 +529,45 @@ fn storage_usage_for_bucket(
              WHERE bottles.bucket_id = ?1;",
         )
         .map_err(|error| error.to_string())?;
-
     let rows = stmt
         .query_map([bucket_id], |row| row.get::<_, String>(0))
         .map_err(|error| error.to_string())?;
-
-    let mut usage = 0_u64;
+    let mut ids = Vec::new();
     for path in rows {
-        let id = directory_id(&path.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        let dir = directories
-            .ok_or("database directory unavailable")?
-            .open_database(id)
-            .map_err(|e| e.to_string())?;
+        let path = path.map_err(|error| error.to_string())?;
+        ids.push(directory_id(&path).map_err(|error| error.to_string())?);
+    }
+    Ok(ids)
+}
+
+fn usage_for_ids(directories: &DatabaseDirectories, ids: &[Uuid]) -> Result<u64, String> {
+    let mut usage = 0_u64;
+    for id in ids {
+        let dir = match directories.open_database(*id) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        };
         usage = usage.saturating_add(directory_size(dir, 0).map_err(|e| e.to_string())?);
     }
     Ok(usage)
+}
+
+/// <https://storage.spec.whatwg.org/#storage-usage>
+///
+/// The storage usage of a storage shelf is an implementation-defined rough estimate of the amount
+/// of bytes used by it.
+fn storage_usage_for_bucket(
+    bucket_id: i64,
+    tx: &Transaction,
+    directories: Option<&DatabaseDirectories>,
+) -> Result<u64, String> {
+    let ids = database_directory_ids_for_bucket(bucket_id, tx)?;
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let directories = directories.ok_or("database directory unavailable")?;
+    usage_for_ids(directories, &ids)
 }
 
 /// <https://storage.spec.whatwg.org/#storage-quota>
@@ -550,10 +601,13 @@ fn directory_size(directory: Dir, depth: usize) -> io::Result<u64> {
         if metadata.is_file() {
             size = size.saturating_add(metadata.len());
         } else if metadata.is_dir() {
-            size = size.saturating_add(directory_size(
-                DatabaseDirectories::open_child(&directory, Path::new(&name))?,
-                depth + 1,
-            )?);
+            match DatabaseDirectories::open_child(&directory, Path::new(&name)) {
+                Ok(child) => {
+                    size = size.saturating_add(directory_size(child, depth + 1)?);
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(size)
@@ -580,7 +634,13 @@ fn check_cache_names(db: &Connection, bottle: i64) -> rusqlite::Result<()> {
     let (count, longest, total): (usize, usize, usize) = db.query_row(
         "SELECT COUNT(*), COALESCE(MAX(bytes),0), COALESCE(SUM(bytes),0)
          FROM (SELECT length(CAST(name AS BLOB)) AS bytes FROM databases WHERE bottle_id=?1 LIMIT ?2)",
-        (bottle, (MAX_CACHE_NAMES + 1) as i64), |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        (bottle, (MAX_CACHE_NAMES + 1) as i64), |r| {
+            Ok((
+                r.get::<_, i64>(0)? as usize,
+                r.get::<_, i64>(1)? as usize,
+                r.get::<_, i64>(2)? as usize,
+            ))
+        }
     )?;
     if count > MAX_CACHE_NAMES || longest > MAX_CACHE_NAME_BYTES || total > MAX_CACHE_NAMES_BYTES {
         return Err(cache_quota_error());
@@ -834,5 +894,28 @@ impl RegistryEngine for SqliteEngine {
         tx.commit().map_err(|error| error.to_string())?;
 
         Ok((usage, quota))
+    }
+
+    fn prepare_estimate(&mut self, origin: &str) -> Result<(EstimateJob, u64), String> {
+        let tx = self
+            .connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+        let shelf = obtain_a_local_storage_shelf(origin, &tx)?;
+        let ids = database_directory_ids_for_bucket(shelf.default_bucket_id, &tx)?;
+        let quota = storage_quota_for_bucket(shelf.default_bucket_id, &tx)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        let directories = if ids.is_empty() {
+            None
+        } else {
+            Some(
+                self.directories
+                    .as_ref()
+                    .ok_or("database directory unavailable")?
+                    .try_clone()
+                    .map_err(|error| error.to_string())?,
+            )
+        };
+        Ok((EstimateJob { directories, ids }, quota))
     }
 }

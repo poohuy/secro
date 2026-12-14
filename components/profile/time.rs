@@ -287,7 +287,9 @@ impl Profiler {
                      _median (ms)_\t_min (ms)_\t_max (ms)_\t_events_"
                 )?;
                 for ((category, meta), ref mut data) in &mut self.buckets {
-                    data.sort_by(|a, b| a.partial_cmp(b).expect("No NaN values in profiles"));
+                    if !data.windows(2).all(|pair| pair[0] <= pair[1]) {
+                        data.sort_by(|a, b| a.partial_cmp(b).expect("No NaN values in profiles"));
+                    }
                     let data_len = data.len();
                     if data_len > 0 {
                         let (mean, median, min, max) = Self::get_statistics(data);

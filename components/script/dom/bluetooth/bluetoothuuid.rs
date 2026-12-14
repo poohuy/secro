@@ -638,8 +638,9 @@ fn resolve_uuid_name(
         StringOrUnsignedLong::UnsignedLong(unsigned32) => Ok(canonical_uuid(unsigned32)),
         StringOrUnsignedLong::String(dstring) => {
             // Step 2.
-            let regex = Regex::new(VALID_UUID_REGEX).unwrap();
-            if regex.is_match(&dstring.str()) {
+            static VALID_UUID_PATTERN: std::sync::LazyLock<Regex> =
+                std::sync::LazyLock::new(|| Regex::new(VALID_UUID_REGEX).unwrap());
+            if VALID_UUID_PATTERN.is_match(&dstring.str()) {
                 Ok(dstring)
             } else {
                 // Step 3.

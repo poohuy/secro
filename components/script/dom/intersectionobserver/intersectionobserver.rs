@@ -676,12 +676,11 @@ impl IntersectionObserver {
         // > Set thresholdIndex to the index of the first entry in observer.thresholds whose value is
         // > greater than intersectionRatio, or the length of observer.thresholds if intersectionRatio is
         // > greater than or equal to the last entry in observer.thresholds.
-        let threshold_index = self
-            .thresholds
-            .borrow()
-            .iter()
-            .position(|threshold| **threshold > intersection_ratio)
-            .unwrap_or(self.thresholds.borrow().len());
+        let thresholds = self.thresholds.borrow();
+        // Thresholds are sorted at construction; find the first strictly
+        // greater value with a binary search instead of a linear scan.
+        let threshold_index =
+            thresholds.partition_point(|threshold| !(**threshold > intersection_ratio));
 
         // If the index is 0, the first threshold value is greater
         // than the observed ratio, so we're not actually matching yet.

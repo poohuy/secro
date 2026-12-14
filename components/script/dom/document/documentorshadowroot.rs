@@ -231,7 +231,7 @@ impl DocumentOrShadowRoot {
         // box, that would be a target for hit testing at coordinates x,y even if nothing
         // would be overlapping it, when applying the transforms that apply to the
         // descendants of the viewport, append the associated element to sequence.
-        let flags = HitTestFlags::empty();
+        let flags = HitTestFlags::FindAll;
         let result = self
             .window
             .elements_from_point_query(cx, flags, LayoutPoint::new(x, y));

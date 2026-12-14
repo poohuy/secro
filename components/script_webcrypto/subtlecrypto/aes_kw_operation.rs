@@ -10,14 +10,14 @@ use script_bindings::error::Error;
 use script_bindings::root::DomRoot;
 use zeroize::Zeroizing;
 
-use crate::cryptokey::{CryptoKey, Handle};
+use crate::cryptokey::{CryptoKeyData, CryptoKey, Handle};
 use crate::subtlecrypto::aes_common::AesAlgorithm;
 use crate::subtlecrypto::{AesDerivedKeyParams, AesKeyGenParams, ExportedKey, aes_common};
 use crate::traits::Equivalence;
 
 /// <https://w3c.github.io/webcrypto/#aes-kw-operations-wrap-key>
-pub(crate) fn wrap_key<D: Equivalence>(
-    key: &CryptoKey<D>,
+pub(crate) fn wrap_key(
+    key: &CryptoKeyData,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, Error> {
     // Step 1. If plaintext is not a multiple of 64 bits in length, then throw an OperationError.
@@ -62,8 +62,8 @@ pub(crate) fn wrap_key<D: Equivalence>(
 }
 
 /// <https://w3c.github.io/webcrypto/#aes-kw-operations-unwrap-key>
-pub(crate) fn unwrap_key<D: Equivalence>(
-    key: &CryptoKey<D>,
+pub(crate) fn unwrap_key(
+    key: &CryptoKeyData,
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, Error> {
     // Step 1. Let plaintext be the result of performing the Key Unwrap operation described in
@@ -139,9 +139,9 @@ pub(crate) fn import_key<D: Equivalence>(
 }
 
 /// <https://w3c.github.io/webcrypto/#aes-kw-operations-export-key>
-pub(crate) fn export_key<D: Equivalence>(
+pub(crate) fn export_key(
     format: KeyFormat,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
 ) -> Result<ExportedKey, Error> {
     aes_common::export_key(AesAlgorithm::AesKw, format, key)
 }

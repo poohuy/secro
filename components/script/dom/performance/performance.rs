@@ -50,13 +50,85 @@ use crate::dom::window::Window;
 pub(crate) struct PerformanceEntryList {
     /// <https://w3c.github.io/performance-timeline/#dfn-performance-entry-buffer>
     entries: Vec<Dom<PerformanceEntry>>,
+    /// Chronological view of `entries`, rebuilt after a mutation.
+    sorted_entries: DomRefCell<Option<CachedPerformanceEntries>>,
+    generation: Cell<u64>,
+}
+
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct CachedPerformanceEntries {
+    generation: u64,
+    entries: Vec<Dom<PerformanceEntry>>,
 }
 
 impl PerformanceEntryList {
     pub(crate) fn new(entries: Vec<DomRoot<PerformanceEntry>>) -> Self {
         PerformanceEntryList {
             entries: entries.into_iter().map(|entry| entry.as_traced()).collect(),
+            sorted_entries: DomRefCell::new(None),
+            generation: Cell::new(0),
         }
+    }
+
+    fn touch(&mut self) {
+        self.generation
+            .set(self.generation.get().wrapping_add(1));
+    }
+
+    fn push_entry(&mut self, entry: Dom<PerformanceEntry>) -> usize {
+        let generation = self.generation.get().wrapping_add(1);
+        let mut extended_cache = false;
+        if let Some(cached) = self.sorted_entries.borrow_mut().as_mut() {
+            if cached.generation == self.generation.get() {
+                let in_order = cached.entries.last().is_none_or(|last| {
+                    last.start_time()
+                        .partial_cmp(&entry.start_time())
+                        .is_none_or(|ordering| ordering != Ordering::Greater)
+                });
+                if in_order {
+                    cached.entries.push(entry.clone());
+                    cached.generation = generation;
+                    extended_cache = true;
+                }
+            }
+        }
+        if !extended_cache {
+            // A new entry with an earlier startTime (or a missing cache) needs
+            // a fresh chronological sort on the next query.
+            *self.sorted_entries.borrow_mut() = None;
+        }
+        self.entries.push(entry);
+        self.generation.set(generation);
+        self.entries.len() - 1
+    }
+
+    fn clear_entries(&mut self) {
+        self.entries.clear();
+        self.touch();
+    }
+
+    fn ensure_sorted_entries(&self) {
+        let generation = self.generation.get();
+        if self
+            .sorted_entries
+            .borrow()
+            .as_ref()
+            .is_some_and(|cached| cached.generation == generation)
+        {
+            return;
+        }
+        let mut entries = self.entries.clone();
+        // Step 6. Sort results's entries in chronological order with respect to startTime
+        entries.sort_by(|a, b| {
+            a.start_time()
+                .partial_cmp(&b.start_time())
+                .unwrap_or(Ordering::Equal)
+        });
+        *self.sorted_entries.borrow_mut() = Some(CachedPerformanceEntries {
+            generation,
+            entries,
+        });
     }
 
     /// <https://www.w3.org/TR/performance-timeline/#dfn-filter-buffer-map-by-name-and-type>
@@ -65,7 +137,11 @@ impl PerformanceEntryList {
         name: Option<DOMString>,
         entry_type: Option<EntryType>,
     ) -> Vec<DomRoot<PerformanceEntry>> {
-        let mut result = self
+        self.ensure_sorted_entries();
+        let cached = self.sorted_entries.borrow();
+        let result = cached
+            .as_ref()
+            .expect("sorted entry cache was just built")
             .entries
             .iter()
             .filter(|e| {
@@ -76,13 +152,6 @@ impl PerformanceEntryList {
             })
             .map(|entry| entry.as_rooted())
             .collect::<Vec<DomRoot<PerformanceEntry>>>();
-
-        // Step 6. Sort results's entries in chronological order with respect to startTime
-        result.sort_by(|a, b| {
-            a.start_time()
-                .partial_cmp(&b.start_time())
-                .unwrap_or(Ordering::Equal)
-        });
 
         // Step 7. Return result.
         result
@@ -96,6 +165,7 @@ impl PerformanceEntryList {
         self.entries.retain(|e| {
             e.entry_type() != entry_type || name.as_ref().is_some_and(|name_| e.Name() != *name_)
         });
+        self.touch();
     }
 
     fn get_last_entry_start_time_with_name_and_type(
@@ -211,7 +281,7 @@ impl Performance {
     /// performed when exiting a pipeline.
     pub(crate) fn clear_and_disable_performance_entry_buffer(&self) {
         let mut buffer = self.buffer.borrow_mut();
-        buffer.entries.clear();
+        buffer.clear_entries();
         self.navigation_entry_index.set(None);
         self.navigation_entry_queued.set(false);
         self.resource_timing_buffer_size_limit.set(0);
@@ -343,7 +413,9 @@ impl Performance {
 
         // Step 4.
         // add the new entry to the buffer.
-        self.buffer.borrow_mut().entries.push(Dom::from_ref(entry));
+        self.buffer
+            .borrow_mut()
+            .push_entry(Dom::from_ref(entry));
 
         // Steps 5-6.
         self.queue_observer_notification_task();
@@ -358,8 +430,7 @@ impl Performance {
 
         let index = {
             let mut buffer = self.buffer.borrow_mut();
-            buffer.entries.push(Dom::from_ref(entry));
-            buffer.entries.len() - 1
+            buffer.push_entry(Dom::from_ref(entry))
         };
 
         self.navigation_entry_index.set(Some(index));
@@ -462,7 +533,9 @@ impl Performance {
                 .pop_front()
             {
                 // Step 1.2. Add entry to the end of performance entry buffer.
-                self.buffer.borrow_mut().entries.push(Dom::from_ref(entry));
+                self.buffer
+                    .borrow_mut()
+                    .push_entry(Dom::from_ref(entry));
                 // Step 1.3. Increment resource timing buffer current size by 1.
                 self.resource_timing_buffer_current_size
                     .set(self.resource_timing_buffer_current_size.get() + 1);

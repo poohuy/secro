@@ -48,7 +48,9 @@ pub struct Opts {
     /// Whether we want background hang monitor enabled or not
     pub background_hang_monitor: bool,
 
-    /// Whether we're running inside the sandbox.
+    /// Whether the OS content-process sandbox is activated. Only effective when `multiprocess` is
+    /// enabled. Spawning a sandboxed content process fails with `Unsupported` on platforms or
+    /// kernels without a sandbox backend.
     pub sandbox: bool,
 
     /// Probability of randomly closing a pipeline,
@@ -80,6 +82,9 @@ pub struct Opts {
     /// Whether or not to completely ignore SSL certificate validation errors.
     /// TODO: We should see if we can eliminate the need for this by fixing
     /// <https://github.com/servo/servo/issues/30080>.
+    ///
+    /// This is a test-only option: release builds ignore it and keep full
+    /// certificate validation enabled.
     pub ignore_certificate_errors: bool,
 
     /// Unminify all JavaScript and write the contents to disk.

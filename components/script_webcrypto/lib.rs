@@ -12,6 +12,8 @@ pub mod cryptokey;
 #[cfg(feature = "subtlecrypto")]
 pub mod subtlecrypto;
 pub mod traits;
+#[cfg(feature = "subtlecrypto")]
+pub(crate) mod worker;
 
 pub(crate) use js::gc::Traceable as JSTraceable;
 pub(crate) use script_bindings::inheritance::HasParent;

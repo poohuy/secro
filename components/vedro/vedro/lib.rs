@@ -12,7 +12,7 @@
 
 mod registry;
 
-pub use registry::{RegistryEngine, Shed, SqliteEngine};
+pub use registry::{EstimateJob, RegistryEngine, Shed, SqliteEngine};
 
 #[derive(Debug)]
 pub enum ClientStorageError<T> {

@@ -772,30 +772,33 @@ impl Painter {
     /// offsets between scroll tree modifications. If a display list could potentially
     /// modify a scroll tree branch, WebRender needs to have scroll offsets for that
     /// branch.
-    ///
-    /// TODO(mrobinson): Could we only send offsets for the branch being modified
-    /// and not the entire scene?
     fn update_transaction_with_all_scroll_offsets(&self, transaction: &mut Transaction) {
         for webview_renderer in self.webview_renderers.values() {
             for details in webview_renderer.pipelines.values() {
-                for node in details.scroll_tree.nodes.iter() {
-                    let (Some(offset), Some(external_id)) = (node.offset(), node.external_id())
-                    else {
-                        continue;
-                    };
-                    // Skip scroll offsets that are zero, as they are the default.
-                    if offset == LayoutVector2D::zero() {
-                        continue;
-                    }
-                    transaction.set_scroll_offsets(
-                        external_id,
-                        vec![SampledScrollOffset {
-                            offset,
-                            generation: 0,
-                        }],
-                    );
-                }
+                Self::update_transaction_with_scroll_tree_offsets(transaction, &details.scroll_tree);
             }
+        }
+    }
+
+    fn update_transaction_with_scroll_tree_offsets(
+        transaction: &mut Transaction,
+        scroll_tree: &paint_api::display_list::ScrollTree,
+    ) {
+        for node in scroll_tree.nodes.iter() {
+            let (Some(offset), Some(external_id)) = (node.offset(), node.external_id()) else {
+                continue;
+            };
+            // Skip scroll offsets that are zero, as they are the default.
+            if offset == LayoutVector2D::zero() {
+                continue;
+            }
+            transaction.set_scroll_offsets(
+                external_id,
+                vec![SampledScrollOffset {
+                    offset,
+                    generation: 0,
+                }],
+            );
         }
     }
 
@@ -1120,6 +1123,21 @@ impl Painter {
             &self.web_content_animator,
         );
 
+        // Snapshot this pipeline's offsets before ending the mutable borrow of
+        // its details. Non-root updates only need to publish these offsets.
+        let pipeline_scroll_offsets: Vec<_> = details
+            .scroll_tree
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                let offset = node.offset()?;
+                if offset == LayoutVector2D::zero() {
+                    return None;
+                }
+                Some((node.external_id()?, offset))
+            })
+            .collect();
+
         let mut transaction = Transaction::new();
         let is_root_pipeline = Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
         if is_root_pipeline && old_scale != webview_renderer.device_pixels_per_page_pixel() {
@@ -1128,7 +1146,22 @@ impl Painter {
 
         transaction.set_display_list(epoch, (pipeline_id, built_display_list));
 
-        self.update_transaction_with_all_scroll_offsets(&mut transaction);
+        if is_root_pipeline {
+            // The root display list references every visible top-level view.
+            self.update_transaction_with_all_scroll_offsets(&mut transaction);
+        } else {
+            // Only this pipeline's scroll tree was replaced; unrelated views
+            // and sibling pipelines keep their WebRender scroll offsets.
+            for (external_id, offset) in pipeline_scroll_offsets {
+                transaction.set_scroll_offsets(
+                    external_id,
+                    vec![SampledScrollOffset {
+                        offset,
+                        generation: 0,
+                    }],
+                );
+            }
+        }
         self.send_transaction(transaction);
     }
 

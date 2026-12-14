@@ -2,12 +2,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use log::{info, warn};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use rusqlite::{Connection, Error, OpenFlags, OptionalExtension, params};
-use sea_query::{Condition, Expr, ExprTrait, IntoCondition, SqliteQueryBuilder};
+use sea_query::{Condition, Expr, ExprTrait, IntoCondition, Order, SqliteQueryBuilder};
 use sea_query_rusqlite::RusqliteBinder;
 use servo_base::threadpool::ThreadPool;
 use storage_traits::indexeddb::{
@@ -26,6 +26,11 @@ mod encoding;
 mod object_data_model;
 mod object_store_index_model;
 mod object_store_model;
+
+fn sqlite_path(path: &Path) -> rusqlite::Result<PathBuf> {
+    servo_base::canonicalize_parent_join(path)
+        .map_err(|_| rusqlite::Error::InvalidPath(path.to_path_buf()))
+}
 
 fn range_to_query(range: IndexedDBKeyRange) -> Condition {
     // Special case for optimization
@@ -66,6 +71,9 @@ pub struct SqliteEngine {
     connection: Connection,
     read_pool: Arc<ThreadPool>,
     write_pool: Arc<ThreadPool>,
+    /// Idle connections reusable by transaction workers. Owned by this engine
+    /// so closing or deleting a database releases every connection with it.
+    connections: Arc<Mutex<Vec<Connection>>>,
     created_db_path: bool,
 }
 
@@ -89,6 +97,7 @@ impl SqliteEngine {
         pool: Arc<ThreadPool>,
     ) -> Result<Self, Error> {
         let db_path = path.join("indexeddb.sqlite");
+        let db_path = sqlite_path(&db_path)?;
         let connection = Self::init_db(&db_path, db_info)?;
 
         for stmt in DB_PRAGMAS {
@@ -101,6 +110,7 @@ impl SqliteEngine {
             db_path,
             read_pool: pool.clone(),
             write_pool: pool,
+            connections: Arc::new(Mutex::new(Vec::new())),
             created_db_path: created,
         })
     }
@@ -112,7 +122,7 @@ impl SqliteEngine {
 
     pub(crate) fn stored_version(path: &Path) -> rusqlite::Result<u64> {
         let connection = Connection::open_with_flags(
-            path.join("indexeddb.sqlite"),
+            sqlite_path(&path.join("indexeddb.sqlite"))?,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         Self::read_version(&connection)
@@ -166,6 +176,7 @@ impl SqliteEngine {
                 object_data_model::Column::Data,
             ])
             .and_where(query.and(Expr::col(object_data_model::Column::ObjectStoreId).is(store.id)))
+            .order_by(object_data_model::Column::Key, Order::Asc)
             .limit(1)
             .build_rusqlite(SqliteQueryBuilder);
         connection
@@ -181,7 +192,18 @@ impl SqliteEngine {
         store: object_store_model::Model,
         key_range: IndexedDBKeyRange,
     ) -> Result<Option<Vec<u8>>, Error> {
-        Self::get(connection, store, key_range).map(|opt| opt.map(|model| model.key))
+        let query = range_to_query(key_range);
+        let (sql, values) = sea_query::Query::select()
+            .from(object_data_model::Column::Table)
+            .column(object_data_model::Column::Key)
+            .and_where(query.and(Expr::col(object_data_model::Column::ObjectStoreId).is(store.id)))
+            .order_by(object_data_model::Column::Key, Order::Asc)
+            .limit(1)
+            .build_rusqlite(SqliteQueryBuilder);
+        Ok(connection
+            .prepare_cached(&sql)?
+            .query_row(&*values.as_params(), |row| row.get::<_, Vec<u8>>(0))
+            .optional()?)
     }
 
     fn get_item(
@@ -207,7 +229,8 @@ impl SqliteEngine {
                 object_data_model::Column::Key,
                 object_data_model::Column::Data,
             ])
-            .and_where(query.and(Expr::col(object_data_model::Column::ObjectStoreId).is(store.id)));
+            .and_where(query.and(Expr::col(object_data_model::Column::ObjectStoreId).is(store.id)))
+            .order_by(object_data_model::Column::Key, Order::Asc);
         if let Some(count) = count {
             sql_query.limit(count as u64);
         }
@@ -227,8 +250,24 @@ impl SqliteEngine {
         key_range: IndexedDBKeyRange,
         count: Option<u32>,
     ) -> Result<Vec<Vec<u8>>, Error> {
-        Self::get_all(connection, store, key_range, count)
-            .map(|models| models.into_iter().map(|m| m.key).collect())
+        // Project only the key column: the caller never receives the stored
+        // payload, so materializing it would scale with unrequested bytes.
+        let query = range_to_query(key_range);
+        let mut sql_query = sea_query::Query::select();
+        sql_query
+            .from(object_data_model::Column::Table)
+            .column(object_data_model::Column::Key)
+            .and_where(query.and(Expr::col(object_data_model::Column::ObjectStoreId).is(store.id)))
+            .order_by(object_data_model::Column::Key, Order::Asc);
+        if let Some(count) = count {
+            sql_query.limit(count as u64);
+        }
+        let (sql, values) = sql_query.build_rusqlite(SqliteQueryBuilder);
+        let mut stmt = connection.prepare(&sql)?;
+        let keys = stmt
+            .query_and_then(&*values.as_params(), |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(keys)
     }
 
     fn get_all_items(
@@ -237,8 +276,22 @@ impl SqliteEngine {
         key_range: IndexedDBKeyRange,
         count: Option<u32>,
     ) -> Result<Vec<Vec<u8>>, Error> {
-        Self::get_all(connection, store, key_range, count)
-            .map(|models| models.into_iter().map(|m| m.data).collect())
+        let query = range_to_query(key_range);
+        let mut sql_query = sea_query::Query::select();
+        sql_query
+            .from(object_data_model::Column::Table)
+            .column(object_data_model::Column::Data)
+            .and_where(query.and(Expr::col(object_data_model::Column::ObjectStoreId).is(store.id)))
+            .order_by(object_data_model::Column::Key, Order::Asc);
+        if let Some(count) = count {
+            sql_query.limit(count as u64);
+        }
+        let (sql, values) = sql_query.build_rusqlite(SqliteQueryBuilder);
+        let mut stmt = connection.prepare_cached(&sql)?;
+        let items = stmt
+            .query_and_then(&*values.as_params(), |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(items)
     }
 
     #[expect(clippy::type_complexity)]
@@ -261,27 +314,21 @@ impl SqliteEngine {
     ) -> Result<PutItemResult, Error> {
         let no_overwrite = !should_overwrite;
         let serialized_key: Vec<u8> = encoding::serialize(&key);
-        let existing_item = connection
-            .prepare("SELECT * FROM object_data WHERE key = ? AND object_store_id = ?")
-            .and_then(|mut stmt| {
-                stmt.query_row(params![serialized_key, store.id], |row| {
-                    object_data_model::Model::try_from(row)
-                })
-                .optional()
-            })?;
-        if existing_item.is_some() {
-            if no_overwrite {
+        if no_overwrite {
+            let inserted = connection.execute(
+                "INSERT INTO object_data (object_store_id, key, data) VALUES (?, ?, ?)
+                 ON CONFLICT(object_store_id, key) DO NOTHING",
+                params![store.id, serialized_key, value],
+            )?;
+            if inserted == 0 {
                 return Ok(PutItemResult::CannotOverwrite);
             }
+        } else {
             // Preserve `put()` semantics by replacing the stored value when the primary
             // key already exists.
             connection.execute(
-                "UPDATE object_data SET data = ? WHERE object_store_id = ? AND key = ?",
-                params![value, store.id, serialized_key],
-            )?;
-        } else {
-            connection.execute(
-                "INSERT INTO object_data (object_store_id, key, data) VALUES (?, ?, ?)",
+                "INSERT INTO object_data (object_store_id, key, data) VALUES (?, ?, ?)
+                 ON CONFLICT(object_store_id, key) DO UPDATE SET data = excluded.data",
                 params![store.id, serialized_key, value],
             )?;
         }
@@ -470,7 +517,7 @@ impl SqliteEngine {
         let object_store = connection.query_row(
             "SELECT * FROM object_store WHERE name = ?",
             params![store_name.to_string()],
-            |row| Ok(object_store_model::Model::try_from(row).unwrap()),
+            |row| object_store_model::Model::try_from(row),
         )?;
 
         // Delete the index if it exists
@@ -535,17 +582,31 @@ impl KvsEngine for SqliteEngine {
             self.write_pool.clone()
         };
         let path = self.db_path.clone();
+        let connections = self.connections.clone();
         spawning_pool.spawn(move || {
-            let connection = match Connection::open_with_flags(path, OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW) {
-                Ok(connection) => connection,
-                Err(error) => {
-                    for request in transaction.requests {
-                        request
-                            .operation
-                            .notify_error(BackendError::DbErr(format!("{error:?}")));
+            const MAX_IDLE_CONNECTIONS: usize = 8;
+            let pooled = connections.lock().ok().and_then(|mut pool| pool.pop());
+            let connection = match pooled {
+                Some(connection) => connection,
+                None => match Connection::open_with_flags(
+                    &path,
+                    OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                ) {
+                    Ok(connection) => {
+                        for stmt in DB_PRAGMAS {
+                            let _ = connection.execute(stmt, ());
+                        }
+                        connection
                     }
-                    on_complete();
-                    return;
+                    Err(error) => {
+                        for request in transaction.requests {
+                            request
+                                .operation
+                                .notify_error(BackendError::DbErr(format!("{error:?}")));
+                        }
+                        on_complete();
+                        return;
+                    },
                 },
             };
             for request in transaction.requests {
@@ -769,22 +830,37 @@ impl KvsEngine for SqliteEngine {
                     },
                 }
             }
+            // Reuse the connection only while it is clean; a connection left
+            // inside a transaction is dropped instead of infecting another
+            // transaction with uncommitted state.
+            if connection.is_autocommit()
+                && let Ok(mut pool) = connections.lock()
+                && pool.len() < MAX_IDLE_CONNECTIONS
+            {
+                pool.push(connection);
+            }
             on_complete();
         });
     }
 
     fn key_generator_current_number(&self, store_name: &str) -> Option<i64> {
-        self.connection
+        let current_number = self
+            .connection
             .prepare("SELECT * FROM object_store WHERE name = ?")
             .and_then(|mut stmt| {
                 stmt.query_row(params![store_name.to_string()], |r| {
-                    let object_store = object_store_model::Model::try_from(r).unwrap();
-                    Ok(object_store.auto_increment)
+                    Ok(object_store_model::Model::try_from(r)?.auto_increment)
                 })
             })
-            .optional()
-            .unwrap()
-            .and_then(|current_number| (current_number != 0).then_some(current_number))
+            .optional();
+        let current_number = match current_number {
+            Ok(current_number) => current_number,
+            Err(error) => {
+                warn!("Failed to read IndexedDB key generator ({error:?})");
+                return None;
+            },
+        };
+        current_number.and_then(|current_number| (current_number != 0).then_some(current_number))
     }
 
     fn set_key_generator_current_number(
@@ -814,20 +890,34 @@ impl KvsEngine for SqliteEngine {
     }
 
     fn key_path(&self, store_name: &str) -> Option<KeyPath> {
-        self.connection
+        let key_path = self
+            .connection
             .prepare("SELECT * FROM object_store WHERE name = ?")
             .and_then(|mut stmt| {
                 stmt.query_row(params![store_name.to_string()], |r| {
-                    let object_store = object_store_model::Model::try_from(r).unwrap();
-                    Ok(object_store
-                        .key_path
-                        .map(|key_path| postcard::from_bytes(&key_path).unwrap()))
+                    let object_store = object_store_model::Model::try_from(r)?;
+                    let Some(key_path) = object_store.key_path else {
+                        return Ok(None);
+                    };
+                    postcard::from_bytes(&key_path)
+                        .map(Some)
+                        .map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                key_path.len(),
+                                rusqlite::types::Type::Blob,
+                                Box::new(error),
+                            )
+                        })
                 })
             })
-            .optional()
-            .unwrap()
-            // TODO: Wrong, same issues as has_key_generator
-            .unwrap_or_default()
+            .optional();
+        match key_path {
+            Ok(key_path) => key_path.flatten(),
+            Err(error) => {
+                warn!("Failed to read IndexedDB key path ({error:?})");
+                None
+            },
+        }
     }
 
     fn object_store_names(&self) -> Result<Vec<String>, Self::Error> {
@@ -857,9 +947,16 @@ impl KvsEngine for SqliteEngine {
         let indexes = stmt
             .query_map(params![object_store.id], |row| {
                 let model = object_store_index_model::Model::try_from(row)?;
+                let key_path = postcard::from_bytes(&model.key_path).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        model.key_path.len(),
+                        rusqlite::types::Type::Blob,
+                        Box::new(error),
+                    )
+                })?;
                 Ok(IndexedDBIndex {
                     name: model.name,
-                    key_path: postcard::from_bytes(&model.key_path).unwrap(),
+                    key_path,
                     unique: model.unique_index,
                     multi_entry: model.multi_entry_index,
                 })

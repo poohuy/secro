@@ -12,7 +12,7 @@ use pkcs8::der::Encode;
 use pkcs8::der::asn1::OctetStringRef;
 use pkcs8::{AlgorithmIdentifierRef, ObjectIdentifier, PrivateKeyInfoRef};
 use script_bindings::codegen::GenericBindings::CryptoKeyBinding::{
-    CryptoKeyMethods, CryptoKeyPair, KeyType, KeyUsage,
+    CryptoKeyPair, KeyType, KeyUsage,
 };
 use script_bindings::codegen::GenericBindings::SubtleCryptoBinding::{JsonWebKey, KeyFormat};
 use script_bindings::error::Error;
@@ -21,7 +21,7 @@ use script_bindings::str::DOMString;
 use script_bindings::trace::RootedTraceableBox;
 use zeroize::Zeroizing;
 
-use crate::cryptokey::{CryptoKey, Handle, KeyUsageSliceHelper};
+use crate::cryptokey::{CryptoKeyData, CryptoKey, Handle, KeyUsageSliceHelper};
 use crate::subtlecrypto::{
     CryptoAlgorithm, ExportedKey, JsonWebKeyHelper, JwkStringField, KeyAlgorithm,
     KeyAlgorithmAndDerivatives, SubtleEd448Params,
@@ -32,9 +32,9 @@ use crate::traits::Equivalence;
 const ED448_OID_STRING: &str = "1.3.101.113";
 
 /// <https://wicg.github.io/webcrypto-secure-curves/#ed448-operations>
-pub(crate) fn sign<D: Equivalence>(
+pub(crate) fn sign(
     normalized_algorithm: &SubtleEd448Params,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     message: &[u8],
 ) -> Result<Vec<u8>, Error> {
     // Step 1. If the [[type]] internal slot of key is not "private", then throw an
@@ -73,9 +73,9 @@ pub(crate) fn sign<D: Equivalence>(
 }
 
 /// <https://wicg.github.io/webcrypto-secure-curves/#ed448-operations>
-pub(crate) fn verify<D: Equivalence>(
+pub(crate) fn verify(
     normalized_algorithm: &SubtleEd448Params,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     message: &[u8],
     signature: &[u8],
 ) -> Result<bool, Error> {
@@ -492,9 +492,9 @@ pub(crate) fn import_key<D: Equivalence>(
 }
 
 /// <https://wicg.github.io/webcrypto-secure-curves/#ed448-operations>
-pub(crate) fn export_key<D: Equivalence>(
+pub(crate) fn export_key(
     format: KeyFormat,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
 ) -> Result<ExportedKey, Error> {
     // Step 1. Let key be the CryptoKey to be exported.
 
@@ -632,7 +632,7 @@ pub(crate) fn export_key<D: Equivalence>(
 
             // Step 3.6. If the [[type]] internal slot of key is "private"
             //     Set the d attribute of jwk according to the definition in Section 2 of [RFC8037].
-            if key.Type() == KeyType::Private {
+            if key.key_type() == KeyType::Private {
                 let Handle::Ed448PrivateKey(private_key) = key.handle() else {
                     return Err(Error::Operation(Some(
                         "[[handle]] internal slot of key is not an Ed448 private key".into(),
@@ -645,7 +645,7 @@ pub(crate) fn export_key<D: Equivalence>(
             jwk.set_key_ops(key.usages());
 
             // Step 3.8. Set the ext attribute of jwk to the [[extractable]] internal slot of key.
-            jwk.ext = Some(key.Extractable());
+            jwk.ext = Some(key.extractable());
 
             // Step 3.9. Let result be the result of converting jwk to an ECMAScript Object, as
             // defined by [WebIDL].
@@ -690,7 +690,7 @@ pub(crate) fn export_key<D: Equivalence>(
 pub(crate) fn get_public_key<D: Equivalence>(
     cx: &mut JSContext,
     global: &D::GlobalScope,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     algorithm: &KeyAlgorithmAndDerivatives,
     usages: Vec<KeyUsage>,
 ) -> Result<DomRoot<CryptoKey<D>>, Error> {

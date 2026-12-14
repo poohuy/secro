@@ -749,6 +749,8 @@ pub struct NavigationResponse {
     pub origin_sandboxed: bool,
     #[serde(default)]
     pub capture_policy: CapturePolicy,
+    #[serde(default)]
+    pub permissions_policy: policy_container::PermissionsPolicy,
 }
 
 impl NavigationResponse {
@@ -778,6 +780,10 @@ impl NavigationResponse {
             cross_site_for_cookies: request.crosses_cookie_site(request.navigation_cookie_site.as_ref()),
             redirected: request.url_list.len() > 1 || meta.redirected,
             capture_policy: CapturePolicy::from_headers(meta.headers.as_deref(), &meta.final_url),
+            permissions_policy: policy_container::PermissionsPolicy::from_headers(
+                meta.headers.as_deref(),
+                &meta.final_url,
+            ),
             origin_sandboxed: flags.contains(csp::sandboxing_directive::SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG),
         })
     }
@@ -1611,12 +1617,14 @@ pub enum CoreResourceMsg {
     ListCookies(GenericSender<Result<Vec<SiteDescriptor>, SiteDataError>>),
     /// Gets a list of origin descriptors derived from entries in the cache
     GetCacheEntries(GenericSender<Vec<CacheEntryDescriptor>>),
+    /// Reset all private-profile network state (cookies, HSTS, caches, pools,
+    /// keepalive reservations and pending client contexts).
+    ClearPrivateSession(Option<GenericSender<()>>),
     /// Clear the network cache.
     ClearCache(Option<GenericSender<Result<(), CacheClearError>>>),
     /// Message forwarded to file manager's handler
     ToFileManager(FileManagerThreadMsg),
     ClientFileManager(filemanager_thread::BlobClient, FileManagerThreadMsg),
-    TotalSizeOfInFlightKeepAliveRecords(PipelineId, GenericSender<u64>),
     /// Break the load handler loop, send a reply when done cleaning up local resources
     /// and exit
     Exit(GenericOneshotSender<()>),
@@ -2130,6 +2138,7 @@ impl NetworkError {
                 | NetworkError::CorsMethod
                 | NetworkError::CorsAuthorization
                 | NetworkError::CorsHeaders
+                | NetworkError::LocalNetworkAccessDenied
                 | NetworkError::UnsupportedScheme
         )
     }

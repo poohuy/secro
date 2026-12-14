@@ -20,7 +20,7 @@ pub mod threadboost;
 pub mod threadpool;
 mod unicode_block;
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
@@ -50,6 +50,39 @@ pub fn read_bounded_json<T: for<'de> Deserialize<'de>>(
         return Err(io::ErrorKind::FileTooLarge.into());
     }
     Ok(value)
+}
+
+/// Resolve symlinked ancestor directories while leaving the final path component
+/// untouched, so final-component symlink checks (such as `SQLITE_OPEN_NOFOLLOW`)
+/// accept paths below directory aliases like macOS `/var`.
+pub fn canonicalize_parent_join(path: &Path) -> io::Result<std::path::PathBuf> {
+    let Some(parent) = path.parent() else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let Some(name) = path.file_name() else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    Ok(parent.canonicalize()?.join(name))
+}
+
+/// Read bounded JSON from `config_dir/filename` without following symlinks in the final component.
+pub fn read_bounded_json_from_file<T>(
+    config_dir: &Path,
+    filename: &str,
+    max_bytes: u64,
+) -> io::Result<T>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(config_dir.join(filename))?;
+    read_bounded_json(file, max_bytes)
 }
 
 pub fn read_json_from_file<T>(config_dir: &Path, filename: &str) -> Result<T, ReadJSONFromFileError>
@@ -146,6 +179,25 @@ fn bounded_profile_files_use_the_same_limit_for_read_and_write() {
         "ok"
     );
     assert!(read_bounded_json::<String>(File::open(path).unwrap(), 3).is_err());
+    assert_eq!(
+        read_bounded_json_from_file::<String>(dir.path(), "test.json", 4).unwrap(),
+        "ok"
+    );
+    assert!(read_bounded_json_from_file::<String>(dir.path(), "test.json", 3).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn bounded_profile_reads_do_not_follow_symlinks() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside.json");
+    std::fs::write(&outside, br#""ok""#).unwrap();
+    let link = dir.path().join("linked.json");
+    symlink(&outside, &link).unwrap();
+    let err = read_bounded_json_from_file::<String>(dir.path(), "linked.json", 16).unwrap_err();
+    assert_ne!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(libc::ELOOP));
 }
 
 #[test]

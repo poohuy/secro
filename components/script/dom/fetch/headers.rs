@@ -25,12 +25,28 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::{ByteString, is_token};
 use crate::dom::globalscope::GlobalScope;
 
+#[derive(Default)]
+struct HeaderCache {
+    generation: u64,
+    cached_generation: Option<u64>,
+    entries: Vec<(String, Vec<u8>)>,
+}
+
+impl malloc_size_of::MallocSizeOf for HeaderCache {
+    fn size_of(&self, _ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
+        // The cache only duplicates data already measured through `header_list`.
+        0
+    }
+}
+
 #[dom_struct]
 pub(crate) struct Headers {
     reflector_: Reflector,
     guard: Cell<Guard>,
     #[no_trace]
     header_list: DomRefCell<HyperHeaders>,
+    #[no_trace]
+    header_cache: DomRefCell<HeaderCache>,
 }
 
 /// <https://fetch.spec.whatwg.org/#concept-headers-guard>
@@ -57,6 +73,7 @@ impl Headers {
             reflector_: Reflector::new(),
             guard: Cell::new(Guard::None),
             header_list: DomRefCell::new(HyperHeaders::new()),
+            header_cache: DomRefCell::new(HeaderCache::default()),
         }
     }
 
@@ -115,6 +132,7 @@ impl HeadersMethods<crate::DomTypeHolder> for Headers {
         if self.header_list.borrow_mut().remove(valid_name).is_none() {
             return Ok(());
         }
+        self.touch_headers();
 
         // 5. If this’s guard is "request-no-cors", then remove privileged no-CORS request-headers from this.
         if self.guard.get() == Guard::RequestNoCors {
@@ -186,6 +204,7 @@ impl HeadersMethods<crate::DomTypeHolder> for Headers {
         ) {
             (Ok(name), Ok(value)) => {
                 self.header_list.borrow_mut().insert(name, value);
+                self.touch_headers();
             },
             _ => {
                 warn!("Could not set header:  \"{valid_name:?}: {value:?}\"");
@@ -254,6 +273,7 @@ impl Headers {
         ) {
             (Ok(name), Ok(value)) => {
                 self.header_list.borrow_mut().append(name, value);
+                self.touch_headers();
             },
             _ => {
                 warn!("Could not set header \"{valid_name:?}: {value:?}\"");
@@ -316,6 +336,7 @@ impl Headers {
 
     pub(crate) fn set_headers(&self, hyper_headers: HyperHeaders) {
         *self.header_list.borrow_mut() = hyper_headers;
+        self.touch_headers();
     }
 
     pub(crate) fn get_headers_list(&self) -> HyperHeaders {
@@ -327,11 +348,19 @@ impl Headers {
         extract_mime_type(&self.header_list.borrow()).unwrap_or_default()
     }
 
-    /// <https://fetch.spec.whatwg.org/#concept-header-list-sort-and-combine>
-    pub(crate) fn sort_and_combine(&self) -> Vec<(String, Vec<u8>)> {
+    fn touch_headers(&self) {
+        let mut cache = self.header_cache.borrow_mut();
+        cache.generation = cache.generation.wrapping_add(1);
+    }
+
+    fn ensure_sorted_header_cache(&self) {
+        let mut cache = self.header_cache.borrow_mut();
+        let generation = cache.generation;
+        if cache.cached_generation == Some(generation) {
+            return;
+        }
         let borrowed_header_list = self.header_list.borrow();
         let mut header_vec = vec![];
-
         for name in borrowed_header_list.keys() {
             let name = name.as_str();
             if name == "set-cookie" {
@@ -342,15 +371,17 @@ impl Headers {
                 header_vec.push((name.to_owned(), value));
             }
         }
-
         header_vec.sort_by(|a, b| a.0.cmp(&b.0));
-        header_vec
+        cache.entries = header_vec;
+        cache.cached_generation = Some(generation);
     }
 
     /// <https://fetch.spec.whatwg.org/#ref-for-privileged-no-cors-request-header-name>
     pub(crate) fn remove_privileged_no_cors_request_headers(&self) {
         // <https://fetch.spec.whatwg.org/#privileged-no-cors-request-header-name>
-        self.header_list.borrow_mut().remove("range");
+        if self.header_list.borrow_mut().remove("range").is_some() {
+            self.touch_headers();
+        }
     }
 
     /// <https://fetch.spec.whatwg.org/#headers-validate>
@@ -386,23 +417,21 @@ impl Iterable for Headers {
     type Value = ByteString;
 
     fn get_iterable_length(&self, _cx: &mut JSContext) -> u32 {
-        let sorted_header_vec = self.sort_and_combine();
-        sorted_header_vec.len() as u32
+        self.ensure_sorted_header_cache();
+        self.header_cache.borrow().entries.len() as u32
     }
 
     fn get_value_at_index(&self, _cx: &mut JSContext, index: u32) -> ByteString {
-        let sorted_header_vec = self.sort_and_combine();
-        ByteString::new(sorted_header_vec.into_iter().nth(index as usize).unwrap().1)
+        self.ensure_sorted_header_cache();
+        ByteString::new(self.header_cache.borrow().entries[index as usize].1.clone())
     }
 
     fn get_key_at_index(&self, _cx: &mut JSContext, index: u32) -> ByteString {
-        let sorted_header_vec = self.sort_and_combine();
+        self.ensure_sorted_header_cache();
         ByteString::new(
-            sorted_header_vec
-                .into_iter()
-                .nth(index as usize)
-                .unwrap()
+            self.header_cache.borrow().entries[index as usize]
                 .0
+                .clone()
                 .into_bytes(),
         )
     }

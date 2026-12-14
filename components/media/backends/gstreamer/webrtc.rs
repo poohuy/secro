@@ -204,6 +204,11 @@ impl WebRtcControllerBackend for GStreamerWebRtcController {
     }
 
     fn configure(&mut self, stun_server: &str, policy: BundlePolicy) -> WebRtcResult {
+        if !network_policy_allows_webrtc() {
+            return Err(WebRtcError::Backend(
+                "WebRTC network is disabled without a network policy".to_owned(),
+            ));
+        }
         self.webrtc
             .set_property_from_str("stun-server", stun_server);
         self.webrtc
@@ -359,7 +364,9 @@ impl GStreamerWebRtcController {
             DescriptionType::Remote => "set-remote-description",
         };
 
-        let sdp = gstreamer_sdp::SDPMessage::parse_buffer(desc.sdp.as_bytes()).unwrap();
+        let Ok(sdp) = gstreamer_sdp::SDPMessage::parse_buffer(desc.sdp.as_bytes()) else {
+            return Err(WebRtcError::Backend("Invalid SDP".to_owned()));
+        };
         if description_type == DescriptionType::Remote {
             self.remote_offer_generation += 1;
             self.store_remote_mline_info(&sdp);
@@ -390,14 +397,13 @@ impl GStreamerWebRtcController {
                 if format == "webrtc-datachannel" {
                     return;
                 }
-                let pt = format
-                    .parse()
-                    .expect("Gstreamer provided noninteger format");
-                caps_mut.append(
-                    media
-                        .caps_from_media(pt)
-                        .expect("get_format() did not return a format from the SDP"),
-                );
+                let Ok(pt) = format.parse() else {
+                    continue;
+                };
+                let Some(media_caps) = media.caps_from_media(pt) else {
+                    continue;
+                };
+                caps_mut.append(media_caps);
                 self.pt_counter = cmp::max(self.pt_counter, pt + 1);
             }
             for s in caps_mut.iter_mut() {
@@ -420,9 +426,8 @@ impl GStreamerWebRtcController {
                 // a webrtc-specific abstraction.
                 payload: media
                     .format(0)
-                    .expect("Gstreamer reported incorrect formats_len()")
-                    .parse()
-                    .expect("Gstreamer provided noninteger format"),
+                    .and_then(|format| format.parse().ok())
+                    .unwrap_or(0),
             });
         }
     }
@@ -649,10 +654,24 @@ impl GStreamerWebRtcController {
     }
 }
 
+/// SEC-04: GStreamer/libnice performs ICE/STUN/DTLS directly, outside the
+/// network process and its local-network, proxy and TLS policy. Until that
+/// policy is enforced for UDP/ICE, a network-capable `webrtcbin` must never be
+/// constructed.
+fn network_policy_allows_webrtc() -> bool {
+    false
+}
+
 pub fn construct(
     signaller: Box<dyn WebRtcSignaller>,
     thread: WebRtcThread,
 ) -> Result<GStreamerWebRtcController, WebRtcError> {
+    if !network_policy_allows_webrtc() {
+        let _ = (signaller, thread);
+        return Err(WebRtcError::Backend(
+            "WebRTC network is disabled without a network policy".to_owned(),
+        ));
+    }
     let main_loop = glib::MainLoop::new(None, false);
     let pipeline = gstreamer::Pipeline::with_name("webrtc main");
     pipeline.set_start_time(gstreamer::ClockTime::NONE);
@@ -689,24 +708,25 @@ fn on_offer_or_answer_created(
     cb: Box<dyn FnOnce(SessionDescription) + Send + 'static>,
 ) {
     debug_assert!(ty == SdpType::Offer || ty == SdpType::Answer);
-    let reply = reply
+    let Some(reply) = reply
         .value(ty.as_str())
-        .unwrap()
-        .get::<gstreamer_webrtc::WebRTCSessionDescription>()
-        .expect("Invalid argument");
+        .and_then(|value| value.get::<gstreamer_webrtc::WebRTCSessionDescription>())
+    else {
+        return;
+    };
 
     let type_ = match reply.type_() {
         gstreamer_webrtc::WebRTCSDPType::Answer => SdpType::Answer,
         gstreamer_webrtc::WebRTCSDPType::Offer => SdpType::Offer,
         gstreamer_webrtc::WebRTCSDPType::Pranswer => SdpType::Pranswer,
         gstreamer_webrtc::WebRTCSDPType::Rollback => SdpType::Rollback,
-        _ => panic!("unknown sdp response"),
+        _ => return,
     };
 
-    let desc = SessionDescription {
-        sdp: reply.sdp().as_text().unwrap(),
-        type_,
+    let Ok(sdp) = reply.sdp().as_text() else {
+        return;
     };
+    let desc = SessionDescription { sdp, type_ };
 
     cb(desc);
 }

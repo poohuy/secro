@@ -18,8 +18,8 @@ use js::rust::HandleValue;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::request::{
-    CorsSettings, CredentialsMode, Destination, Referrer, Request as NetTraitsRequest,
-    RequestBuilder, RequestId, RequestMode, ServiceWorkersMode,
+    CorsSettings, CredentialsMode, Destination, MAX_KEEPALIVE_BYTES, MAX_KEEPALIVE_REQUESTS, Referrer,
+    Request as NetTraitsRequest, RequestBuilder, RequestId, RequestMode, ServiceWorkersMode,
 };
 use net_traits::{
     CoreResourceMsg, CoreResourceThread, ExposedMetadata, FetchChannels, FetchMetadata,
@@ -95,6 +95,10 @@ pub(crate) struct FetchRecord {
     /// Whether canceling this fetch when aborting a document should mark
     /// the document as unsalvageable for the back-forward cache (BFCache).
     cancelling_invalidates_salvageability: bool,
+    /// Whether this fetch retains a keepalive quota slot until it completes.
+    keepalive: bool,
+    /// Bytes charged to the script-side keepalive budget for this fetch.
+    keepalive_bytes: u64,
 }
 
 /// <https://fetch.spec.whatwg.org/#concept-fetch-group>
@@ -110,6 +114,11 @@ pub(crate) struct FetchGroup {
     pub(crate) deferred_fetch_records: FxHashMap<DeferredFetchRecordId, QueuedDeferredFetchRecord>,
     /// <https://fetch.spec.whatwg.org/#concept-fetch-record>
     pub(crate) fetch_records: FxHashMap<NoTrace<RequestId>, FetchRecord>,
+    /// Script-side mirror of the keepalive body quota, used to answer
+    /// `sendBeacon` without a blocking network round trip.
+    keepalive_bytes: u64,
+    /// Number of in-flight keepalive requests in this fetch group.
+    keepalive_requests: u32,
 }
 
 impl FetchGroup {
@@ -118,7 +127,16 @@ impl FetchGroup {
             core_resource_thread,
             deferred_fetch_records: Default::default(),
             fetch_records: Default::default(),
+            keepalive_bytes: 0,
+            keepalive_requests: 0,
         }
+    }
+
+    /// Whether a new keepalive request of `bytes` fits in this fetch group.
+    /// The network side remains authoritative for the final reservation.
+    pub(crate) fn can_send_keepalive(&self, bytes: u64) -> bool {
+        self.keepalive_bytes.saturating_add(bytes) <= MAX_KEEPALIVE_BYTES &&
+            self.keepalive_requests < MAX_KEEPALIVE_REQUESTS
     }
 
     pub(crate) fn fetch<Listener: FetchResponseListener>(
@@ -137,6 +155,20 @@ impl FetchGroup {
         request_object: Option<&Request>,
         cancelling_invalidates_salvageability: bool,
     ) {
+        let keepalive = request.keep_alive;
+        let keepalive_bytes = if keepalive {
+            request
+                .body
+                .as_ref()
+                .and_then(|body| body.len())
+                .unwrap_or(0) as u64
+        } else {
+            0
+        };
+        if keepalive {
+            self.keepalive_bytes = self.keepalive_bytes.saturating_add(keepalive_bytes);
+            self.keepalive_requests = self.keepalive_requests.saturating_add(1);
+        }
         self.fetch_records.insert(
             NoTrace(request.id),
             FetchRecord {
@@ -147,6 +179,8 @@ impl FetchGroup {
                 )),
                 request: request_object.map(Dom::from_ref),
                 cancelling_invalidates_salvageability,
+                keepalive,
+                keepalive_bytes,
             },
         );
         fetch_async(
@@ -272,7 +306,12 @@ impl FetchGroup {
     }
 
     pub(crate) fn mark_fetch_request_as_done(&mut self, request_id: &RequestId) {
-        self.fetch_records.remove(&NoTrace(*request_id));
+        if let Some(record) = self.fetch_records.remove(&NoTrace(*request_id)) &&
+            record.keepalive
+        {
+            self.keepalive_bytes = self.keepalive_bytes.saturating_sub(record.keepalive_bytes);
+            self.keepalive_requests = self.keepalive_requests.saturating_sub(1);
+        }
     }
 }
 
@@ -927,7 +966,21 @@ fn collect_worker_script(
             FetchResponseMsg::ProcessRequestBody(..) => {},
             FetchResponseMsg::ProcessResponse(_, Ok(m)) => {
                 muted_errors = m.cors_status() == CorsStatus::Unsafe;
-                metadata = Some(m.into());
+                let response_metadata: Metadata = m.into();
+                // Use a bounded content-length hint so large scripts avoid
+                // repeated Vec growth without trusting an arbitrary header.
+                const MAX_SCRIPT_RESERVE: usize = 4 * 1024 * 1024;
+                if let Some(length) = response_metadata
+                    .headers
+                    .as_ref()
+                    .and_then(|headers| headers.get(http::header::CONTENT_LENGTH))
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<usize>().ok()) &&
+                    length <= MAX_SCRIPT_RESERVE
+                {
+                    let _ = buf.try_reserve(length);
+                }
+                metadata = Some(response_metadata);
             },
             FetchResponseMsg::ProcessResponseChunk(_, data) => {
                 buf.try_reserve(data.len()).map_err(|_| {

@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use content_security_policy::sandboxing_directive::{
     SandboxingFlagSet, parse_a_sandboxing_directive,
@@ -14,6 +15,7 @@ use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::JSContext;
 use js::rust::HandleObject;
 use net_traits::ReferrerPolicy;
+use net_traits::policy_container::PolicyContainer;
 use net_traits::request::Destination;
 use profile_traits::generic_channel::channel;
 use script_bindings::cell::DomRefCell;
@@ -390,6 +392,34 @@ impl HTMLIFrameElement {
         self.Loading() == "lazy"
     }
 
+    /// Inherit the parent document's Permissions-Policy and intersect it with
+    /// this iframe's `allow` attribute for the child document's origin.
+    fn child_policy_container(
+        &self,
+        document: &Document,
+        url: &ServoUrl,
+    ) -> Arc<PolicyContainer> {
+        let parent = self.owner_window().as_global_scope().policy_container();
+        let mut policy = (*parent).clone();
+        let container_origin = document.origin().snapshot();
+        let child_origin = if url.matches_about_blank() || url.matches_about_srcdoc() {
+            container_origin.immutable().clone()
+        } else {
+            url.origin()
+        };
+        let allow = self
+            .upcast::<Element>()
+            .get_string_attribute(&local_name!("allow"))
+            .str()
+            .to_string();
+        policy.permissions_policy = policy.permissions_policy.apply_iframe_allow(
+            Some(allow.as_str()),
+            container_origin.immutable(),
+            &child_origin,
+        );
+        Arc::new(policy)
+    }
+
     /// Step 1.3. of <https://html.spec.whatwg.org/multipage/#process-the-iframe-attributes>
     fn navigate_to_the_srcdoc_resource(&self, cx: &mut JSContext, mode: ProcessingMode) {
         // Step 1.3. Navigate to the srcdoc resource: Navigate an iframe or frame given element,
@@ -400,7 +430,7 @@ impl HTMLIFrameElement {
         let pipeline_id = Some(window.pipeline_id());
         let mut load_data = LoadData::new(
             LoadOrigin::Script(document.origin().snapshot()),
-            url,
+            url.clone(),
             Some(document.base_url()),
             pipeline_id,
             window.as_global_scope().get_referrer(),
@@ -415,7 +445,7 @@ impl HTMLIFrameElement {
             self.sandboxing_flag_set(),
         );
         load_data.destination = Destination::IFrame;
-        load_data.policy_container = Some(window.as_global_scope().policy_container());
+        load_data.policy_container = Some(self.child_policy_container(&document, &url));
         load_data.srcdoc = String::from(
             self.upcast::<Element>()
                 .get_string_attribute(&local_name!("srcdoc")),
@@ -529,7 +559,7 @@ impl HTMLIFrameElement {
         let propagate_encoding_to_child_document = url.origin().same_origin(&window.origin());
         let mut load_data = LoadData::new(
             LoadOrigin::Script(document.origin().snapshot()),
-            url,
+            url.clone(),
             about_base_url,
             creator_pipeline_id,
             window.as_global_scope().get_referrer(),
@@ -544,7 +574,7 @@ impl HTMLIFrameElement {
             self.sandboxing_flag_set(),
         );
         load_data.destination = Destination::IFrame;
-        load_data.policy_container = Some(window.as_global_scope().policy_container());
+        load_data.policy_container = Some(self.child_policy_container(&document, &url));
         if propagate_encoding_to_child_document {
             load_data.container_document_encoding = Some(document.encoding());
         }
@@ -609,11 +639,12 @@ impl HTMLIFrameElement {
             .clone();
 
         // Step 6. Let documentState be a new document state, with
+        let about_blank_url = ServoUrl::parse("about:blank").unwrap();
         let mut load_data = LoadData::new(
             // > initiator origin
             // >     document's origin
             LoadOrigin::Script(creator_document.origin().snapshot()),
-            ServoUrl::parse("about:blank").unwrap(),
+            about_blank_url.clone(),
             // > about base URL
             // >     document's about base URL
             creator_document.about_base_url(),
@@ -628,7 +659,8 @@ impl HTMLIFrameElement {
         );
         load_data.is_initial_about_blank = true;
         load_data.destination = Destination::IFrame;
-        load_data.policy_container = Some(window.as_global_scope().policy_container());
+        load_data.policy_container =
+            Some(self.child_policy_container(&creator_document, &about_blank_url));
 
         let load_info = IFrameLoadInfo {
             parent_pipeline_id: pipeline_id,

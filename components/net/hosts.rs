@@ -67,6 +67,10 @@ fn lookup_host_replacement(table: &HashMap<String, IpAddr>, host: &str) -> Optio
     })
 }
 
+pub(crate) fn host_override_configured() -> bool {
+    env::var_os("HOST_FILE").is_some() || opts::get().host_file.is_some()
+}
+
 pub(crate) fn connection_destination(uri: Uri) -> Result<Uri, http::Error> {
     let replacement = uri.host().and_then(|host| {
         HOST_TABLE

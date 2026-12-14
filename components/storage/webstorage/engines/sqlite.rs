@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use servo_base::threadpool::ThreadPool;
 
 use crate::shared::{DB_IN_MEMORY_INIT_PRAGMAS, DB_IN_MEMORY_PRAGMAS, DB_INIT_PRAGMAS, DB_PRAGMAS};
@@ -33,7 +33,11 @@ impl SqliteEngine {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let conn = Connection::open(path)?;
+            let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+            let path = servo_base::canonicalize_parent_join(path)
+                .map_err(|_| rusqlite::Error::InvalidPath(path.clone()))?;
+            let conn = Connection::open_with_flags(path, flags)?;
+            let _ = conn.execute_batch("PRAGMA trusted_schema=OFF;");
             for pragma in DB_INIT_PRAGMAS.iter() {
                 let _ = conn.execute(pragma, []);
             }
@@ -55,6 +59,9 @@ impl SqliteEngine {
             conn
         };
         connection.execute("CREATE TABLE IF NOT EXISTS data (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT, value TEXT);", [])?;
+        // A non-unique index keeps legacy databases with duplicate rows
+        // behaving exactly as before while making key predicates indexed.
+        connection.execute("CREATE INDEX IF NOT EXISTS data_key ON data(key);", [])?;
         Ok(connection)
     }
 }

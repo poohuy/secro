@@ -22,7 +22,7 @@ use crate::fetch::methods::FetchContext;
 use crate::hosts::connection_destination;
 
 /// The transport consumes the exact addresses checked by the permission gate.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum NetworkRoute {
     Direct(Arc<[SocketAddr]>),
     Tunnel(Uri),
@@ -65,15 +65,21 @@ fn inside_subnet(address: IpAddr, interface: IpAddr, mask: IpAddr) -> bool {
 fn non_public(address: IpAddr) -> bool {
     match address.to_canonical() {
         IpAddr::V4(ip) => {
-            let [a, b, ..] = ip.octets();
+            let [a, b, c, ..] = ip.octets();
             ip.is_loopback()
                 || ip.is_private()
                 || ip.is_link_local()
                 || ip.is_multicast()
                 || ip.is_broadcast()
                 || a == 0
+                || a >= 240
                 || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 192 && b == 0 && c == 2)
+                || (a == 192 && b == 88 && c == 99)
                 || (a == 198 && (b == 18 || b == 19))
+                || (a == 198 && b == 51 && c == 100)
+                || (a == 203 && b == 0 && c == 113)
         },
         IpAddr::V6(ip) => {
             let [a, b, c, d, e, f, g, h] = ip.segments();
@@ -89,6 +95,11 @@ fn non_public(address: IpAddr) -> bool {
                 || ip.is_multicast()
                 || a & 0xffc0 == 0xfec0
                 || [a, b, c, d, e, f] == [0; 6]
+                || (a == 0x64 && b == 0xff9b && c == 1)
+                || (a == 0x0100 && b == 0 && c == 0 && d == 0)
+                || (a == 0x2001 && b == 0)
+                || (a == 0x2001 && b == 0x0002)
+                || (a == 0x2001 && (b & 0xfff0 == 0x0010 || b & 0xfff0 == 0x0020))
                 || (a == 0x2001 && b == 0x0db8)
                 || (a == 0x3fff && b & 0xf000 == 0)
         },
@@ -195,17 +206,22 @@ async fn resolve(
     limits: &'static LookupLimits,
 ) -> io::Result<ResolvedRoute> {
     // Initializing the optional hosts-file override may read from disk. Keep
-    // these short local operations independent of outstanding DNS callbacks.
-    let local_slot = limits
-        .local_work
-        .acquire()
-        .await
-        .map_err(io::Error::other)?;
-    let destination = run_route_work(move || {
-        let _slot = local_slot;
-        connection_destination(destination).map_err(io::Error::other)
-    })
-    .await?;
+    // that case on the blocking pool, but without a configured hosts file the
+    // lookup is an in-memory table check and stays on the current task.
+    let destination = if crate::hosts::host_override_configured() {
+        let local_slot = limits
+            .local_work
+            .acquire()
+            .await
+            .map_err(io::Error::other)?;
+        run_route_work(move || {
+            let _slot = local_slot;
+            connection_destination(destination).map_err(io::Error::other)
+        })
+        .await?
+    } else {
+        connection_destination(destination).map_err(io::Error::other)?
+    };
     let host = destination
         .host()
         .ok_or_else(|| io::Error::other("missing host"))?
@@ -238,6 +254,24 @@ async fn resolve(
         let result = resolve_in_process(host, port, permits).await;
         result?
     };
+    if addresses.is_empty() {
+        return Err(io::Error::other("no destination addresses"));
+    }
+    // Non-public destinations are protected unconditionally; avoid a
+    // blocking-pool round trip for the common localhost/LAN case while
+    // keeping the fail-closed interface enumeration for public addresses.
+    if addresses.iter().any(|address| non_public(address.ip())) {
+        let route = if proxy {
+            NetworkRoute::Tunnel(destination)
+        } else {
+            NetworkRoute::Direct(addresses.into())
+        };
+        return Ok(ResolvedRoute {
+            route,
+            protected: true,
+            proxy_dns: false,
+        });
+    }
     let slot = limits
         .local_work
         .acquire()
@@ -245,9 +279,6 @@ async fn resolve(
         .map_err(io::Error::other)?;
     run_route_work(move || {
         let _slot = slot;
-        if addresses.is_empty() {
-            return Err(io::Error::other("no destination addresses"));
-        }
         let protected = protected_addresses(&addresses);
         let route = if proxy {
             NetworkRoute::Tunnel(destination)
@@ -350,6 +381,16 @@ mod tests {
             "::1",
             "::ffff:10.0.0.2",
             "64:ff9b::c0a8:0103",
+            "64:ff9b:1::808:808",
+            "240.0.0.1",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "100::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
             "fe80::5",
             "fd00::5",
             "fec0::5",

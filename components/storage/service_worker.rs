@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use net_traits::pub_domains::{Site, registered_domain_name};
 use net_traits::request::NetworkClientContext;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_url::ServoUrl;
 use storage_traits::service_worker::{InstalledWorker, WorkerRegistrationStore};
@@ -31,7 +31,9 @@ impl RegistrationStore {
             if !create && !self.path.try_exists().map_err(db_error)? {
                 return Ok(None);
             }
-            let connection = Connection::open(&self.path).map_err(db_error)?;
+            let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+            let path = servo_base::canonicalize_parent_join(&self.path).map_err(db_error)?;
+            let connection = Connection::open_with_flags(path, flags).map_err(db_error)?;
             connection
                 .execute_batch(
                     "PRAGMA trusted_schema=OFF;
@@ -40,7 +42,51 @@ impl RegistrationStore {
                     origin TEXT NOT NULL, top_site TEXT NOT NULL, cross_site INTEGER NOT NULL,
                     scope TEXT NOT NULL, record BLOB NOT NULL,
                     PRIMARY KEY(origin, top_site, cross_site, scope)
-                ) WITHOUT ROWID;",
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS partition_totals (
+                    origin TEXT NOT NULL, top_site TEXT NOT NULL, cross_site INTEGER NOT NULL,
+                    count INTEGER NOT NULL, bytes INTEGER NOT NULL,
+                    PRIMARY KEY(origin, top_site, cross_site)
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS profile_totals (
+                    id INTEGER PRIMARY KEY CHECK(id = 1), bytes INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS registrations_top_site ON registrations(top_site);
+                CREATE TRIGGER IF NOT EXISTS registrations_totals_insert AFTER INSERT ON registrations BEGIN
+                    INSERT OR IGNORE INTO partition_totals VALUES (
+                        NEW.origin, NEW.top_site, NEW.cross_site, 0, 0
+                    );
+                    UPDATE partition_totals
+                    SET count = count + 1, bytes = bytes + length(NEW.record)
+                    WHERE origin = NEW.origin AND top_site = NEW.top_site AND
+                        cross_site = NEW.cross_site;
+                    UPDATE profile_totals SET bytes = bytes + length(NEW.record) WHERE id = 1;
+                END;
+                CREATE TRIGGER IF NOT EXISTS registrations_totals_delete AFTER DELETE ON registrations BEGIN
+                    UPDATE partition_totals
+                    SET count = count - 1, bytes = bytes - length(OLD.record)
+                    WHERE origin = OLD.origin AND top_site = OLD.top_site AND
+                        cross_site = OLD.cross_site;
+                    DELETE FROM partition_totals
+                    WHERE origin = OLD.origin AND top_site = OLD.top_site AND
+                        cross_site = OLD.cross_site AND count <= 0;
+                    UPDATE profile_totals SET bytes = bytes - length(OLD.record) WHERE id = 1;
+                END;
+                CREATE TRIGGER IF NOT EXISTS registrations_totals_update AFTER UPDATE ON registrations BEGIN
+                    UPDATE partition_totals
+                    SET bytes = bytes - length(OLD.record) + length(NEW.record)
+                    WHERE origin = NEW.origin AND top_site = NEW.top_site AND
+                        cross_site = NEW.cross_site;
+                    UPDATE profile_totals
+                    SET bytes = bytes - length(OLD.record) + length(NEW.record)
+                    WHERE id = 1;
+                END;
+                DELETE FROM partition_totals;
+                INSERT INTO partition_totals (origin, top_site, cross_site, count, bytes)
+                    SELECT origin, top_site, cross_site, COUNT(*), COALESCE(SUM(length(record)), 0)
+                    FROM registrations GROUP BY origin, top_site, cross_site;
+                INSERT OR REPLACE INTO profile_totals (id, bytes)
+                    SELECT 1, COALESCE((SELECT SUM(length(record)) FROM registrations), 0);",
                 )
                 .map_err(db_error)?;
             self.connection = Some(connection);
@@ -143,7 +189,10 @@ impl WorkerRegistrationStore for RegistrationStore {
             .map_err(db_error)?;
         check_write_deadline(deadline)?;
         tx.execute(
-            "INSERT OR REPLACE INTO registrations VALUES (?1,?2,?3,?4,?5)",
+            "INSERT INTO registrations (origin, top_site, cross_site, scope, record)
+             VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(origin, top_site, cross_site, scope)
+             DO UPDATE SET record = excluded.record",
             params![
                 origin,
                 site,
@@ -153,10 +202,15 @@ impl WorkerRegistrationStore for RegistrationStore {
             ],
         )
         .map_err(db_error)?;
-        let (count, size): (i64,i64) = tx.query_row("SELECT COUNT(*),SUM(length(record)) FROM registrations WHERE origin=?1 AND top_site=?2 AND cross_site=?3",
-            params![origin,site,partition.cross_site], |row| Ok((row.get(0)?,row.get(1)?))).map_err(db_error)?;
+        let (count, size): (i64, i64) = tx
+            .query_row(
+                "SELECT count,bytes FROM partition_totals WHERE origin=?1 AND top_site=?2 AND cross_site=?3",
+                params![origin, site, partition.cross_site],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(db_error)?;
         let total: i64 = tx
-            .query_row("SELECT SUM(length(record)) FROM registrations", [], |row| {
+            .query_row("SELECT bytes FROM profile_totals WHERE id = 1", [], |row| {
                 row.get(0)
             })
             .map_err(db_error)?;
@@ -230,11 +284,12 @@ impl WorkerRegistrationStore for RegistrationStore {
         };
         for key in keys {
             if site_name(&key).is_some_and(|name| sites.contains(&name)) {
-                tx.execute(
-                    "DELETE FROM registrations WHERE origin=?1 OR top_site=?1",
-                    [key],
-                )
-                .map_err(db_error)?;
+                // Delete by each indexed column separately. `OR` over two
+                // columns prevents SQLite from using the primary key/index.
+                tx.execute("DELETE FROM registrations WHERE origin=?1", [&key])
+                    .map_err(db_error)?;
+                tx.execute("DELETE FROM registrations WHERE top_site=?1", [&key])
+                    .map_err(db_error)?;
             }
         }
         tx.commit().map_err(db_error)

@@ -261,8 +261,17 @@ pub struct Preferences {
     // feature: WebGL2 | #41394 | Web/API/WebGL2RenderingContext
     pub dom_webgl2_enabled: bool,
     // feature: WebRTC | #41396 | Web/API/WebRTC_API
+    /// WebRTC is currently forced off: ICE/STUN/DTLS bypass the local-network
+    /// policy, proxy and TLS policy enforced by the network process.
     pub dom_webrtc_enabled: bool,
+    /// Explicit embedder policy opt-in for network-capable WebRTC.
+    ///
+    /// Enabling `dom_webrtc_enabled` exposes the WebRTC API, but
+    /// `RTCPeerConnection` construction stays fail-closed until the ICE/STUN/DTLS
+    /// path enforces the local-network, proxy and TLS policy.
+    pub dom_webrtc_network_enabled: bool,
     // feature: WebRTC Transceiver | #41396 | Web/API/RTCRtpTransceiver
+    /// WebRTC transceivers inherit the forced-off state of [`Self::dom_webrtc_enabled`].
     pub dom_webrtc_transceiver_enabled: bool,
     pub dom_webxr_enabled: bool,
     pub dom_webxr_test: bool,
@@ -545,6 +554,7 @@ impl Preferences {
             dom_webgpu_enabled: false,
             dom_webgpu_wgpu_backend: String::new(),
             dom_webrtc_enabled: false,
+            dom_webrtc_network_enabled: false,
             dom_webrtc_transceiver_enabled: false,
             dom_webxr_enabled: true,
             dom_webxr_first_person_observer_view: false,

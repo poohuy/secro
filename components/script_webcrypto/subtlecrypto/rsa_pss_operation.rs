@@ -15,7 +15,7 @@ use script_bindings::trace::RootedTraceableBox;
 use sha1::Sha1;
 use sha2::{Sha256, Sha384, Sha512};
 
-use crate::cryptokey::{CryptoKey, Handle};
+use crate::cryptokey::{CryptoKeyData, CryptoKey, Handle};
 use crate::subtlecrypto::rsa_common::{self, RsaAlgorithm};
 use crate::subtlecrypto::{
     CryptoAlgorithm, ExportedKey, KeyAlgorithmAndDerivatives, NormalizedAlgorithm,
@@ -24,9 +24,9 @@ use crate::subtlecrypto::{
 use crate::traits::Equivalence;
 
 /// <https://w3c.github.io/webcrypto/#rsa-pss-operations-sign>
-pub(crate) fn sign<D: Equivalence>(
+pub(crate) fn sign(
     normalized_algorithm: &RsaPssParams,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     message: &[u8],
 ) -> Result<Vec<u8>, Error> {
     // Step 1. If the [[type]] internal slot of key is not "private", then throw an
@@ -95,9 +95,9 @@ pub(crate) fn sign<D: Equivalence>(
 }
 
 /// <https://w3c.github.io/webcrypto/#rsa-pss-operations-verify>
-pub(crate) fn verify<D: Equivalence>(
+pub(crate) fn verify(
     normalized_algorithm: &RsaPssParams,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     message: &[u8],
     signature: &[u8],
 ) -> Result<bool, Error> {
@@ -208,9 +208,9 @@ pub(crate) fn import_key<D: Equivalence>(
 }
 
 /// <https://w3c.github.io/webcrypto/#rsa-pss-operations-export-key>
-pub(crate) fn export_key<D: Equivalence>(
+pub(crate) fn export_key(
     format: KeyFormat,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
 ) -> Result<ExportedKey, Error> {
     rsa_common::export_key(RsaAlgorithm::RsaPss, format, key)
 }
@@ -220,7 +220,7 @@ pub(crate) fn export_key<D: Equivalence>(
 pub(crate) fn get_public_key<D: Equivalence>(
     cx: &mut JSContext,
     global: &D::GlobalScope,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     algorithm: &KeyAlgorithmAndDerivatives,
     usages: Vec<KeyUsage>,
 ) -> Result<DomRoot<CryptoKey<D>>, Error> {

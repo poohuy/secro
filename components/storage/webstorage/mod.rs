@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::thread;
 
 use log::warn;
-use malloc_size_of::MallocSizeOf;
+use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::pub_domains::{Site, registered_domain_name};
 use profile_traits::mem::{
@@ -219,6 +219,11 @@ impl StorageOrigins {
 pub struct OriginEntry {
     tree: BTreeMap<String, String>,
     size: usize,
+    /// Cached sorted key sequence used by indexed `key(i)` lookups.
+    #[ignore_malloc_size_of = "Cache of keys already stored in the tree"]
+    keys_cache: Vec<String>,
+    #[ignore_malloc_size_of = "Scalar flag"]
+    keys_cache_valid: bool,
 }
 
 impl OriginEntry {
@@ -230,6 +235,9 @@ impl OriginEntry {
         let key_len = key.len();
         let value_len = value.len();
         let old_value = self.tree.insert(key, value);
+        if old_value.is_none() {
+            self.keys_cache_valid = false;
+        }
         let size_change = match &old_value {
             Some(old) => value_len as isize - old.len() as isize,
             None => (key_len + value_len) as isize,
@@ -241,6 +249,7 @@ impl OriginEntry {
     pub fn remove(&mut self, key: &str) -> Option<String> {
         let old_value = self.tree.remove(key);
         if let Some(old) = &old_value {
+            self.keys_cache_valid = false;
             self.size -= key.len() + old.len();
         }
         old_value
@@ -248,7 +257,17 @@ impl OriginEntry {
 
     pub fn clear(&mut self) {
         self.tree.clear();
+        self.keys_cache.clear();
+        self.keys_cache_valid = true;
         self.size = 0;
+    }
+
+    pub fn key_at(&mut self, index: usize) -> Option<&String> {
+        if !self.keys_cache_valid {
+            self.keys_cache = self.tree.keys().cloned().collect();
+            self.keys_cache_valid = true;
+        }
+        self.keys_cache.get(index)
     }
 
     pub fn size(&self) -> usize {
@@ -259,6 +278,23 @@ impl OriginEntry {
 struct WebStorageEnvironment<E: WebStorageEngine> {
     engine: E,
     data: OriginEntry,
+}
+
+/// Copy-on-write storage for one origin's session entries. Cloning a derived
+/// view shares the allocation until that area is mutated.
+#[derive(Clone, Default)]
+struct SharedOriginEntry(Arc<OriginEntry>);
+
+impl SharedOriginEntry {
+    fn make_mut(&mut self) -> &mut OriginEntry {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl MallocSizeOf for SharedOriginEntry {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.0.conditional_size_of(ops)
+    }
 }
 
 impl<E: WebStorageEngine> MallocSizeOf for WebStorageEnvironment<E> {
@@ -272,7 +308,7 @@ struct WebStorageManager {
     session_storage_origins: StorageOrigins,
     local_storage_origins: StorageOrigins,
     local_index_loaded: bool,
-    session_data: FxHashMap<WebViewId, FxHashMap<WebStorageArea, OriginEntry>>,
+    session_data: FxHashMap<WebViewId, FxHashMap<WebStorageArea, SharedOriginEntry>>,
     storage_directory: Option<PathBuf>,
     thread_pool: Arc<ThreadPool>,
     environments: FxHashMap<WebStorageArea, WebStorageEnvironment<SqliteEngine>>,
@@ -415,17 +451,18 @@ impl WebStorageManager {
         create: bool,
     ) -> Option<(&mut OriginEntry, Option<&mut SqliteEngine>)> {
         if storage == WebStorageType::Session {
-            let entry = if create {
+            if create {
                 self.session_storage_origins.ensure_origin_descriptor(area);
-                self.session_data
+                let entry = self
+                    .session_data
                     .entry(view)
                     .or_default()
                     .entry(area.clone())
-                    .or_default()
-            } else {
-                self.session_data.get_mut(&view)?.get_mut(area)?
-            };
-            return Some((entry, None));
+                    .or_default();
+                return Some((entry.make_mut(), None));
+            }
+            let entry = self.session_data.get_mut(&view)?.get_mut(area)?;
+            return Some((entry.make_mut(), None));
         }
 
         self.ensure_local_index().ok()?;
@@ -491,9 +528,7 @@ impl WebStorageManager {
         let data = self
             .entry(storage_type, webview_id, &origin, false)
             .map(|(entry, _)| entry);
-        let key = data
-            .and_then(|entry| entry.inner().keys().nth(index as usize))
-            .cloned();
+        let key = data.and_then(|entry| entry.key_at(index as usize).cloned());
         let _ = sender.send(key);
     }
 
@@ -614,6 +649,8 @@ impl WebStorageManager {
             return;
         };
 
+        // Entries are shared per origin and copied only when one of the views
+        // mutates its area, so opening a derived view copies no stored values.
         let dest_origin_entries = src_origin_entries.clone();
         self.session_data
             .insert(dest_webview_id, dest_origin_entries);

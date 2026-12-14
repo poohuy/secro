@@ -3821,8 +3821,10 @@ impl Document {
             .map(ServoUrl::from)
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#allowed-to-use>
-    pub(crate) fn allowed_to_use_feature(&self, _feature: PermissionName) -> bool {
+    /// Whether this document's effective Permissions-Policy allows `feature`
+    /// for its own origin. The policy already intersects the response header,
+    /// inherited parent policy and the owning `<iframe>`'s `allow` attribute.
+    pub(crate) fn allowed_to_use_policy_feature(&self, feature: &str) -> bool {
         // Step 1. If document's browsing context is null, then return false.
         if !self.has_browsing_context {
             return false;
@@ -3833,12 +3835,31 @@ impl Document {
             return false;
         }
 
-        // Step 3. If the result of running is feature enabled in document for origin on
-        // feature, document, and document's origin is "Enabled", then return true.
-        // Step 4. Return false.
-        // TODO: All features are currently enabled for `Document`s because we do not
-        // implement the Permissions Policy specification.
-        true
+        let origin = self.origin().snapshot();
+        self.policy_container
+            .borrow()
+            .permissions_policy
+            .allows(feature, origin.immutable())
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#allowed-to-use>
+    pub(crate) fn allowed_to_use_feature(&self, feature: PermissionName) -> bool {
+        let feature = match feature {
+            PermissionName::Geolocation => "geolocation",
+            PermissionName::Notifications => "notifications",
+            PermissionName::Push => "push",
+            PermissionName::Midi => "midi",
+            PermissionName::Camera => "camera",
+            PermissionName::Microphone => "microphone",
+            PermissionName::Speaker => "speaker",
+            PermissionName::Device_info => "device-info",
+            PermissionName::Background_sync => "background-sync",
+            PermissionName::Bluetooth => "bluetooth",
+            PermissionName::Persistent_storage => "persistent-storage",
+            PermissionName::Screen_wake_lock => "screen-wake-lock",
+            PermissionName::Gamepad => "gamepad",
+        };
+        self.allowed_to_use_policy_feature(feature)
     }
 
     /// Add an [`IntersectionObserver`] to the [`Document`], to be processed in the [`Document`]'s event loop.

@@ -9,6 +9,7 @@ use content_security_policy::{CspList, PolicyDisposition, PolicySource};
 use http::HeaderMap;
 use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
+use servo_url::{ImmutableOrigin, ServoUrl};
 
 use crate::ReferrerPolicy;
 
@@ -47,6 +48,10 @@ pub struct PolicyContainer {
     pub embedder_policy: EmbedderPolicy,
     /// <https://html.spec.whatwg.org/multipage/#policy-container-referrer-policy>
     pub referrer_policy: ReferrerPolicy,
+    /// Intersected `Permissions-Policy` header, iframe `allow` attribute and
+    /// inherited parent policy for this document.
+    #[serde(default)]
+    pub permissions_policy: PermissionsPolicy,
 }
 
 impl PolicyContainer {
@@ -66,6 +71,351 @@ impl PolicyContainer {
 
         self.referrer_policy
     }
+}
+
+/// Policy-controlled features tracked by Secro's Permissions-Policy implementation.
+pub const PERMISSION_POLICY_FEATURES: &[&str] = &[
+    "geolocation",
+    "notifications",
+    "push",
+    "midi",
+    "camera",
+    "microphone",
+    "speaker",
+    "device-info",
+    "background-sync",
+    "bluetooth",
+    "persistent-storage",
+    "screen-wake-lock",
+    "gamepad",
+    "clipboard-read",
+    "clipboard-write",
+    "fullscreen",
+];
+
+/// The origins allowed to use one policy-controlled feature.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub enum PolicyAllowlist {
+    /// `*` — every origin may use the feature.
+    All,
+    /// Only origins matching one of the serialized origin patterns may use it.
+    Origins(Vec<String>),
+}
+
+impl PolicyAllowlist {
+    fn allows(&self, origin: &ImmutableOrigin) -> bool {
+        match self {
+            Self::All => true,
+            Self::Origins(patterns) => {
+                let candidate = origin.ascii_serialization();
+                patterns
+                    .iter()
+                    .any(|pattern| origin_matches_pattern(pattern, &candidate))
+            },
+        }
+    }
+
+    fn intersect(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::All, other) => other.clone(),
+            (this, Self::All) => this.clone(),
+            (Self::Origins(left), Self::Origins(right)) => {
+                let mut result = Vec::new();
+                for candidate in left {
+                    if right.iter().any(|pattern| {
+                        pattern_covers(pattern, candidate) || pattern_covers(candidate, pattern)
+                    }) {
+                        result.push(candidate.clone());
+                    }
+                }
+                result.sort();
+                result.dedup();
+                Self::Origins(result)
+            },
+        }
+    }
+
+    fn union(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::All, _) | (_, Self::All) => Self::All,
+            (Self::Origins(left), Self::Origins(right)) => {
+                let mut result = left.clone();
+                result.extend(right.iter().cloned());
+                result.sort();
+                result.dedup();
+                Self::Origins(result)
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct FeatureAllowlist {
+    pub feature: String,
+    pub allowlist: PolicyAllowlist,
+}
+
+/// Intersected Permissions-Policy state for a Document.
+///
+/// An absent feature is allowed for every origin; explicit responses and
+/// iframe allow attributes narrow that allowlist. Malformed headers are
+/// fail-closed.
+#[derive(Clone, Debug, Default, Deserialize, MallocSizeOf, Serialize)]
+pub struct PermissionsPolicy {
+    deny_all: bool,
+    features: Vec<FeatureAllowlist>,
+}
+
+impl PermissionsPolicy {
+    pub fn deny_all() -> Self {
+        Self {
+            deny_all: true,
+            features: Vec::new(),
+        }
+    }
+
+    pub fn allows(&self, feature: &str, origin: &ImmutableOrigin) -> bool {
+        if self.deny_all {
+            return false;
+        }
+        match self.features.iter().find(|entry| entry.feature == feature) {
+            Some(entry) => entry.allowlist.allows(origin),
+            None => true,
+        }
+    }
+
+    fn allowlist_for(&self, feature: &str) -> PolicyAllowlist {
+        self.features
+            .iter()
+            .find(|entry| entry.feature == feature)
+            .map(|entry| entry.allowlist.clone())
+            .unwrap_or(PolicyAllowlist::All)
+    }
+
+    fn add_feature(&mut self, feature: String, allowlist: PolicyAllowlist) {
+        if let Some(entry) = self.features.iter_mut().find(|entry| entry.feature == feature) {
+            entry.allowlist = entry.allowlist.intersect(&allowlist);
+        } else {
+            self.features.push(FeatureAllowlist { feature, allowlist });
+        }
+    }
+
+    /// Parse `Permissions-Policy` response headers relative to the response URL.
+    pub fn from_headers(headers: Option<&HeaderMap>, url: &ServoUrl) -> Self {
+        let Some(headers) = headers else {
+            return Self::default();
+        };
+        let origin = url.origin();
+        let document_origin = origin.ascii_serialization();
+        let mut policy = Self::default();
+        for field in headers.get_all("permissions-policy") {
+            let Ok(dictionary) = sfv::Parser::new(field.as_bytes()).parse::<sfv::Dictionary>()
+            else {
+                return Self::deny_all();
+            };
+            for (key, entry) in &dictionary {
+                let feature = key.as_str().to_ascii_lowercase();
+                if !PERMISSION_POLICY_FEATURES.contains(&feature.as_str()) {
+                    continue;
+                }
+                let allowlist = match entry {
+                    sfv::ListEntry::Item(item) => {
+                        allowlist_from_bare_item(&item.bare_item, &document_origin)
+                    },
+                    sfv::ListEntry::InnerList(list) => {
+                        let mut allowlist = PolicyAllowlist::Origins(Vec::new());
+                        for item in &list.items {
+                            allowlist = allowlist
+                                .union(&allowlist_from_bare_item(&item.bare_item, &document_origin));
+                        }
+                        allowlist
+                    },
+                };
+                policy.add_feature(feature, allowlist);
+            }
+        }
+        policy
+    }
+
+    /// Intersect this policy with the inherited policy from a parent document.
+    pub fn intersect(&self, other: &Self) -> Self {
+        if self.deny_all || other.deny_all {
+            return Self::deny_all();
+        }
+        let mut result = Self::default();
+        for entry in &self.features {
+            result.add_feature(entry.feature.clone(), entry.allowlist.clone());
+        }
+        for entry in &other.features {
+            result.add_feature(entry.feature.clone(), entry.allowlist.clone());
+        }
+        result
+    }
+
+    /// Apply the iframe `allow` attribute (defaulting to `'self'` for every
+    /// feature that the attribute does not mention).
+    pub fn apply_iframe_allow(
+        &self,
+        allow: Option<&str>,
+        container_origin: &ImmutableOrigin,
+        child_origin: &ImmutableOrigin,
+    ) -> Self {
+        if self.deny_all {
+            return self.clone();
+        }
+        let container = container_origin.ascii_serialization().into_owned();
+        let child = child_origin.ascii_serialization().into_owned();
+        let mut declared: Vec<(String, PolicyAllowlist)> = Vec::new();
+        if let Some(allow) = allow {
+            for declaration in allow.split(';') {
+                let mut tokens = declaration.split_whitespace();
+                let Some(feature) = tokens.next() else {
+                    continue;
+                };
+                let feature = feature.to_ascii_lowercase();
+                if !PERMISSION_POLICY_FEATURES.contains(&feature.as_str()) {
+                    continue;
+                }
+                let mut allowlist = PolicyAllowlist::Origins(Vec::new());
+                let mut any = false;
+                let mut none = false;
+                for token in tokens {
+                    let token = token.trim_matches(['\'', '"']);
+                    if token.eq_ignore_ascii_case("none") {
+                        none = true;
+                    } else if token.eq_ignore_ascii_case("self") {
+                        allowlist = allowlist.union(&PolicyAllowlist::Origins(vec![container.clone()]));
+                        any = true;
+                    } else if token.eq_ignore_ascii_case("src") {
+                        allowlist = allowlist.union(&PolicyAllowlist::Origins(vec![child.clone()]));
+                        any = true;
+                    } else if token == "*" {
+                        allowlist = PolicyAllowlist::All;
+                        any = true;
+                    } else if let Some(pattern) = parse_origin_pattern(token) {
+                        allowlist = allowlist.union(&PolicyAllowlist::Origins(vec![pattern]));
+                        any = true;
+                    } else {
+                        // Unparseable token: fail closed for this declaration.
+                        none = true;
+                    }
+                }
+                if none {
+                    allowlist = PolicyAllowlist::Origins(Vec::new());
+                } else if !any {
+                    allowlist = PolicyAllowlist::Origins(vec![child.clone()]);
+                }
+                declared.push((feature, allowlist));
+            }
+        }
+        let mut result = Self::default();
+        for feature in PERMISSION_POLICY_FEATURES {
+            let base = self.allowlist_for(feature);
+            let attr = declared
+                .iter()
+                .find(|(name, _)| name == feature)
+                .map(|(_, allowlist)| allowlist.clone())
+                .unwrap_or_else(|| PolicyAllowlist::Origins(vec![container.clone()]));
+            result.features.push(FeatureAllowlist {
+                feature: (*feature).to_string(),
+                allowlist: base.intersect(&attr),
+            });
+        }
+        result
+    }
+}
+
+fn allowlist_from_bare_item(item: &sfv::BareItem, document_origin: &str) -> PolicyAllowlist {
+    match item {
+        sfv::BareItem::Token(token) if token.as_str() == "self" => {
+            PolicyAllowlist::Origins(vec![document_origin.to_string()])
+        },
+        sfv::BareItem::Token(token) if token.as_str() == "*" => PolicyAllowlist::All,
+        sfv::BareItem::String(value) => match parse_origin_pattern(value.as_str()) {
+            Some(pattern) => PolicyAllowlist::Origins(vec![pattern]),
+            None => PolicyAllowlist::Origins(Vec::new()),
+        },
+        _ => PolicyAllowlist::Origins(Vec::new()),
+    }
+}
+
+fn parse_origin_pattern(value: &str) -> Option<String> {
+    let url = url::Url::parse(value).ok()?;
+    if url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !matches!(url.scheme(), "http" | "https")
+    {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
+fn split_originish(value: &str) -> Option<(&str, &str, Option<&str>)> {
+    let (scheme, rest) = value.split_once("://")?;
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    if let Some(rest) = rest.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end + 2];
+        let tail = &rest[end + 2..];
+        let port = match tail {
+            "" => None,
+            _ => Some(tail.strip_prefix(':')?),
+        };
+        Some((scheme, host, port))
+    } else if let Some((host, port)) = rest.rsplit_once(':') {
+        if port.chars().all(|c| c.is_ascii_digit()) {
+            Some((scheme, host, Some(port)))
+        } else {
+            Some((scheme, rest, None))
+        }
+    } else {
+        Some((scheme, rest, None))
+    }
+}
+
+fn origin_matches_pattern(pattern: &str, candidate: &str) -> bool {
+    let Some((pattern_scheme, pattern_host, pattern_port)) = split_originish(pattern) else {
+        return false;
+    };
+    let Some((candidate_scheme, candidate_host, candidate_port)) = split_originish(candidate) else {
+        return false;
+    };
+    if !pattern_scheme.eq_ignore_ascii_case(candidate_scheme)
+        || pattern_port != candidate_port
+    {
+        return false;
+    }
+    if let Some(suffix) = pattern_host.strip_prefix("*.") {
+        candidate_host.len() > suffix.len()
+            && candidate_host.ends_with(suffix)
+            && candidate_host.as_bytes()[candidate_host.len() - suffix.len() - 1] == b'.'
+    } else {
+        pattern_host.eq_ignore_ascii_case(candidate_host)
+    }
+}
+
+fn pattern_covers(broad: &str, narrow: &str) -> bool {
+    if broad == narrow {
+        return true;
+    }
+    let (Some((broad_scheme, broad_host, broad_port)), Some((narrow_scheme, narrow_host, narrow_port))) =
+        (split_originish(broad), split_originish(narrow))
+    else {
+        return false;
+    };
+    if !broad_scheme.eq_ignore_ascii_case(narrow_scheme) || broad_port != narrow_port {
+        return false;
+    }
+    let Some(suffix) = broad_host.strip_prefix("*.") else {
+        return false;
+    };
+    let narrow_host = narrow_host.strip_prefix("*.").unwrap_or(narrow_host);
+    narrow_host.len() > suffix.len()
+        && narrow_host.ends_with(suffix)
+        && narrow_host.as_bytes()[narrow_host.len() - suffix.len() - 1] == b'.'
 }
 
 /// <https://html.spec.whatwg.org/multipage/#embedder-policy>
@@ -210,6 +560,73 @@ pub fn check_frame_ancestors(
         }
     }
     (allowed, violations)
+}
+
+#[cfg(test)]
+mod permissions_policy_tests {
+    use super::*;
+
+    fn origin(value: &str) -> ImmutableOrigin {
+        ServoUrl::parse(value).unwrap().origin()
+    }
+
+    #[test]
+    fn response_headers_narrow_features_and_deny_malformed_headers() {
+        let url = ServoUrl::parse("https://parent.example/page").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "permissions-policy",
+            r#"geolocation=(), camera=(self "https://child.example")"#
+                .parse()
+                .unwrap(),
+        );
+        let policy = PermissionsPolicy::from_headers(Some(&headers), &url);
+        assert!(!policy.allows("geolocation", &origin("https://parent.example/")));
+        assert!(policy.allows("camera", &origin("https://parent.example/")));
+        assert!(policy.allows("camera", &origin("https://child.example/")));
+        assert!(!policy.allows("camera", &origin("https://other.example/")));
+        assert!(policy.allows("microphone", &origin("https://other.example/")));
+
+        headers.insert("permissions-policy", "camera=( ".parse().unwrap());
+        let malformed = PermissionsPolicy::from_headers(Some(&headers), &url);
+        assert!(!malformed.allows("microphone", &origin("https://parent.example/")));
+    }
+
+    #[test]
+    fn iframe_allow_intersects_parent_policy_and_defaults_to_self() {
+        let parent = origin("https://parent.example");
+        let child = origin("https://child.example");
+        let default_parent = PermissionsPolicy::default();
+
+        let blocked = default_parent.apply_iframe_allow(None, &parent, &child);
+        assert!(!blocked.allows("geolocation", &child));
+        assert!(blocked.allows("geolocation", &parent));
+        let same_origin = default_parent.apply_iframe_allow(None, &parent, &parent);
+        assert!(same_origin.allows("geolocation", &parent));
+
+        let delegated = default_parent.apply_iframe_allow(
+            Some("geolocation https://child.example"),
+            &parent,
+            &child,
+        );
+        assert!(delegated.allows("geolocation", &child));
+        assert!(!delegated.allows("geolocation", &parent));
+        assert!(!delegated.allows("camera", &child));
+
+        let mut headers = HeaderMap::new();
+        headers.insert("permissions-policy", "geolocation=(self)".parse().unwrap());
+        let parent_header = PermissionsPolicy::from_headers(
+            Some(&headers),
+            &ServoUrl::parse("https://parent.example/").unwrap(),
+        );
+        let denied = parent_header.apply_iframe_allow(
+            Some("geolocation https://child.example"),
+            &parent,
+            &child,
+        );
+        assert!(!denied.allows("geolocation", &child));
+        assert!(denied.allows("geolocation", &parent));
+    }
 }
 
 #[cfg(test)]

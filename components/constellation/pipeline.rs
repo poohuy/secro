@@ -95,6 +95,10 @@ pub(crate) struct ServiceWorkerDocument {
     pub(crate) inherited_cookie_url: Option<ServoUrl>,
     pub(crate) committed_origin: Option<ImmutableOrigin>,
     pub(crate) capture_policy: net_traits::CapturePolicy,
+    /// Intersected Permissions-Policy from the response header and any
+    /// inherited iframe policy for the document currently owned by this
+    /// pipeline.
+    pub(crate) permissions_policy: net_traits::policy_container::PermissionsPolicy,
     closed: bool,
     ancestors: Option<ServiceWorkerAncestors>,
     pub(crate) partition: Option<DocumentStorageKey>,
@@ -129,6 +133,7 @@ impl ServiceWorkerDocument {
             inherited_cookie_url: None,
             committed_origin: None,
             capture_policy: Default::default(),
+            permissions_policy: Default::default(),
             closed: false,
             ancestors,
             partition: None,
@@ -170,6 +175,7 @@ impl ServiceWorkerDocument {
         if is_top_level && self.committed_origin.is_some() {
             self.capture_policy = response.capture_policy;
         }
+        self.permissions_policy = response.permissions_policy.clone();
     }
 
     fn begin_commit(&mut self, reported: &ImmutableOrigin) -> bool {
@@ -178,6 +184,7 @@ impl ServiceWorkerDocument {
         }
         self.partition = None;
         self.capture_policy = Default::default();
+        self.permissions_policy = Default::default();
         self.committed_origin =
             matches!(reported, ImmutableOrigin::Opaque(_)).then(ImmutableOrigin::new_opaque);
         true
@@ -186,6 +193,7 @@ impl ServiceWorkerDocument {
     fn revoke(&mut self) {
         self.closed = true;
         self.capture_policy = Default::default();
+        self.permissions_policy = Default::default();
         self.committed_origin = None;
         self.partition = None;
     }
@@ -1017,6 +1025,7 @@ mod service_worker_partition_tests {
             url: final_url.clone(),
             origin_sandboxed: false,
             capture_policy: Default::default(),
+            permissions_policy: Default::default(),
         };
         let origin = final_url.origin();
         doc.commit_network(&origin, Some(&final_url), Some(&response), true);
@@ -1046,10 +1055,34 @@ mod service_worker_partition_tests {
                 url: url.clone(),
                 origin_sandboxed: false,
                 capture_policy: Default::default(),
+                permissions_policy: Default::default(),
             };
             doc.commit_network(&url.origin(), Some(&url), Some(&response), true);
             assert!(doc.partition.is_none());
         }
+    }
+
+    #[test]
+    fn network_commit_records_and_resets_response_permissions_policy() {
+        let load = load("https://example.org/start");
+        let mut doc = ServiceWorkerDocument::new(&load, None, None, false);
+        let url = ServoUrl::parse("https://example.org/final").expect("valid test URL");
+        let origin = url.origin();
+        let response = NavigationResponse {
+            cross_site_for_cookies: false,
+            redirected: false,
+            url: url.clone(),
+            origin_sandboxed: false,
+            capture_policy: Default::default(),
+            permissions_policy: net_traits::policy_container::PermissionsPolicy::deny_all(),
+        };
+        doc.commit_network(&origin, Some(&url), Some(&response), true);
+        assert!(!doc.permissions_policy.allows("geolocation", &origin));
+        assert!(!doc.permissions_policy.allows("camera", &origin));
+
+        // A new commit clears the previous response policy before the next one is applied.
+        doc.commit(&origin, true);
+        assert!(doc.permissions_policy.allows("geolocation", &origin));
     }
 
     #[test]
@@ -1152,6 +1185,7 @@ mod service_worker_partition_tests {
                         redirected,
                         origin_sandboxed: sandboxed,
                         capture_policy: Default::default(),
+                        permissions_policy: Default::default(),
                     })
                     .expect("deliver navigation response");
             }
@@ -1210,6 +1244,7 @@ mod service_worker_partition_tests {
                 url: actual.url.url(),
                 origin_sandboxed: false,
                 capture_policy: Default::default(),
+                permissions_policy: Default::default(),
             })
             .expect("deliver navigation response");
         assert_eq!(

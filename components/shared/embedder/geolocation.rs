@@ -32,6 +32,10 @@ pub struct GeolocationRequestOptions {
     ///
     /// <https://www.w3.org/TR/geolocation/#dom-positionoptions-enablehighaccuracy>
     pub high_accuracy: bool,
+    /// Serialized origin of the document whose permission was verified by the
+    /// browser before this request reached the embedder.
+    #[serde(default)]
+    pub requesting_origin: Option<String>,
 }
 
 /// A position acquired from the underlying system.

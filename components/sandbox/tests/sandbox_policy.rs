@@ -1,0 +1,190 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+//! Runtime probes for the platform content-process sandbox.
+//!
+//! The parent test re-executes this test binary with a filter selecting the
+//! child probe. The child verifies accessible resources before activation,
+//! activates the sandbox, and then checks that unauthorized file/network/
+//! process operations are denied while the operations required by a content
+//! process keep working. The child exits the process directly so the test
+//! harness performs no post-sandbox file access on its behalf.
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+mod policy {
+    use std::io::Read;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use servo_sandbox::{
+        SandboxProfile, activate_in_child, filesystem_isolation_supported, is_supported,
+        unsupported_reason,
+    };
+
+    const CHILD_ENV: &str = "SECRO_SANDBOX_PROBE_CHILD";
+    const DIR_ENV: &str = "SECRO_SANDBOX_PROBE_DIR";
+    const OK_MARKER: &str = "SECRO_SANDBOX_PROBE_OK";
+
+    fn child_mode() -> bool {
+        std::env::var_os(CHILD_ENV).is_some()
+    }
+
+    fn unique_probe_dir() -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        std::env::temp_dir().join(format!(
+            "secro-sandbox-probe-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn sandbox_enforces_policy() {
+        if child_mode() {
+            return;
+        }
+        if !is_supported() {
+            // Unsupported kernels/platforms are covered by is_supported tests;
+            // there is no policy to enforce here.
+            eprintln!("skipped: {:?}", unsupported_reason());
+            return;
+        }
+
+        let dir = unique_probe_dir();
+        std::fs::create_dir_all(&dir).expect("create probe dir");
+        // Resolve symlinks (for example `/var` on macOS) before passing paths
+        // to the child; Seatbelt path rules match the canonical path.
+        let dir = std::fs::canonicalize(&dir).expect("canonicalize probe dir");
+        let allowed_dir = dir.join("allowed");
+        std::fs::create_dir_all(&allowed_dir).expect("create allowed dir");
+        let allowed_file = dir.join("allowed.txt");
+        let allowed_nested = allowed_dir.join("nested.txt");
+        let secret_file = dir.join("secret.txt");
+        std::fs::write(&allowed_file, b"allowed").expect("write allowed file");
+        std::fs::write(&allowed_nested, b"nested").expect("write nested allowed file");
+        std::fs::write(&secret_file, b"secret").expect("write secret file");
+
+        let output = Command::new(std::env::current_exe().expect("current test exe"))
+            .args([
+                "--exact",
+                "policy::child_probe",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(DIR_ENV, &dir)
+            .output()
+            .expect("run sandbox child probe");
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child probe failed: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains(OK_MARKER),
+            "child probe did not finish all checks\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn child_probe() {
+        if !child_mode() {
+            return;
+        }
+        let dir = PathBuf::from(std::env::var_os(DIR_ENV).expect("probe directory"));
+        let allowed_file = dir.join("allowed.txt");
+        let allowed_dir = dir.join("allowed");
+        let allowed_nested = allowed_dir.join("nested.txt");
+        let secret_file = dir.join("secret.txt");
+
+        // Everything is readable before the sandbox is activated.
+        assert_eq!(std::fs::read(&allowed_file).unwrap(), b"allowed");
+        assert_eq!(std::fs::read(&allowed_nested).unwrap(), b"nested");
+        assert_eq!(std::fs::read(&secret_file).unwrap(), b"secret");
+        assert!(std::fs::read(Path::new("/etc/passwd")).is_ok());
+
+        let mut profile = SandboxProfile::new();
+        profile.add_read_only_file(&allowed_file);
+        profile.add_read_only_dir(&allowed_dir);
+
+        activate_in_child(&profile).expect("activate sandbox");
+
+        // The explicitly allowed resources remain readable.
+        assert_eq!(std::fs::read(&allowed_file).unwrap(), b"allowed");
+        assert_eq!(std::fs::read(&allowed_nested).unwrap(), b"nested");
+
+        // Arbitrary host files are not readable when the platform backend
+        // provides filesystem isolation. Android needs Landlock for that; its
+        // application sandbox is the primary filesystem boundary otherwise.
+        if filesystem_isolation_supported() {
+            let error = std::fs::read(&secret_file).expect_err("secret file must be denied");
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(std::fs::read("/etc/passwd").is_err());
+            // Writing outside the read-only allowlist is denied.
+            assert!(std::fs::write(dir.join("created.txt"), b"x").is_err());
+        } else {
+            eprintln!("filesystem isolation relies on the platform application sandbox");
+        }
+
+        // The random device required by the runtime is readable.
+        let mut random = [0u8; 1];
+        std::fs::File::open("/dev/urandom")
+            .expect("open /dev/urandom")
+            .read_exact(&mut random)
+            .expect("read /dev/urandom");
+
+        // Thread creation (CLONE_THREAD) must keep working for layout/style
+        // and script worker threads.
+        assert_eq!(std::thread::spawn(|| 42).join().unwrap(), 42);
+
+        #[cfg(target_os = "macos")]
+        {
+            // Seatbelt must not allow outbound or binding network operations.
+            assert!(std::net::TcpListener::bind("127.0.0.1:0").is_err());
+            assert!(std::net::TcpStream::connect("127.0.0.1:9").is_err());
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // Seccomp blocks creation of non-UNIX sockets, while ipc-channel's
+            // AF_UNIX socketpairs must remain usable.
+            let error = std::net::UdpSocket::bind("127.0.0.1:0")
+                .expect_err("AF_INET socket creation must be denied");
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(std::os::unix::net::UnixStream::pair().is_ok());
+
+            // Process creation/exec must be denied.
+            let true_binary = if cfg!(target_os = "android") {
+                "/system/bin/true"
+            } else {
+                "/bin/true"
+            };
+            assert!(std::process::Command::new(true_binary).status().is_err());
+
+            // A content process may not signal its parent, but may use tgkill
+            // within its own thread group (glibc abort/cancellation path).
+            unsafe {
+                assert_eq!(libc::kill(libc::getppid(), 0), -1);
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EPERM)
+                );
+                let pid = libc::getpid();
+                let tid = libc::syscall(libc::SYS_gettid) as libc::pid_t;
+                assert_eq!(libc::syscall(libc::SYS_tgkill, pid, tid, 0), 0);
+            }
+        }
+
+        println!("{OK_MARKER}");
+        std::process::exit(0);
+    }
+}

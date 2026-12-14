@@ -154,7 +154,9 @@ pub unsafe extern "C" fn servo_webview_notify_mouse_move(
     x: f32,
     y: f32,
 ) -> ServoInputEventId {
-    assert!(!webview.is_null(), "webview pointer must not be null");
+    if webview.is_null() {
+        return SERVO_INPUT_EVENT_ID_INVALID;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `webview` documented above.
@@ -201,7 +203,9 @@ pub unsafe extern "C" fn servo_webview_notify_mouse_button(
     x: f32,
     y: f32,
 ) -> ServoInputEventId {
-    assert!(!webview.is_null(), "webview pointer must not be null");
+    if webview.is_null() {
+        return SERVO_INPUT_EVENT_ID_INVALID;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `webview` documented above.
@@ -258,7 +262,9 @@ pub unsafe extern "C" fn servo_webview_notify_wheel(
     x: f32,
     y: f32,
 ) -> ServoInputEventId {
-    assert!(!webview.is_null(), "webview pointer must not be null");
+    if webview.is_null() {
+        return SERVO_INPUT_EVENT_ID_INVALID;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `webview` documented above.
@@ -335,8 +341,12 @@ pub unsafe extern "C" fn servo_webview_notify_keyboard(
     code: *const c_char,
     modifiers: u32,
 ) -> ServoInputEventId {
-    assert!(!webview.is_null(), "webview pointer must not be null");
-    assert!(!key.is_null(), "key pointer must not be null");
+    if webview.is_null() {
+        return SERVO_INPUT_EVENT_ID_INVALID;
+    }
+    if key.is_null() {
+        return SERVO_INPUT_EVENT_ID_INVALID;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `webview` documented above.
@@ -353,7 +363,9 @@ pub unsafe extern "C" fn servo_webview_notify_keyboard(
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `key` documented above.
-    let key = unsafe { CStr::from_ptr(key) }.to_str().unwrap();
+    let Ok(key) = (unsafe { CStr::from_ptr(key) }).to_str() else {
+        return SERVO_INPUT_EVENT_ID_INVALID;
+    };
     let Ok(key) = Key::from_str(key) else {
         warn!("invalid key value: {key}");
         return SERVO_INPUT_EVENT_ID_INVALID;
@@ -364,7 +376,9 @@ pub unsafe extern "C" fn servo_webview_notify_keyboard(
     } else {
         // SAFETY: The caller is assumed to uphold the safety requirements
         // for `code` documented above.
-        let code = unsafe { CStr::from_ptr(code) }.to_str().unwrap();
+        let Ok(code) = (unsafe { CStr::from_ptr(code) }).to_str() else {
+            return SERVO_INPUT_EVENT_ID_INVALID;
+        };
         Code::from_str(code).unwrap_or(Code::Unidentified)
     };
 

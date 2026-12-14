@@ -34,9 +34,16 @@ struct IncomingAttachments {
     memory: Vec<Option<OsIpcSharedMemory>>,
 }
 
+/// Keep only small serialization buffers around between sends. Wiping the
+/// payload after every send avoids retaining message contents and dropping a
+/// large allocation avoids a per-thread high-water mark.
+const MAX_REUSED_OUTGOING_BYTES: usize = 64 * 1024;
+
 thread_local! {
     static OUTGOING: RefCell<Option<OutgoingAttachments>> = const { RefCell::new(None) };
     static INCOMING: RefCell<Option<IncomingAttachments>> = const { RefCell::new(None) };
+    /// Reused serialization buffer; cleared before every send and wiped after it.
+    static OUTGOING_BYTES: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 // Serializers can call send or recv again, or return early. Each message owns its
@@ -348,11 +355,37 @@ where
     /// Send data across the channel to the receiver.
     pub fn send(&self, data: T) -> Result<(), IpcError> {
         let _scope = AttachmentScope::enter(&OUTGOING, OutgoingAttachments::default());
-        let bytes = postcard::to_stdvec(&data).map_err(SerDeError)?;
+        // Serializers may send another message reentrantly; only reuse the
+        // thread-local buffer when it is not already borrowed.
+        let reused: Option<Result<(), IpcError>> = OUTGOING_BYTES.with(|cell| {
+            let Ok(mut bytes) = cell.try_borrow_mut() else {
+                return None;
+            };
+            bytes.clear();
+            let result = (|| -> Result<(), IpcError> {
+                postcard::to_io(&data, &mut *bytes).map_err(SerDeError)?;
+                let attachments = OUTGOING.take().expect("active message");
+                Ok(self
+                    .os_sender
+                    .send(&bytes, attachments.channels, attachments.memory)?)
+            })();
+            bytes.fill(0);
+            bytes.clear();
+            if bytes.capacity() > MAX_REUSED_OUTGOING_BYTES {
+                *bytes = Vec::new();
+            }
+            Some(result)
+        });
+        if let Some(result) = reused {
+            return result;
+        }
+        let mut bytes = postcard::to_stdvec(&data).map_err(SerDeError)?;
         let attachments = OUTGOING.take().expect("active message");
-        Ok(self
+        let result = self
             .os_sender
-            .send(&bytes, attachments.channels, attachments.memory)?)
+            .send(&bytes, attachments.channels, attachments.memory);
+        bytes.fill(0);
+        Ok(result?)
     }
 
     pub fn to_opaque(self) -> OpaqueIpcSender {
@@ -1097,4 +1130,31 @@ fn deserialize_os_ipc_receiver<'de, D: Deserializer<'de>>(
         }
         Ok(channel.to_receiver())
     })
+}
+
+#[cfg(test)]
+mod outgoing_buffer_tests {
+    use super::*;
+
+    #[test]
+    fn small_and_large_sends_do_not_retain_payload_buffers() {
+        let (sender, receiver) = channel::<Vec<u8>>().unwrap();
+        let large = vec![7u8; MAX_REUSED_OUTGOING_BYTES * 2];
+        sender.send(large.clone()).unwrap();
+        assert_eq!(receiver.recv().unwrap(), large);
+        OUTGOING_BYTES.with(|cell| {
+            let bytes = cell.borrow();
+            assert!(bytes.capacity() <= MAX_REUSED_OUTGOING_BYTES);
+            assert!(bytes.is_empty());
+        });
+
+        let (sender, receiver) = channel::<Vec<u8>>().unwrap();
+        sender.send(vec![9u8; 8]).unwrap();
+        assert_eq!(receiver.recv().unwrap(), vec![9u8; 8]);
+        OUTGOING_BYTES.with(|cell| {
+            let bytes = cell.borrow();
+            assert!(bytes.capacity() <= MAX_REUSED_OUTGOING_BYTES);
+            assert!(bytes.is_empty());
+        });
+    }
 }

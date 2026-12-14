@@ -670,7 +670,7 @@ mod tests {
         PortMessageTask {
             destination,
             data: StructuredSerializedData {
-                serialized: vec![value],
+                serialized: vec![value].into(),
                 ..Default::default()
             },
         }

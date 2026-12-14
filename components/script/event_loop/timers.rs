@@ -6,7 +6,7 @@
 
 use std::cell::Cell;
 use std::cmp::{Ord, Ordering};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::default::Default;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -70,7 +70,7 @@ struct OrderingEntry {
 }
 
 // Per-ordering queues map
-type OrderingQueues = FxHashMap<OrderingIdentifier, Vec<OrderingEntry>>;
+type OrderingQueues = FxHashMap<OrderingIdentifier, VecDeque<OrderingEntry>>;
 
 // Active timers map for Run Steps After A Timeout
 type RunStepsActiveMap = FxHashMap<TimerKey, RunStepsDeadline>;
@@ -78,13 +78,23 @@ type RunStepsActiveMap = FxHashMap<TimerKey, RunStepsDeadline>;
 #[derive(Clone, Copy, Debug, Eq, Hash, JSTraceable, MallocSizeOf, Ord, PartialEq, PartialOrd)]
 pub(crate) struct OneshotTimerHandle(i32);
 
+#[derive(Clone, Copy, Debug, Eq, Hash, MallocSizeOf, Ord, PartialEq, PartialOrd)]
+struct TimerDeadline {
+    scheduled_for: Instant,
+    handle: OneshotTimerHandle,
+}
+
 #[derive(DenyPublicFields, JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct OneshotTimers {
     global_scope: Dom<GlobalScope>,
     js_timers: JsTimers,
     next_timer_handle: Cell<OneshotTimerHandle>,
-    timers: DomRefCell<VecDeque<OneshotTimer>>,
+    timers: DomRefCell<FxHashMap<OneshotTimerHandle, OneshotTimer>>,
+    /// Ordered index of timer deadlines; the first entry is the next timer to
+    /// fire (sorted by deadline, then handle for FIFO tie-breaking).
+    #[no_trace]
+    timer_deadlines: DomRefCell<BTreeMap<TimerDeadline, ()>>,
     suspended_since: Cell<Option<Instant>>,
     /// Initially 0, increased whenever the associated document is reactivated
     /// by the amount of ms the document was inactive. The current time can be
@@ -246,40 +256,14 @@ impl OneshotTimerCallback {
     }
 }
 
-impl Ord for OneshotTimer {
-    fn cmp(&self, other: &OneshotTimer) -> Ordering {
-        match self
-            .data
-            .scheduled_for
-            .cmp(&other.data.scheduled_for)
-            .reverse()
-        {
-            Ordering::Equal => self.data.handle.cmp(&other.data.handle).reverse(),
-            res => res,
-        }
-    }
-}
-
-impl PartialOrd for OneshotTimer {
-    fn partial_cmp(&self, other: &OneshotTimer) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Eq for OneshotTimer {}
-impl PartialEq for OneshotTimer {
-    fn eq(&self, other: &OneshotTimer) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-
 impl OneshotTimers {
     pub(crate) fn new(global_scope: &GlobalScope) -> OneshotTimers {
         OneshotTimers {
             global_scope: Dom::from_ref(global_scope),
             js_timers: JsTimers::default(),
             next_timer_handle: Cell::new(OneshotTimerHandle(1)),
-            timers: DomRefCell::new(VecDeque::new()),
+            timers: DomRefCell::new(FxHashMap::default()),
+            timer_deadlines: DomRefCell::new(BTreeMap::new()),
             suspended_since: Cell::new(None),
             suspension_offset: Cell::new(Duration::ZERO),
             expected_event_id: Cell::new(TimerEventId(0)),
@@ -420,21 +404,42 @@ impl OneshotTimers {
             },
             callback,
         };
-        {
-            let mut timers = self.timers.borrow_mut();
-            let insertion_index = timers.binary_search(&timer).err().unwrap();
-            timers.insert(insertion_index, timer);
-        }
+        self.enqueue_timer(timer);
 
         if self.is_next_timer(new_handle) {
             self.schedule_timer_call();
         }
     }
 
+    fn enqueue_timer(&self, timer: OneshotTimer) {
+        let deadline = TimerDeadline {
+            scheduled_for: timer.data.scheduled_for,
+            handle: timer.data.handle,
+        };
+        debug_assert!(!self.timers.borrow().contains_key(&deadline.handle));
+        debug_assert!(!self.timer_deadlines.borrow().contains_key(&deadline));
+        self.timers.borrow_mut().insert(deadline.handle, timer);
+        self.timer_deadlines.borrow_mut().insert(deadline, ());
+    }
+
+    fn next_deadline(&self) -> Option<TimerDeadline> {
+        self.timer_deadlines
+            .borrow()
+            .first_key_value()
+            .map(|(deadline, _)| *deadline)
+    }
+
     pub(crate) fn unschedule_callback(&self, handle: OneshotTimerHandle) {
         let was_next = self.is_next_timer(handle);
 
-        self.timers.borrow_mut().retain(|t| t.data.handle != handle);
+        let removed = self.timers.borrow_mut().remove(&handle);
+        if let Some(timer) = removed {
+            let deadline = TimerDeadline {
+                scheduled_for: timer.data.scheduled_for,
+                handle: timer.data.handle,
+            };
+            self.timer_deadlines.borrow_mut().remove(&deadline);
+        }
 
         if was_next {
             self.invalidate_expected_event_id();
@@ -443,10 +448,8 @@ impl OneshotTimers {
     }
 
     fn is_next_timer(&self, handle: OneshotTimerHandle) -> bool {
-        match self.timers.borrow().back() {
-            None => false,
-            Some(max_timer) => max_timer.data.handle == handle,
-        }
+        self.next_deadline()
+            .is_some_and(|deadline| deadline.handle == handle)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#timer-initialisation-steps>
@@ -466,7 +469,11 @@ impl OneshotTimers {
         let base_time = self.base_time();
 
         // Since the event id was the expected one, at least one timer should be due.
-        if base_time < self.timers.borrow().back().unwrap().data.scheduled_for {
+        let Some(next_deadline) = self.next_deadline() else {
+            warn!("Unexpected timing!");
+            return;
+        };
+        if base_time < next_deadline.scheduled_for {
             warn!("Unexpected timing!");
             return;
         }
@@ -475,13 +482,17 @@ impl OneshotTimers {
         // that were installed during fire of another timer
         let timers_to_run = {
             let mut timers = self.timers.borrow_mut();
-            let mut timers_to_run = Vec::with_capacity(timers.len());
-            loop {
-                if timers.is_empty() || timers.back().unwrap().data.scheduled_for > base_time {
+            let mut deadlines = self.timer_deadlines.borrow_mut();
+            let mut timers_to_run = Vec::with_capacity(deadlines.len());
+            while let Some((&deadline, _)) = deadlines.first_key_value() {
+                if deadline.scheduled_for > base_time {
                     break;
                 }
-
-                timers_to_run.push(timers.pop_back().unwrap().root(cx));
+                deadlines.pop_first();
+                let timer = timers
+                    .remove(&deadline.handle)
+                    .expect("timer deadline index out of sync");
+                timers_to_run.push(timer.root(cx));
             }
             timers_to_run
         };
@@ -505,7 +516,7 @@ impl OneshotTimers {
                         let queues_ref = self.runsteps_queues.borrow();
                         queues_ref
                             .get(ordering_id)
-                            .and_then(|v| v.first().map(|t| t.handle))
+                            .and_then(|v| v.front().map(|t| t.handle))
                     };
                     let is_head = head_handle_opt.is_none_or(|head| head == timer.data.handle);
 
@@ -519,12 +530,7 @@ impl OneshotTimers {
                             },
                             callback: timer.callback.into_traced(),
                         }));
-                        let mut timers = self.timers.borrow_mut();
-                        let idx = timers
-                            .binary_search(rein.as_ref(cx.no_gc()).as_ref().unwrap())
-                            .err()
-                            .unwrap();
-                        timers.insert(idx, rein.take().unwrap());
+                        self.enqueue_timer(rein.take().unwrap());
                         continue;
                     }
 
@@ -553,7 +559,7 @@ impl OneshotTimers {
                         let mut queues_mut = self.runsteps_queues.borrow_mut();
                         if let Some(q) = queues_mut.get_mut(&ordering_id_owned) {
                             if !q.is_empty() {
-                                q.remove(0);
+                                q.pop_front();
                             }
                             if q.is_empty() {
                                 queues_mut.remove(&ordering_id_owned);
@@ -622,13 +628,20 @@ impl OneshotTimers {
             return;
         }
 
-        let timers = self.timers.borrow();
-        let Some(timer) = timers.back() else {
+        let Some(deadline) = self.next_deadline() else {
+            return;
+        };
+        let Some(source) = self
+            .timers
+            .borrow()
+            .get(&deadline.handle)
+            .map(|timer| timer.data.source)
+        else {
             return;
         };
 
         let expected_event_id = self.invalidate_expected_event_id();
-        let context = match timer.data.source {
+        let context = match source {
             TimerSource::FromWorker => {
                 TimerListenerContext::Worker(Trusted::new(&*self.global_scope))
             },
@@ -644,14 +657,14 @@ impl OneshotTimers {
                 .task_manager()
                 .timer_task_source()
                 .to_sendable(),
-            source: timer.data.source,
+            source,
             id: expected_event_id,
         }
         .into_callback();
 
         let event_request = TimerEventRequest {
             callback,
-            duration: timer.data.scheduled_for - self.base_time(),
+            duration: deadline.scheduled_for - self.base_time(),
         };
 
         self.global_scope.schedule_timer(event_request);
@@ -696,6 +709,7 @@ impl OneshotTimers {
 
     pub(crate) fn clear(&self) {
         self.timers.borrow_mut().clear();
+        self.timer_deadlines.borrow_mut().clear();
         self.js_timers.clear();
     }
 }

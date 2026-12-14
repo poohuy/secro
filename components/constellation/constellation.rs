@@ -2576,6 +2576,28 @@ where
         }
     }
 
+    /// Whether the pipeline's own Permissions-Policy (inherited iframe allow
+    /// intersection and response header) allows `feature` for its origin.
+    fn pipeline_allows_feature(&self, pipeline_id: PipelineId, feature: &str) -> bool {
+        let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+            return false;
+        };
+        let Some(origin) = self.committed_document_origin(pipeline_id) else {
+            return false;
+        };
+        let inherited_allows = pipeline
+            .load_data
+            .policy_container
+            .as_ref()
+            .map(|policy| policy.permissions_policy.allows(feature, &origin))
+            .unwrap_or(true);
+        inherited_allows
+            && pipeline
+                .service_worker_document
+                .permissions_policy
+                .allows(feature, &origin)
+    }
+
     fn foreground_document_origin(&self, id: WebViewId, pipeline: PipelineId) -> Option<String> {
         let webview = self.webviews.get(&id)?;
         let origin = self.committed_document_origin(pipeline)?;
@@ -2716,7 +2738,24 @@ where
                     return;
                 }
                 // Redirects, changed addresses and proxy-side DNS need fresh consent.
-                (access.pipeline, load.url.origin())
+                // Attribute that consent to the verified initiator; never to the
+                // navigation target, whose origin could otherwise reuse the answer.
+                let Some(creator) = creator else {
+                    return;
+                };
+                let Some(pipeline) = self.pipelines.get(&creator) else {
+                    return;
+                };
+                if pipeline.webview_id != id
+                    || self.get_activity(creator) != DocumentActivity::FullyActive
+                    || pipeline.event_loop.is_private() != access.private_profile
+                {
+                    return;
+                }
+                let Some(origin) = self.committed_document_origin(creator) else {
+                    return;
+                };
+                (creator, origin.clone())
             } else if pending.certificate_retry.is_some() && creator.is_some() {
                 // A page-initiated navigation retains only this one connection permission.
                 let _ = reply.send(true);
@@ -2861,7 +2900,9 @@ where
                     let _ = request.reply.send(Err(()));
                 },
                 ScriptToConstellationMessage::RequestMediaCapture(_, reply)
-                | ScriptToConstellationMessage::RequestNotificationPermission(reply) => {
+                | ScriptToConstellationMessage::RequestNotificationPermission(reply)
+                | ScriptToConstellationMessage::RequestGeolocationPermission(reply)
+                | ScriptToConstellationMessage::RequestWakeLockPermission(_, reply) => {
                     let _ = reply.send(embedder_traits::AllowOrDeny::Deny);
                 },
                 ScriptToConstellationMessage::RequestFilePicker(_, _, reply) => {
@@ -2939,15 +2980,28 @@ where
                     ));
             },
             ScriptToConstellationMessage::RequestMediaCapture(inputs, reply) => {
-                if self
-                    .pipelines
-                    .get(&source_pipeline_id)
-                    .is_some_and(|pipeline| {
-                        pipeline
-                            .service_worker_document
-                            .capture_policy
-                            .allows(inputs)
-                    })
+                let policy_allows = match inputs {
+                    embedder_traits::CaptureInputs::Audio => {
+                        self.pipeline_allows_feature(source_pipeline_id, "microphone")
+                    },
+                    embedder_traits::CaptureInputs::Video => {
+                        self.pipeline_allows_feature(source_pipeline_id, "camera")
+                    },
+                    embedder_traits::CaptureInputs::AudioVideo => {
+                        self.pipeline_allows_feature(source_pipeline_id, "camera")
+                            && self.pipeline_allows_feature(source_pipeline_id, "microphone")
+                    },
+                };
+                if policy_allows
+                    && self
+                        .pipelines
+                        .get(&source_pipeline_id)
+                        .is_some_and(|pipeline| {
+                            pipeline
+                                .service_worker_document
+                                .capture_policy
+                                .allows(inputs)
+                        })
                 {
                     self.prompt_document_permission(
                         webview_id,
@@ -2960,12 +3014,40 @@ where
                 }
             },
             ScriptToConstellationMessage::RequestNotificationPermission(reply) => {
-                self.prompt_document_permission(
-                    webview_id,
-                    self.notification_prompt_origin(webview_id, source_pipeline_id),
-                    embedder_traits::PermissionFeature::Notifications,
-                    reply,
-                );
+                if self.pipeline_allows_feature(source_pipeline_id, "notifications") {
+                    self.prompt_document_permission(
+                        webview_id,
+                        self.notification_prompt_origin(webview_id, source_pipeline_id),
+                        embedder_traits::PermissionFeature::Notifications,
+                        reply,
+                    );
+                } else {
+                    let _ = reply.send(embedder_traits::AllowOrDeny::Deny);
+                }
+            },
+            ScriptToConstellationMessage::RequestGeolocationPermission(reply) => {
+                if self.pipeline_allows_feature(source_pipeline_id, "geolocation") {
+                    self.prompt_document_permission(
+                        webview_id,
+                        self.foreground_document_origin(webview_id, source_pipeline_id),
+                        embedder_traits::PermissionFeature::Geolocation,
+                        reply,
+                    );
+                } else {
+                    let _ = reply.send(embedder_traits::AllowOrDeny::Deny);
+                }
+            },
+            ScriptToConstellationMessage::RequestWakeLockPermission(type_, reply) => {
+                if self.pipeline_allows_feature(source_pipeline_id, "screen-wake-lock") {
+                    self.prompt_document_permission(
+                        webview_id,
+                        self.foreground_document_origin(webview_id, source_pipeline_id),
+                        embedder_traits::PermissionFeature::ScreenWakeLock(type_),
+                        reply,
+                    );
+                } else {
+                    let _ = reply.send(embedder_traits::AllowOrDeny::Deny);
+                }
             },
             ScriptToConstellationMessage::RequestFilePicker(id, mut request, reply) => {
                 use embedder_traits::{EmbedderControlResponse, FileSelectionSource};
@@ -5671,6 +5753,30 @@ where
         }
     }
 
+    /// Replace the private network profile and wait for the network thread to
+    /// confirm the reset. This is a session boundary barrier: the first request
+    /// of a new private session must never observe the previous HttpState.
+    fn reset_private_network_state(&self) {
+        let Some((sender, receiver)) = generic_channel::channel::<()>() else {
+            return;
+        };
+        if self
+            .private_resource_threads
+            .browser
+            .core_thread
+            .send(net_traits::CoreResourceMsg::ClearPrivateSession(Some(sender)))
+            .is_err()
+        {
+            return;
+        }
+        if receiver
+            .try_recv_timeout(std::time::Duration::from_secs(5))
+            .is_err()
+        {
+            warn!("Private network state reset did not complete in time");
+        }
+    }
+
     #[servo_tracing::instrument(skip_all)]
     fn handle_new_top_level_browsing_context(
         &mut self,
@@ -5695,6 +5801,12 @@ where
             browsing_context_id,
             user_content_manager_id,
         );
+        new_webview.is_private = is_private;
+        if is_private && !self.webviews.values().any(|view| view.is_private) {
+            // 0 -> 1 private session transition: drop any state left by a
+            // previous session before the new document starts loading.
+            self.reset_private_network_state();
+        }
         new_webview.add_pending_change(SessionHistoryChange {
             webview_id,
             browsing_context_id,
@@ -5731,6 +5843,10 @@ where
     /// <https://html.spec.whatwg.org/multipage/#destroy-a-top-level-traversable>
     fn handle_close_top_level_browsing_context(&mut self, webview_id: WebViewId) {
         debug!("{webview_id}: Closing");
+        let closed_private = self
+            .webviews
+            .get(&webview_id)
+            .is_some_and(|webview| webview.is_private);
 
         self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStop);
         self.webdriver_load_status_senders.remove(&webview_id);
@@ -5763,6 +5879,13 @@ where
             for request in webview.session_history_traversal_request_queue.drain(..) {
                 self.notify_embedder_of_completed_session_history_traversal_request(&request);
             }
+        }
+        if closed_private && !self.webviews.values().any(|view| view.is_private) {
+            // 1 -> 0 private session transition: discard the private profile's
+            // cookies, HSTS, caches, pools and pending client contexts.
+            let _ = self.private_resource_threads.browser.core_thread.send(
+                net_traits::CoreResourceMsg::ClearPrivateSession(None),
+            );
         }
 
         debug!("{webview_id}: Closed");
@@ -6173,6 +6296,10 @@ where
             new_browsing_context_id,
             user_content_manager_id,
         );
+        new_webview.is_private = is_opener_private;
+        if is_opener_private && !self.webviews.values().any(|view| view.is_private) {
+            self.reset_private_network_state();
+        }
 
         // Inherit the opener's theme, which is also what script does. This
         // ensures that the two states are in sync.

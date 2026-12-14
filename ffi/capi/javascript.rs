@@ -4,6 +4,7 @@
 
 use std::os::raw::c_char;
 
+use libc::c_void;
 use servo_api::{JSValue, JavaScriptEvaluationError};
 
 /// An opaque struct representing a JavaScript value produced by
@@ -70,13 +71,17 @@ impl From<&JavaScriptEvaluationError> for ServoJavaScriptEvaluationError {
 
 /// Gets the kind of `value`.
 ///
+/// Returns [`ServoJSValueKind::Undefined`] if `value` is null.
+///
 /// # Safety
 ///
-/// The caller must ensure that `value` is a non-null pointer to a
+/// The caller must ensure that `value` is either null or a pointer to a
 /// `ServoJSValue` that is still valid, as documented on `ServoJSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_js_value_kind(value: *const ServoJSValue) -> ServoJSValueKind {
-    assert!(!value.is_null(), "value pointer must not be null");
+    if value.is_null() {
+        return ServoJSValueKind::Undefined;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `value` documented above.
@@ -97,41 +102,45 @@ pub unsafe extern "C" fn servo_js_value_kind(value: *const ServoJSValue) -> Serv
 
 /// Gets the value of a boolean `value`.
 ///
-/// The function panics if `value` is not a boolean.
+/// Returns `false` if `value` is null or not a boolean.
 ///
 /// # Safety
 ///
-/// The caller must ensure that `value` is a non-null pointer to a
+/// The caller must ensure that `value` is either null or a pointer to a
 /// `ServoJSValue` that is still valid, as documented on `ServoJSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_js_value_boolean(value: *const ServoJSValue) -> bool {
-    assert!(!value.is_null(), "value pointer must not be null");
+    if value.is_null() {
+        return false;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `value` documented above.
     match unsafe { &*value } {
         JSValue::Boolean(value) => *value,
-        _ => panic!("value is not a boolean"),
+        _ => false,
     }
 }
 
 /// Gets the value of a number `value`.
 ///
-/// The function panics if `value` is not a number.
+/// Returns `0.0` if `value` is null or not a number.
 ///
 /// # Safety
 ///
-/// The caller must ensure that `value` is a non-null pointer to a
+/// The caller must ensure that `value` is either null or a pointer to a
 /// `ServoJSValue` that is still valid, as documented on `ServoJSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_js_value_number(value: *const ServoJSValue) -> f64 {
-    assert!(!value.is_null(), "value pointer must not be null");
+    if value.is_null() {
+        return 0.0;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `value` documented above.
     match unsafe { &*value } {
         JSValue::Number(value) => *value,
-        _ => panic!("value is not a number"),
+        _ => 0.0,
     }
 }
 
@@ -142,22 +151,24 @@ pub unsafe extern "C" fn servo_js_value_number(value: *const ServoJSValue) -> f6
 /// writes their length in bytes to `length`. The bytes are owned by
 /// `value` and valid for as long as it is.
 ///
-/// The function panics if `value` is not one of those kinds.
+/// Returns null and writes a zero length if `value` is null or not one of
+/// those kinds.
 ///
 /// # Safety
 ///
 /// The caller must ensure that:
 ///
-/// - `value` is a non-null pointer to a `ServoJSValue` that is still
+/// - `value` is either null or a non-null pointer to a `ServoJSValue` that is still
 ///   valid, as documented on `ServoJSValue`.
-/// - `length` is a non-null pointer to writable memory for the length.
+/// - `length` is either null or a non-null pointer to writable memory for the length.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_js_value_string(
     value: *const ServoJSValue,
     length: *mut usize,
 ) -> *const c_char {
-    assert!(!value.is_null(), "value pointer must not be null");
-    assert!(!length.is_null(), "length pointer must not be null");
+    if value.is_null() || length.is_null() {
+        return std::ptr::null();
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `value` documented above.
@@ -167,7 +178,11 @@ pub unsafe extern "C" fn servo_js_value_string(
         JSValue::ShadowRoot(string) |
         JSValue::Frame(string) |
         JSValue::Window(string) => string,
-        _ => panic!("value is not a string, element, shadow root, frame or window"),
+        _ => {
+            // SAFETY: `length` was checked above.
+            unsafe { length.write(0) };
+            return std::ptr::null();
+        },
     };
 
     // SAFETY: The caller is assumed to uphold the safety requirements
@@ -179,49 +194,110 @@ pub unsafe extern "C" fn servo_js_value_string(
 /// Gets the number of items of an array `value`, or of entries of an
 /// object `value`.
 ///
-/// The function panics if `value` is not an array or an object.
+/// Returns zero if `value` is null or not an array or an object.
 ///
 /// # Safety
 ///
-/// The caller must ensure that `value` is a non-null pointer to a
+/// The caller must ensure that `value` is either null or a pointer to a
 /// `ServoJSValue` that is still valid, as documented on `ServoJSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_js_value_length(value: *const ServoJSValue) -> usize {
-    assert!(!value.is_null(), "value pointer must not be null");
+    if value.is_null() {
+        return 0;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `value` documented above.
     match unsafe { &*value } {
         JSValue::Array(items) => items.len(),
         JSValue::Object(entries) => entries.len(),
-        _ => panic!("value is not an array or an object"),
+        _ => 0,
     }
 }
 
 /// Gets the item at `index` of an array `value`.
 ///
 /// Returns a handle to the item, which is owned by `value` and valid
-/// for as long as it is.
-///
-/// The function panics if `value` is not an array or `index` is not
-/// below its length.
+/// for as long as it is. Returns null if `value` is null, not an array, or
+/// `index` is out of bounds.
 ///
 /// # Safety
 ///
-/// The caller must ensure that `value` is a non-null pointer to a
+/// The caller must ensure that `value` is either null or a pointer to a
 /// `ServoJSValue` that is still valid, as documented on `ServoJSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_js_value_array_item(
     value: *const ServoJSValue,
     index: usize,
 ) -> *const ServoJSValue {
-    assert!(!value.is_null(), "value pointer must not be null");
+    if value.is_null() {
+        return std::ptr::null();
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `value` documented above.
     match unsafe { &*value } {
-        JSValue::Array(items) => &items[index],
-        _ => panic!("value is not an array"),
+        JSValue::Array(items) => items
+            .get(index)
+            .map_or(std::ptr::null(), |item| item as *const ServoJSValue),
+        _ => std::ptr::null(),
+    }
+}
+
+/// A visitor called for each entry of an object `ServoJSValue` by
+/// `servo_js_value_object_visit`.
+///
+/// The callback receives the key bytes (not NUL terminated) and a pointer to
+/// the entry value. Both are valid only for the duration of the callback.
+/// `user_data` is the pointer passed to `servo_js_value_object_visit`.
+pub type ServoJSValueObjectVisitor = unsafe extern "C" fn(
+    key: *const c_char,
+    key_length: usize,
+    value: *const ServoJSValue,
+    user_data: *mut c_void,
+);
+
+/// Visits every entry of an object `value` once, without indexed re-scans of
+/// the underlying map.
+///
+/// Does nothing if `value` is null, not an object, or `visitor` is null.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+///
+/// - `value` is either null or a non-null pointer to a `ServoJSValue` that is still valid,
+///   as documented on `ServoJSValue`.
+/// - `visitor` is either null or a valid C ABI function matching the signature shown and
+///   does not unwind across the FFI boundary. It must not call back into
+///   `value` mutably or retain the pointers it receives after returning.
+/// - `user_data` is valid for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn servo_js_value_object_visit(
+    value: *const ServoJSValue,
+    visitor: ServoJSValueObjectVisitor,
+    user_data: *mut c_void,
+) {
+    if value.is_null() || (visitor as usize) == 0 {
+        return;
+    }
+
+    // SAFETY: The caller is assumed to uphold the safety requirements
+    // for `value` documented above.
+    if let JSValue::Object(entries) = unsafe { &*value } {
+        for (key, entry) in entries {
+            // SAFETY: The visitor is assumed to uphold the safety
+            // requirements documented above. Pointers remain valid for
+            // the duration of the callback.
+            unsafe {
+                visitor(
+                    key.as_ptr() as *const c_char,
+                    key.len(),
+                    entry as *const ServoJSValue,
+                    user_data,
+                );
+            }
+        }
     }
 }
 
@@ -233,30 +309,36 @@ pub unsafe extern "C" fn servo_js_value_array_item(
 /// writes their length in bytes to `length`. The bytes are owned by
 /// `value` and valid for as long as it is.
 ///
-/// The function panics if `value` is not an object or `index` is not
-/// below its length.
+/// Returns null and writes a zero length if `value` is null, not an object,
+/// or `index` is out of bounds.
 ///
 /// # Safety
 ///
 /// The caller must ensure that:
 ///
-/// - `value` is a non-null pointer to a `ServoJSValue` that is still
+/// - `value` is either null or a non-null pointer to a `ServoJSValue` that is still
 ///   valid, as documented on `ServoJSValue`.
-/// - `length` is a non-null pointer to writable memory for the length.
+/// - `length` is either null or a non-null pointer to writable memory for the length.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_js_value_object_key(
     value: *const ServoJSValue,
     index: usize,
     length: *mut usize,
 ) -> *const c_char {
-    assert!(!value.is_null(), "value pointer must not be null");
-    assert!(!length.is_null(), "length pointer must not be null");
+    if value.is_null() || length.is_null() {
+        return std::ptr::null();
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `value` documented above.
     let key = match unsafe { &*value } {
-        JSValue::Object(entries) => entries.keys().nth(index).expect("index out of bounds"),
-        _ => panic!("value is not an object"),
+        JSValue::Object(entries) => entries.iter().nth(index).map(|(key, _)| key),
+        _ => None,
+    };
+    let Some(key) = key else {
+        // SAFETY: `length` was checked above.
+        unsafe { length.write(0) };
+        return std::ptr::null();
     };
 
     // SAFETY: The caller is assumed to uphold the safety requirements
@@ -270,26 +352,29 @@ pub unsafe extern "C" fn servo_js_value_object_key(
 /// `servo_js_value_object_key`.
 ///
 /// Returns a handle to the entry's value, which is owned by `value` and
-/// valid for as long as it is.
-///
-/// The function panics if `value` is not an object or `index` is not
-/// below its length.
+/// valid for as long as it is. Returns null if `value` is null, not an
+/// object, or `index` is out of bounds.
 ///
 /// # Safety
 ///
-/// The caller must ensure that `value` is a non-null pointer to a
+/// The caller must ensure that `value` is either null or a pointer to a
 /// `ServoJSValue` that is still valid, as documented on `ServoJSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_js_value_object_value(
     value: *const ServoJSValue,
     index: usize,
 ) -> *const ServoJSValue {
-    assert!(!value.is_null(), "value pointer must not be null");
+    if value.is_null() {
+        return std::ptr::null();
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `value` documented above.
     match unsafe { &*value } {
-        JSValue::Object(entries) => entries.values().nth(index).expect("index out of bounds"),
-        _ => panic!("value is not an object"),
+        JSValue::Object(entries) => entries
+            .iter()
+            .nth(index)
+            .map_or(std::ptr::null(), |(_, value)| value as *const ServoJSValue),
+        _ => std::ptr::null(),
     }
 }

@@ -28,7 +28,9 @@ use js::context::{JSContext, NoGC};
 use markup5ever::TokenizerResult;
 use mime::{self, Mime};
 use net_traits::mime_classifier::{ApacheBugFlag, MediaType, MimeClassifier, NoSniffFlag};
-use net_traits::policy_container::{PolicyContainer, parse_csp_list_from_metadata};
+use net_traits::policy_container::{
+    PermissionsPolicy, PolicyContainer, parse_csp_list_from_metadata,
+};
 use net_traits::response::RedirectTaint;
 use net_traits::{
     FetchMetadata, LoadContext, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
@@ -1080,6 +1082,12 @@ impl ParserContext {
             embedder_policy: Default::default(),
             // Step 5. Set result's referrer policy to the result of parsing the `Referrer-Policy` header given response. [REFERRERPOLICY]
             referrer_policy: ReferrerPolicy::parse_header_for_response(&metadata.headers),
+            // Permissions-Policy is narrowed further by the inherited document
+            // policy when navigation parameters are created.
+            permissions_policy: PermissionsPolicy::from_headers(
+                metadata.headers.as_deref(),
+                &metadata.final_url,
+            ),
         }
     }
 
@@ -1431,7 +1439,12 @@ impl ParserContext {
         // Step 21.9. Set responsePolicyContainer to the result of creating a
         // policy container from a fetch response given response and request's
         // reserved client.
-        let (policy_container, endpoints_list, link_headers, content_language, redirect_taint) =
+        let inherited_permissions_policy = self
+            .navigation_params
+            .policy_container
+            .permissions_policy
+            .clone();
+        let (mut policy_container, endpoints_list, link_headers, content_language, redirect_taint) =
             metadata
                 .as_ref()
                 .map(|metadata| {
@@ -1452,6 +1465,10 @@ impl ParserContext {
                     )
                 })
                 .unwrap_or_default();
+        // Permissions-Policy is the intersection of the response header and the
+        // policy inherited from the parent document (including iframe `allow`).
+        policy_container.permissions_policy = inherited_permissions_policy
+            .intersect(&policy_container.permissions_policy);
 
         // Step 21.10. Set finalSandboxFlags to the union of targetSnapshotParams's
         // sandboxing flags and responsePolicyContainer's CSP list's CSP-derived

@@ -224,7 +224,7 @@ impl Snapshot {
     }
 
     pub fn get_rect(&self, rect: Rect<u32>) -> Self {
-        let data = rgba8_get_rect(self.as_raw_bytes(), self.size(), rect).to_vec();
+        let data = rgba8_get_rect(self.as_raw_bytes(), self.size(), rect).into_owned();
         Self::from_vec(rect.size, self.format, self.alpha_mode, data)
     }
 

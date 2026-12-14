@@ -9,16 +9,16 @@ use script_bindings::codegen::GenericBindings::SubtleCryptoBinding::KeyFormat;
 use script_bindings::error::Error;
 use script_bindings::root::DomRoot;
 
-use crate::cryptokey::{CryptoKey, Handle, KeyUsageSliceHelper};
+use crate::cryptokey::{CryptoKeyData, CryptoKey, Handle, KeyUsageSliceHelper};
 use crate::subtlecrypto::{
     Algorithm, Argon2Params, CryptoAlgorithm, KeyAlgorithm, KeyAlgorithmAndDerivatives,
 };
 use crate::traits::Equivalence;
 
 /// <https://wicg.github.io/webcrypto-modern-algos/#argon2-operations-derive-bits>
-pub(crate) fn derive_bits<D: Equivalence>(
+pub(crate) fn derive_bits(
     normalized_algorithm: &Argon2Params,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     length: Option<u32>,
 ) -> Result<Vec<u8>, Error> {
     // Step 1. If length is null, or is less than 32 (4*8), then throw an OperationError.

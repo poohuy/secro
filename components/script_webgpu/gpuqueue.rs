@@ -214,7 +214,38 @@ where
         let texture_cv = destination.try_convert()?;
         let texture_layout = data_layout.convert();
         let write_size = (&size).try_convert()?;
-        let final_data = GenericSharedMemory::from_bytes(bytes);
+        // Stage only the byte range the upload can consume. For layouts whose
+        // required size depends on format block geometry (no bytes_per_row, or
+        // multiple depth layers without rows_per_image), keep the full view so
+        // downstream validation reports the same errors.
+        let staged = if write_size.width == 0 ||
+            write_size.height == 0 ||
+            write_size.depth_or_array_layers == 0
+        {
+            &bytes[0..0]
+        } else if let Some(bytes_per_row) = data_layout.bytes_per_row &&
+            (write_size.depth_or_array_layers <= 1 || data_layout.rows_per_image.is_some())
+        {
+            let rows_per_image = data_layout
+                .rows_per_image
+                .unwrap_or(write_size.height) as u64;
+            let total_rows = rows_per_image
+                .saturating_mul(write_size.depth_or_array_layers as u64);
+            let staged_end = data_layout
+                .offset
+                .saturating_add((bytes_per_row as u64).saturating_mul(total_rows));
+            let staged_start = data_layout.offset as usize;
+            if staged_end <= len &&
+                staged_start <= staged_end as usize
+            {
+                &bytes[staged_start..staged_end as usize]
+            } else {
+                bytes
+            }
+        } else {
+            bytes
+        };
+        let final_data = GenericSharedMemory::from_bytes(staged);
 
         if let Err(e) = self.channel.0.send(WebGPURequest::WriteTexture {
             device_id: self.device.get().unwrap().id().0,

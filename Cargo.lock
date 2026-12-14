@@ -2525,14 +2525,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gaol"
-version = "0.2.1"
-dependencies = [
- "libc",
- "log",
-]
-
-[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7136,7 +7128,6 @@ dependencies = [
  "env_logger",
  "euclid",
  "futures",
- "gaol",
  "gleam",
  "glow 0.17.0",
  "gstreamer",
@@ -7181,6 +7172,7 @@ dependencies = [
  "servo-paint-api",
  "servo-profile",
  "servo-profile-traits",
+ "servo-sandbox",
  "servo-script",
  "servo-script-traits",
  "servo-storage",
@@ -7398,7 +7390,6 @@ dependencies = [
  "content-security-policy",
  "crossbeam-channel",
  "euclid",
- "gaol",
  "ipc-channel",
  "keyboard-types",
  "log",
@@ -7425,6 +7416,7 @@ dependencies = [
  "servo-net-traits",
  "servo-paint-api",
  "servo-profile-traits",
+ "servo-sandbox",
  "servo-script-traits",
  "servo-storage-traits",
  "servo-tracing",
@@ -8308,6 +8300,15 @@ dependencies = [
  "servo-malloc-size-of",
  "time",
  "tracing",
+]
+
+[[package]]
+name = "servo-sandbox"
+version = "0.9.0"
+dependencies = [
+ "libc",
+ "log",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

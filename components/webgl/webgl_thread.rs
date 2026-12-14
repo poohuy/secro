@@ -2666,9 +2666,41 @@ impl WebGLImpl {
         }
     }
 
+    /// Returns the byte size of a compressed image with the given dimensions, or
+    /// `None` if `format` is not compressed.
+    fn compressed_image_size(format: TexFormat, width: u32, height: u32) -> Option<usize> {
+        let (block_width, block_height, bytes_per_block) = format.compressed_block_layout()?;
+        let blocks_x = width.div_ceil(block_width) as usize;
+        let blocks_y = height.div_ceil(block_height) as usize;
+        Some(blocks_x * blocks_y * bytes_per_block as usize)
+    }
+
+    /// Returns how many rows of a compressed image fit into `max_chunk_bytes`.
+    ///
+    /// The result is a multiple of `block_height`, so each upload after the first
+    /// starts at a block-aligned `y` offset. At least one block row is always
+    /// returned, even when a single block row exceeds the chunk cap.
+    fn compressed_chunk_rows(
+        block_width: u32,
+        block_height: u32,
+        bytes_per_block: u32,
+        level_width: u32,
+        max_chunk_bytes: usize,
+    ) -> u32 {
+        let blocks_x = level_width.div_ceil(block_width) as usize;
+        let row_bytes = blocks_x * bytes_per_block as usize;
+        let blocks_per_chunk = (max_chunk_bytes / row_bytes).max(1);
+        let rows_per_chunk = blocks_per_chunk.saturating_mul(block_height as usize);
+        u32::try_from(rows_per_chunk).unwrap_or(u32::MAX)
+    }
+
     /// Zero-initializes a texture after texStorage allocation using tex_sub_image_2d or tex_sub_image_3d.
     /// This is required by WebGL for security to prevent information leakage
     /// from uninitialized GPU memory without causing state corruption or format incompatibility.
+    ///
+    /// Compressed formats are initialized by uploading zero-filled compressed blocks with
+    /// compressedTexSubImage2D/3D: zero bytes are a valid compressed image for every supported
+    /// compressed format and cover all allocated levels, faces and array layers.
     fn zero_initialize_texture(
         gl: &Gl,
         target: u32,
@@ -2678,10 +2710,58 @@ impl WebGLImpl {
         depth: u32,
         levels: u32,
     ) {
-        // TODO: Zero-initialize compressed formats with compressedTexSubImage2D/3D.
-        if internal_format.is_compressed() {
-            return;
+        // Uploads of zeros must not be redirected through a bound PIXEL_UNPACK_BUFFER or
+        // depend on a non-default UNPACK_ALIGNMENT.
+        let prev_pbo = unsafe { gl.get_parameter_i32(gl::PIXEL_UNPACK_BUFFER_BINDING) };
+        let prev_unpack_alignment = unsafe { gl.get_parameter_i32(gl::UNPACK_ALIGNMENT) };
+        if prev_pbo != 0 {
+            unsafe { gl.bind_buffer(gl::PIXEL_UNPACK_BUFFER, None) };
         }
+        unsafe { gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, 1) };
+
+        if let Some(block_layout) = internal_format.compressed_block_layout() {
+            Self::zero_initialize_compressed_texture(
+                gl,
+                target,
+                internal_format,
+                block_layout,
+                width,
+                height,
+                depth,
+                levels,
+            );
+        } else {
+            Self::zero_initialize_uncompressed_texture(
+                gl,
+                target,
+                internal_format,
+                width,
+                height,
+                depth,
+                levels,
+            );
+        }
+
+        if prev_pbo != 0 {
+            unsafe {
+                gl.bind_buffer(
+                    gl::PIXEL_UNPACK_BUFFER,
+                    NonZeroU32::new(prev_pbo as u32).map(gl::NativeBuffer),
+                );
+            }
+        }
+        unsafe { gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, prev_unpack_alignment) };
+    }
+
+    fn zero_initialize_uncompressed_texture(
+        gl: &Gl,
+        target: u32,
+        internal_format: TexFormat,
+        width: u32,
+        height: u32,
+        depth: u32,
+        levels: u32,
+    ) {
         let Some(&data_type) = internal_format.compatible_data_types().first() else {
             return;
         };
@@ -2693,13 +2773,6 @@ impl WebGLImpl {
         } else {
             data_type.as_gl_constant()
         };
-
-        // Temporarily unbind PIXEL_UNPACK_BUFFER if bound.
-        let prev_pbo = unsafe { gl.get_parameter_i32(gl::PIXEL_UNPACK_BUFFER_BINDING) };
-        if prev_pbo != 0 {
-            unsafe { gl.bind_buffer(gl::PIXEL_UNPACK_BUFFER, None) };
-        }
-        unsafe { gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, 1) };
 
         // Upload in bands of rows using a buffer capped to at most 1 MiB to avoid OOM crashes on huge textures.
         const MAX_CHUNK_BYTES: usize = 1024 * 1024;
@@ -2776,13 +2849,98 @@ impl WebGLImpl {
                 }
             }
         }
+    }
 
-        if prev_pbo != 0 {
-            unsafe {
-                gl.bind_buffer(
-                    gl::PIXEL_UNPACK_BUFFER,
-                    NonZeroU32::new(prev_pbo as u32).map(gl::NativeBuffer),
-                );
+    fn zero_initialize_compressed_texture(
+        gl: &Gl,
+        target: u32,
+        internal_format: TexFormat,
+        block_layout: (u32, u32, u32),
+        width: u32,
+        height: u32,
+        depth: u32,
+        levels: u32,
+    ) {
+        let (block_width, block_height, bytes_per_block) = block_layout;
+        let format = internal_format.as_gl_constant();
+
+        // Upload in bands of block rows using a buffer capped to at most 1 MiB to avoid OOM crashes on huge textures.
+        const MAX_CHUNK_BYTES: usize = 1024 * 1024;
+        let mut zeros = Vec::new();
+
+        let is_3d_target = target == gl::TEXTURE_3D || target == gl::TEXTURE_2D_ARRAY;
+
+        for level in 0..levels {
+            let level_width = (width >> level).max(1);
+            let level_height = (height >> level).max(1);
+            let blocks_x = level_width.div_ceil(block_width) as usize;
+            let row_bytes = blocks_x * bytes_per_block as usize;
+            // Offsets must stay aligned to block rows; the last band may end at the
+            // texture edge with a partial block row.
+            let blocks_per_chunk = (MAX_CHUNK_BYTES / row_bytes).max(1);
+            let rows_per_chunk = blocks_per_chunk.saturating_mul(block_height as usize);
+            let rows_per_chunk = u32::try_from(rows_per_chunk).unwrap_or(u32::MAX);
+
+            let level_depth = if target == gl::TEXTURE_3D {
+                (depth >> level).max(1)
+            } else {
+                depth
+            };
+
+            let num_images = match target {
+                gl::TEXTURE_CUBE_MAP => 6,
+                gl::TEXTURE_3D => level_depth,
+                gl::TEXTURE_2D_ARRAY => depth,
+                _ => 1,
+            };
+
+            for img in 0..num_images {
+                let mut y = 0;
+                while y < level_height {
+                    let rows = (level_height - y).min(rows_per_chunk);
+                    let upload_bytes =
+                        Self::compressed_image_size(internal_format, level_width, rows)
+                            .expect("compressed formats have a block layout");
+                    if zeros.len() < upload_bytes {
+                        zeros.resize(upload_bytes, 0);
+                    }
+                    let slice = &zeros[..upload_bytes];
+
+                    unsafe {
+                        if is_3d_target {
+                            gl.compressed_tex_sub_image_3d(
+                                target,
+                                level as i32,
+                                0,
+                                y as i32,
+                                img as i32,
+                                level_width as i32,
+                                rows as i32,
+                                1,
+                                format,
+                                glow::CompressedPixelUnpackData::Slice(slice),
+                            );
+                        } else {
+                            let img_target = if target == gl::TEXTURE_CUBE_MAP {
+                                gl::TEXTURE_CUBE_MAP_POSITIVE_X + img
+                            } else {
+                                target
+                            };
+                            gl.compressed_tex_sub_image_2d(
+                                img_target,
+                                level as i32,
+                                0,
+                                y as i32,
+                                level_width as i32,
+                                rows as i32,
+                                format,
+                                glow::CompressedPixelUnpackData::Slice(slice),
+                            );
+                        }
+                    }
+
+                    y += rows;
+                }
             }
         }
     }
@@ -3520,13 +3678,16 @@ fn flip_pixels_y(
     let stride = (width * cpp + unpacking_alignment - 1) & !(unpacking_alignment - 1);
 
     let mut flipped = Vec::<u8>::with_capacity(pixels.len());
+    let padding = stride - width * cpp;
 
     for y in 0..height {
         let flipped_y = height - 1 - y;
         let start = flipped_y * stride;
 
         flipped.extend_from_slice(&pixels[start..(start + width * cpp)]);
-        flipped.extend(vec![0u8; stride - width * cpp]);
+        if padding > 0 {
+            flipped.resize(flipped.len() + padding, 0);
+        }
     }
 
     flipped
@@ -3783,6 +3944,93 @@ mod tests {
             ),
             8
         );
+    }
+
+    #[test]
+    fn test_compressed_block_layouts() {
+        for (format, expected) in [
+            (TexFormat::CompressedRgbS3tcDxt1, Some((4, 4, 8))),
+            (TexFormat::CompressedRgbaS3tcDxt1, Some((4, 4, 8))),
+            (TexFormat::CompressedRgbaS3tcDxt3, Some((4, 4, 16))),
+            (TexFormat::CompressedRgbaS3tcDxt5, Some((4, 4, 16))),
+            (TexFormat::CompressedRgbEtc1, Some((4, 4, 8))),
+            (TexFormat::RGBA8, None),
+            (TexFormat::RGB8, None),
+            (TexFormat::RGBA32f, None),
+        ] {
+            assert_eq!(format.compressed_block_layout(), expected, "{format:?}");
+            assert_eq!(format.is_compressed(), expected.is_some(), "{format:?}");
+        }
+    }
+
+    #[test]
+    fn test_compressed_image_size() {
+        assert_eq!(
+            WebGLImpl::compressed_image_size(TexFormat::CompressedRgbS3tcDxt1, 4, 4),
+            Some(8)
+        );
+        // Non-multiple-of-block dimensions round up to whole blocks.
+        assert_eq!(
+            WebGLImpl::compressed_image_size(TexFormat::CompressedRgbS3tcDxt1, 5, 5),
+            Some(32)
+        );
+        assert_eq!(
+            WebGLImpl::compressed_image_size(TexFormat::CompressedRgbaS3tcDxt5, 1, 1),
+            Some(16)
+        );
+        assert_eq!(
+            WebGLImpl::compressed_image_size(TexFormat::CompressedRgbaS3tcDxt5, 1024, 512),
+            Some(256 * 128 * 16)
+        );
+        assert_eq!(
+            WebGLImpl::compressed_image_size(TexFormat::RGBA8, 4, 4),
+            None
+        );
+    }
+
+    #[test]
+    fn test_compressed_chunking_covers_level_once() {
+        const MAX_CHUNK_BYTES: usize = 1024 * 1024;
+        for (format, width, height) in [
+            (TexFormat::CompressedRgbS3tcDxt1, 4, 4),
+            (TexFormat::CompressedRgbS3tcDxt1, 5, 7),
+            (TexFormat::CompressedRgbaS3tcDxt5, 1024, 1025),
+            (TexFormat::CompressedRgbaS3tcDxt5, 4096, 4097),
+            (TexFormat::CompressedRgbaS3tcDxt3, 8, 1),
+        ] {
+            let (block_width, block_height, bytes_per_block) =
+                format.compressed_block_layout().unwrap();
+            let rows_per_chunk = WebGLImpl::compressed_chunk_rows(
+                block_width,
+                block_height,
+                bytes_per_block,
+                width,
+                MAX_CHUNK_BYTES,
+            );
+            assert!(rows_per_chunk >= block_height);
+            assert!(rows_per_chunk.is_multiple_of(block_height));
+
+            let mut y = 0;
+            let mut uploaded = 0;
+            while y < height {
+                let rows = (height - y).min(rows_per_chunk);
+                // Every upload starts on a block row; only the final upload may
+                // end with a partial block row at the texture edge.
+                assert!(y.is_multiple_of(block_height));
+                assert!(rows.is_multiple_of(block_height) || y + rows == height);
+                let bytes = WebGLImpl::compressed_image_size(format, width, rows).unwrap();
+                if rows.is_multiple_of(block_height) {
+                    assert!(bytes <= MAX_CHUNK_BYTES);
+                }
+                uploaded += bytes;
+                y += rows;
+            }
+            assert_eq!(y, height);
+            assert_eq!(
+                uploaded,
+                WebGLImpl::compressed_image_size(format, width, height).unwrap()
+            );
+        }
     }
 
     #[test]

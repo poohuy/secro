@@ -19,7 +19,7 @@ use headers::{
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use hyper_serde::Serde;
-use log::{debug, error, info};
+use log::{debug, error, info, trace};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::http_status::HttpStatus;
@@ -467,9 +467,7 @@ impl HttpCache {
                 .drain()
                 .filter_map(|(key, entry)| Some((disk_cache.queue_write(key, generation)?, entry)))
                 .collect();
-            for (write, entry) in writes {
-                write.store(entry).await;
-            }
+            disk_cache.store_batch(writes).await;
         }
     }
 }
@@ -497,7 +495,7 @@ impl Lifecycle<CacheKey, CacheEntry> for MemoryCacheLifecycle {
             .try_read()
             .map(|cached_resources| cached_resources.iter().any(|resource| !resource.is_done()))
             .unwrap_or(true);
-        info!("Key {key:?} is pinned",);
+        trace!("Key {key:?} is pinned");
         pinned
     }
 
@@ -992,30 +990,52 @@ pub(crate) fn construct_response(
         return None;
     }
 
-    let mut candidates: Vec<_> = cache_result
-        .iter()
-        .filter(|resource| resource.can_be_used_to_answer(request))
-        .collect();
-
-    // Select the most recent suitable response by its origin date, regardless
-    // of the order in which competing requests completed locally.
-    if candidates.len() > 1 {
-        candidates.sort_by_cached_key(|resource| {
-            let headers = resource.metadata.headers.read();
-            let date = headers.typed_get::<Date>().map(SystemTime::from);
-            (
-                date.unwrap_or(resource.last_validated),
-                resource.last_validated,
-            )
-        });
-    }
-
-    // Support for range requests
+    // Support for range requests needs the complete ordered candidate list.
     if request.headers.contains_key(header::RANGE) {
         let range = RequestedRange::from_headers(&request.headers)?;
+        let mut candidates: Vec<_> = cache_result
+            .iter()
+            .filter(|resource| resource.can_be_used_to_answer(request))
+            .collect();
+        if candidates.len() > 1 {
+            candidates.sort_by_cached_key(|resource| candidate_order_key(resource));
+        }
         return handle_range_request(request, candidates.as_slice(), range, done_chan);
     }
 
+    // Select the most recent suitable response by its origin date, regardless
+    // of the order in which competing requests completed locally. A single
+    // pass avoids allocating and sorting a candidate list for ordinary hits.
+    let best_index = cache_result
+        .iter()
+        .enumerate()
+        .filter(|(_, resource)| resource.can_be_used_to_answer(request))
+        .max_by_key(|(_, resource)| candidate_order_key(resource))
+        .map(|(index, _)| index);
+    if let Some(index) = best_index {
+        let cached_resource = &cache_result[index];
+        let cached_headers = cached_resource.metadata.headers.read();
+        if let Some(cached_response) =
+            create_cached_response(request, cached_resource, &cached_headers, done_chan)
+        {
+            return Some(cached_response);
+        }
+    }
+
+    // A candidate that passed the cheap usability check can still be rejected
+    // when constructing the response. Preserve the previous fallback order for
+    // that exceptional case.
+    let mut candidates: Vec<_> = cache_result
+        .iter()
+        .enumerate()
+        .filter(|(index, resource)| {
+            Some(*index) != best_index && resource.can_be_used_to_answer(request)
+        })
+        .map(|(_, resource)| resource)
+        .collect();
+    if candidates.len() > 1 {
+        candidates.sort_by_cached_key(|resource| candidate_order_key(resource));
+    }
     while let Some(cached_resource) = candidates.pop() {
         let cached_headers = cached_resource.metadata.headers.read();
         let cached_response =
@@ -1027,6 +1047,15 @@ pub(crate) fn construct_response(
     debug!("couldn't find an appropriate response, not caching");
     // The cache wasn't able to construct anything.
     None
+}
+
+fn candidate_order_key(resource: &CachedResource) -> (SystemTime, SystemTime) {
+    let headers = resource.metadata.headers.read();
+    let date = headers.typed_get::<Date>().map(SystemTime::from);
+    (
+        date.unwrap_or(resource.last_validated),
+        resource.last_validated,
+    )
 }
 
 /// Freshening Stored Responses upon Validation.

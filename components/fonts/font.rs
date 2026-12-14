@@ -975,8 +975,18 @@ impl Font {
                 font_features: font_features.clone(),
             };
 
-            if let Some(shaped_text) = self.cached_shape_data.write().shaped_text.get(&key) {
-                return shaped_text.clone();
+            {
+                let cache = self.cached_shape_data.read();
+                if let Some(shaped_text) = cache.shaped_text.peek(&key) {
+                    let shaped_text = shaped_text.clone();
+                    drop(cache);
+                    // Promote the entry in the LRU order without blocking other
+                    // readers if the cache is currently being written.
+                    if let Some(mut cache) = self.cached_shape_data.try_write() {
+                        cache.shaped_text.get(&key);
+                    }
+                    return shaped_text;
+                }
             }
             lookup_key = Some(key);
         }

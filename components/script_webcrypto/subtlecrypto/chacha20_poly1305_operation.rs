@@ -6,7 +6,7 @@ use chacha20poly1305::aead::Generate;
 use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, Key, KeyInit};
 use js::context::JSContext;
 use script_bindings::codegen::GenericBindings::CryptoKeyBinding::{
-    CryptoKeyMethods, KeyType, KeyUsage,
+    KeyType, KeyUsage,
 };
 use script_bindings::codegen::GenericBindings::SubtleCryptoBinding::{JsonWebKey, KeyFormat};
 use script_bindings::error::Error;
@@ -14,7 +14,7 @@ use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
 use zeroize::Zeroizing;
 
-use crate::cryptokey::{CryptoKey, Handle, KeyUsageSliceHelper};
+use crate::cryptokey::{CryptoKeyData, CryptoKey, Handle, KeyUsageSliceHelper};
 use crate::subtlecrypto::{
     AeadParams, CryptoAlgorithm, ExportedKey, JsonWebKeyHelper, JwkStringField, KeyAlgorithm,
     KeyAlgorithmAndDerivatives,
@@ -22,9 +22,9 @@ use crate::subtlecrypto::{
 use crate::traits::Equivalence;
 
 /// <https://wicg.github.io/webcrypto-modern-algos/#chacha20-poly1305-operations-encrypt>
-pub(crate) fn encrypt<D: Equivalence>(
+pub(crate) fn encrypt(
     normalized_algorithm: &AeadParams,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, Error> {
     // Step 1. If the iv member of normalizedAlgorithm does not have a length of 12 bytes, then
@@ -83,9 +83,9 @@ pub(crate) fn encrypt<D: Equivalence>(
 }
 
 /// <https://wicg.github.io/webcrypto-modern-algos/#chacha20-poly1305-operations-decrypt>
-pub(crate) fn decrypt<D: Equivalence>(
+pub(crate) fn decrypt(
     normalized_algorithm: &AeadParams,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, Error> {
     // Step 1. If the iv member of normalizedAlgorithm does not have a length of 12 bytes, then
@@ -332,9 +332,9 @@ pub(crate) fn import_key<D: Equivalence>(
 }
 
 /// <https://wicg.github.io/webcrypto-modern-algos/#chacha20-poly1305-operations-export-key>
-pub(crate) fn export_key<D: Equivalence>(
+pub(crate) fn export_key(
     format: KeyFormat,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
 ) -> Result<ExportedKey, Error> {
     // Step 1. If the underlying cryptographic key material represented by the [[handle]] internal
     // slot of key cannot be accessed, then throw an OperationError.
@@ -378,7 +378,7 @@ pub(crate) fn export_key<D: Equivalence>(
 
             // Step 2.6. Set the ext attribute of jwk to equal the [[extractable]] internal slot of
             // key.
-            jwk.ext = Some(key.Extractable());
+            jwk.ext = Some(key.extractable());
 
             // Step 2.7. Let result be jwk.
             ExportedKey::new_jwk(jwk)

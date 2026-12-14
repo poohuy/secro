@@ -14,6 +14,7 @@ use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_base::generic_channel;
 use servo_base::generic_channel::GenericCallback;
 use servo_config::pref;
+use servo_constellation_traits::ScriptToConstellationMessage;
 
 use crate::conversions::Convert;
 use crate::dom::RootedPromise;
@@ -370,12 +371,46 @@ pub(crate) fn request_permission_to_use(
     descriptor_permission_state(name, Some(global_scope))
 }
 
+fn document_permission_message(
+    name: PermissionName,
+    callback: GenericCallback<AllowOrDeny>,
+) -> Option<ScriptToConstellationMessage> {
+    match name {
+        PermissionName::Geolocation => {
+            Some(ScriptToConstellationMessage::RequestGeolocationPermission(callback))
+        },
+        PermissionName::Screen_wake_lock => Some(
+            ScriptToConstellationMessage::RequestWakeLockPermission(WakeLockType::Screen, callback),
+        ),
+        _ => None,
+    }
+}
+
 fn prompt_user_from_embedder(name: PermissionName, global_scope: &GlobalScope) -> PermissionState {
     let Some(webview_id) = global_scope.webview_id() else {
         warn!("Requesting permissions from non-webview-associated global scope");
         return PermissionState::Denied;
     };
     let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel!");
+    let callback_sender = sender.clone();
+    if let Some(message) =
+        document_permission_message(name, GenericCallback::new_once(move |response| {
+            let _ = callback_sender.send(response.unwrap_or(AllowOrDeny::Deny));
+        })
+        .expect("Failed to create permission callback"))
+    {
+        if global_scope
+            .script_to_constellation_chan()
+            .send(message)
+            .is_err()
+        {
+            return PermissionState::Denied;
+        }
+        return match receiver.recv() {
+            Ok(AllowOrDeny::Allow) => PermissionState::Granted,
+            _ => PermissionState::Denied,
+        };
+    }
     global_scope.send_to_embedder(EmbedderMsg::PromptPermission(
         webview_id,
         name.convert(),
@@ -422,6 +457,16 @@ pub(crate) fn request_permission_to_use_async(
         warn!("Requesting permissions from non-webview-associated global scope");
         return AsyncPermissionRequest::Settled(PermissionState::Denied);
     };
+    if let Some(message) = document_permission_message(name, callback.clone()) {
+        if global_scope
+            .script_to_constellation_chan()
+            .send(message)
+            .is_err()
+        {
+            return AsyncPermissionRequest::Settled(PermissionState::Denied);
+        }
+        return AsyncPermissionRequest::Prompting;
+    }
 
     global_scope.send_to_embedder(EmbedderMsg::RequestPermission(
         webview_id,

@@ -1421,3 +1421,232 @@ fn check_websocket_cookies(cross_site: bool, worker: bool) {
             | crossbeam_channel::RecvTimeoutError::Disconnected)
     ));
 }
+
+#[test]
+fn keepalive_content_fetch_with_cookies_survives_revocation_but_ordinary_fetch_is_cancelled() {
+    use net_traits::CookieSource;
+    use net_traits::pub_domains::Site;
+    use net_traits::request::{
+        CacheMode, CredentialsMode, InsecureRequestsPolicy, NetworkClientContext,
+        NetworkWorkerToken, Origin, RequestClient, create_request_body_with_content,
+    };
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let (observed, requests) = crossbeam_channel::unbounded();
+    let (server, base) = net::test_util::make_server_with_listener(listener, move |req, _res| {
+        let cookie = req
+            .headers()
+            .get(http::header::COOKIE)
+            .map(|value| value.to_str().unwrap().to_owned());
+        observed
+            .send((req.uri().path().to_owned(), cookie))
+            .unwrap();
+    });
+    let profile = TempDir::new().unwrap();
+    let (tx, _rx) = generic_channel::channel().unwrap();
+    let (mtx, _mrx) = generic_channel::channel().unwrap();
+    let (permission_seen, pending_permission) = crossbeam_channel::bounded(1);
+    let (allow, permission_resumed) = crossbeam_channel::bounded(1);
+    let (net, _private) = new_core_resource_channels(
+        None,
+        ProfilerChan(Some(tx)),
+        MemProfilerChan(mtx),
+        permission_for_test_listener(move |_| {
+            permission_seen.send(()).unwrap();
+            permission_resumed
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap();
+        }),
+        profile.path().into(),
+        profile.path().into(),
+        CACertificates::Default,
+        false,
+        Arc::new(ProtocolRegistry::default()),
+    );
+    let base = base.url();
+    let origin = base.origin();
+    let site = Site::from_origin(&origin);
+    let owner = NetworkWorkerToken::issue();
+    net.browser.set_cookie_for_url_sync(
+        base.clone(),
+        cookie::Cookie::parse("session=fixture; Path=/; SameSite=Strict").unwrap(),
+        CookieSource::HTTP,
+    );
+    let client = RequestClient {
+        network_worker_token: Some(owner),
+        network_document_token: None,
+        preloaded_resources: Default::default(),
+        policy_container: Default::default(),
+        origin: Origin::Origin(origin.clone()),
+        is_nested_browsing_context: false,
+        insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+        upgrade_insecure_navigations_set: Default::default(),
+        has_trustworthy_ancestor_origin: true,
+        network_partition_key: Some(site.clone()),
+    };
+    let context = NetworkClientContext {
+        origin: origin.clone(),
+        top_level_site: site.clone(),
+        cross_site: false,
+    };
+
+    for (keep_alive, expected_success) in [(true, true), (false, false)] {
+        let (ready, registered) = generic_channel::channel::<()>().unwrap();
+        net.browser
+            .core_thread
+            .send(CoreResourceMsg::SetNetworkWorkerContext(
+                owner,
+                Some(context.clone()),
+                Some(ready),
+            ))
+            .unwrap();
+        registered.recv().unwrap();
+
+        let path = if keep_alive { "/keepalive" } else { "/ordinary" };
+        let url = base.join(path).unwrap();
+        let mut builder = RequestBuilder::new(
+            Some(servo_base::id::TEST_WEBVIEW_ID),
+            net_traits::blob_url_store::UrlWithBlobClaim::new(url, None),
+            Referrer::NoReferrer,
+        )
+        .origin(origin.clone())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .method(Method::POST)
+        .credentials_mode(CredentialsMode::Include)
+        .cache_mode(CacheMode::NoStore)
+        .client(client.clone())
+        .keep_alive(keep_alive);
+        if keep_alive {
+            builder = builder.body(Some(create_request_body_with_content("beacon".into())));
+        }
+        let (notify, events) = GenericCallback::new_blocking().unwrap();
+        let events = events.route_preserving_errors();
+        net.content
+            .core_thread
+            .send(Fetch(
+                Box::new(builder),
+                FetchChannels::ResponseMsg(notify, None),
+            ))
+            .unwrap();
+
+        pending_permission
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap();
+        let (ready, revoked) = generic_channel::channel::<()>().unwrap();
+        net.browser
+            .core_thread
+            .send(CoreResourceMsg::SetNetworkWorkerContext(
+                owner,
+                None,
+                Some(ready),
+            ))
+            .unwrap();
+        revoked.recv().unwrap();
+        allow.send(()).unwrap();
+
+        let mut eof = None;
+        while eof.is_none() {
+            match events
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap()
+                .unwrap()
+            {
+                FetchResponseMsg::ProcessResponseEOF(_, result, _) => eof = Some(result),
+                FetchResponseMsg::ProcessResponseChunk(..) => {}
+                _ => {}
+            }
+        }
+        assert_eq!(eof.unwrap().is_ok(), expected_success, "{path}");
+        if expected_success {
+            let (observed_path, cookie) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(observed_path, path);
+            assert_eq!(cookie.as_deref(), Some("session=fixture"));
+        } else {
+            assert!(
+                requests
+                    .recv_timeout(Duration::from_millis(200))
+                    .is_err(),
+                "a revoked non-keepalive request must not reach the server"
+            );
+        }
+    }
+
+    server.close();
+    let (finished, done) = generic_channel::oneshot().unwrap();
+    net.browser
+        .core_thread
+        .send(CoreResourceMsg::Exit(finished))
+        .unwrap();
+    done.recv().unwrap();
+}
+
+#[test]
+fn clear_private_session_discards_only_private_network_state() {
+    net::test_util::ensure_async_runtime();
+    let profile = TempDir::new().unwrap();
+    let (tx, _rx) = generic_channel::channel().unwrap();
+    let (mtx, _mrx) = generic_channel::channel().unwrap();
+    let (public, private) = new_core_resource_channels(
+        None,
+        ProfilerChan(Some(tx)),
+        MemProfilerChan(mtx),
+        crate::create_generic_embedder_proxy(),
+        profile.path().into(),
+        profile.path().into(),
+        CACertificates::Default,
+        false,
+        Arc::new(ProtocolRegistry::default()),
+    );
+    let public_url = servo_url::ServoUrl::parse("https://public.example/").unwrap();
+    let private_url = servo_url::ServoUrl::parse("https://private.example/").unwrap();
+    let source = net_traits::CookieSource::HTTP;
+    public.browser.set_cookie_for_url_sync(
+        public_url.clone(),
+        cookie::Cookie::new("public", "kept"),
+        source,
+    );
+    private.browser.set_cookie_for_url_sync(
+        private_url.clone(),
+        cookie::Cookie::new("private", "secret"),
+        source,
+    );
+    assert_eq!(public.browser.cookies_for_url(public_url.clone(), source).len(), 1);
+    assert_eq!(private.browser.cookies_for_url(private_url.clone(), source).len(), 1);
+
+    let (sender, receiver) = generic_channel::channel::<()>().unwrap();
+    private
+        .browser
+        .core_thread
+        .send(CoreResourceMsg::ClearPrivateSession(Some(sender)))
+        .unwrap();
+    receiver.recv().unwrap();
+    assert!(private.browser.cookies_for_url(private_url.clone(), source).is_empty());
+    assert_eq!(public.browser.cookies_for_url(public_url.clone(), source).len(), 1);
+
+    // The public port must not be able to reset the private profile.
+    private.browser.set_cookie_for_url_sync(
+        private_url.clone(),
+        cookie::Cookie::new("private", "again"),
+        source,
+    );
+    let (sender, receiver) = generic_channel::channel::<()>().unwrap();
+    public
+        .browser
+        .core_thread
+        .send(CoreResourceMsg::ClearPrivateSession(Some(sender)))
+        .unwrap();
+    assert!(
+        receiver
+            .try_recv_timeout(Duration::from_millis(200))
+            .is_err()
+    );
+    assert_eq!(private.browser.cookies_for_url(private_url, source).len(), 1);
+
+    let (finished, done) = generic_channel::oneshot().unwrap();
+    private
+        .browser
+        .core_thread
+        .send(CoreResourceMsg::Exit(finished))
+        .unwrap();
+    done.recv().unwrap();
+}

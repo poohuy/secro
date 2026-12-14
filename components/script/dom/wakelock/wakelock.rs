@@ -5,7 +5,7 @@
 use std::cell::Cell;
 
 use dom_struct::dom_struct;
-use embedder_traits::{AllowOrDeny, EmbedderMsg};
+use embedder_traits::AllowOrDeny;
 use js::context::JSContext;
 use js::realm::CurrentRealm;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
@@ -15,6 +15,7 @@ use crate::conversions::Convert;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
     DocumentMethods, DocumentVisibilityState,
 };
+use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::PermissionName;
 use crate::dom::bindings::codegen::Bindings::WakeLockBinding::{WakeLockMethods, WakeLockType};
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::Error;
@@ -73,13 +74,23 @@ impl WakeLockMethods<crate::DomTypeHolder> for WakeLock {
 
         // Step 4. Obtain permission for "screen-wake-lock".
         // <https://w3c.github.io/screen-wake-lock/#dfn-obtain-permission>
-        let Some(webview_id) = global.webview_id() else {
+        if !document.allowed_to_use_feature(PermissionName::Screen_wake_lock) {
+            promise.reject_error(
+                cx,
+                Error::NotAllowed(Some(
+                    "Failed to execute 'request' on 'WakeLock': The feature is not allowed by Permissions-Policy."
+                        .to_string(),
+                )),
+            );
+            return promise;
+        }
+        if global.webview_id().is_none() {
             promise.reject_error(
                 cx,
                 Error::NotAllowed(Some("Unable to obtain WakeLock permission.".to_string())),
             );
             return promise;
-        };
+        }
 
         self.type_.set(type_);
         let task_manager = global.task_manager();
@@ -87,13 +98,19 @@ impl WakeLockMethods<crate::DomTypeHolder> for WakeLock {
         let Some(callback) = callback_promise(&promise, self, task_source) else {
             return promise;
         };
-        let _ = global
-            .script_to_embedder_chan()
-            .send(EmbedderMsg::RequestPermission(
-                webview_id,
-                embedder_traits::PermissionFeature::ScreenWakeLock(self.type_.get().convert()),
+        if global
+            .script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::RequestWakeLockPermission(
+                self.type_.get().convert(),
                 callback,
-            ));
+            ))
+            .is_err()
+        {
+            promise.reject_error(
+                cx,
+                Error::NotAllowed(Some("Unable to obtain WakeLock permission.".to_string())),
+            );
+        }
 
         promise
     }

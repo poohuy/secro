@@ -2366,7 +2366,7 @@ mod tests {
             client
                 .reply
                 .send(StructuredSerializedData {
-                    serialized: vec![value],
+                    serialized: vec![value].into(),
                     ..Default::default()
                 })
                 .unwrap();
@@ -2378,8 +2378,8 @@ mod tests {
         ) else {
             panic!("both senders must receive their replies");
         };
-        assert_eq!(first_reply.serialized, [1]);
-        assert_eq!(second_reply.serialized, [2]);
+        assert_eq!(&*first_reply.serialized, &[1u8][..]);
+        assert_eq!(&*second_reply.serialized, &[2u8][..]);
         assert!(waiting_messages.is_empty());
         assert!(active_messages.is_empty());
     }

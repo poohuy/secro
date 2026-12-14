@@ -44,6 +44,9 @@ pub(crate) struct LayoutBoxBase {
     pub style: ServoArc<ComputedValues>,
     pub cached_inline_content_size:
         AtomicRefCell<Option<Box<(SizeConstraint, HasQuirkyBlockSize, InlineContentSizesResult)>>>,
+    /// Second entry so alternating block constraints do not evict each other.
+    pub cached_inline_content_size_alternate:
+        AtomicRefCell<Option<Box<(SizeConstraint, HasQuirkyBlockSize, InlineContentSizesResult)>>>,
     pub outer_inline_content_sizes_depend_on_content: AtomicBool,
 
     /// The cached layout results for this [`LayoutBoxBase`]. These are either cached
@@ -73,6 +76,7 @@ impl LayoutBoxBase {
             base_fragment_info,
             style,
             cached_inline_content_size: AtomicRefCell::default(),
+            cached_inline_content_size_alternate: AtomicRefCell::default(),
             outer_inline_content_sizes_depend_on_content: AtomicBool::new(true),
             cached_layout_result: AtomicRefCell::default(),
             cached_layout_result_dirty: AtomicBool::default(),
@@ -92,6 +96,21 @@ impl LayoutBoxBase {
         self.subtree_size.load(Ordering::Relaxed)
     }
 
+    fn cached_inline_content_sizes_for(
+        cached: Option<&(SizeConstraint, HasQuirkyBlockSize, InlineContentSizesResult)>,
+        constraint_space: &ConstraintSpace,
+    ) -> Option<InlineContentSizesResult> {
+        let &(previous_cb_maybe_quirky_block_size, had_quirky_block_size, result) = cached?;
+        if !result.depends_on_block_constraints ||
+            (previous_cb_maybe_quirky_block_size == constraint_space.maybe_quirky_block_size &&
+                had_quirky_block_size == constraint_space.has_quirky_block_size)
+        {
+            Some(result)
+        } else {
+            None
+        }
+    }
+
     /// Get the inline content sizes of a box tree node that extends this [`LayoutBoxBase`], fetch
     /// the result from a cache when possible.
     pub(crate) fn inline_content_sizes(
@@ -101,21 +120,22 @@ impl LayoutBoxBase {
         layout_box: &impl ComputeInlineContentSizes,
     ) -> InlineContentSizesResult {
         let mut cache = self.cached_inline_content_size.borrow_mut();
-        if let Some(cached_inline_content_size) = cache.as_ref() {
-            let (previous_cb_maybe_quirky_block_size, had_quirky_block_size, result) =
-                **cached_inline_content_size;
-            if !result.depends_on_block_constraints ||
-                (previous_cb_maybe_quirky_block_size == constraint_space.maybe_quirky_block_size &&
-                    had_quirky_block_size == constraint_space.has_quirky_block_size)
-            {
-                return result;
-            }
-            // TODO: Should we keep multiple caches for various block sizes?
+        if let Some(result) =
+            Self::cached_inline_content_sizes_for(cache.as_deref(), constraint_space)
+        {
+            return result;
+        }
+        let mut alternate = self.cached_inline_content_size_alternate.borrow_mut();
+        if let Some(result) =
+            Self::cached_inline_content_sizes_for(alternate.as_deref(), constraint_space)
+        {
+            std::mem::swap(&mut *cache, &mut *alternate);
+            return result;
         }
 
         let result =
             layout_box.compute_inline_content_sizes_with_fixup(layout_context, constraint_space);
-        *cache = Some(Box::new((
+        *alternate = cache.replace(Box::new((
             constraint_space.maybe_quirky_block_size,
             constraint_space.has_quirky_block_size,
             result,
@@ -173,6 +193,7 @@ impl LayoutBoxBase {
                 .contains(LayoutDamage::RecomputeInlineContentSizes)
         {
             *self.cached_inline_content_size.borrow_mut() = None;
+            *self.cached_inline_content_size_alternate.borrow_mut() = None;
         }
 
         // When a block container has a mix of inline-level and block-level contents, the

@@ -2194,6 +2194,22 @@ impl Node {
         self.ensure_rare_data().slottable_data.assigned_slot = assigned_slot.map(Dom::from_ref);
     }
 
+    pub(crate) fn flat_tree_sibling_index(&self) -> Option<(u64, usize)> {
+        let rare_data = self.rare_data.borrow();
+        let data = &rare_data.as_ref()?.slottable_data;
+        data.flat_tree_index_valid
+            .get()
+            .then(|| (data.flat_tree_index_generation.get(), data.flat_tree_index.get()))
+    }
+
+    pub(crate) fn set_flat_tree_sibling_index(&self, generation: u64, index: usize) {
+        let rare_data = self.ensure_rare_data();
+        let data = &rare_data.slottable_data;
+        data.flat_tree_index_generation.set(generation);
+        data.flat_tree_index.set(index);
+        data.flat_tree_index_valid.set(true);
+    }
+
     pub(crate) fn manual_slot_assignment(&self) -> Option<DomRoot<HTMLSlotElement>> {
         let manually_assigned_slot = self
             .rare_data
@@ -3766,15 +3782,30 @@ impl Node {
         no_gc: &'a NoGC,
     ) -> Option<UnrootedDom<'a, Node>> {
         if let Some(slot_element) = self.assigned_slot() {
-            // TODO(mrobinson): When traversing this is O(n²) against the number of
-            // slotted nodes, which isn't ideal. We could track the index of each
-            // slottable in the `<slot>` to fix this.
-            return slot_element
-                .assigned_nodes()
-                .iter()
-                .skip_while(|slottable| &*slottable.0 != self)
-                // Skip `self` so that this moves on the the next node in the list of slottables.
-                .nth(1)
+            let generation = slot_element.assigned_generation();
+            if let Some((cached_generation, index)) = self.flat_tree_sibling_index() &&
+                cached_generation == generation
+            {
+                return slot_element
+                    .assigned_nodes()
+                    .get(index + 1)
+                    .map(|next_slottable| next_slottable.0.as_unrooted(no_gc));
+            }
+
+            // Populate positions for every slottable in one pass, then every
+            // subsequent sibling walk is an O(1) lookup.
+            let assigned = slot_element.assigned_nodes();
+            let mut self_index = None;
+            for (index, slottable) in assigned.iter().enumerate() {
+                slottable
+                    .0
+                    .set_flat_tree_sibling_index(generation, index);
+                if &*slottable.0 == self {
+                    self_index = Some(index);
+                }
+            }
+            return self_index
+                .and_then(|index| assigned.get(index + 1))
                 .map(|next_slottable| next_slottable.0.as_unrooted(no_gc));
         }
         self.get_next_sibling_unrooted(no_gc)

@@ -71,10 +71,9 @@ pub unsafe extern "C" fn servo_rendering_context_create_software_with_refresh_dr
     height: u32,
     refresh_driver: *mut ServoRefreshDriver,
 ) -> *mut RenderingContext {
-    assert!(
-        !refresh_driver.is_null(),
-        "refresh_driver pointer must not be null"
-    );
+    if refresh_driver.is_null() {
+        return std::ptr::null_mut();
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `refresh_driver` documented above.
@@ -107,7 +106,9 @@ pub unsafe extern "C" fn servo_rendering_context_create_software_with_refresh_dr
 ///   freed nor passed to another API that takes ownership of it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_rendering_context_free(context: *mut RenderingContext) {
-    assert!(!context.is_null(), "context pointer must not be null");
+    if context.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `context` documented above.

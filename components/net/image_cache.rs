@@ -473,7 +473,10 @@ impl KeyCache {
 
 #[derive(Debug, Default, MallocSizeOf)]
 /// A structure that stores if a current SVG element with a PendingImageId and a DeviceIntSize is already being rasterized.
-struct SvgRasterizationTaskStore(FxHashSet<(PendingImageId, DeviceIntSize)>);
+struct SvgRasterizationTaskStore {
+    tasks: FxHashSet<(PendingImageId, DeviceIntSize)>,
+    sizes_by_id: FxHashMap<PendingImageId, Vec<DeviceIntSize>>,
+}
 
 impl SvgRasterizationTaskStore {
     /// Returns true if it is already being rasterized, otherwise false and sets it.
@@ -482,16 +485,33 @@ impl SvgRasterizationTaskStore {
         pending_image_id: PendingImageId,
         size: DeviceIntSize,
     ) -> bool {
-        !self.0.insert((pending_image_id, size))
+        if !self.tasks.insert((pending_image_id, size)) {
+            return true;
+        }
+        self.sizes_by_id.entry(pending_image_id).or_default().push(size);
+        false
     }
 
     /// Removes the task
     fn remove_being_rasterized(&mut self, pending_image_id: PendingImageId, size: DeviceIntSize) {
-        self.0.remove(&(pending_image_id, size));
+        if self.tasks.remove(&(pending_image_id, size)) &&
+            let Some(sizes) = self.sizes_by_id.get_mut(&pending_image_id)
+        {
+            if let Some(position) = sizes.iter().position(|candidate| *candidate == size) {
+                sizes.swap_remove(position);
+            }
+            if sizes.is_empty() {
+                self.sizes_by_id.remove(&pending_image_id);
+            }
+        }
     }
 
     fn remove_all_for_id(&mut self, pending_image_id: PendingImageId) {
-        self.0.retain(|(id, _size)| *id != pending_image_id);
+        if let Some(sizes) = self.sizes_by_id.remove(&pending_image_id) {
+            for size in sizes {
+                self.tasks.remove(&(pending_image_id, size));
+            }
+        }
     }
 }
 
@@ -538,7 +558,7 @@ struct ImageCacheStore {
 impl ImageCacheStore {
     #[cfg(feature = "test-util")]
     fn number_of_rasterize_tasks(&self) -> usize {
-        self.svg_rasterization_task_store.0.len()
+        self.svg_rasterization_task_store.tasks.len()
     }
 
     /// Finishes loading the image by setting the WebRenderImageKey and calling `compete_load` or `complete_load_svg`.

@@ -1177,6 +1177,11 @@ pub enum ScriptToConstellationMessage {
         servo_base::generic_channel::GenericCallback<embedder_traits::AllowOrDeny>,
     ),
     RequestNotificationPermission(GenericCallback<embedder_traits::AllowOrDeny>),
+    RequestGeolocationPermission(GenericCallback<embedder_traits::AllowOrDeny>),
+    RequestWakeLockPermission(
+        WakeLockType,
+        GenericCallback<embedder_traits::AllowOrDeny>,
+    ),
     EditClipboard(embedder_traits::ClipboardEdit),
     RequestFilePicker(
         embedder_traits::EmbedderControlId,

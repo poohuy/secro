@@ -186,11 +186,13 @@ impl ResourceFetchTiming {
             connection_timing_info.domain_lookup_start_time = None;
             connection_timing_info.connection_start_time = None;
             connection_timing_info.connection_end_time = None;
+            connection_timing_info.secure_connection_start_time = None;
         }
         self.redirect_count = 0;
         self.request_start = None;
         self.response_start = None;
         self.redirect_start = None;
+        self.redirect_end = None;
     }
 }
 

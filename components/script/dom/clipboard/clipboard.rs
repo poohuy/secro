@@ -74,6 +74,14 @@ impl Clipboard {
             promise.reject_error(realm, Error::NotAllowed(None));
             return promise;
         }
+        let feature = match &operation {
+            TextAccess::Read => "clipboard-read",
+            TextAccess::Write(_) => "clipboard-write",
+        };
+        if !self.document.allowed_to_use_policy_feature(feature) {
+            promise.reject_error(realm, Error::NotAllowed(None));
+            return promise;
+        }
 
         // The trusted paste event already exposes this snapshot to the focused
         // document. Reading it again must not fetch a newer system clipboard.

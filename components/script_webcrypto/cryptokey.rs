@@ -4,6 +4,7 @@
 
 use std::marker::PhantomData;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use dom_struct::dom_struct;
 use itertools::Itertools;
@@ -86,11 +87,11 @@ pub(crate) enum Handle {
     Argon2Password(Zeroizing<Vec<u8>>),
 }
 
-/// <https://w3c.github.io/webcrypto/#cryptokey-interface>
-#[dom_struct]
-pub struct CryptoKey<D: DomTypes> {
-    reflector_: Reflector,
-
+/// The non-DOM portion of a [`CryptoKey`]: its type, extractability, algorithm,
+/// usages and cryptographic handle. This data contains no GC pointers, so it can
+/// be shared with worker threads while a WebCrypto operation is running.
+#[derive(MallocSizeOf)]
+pub(crate) struct CryptoKeyData {
     /// <https://w3c.github.io/webcrypto/#dfn-CryptoKey-slot-type>
     key_type: KeyType,
 
@@ -101,25 +102,87 @@ pub struct CryptoKey<D: DomTypes> {
     ///
     /// The contents of the [[algorithm]] internal slot shall be, or be derived from, a
     /// KeyAlgorithm.
-    #[no_trace]
     algorithm: KeyAlgorithmAndDerivatives,
-
-    /// <https://w3c.github.io/webcrypto/#dfn-CryptoKey-slot-algorithm_cached>
-    #[ignore_malloc_size_of = "Defined in mozjs"]
-    algorithm_cached: Heap<*mut JSObject>,
 
     /// <https://w3c.github.io/webcrypto/#dfn-CryptoKey-slot-usages>
     ///
     /// The contents of the [[usages]] internal slot shall be of type Sequence<KeyUsage>.
     usages: Vec<KeyUsage>,
 
+    /// <https://w3c.github.io/webcrypto/#dfn-CryptoKey-slot-handle>
+    handle: Handle,
+}
+
+impl CryptoKeyData {
+    fn new(
+        key_type: KeyType,
+        extractable: bool,
+        algorithm: KeyAlgorithmAndDerivatives,
+        usages: Vec<KeyUsage>,
+        handle: Handle,
+    ) -> Self {
+        Self {
+            key_type,
+            extractable,
+            algorithm,
+            usages,
+            handle,
+        }
+    }
+
+    pub(crate) fn key_type(&self) -> KeyType {
+        self.key_type
+    }
+
+    pub(crate) fn extractable(&self) -> bool {
+        self.extractable
+    }
+
+    pub(crate) fn algorithm(&self) -> &KeyAlgorithmAndDerivatives {
+        &self.algorithm
+    }
+
+    pub(crate) fn usages(&self) -> &[KeyUsage] {
+        &self.usages
+    }
+
+    pub(crate) fn handle(&self) -> &Handle {
+        &self.handle
+    }
+
+    /// Ensure that the [[type]] internal slot of key is same as `expected`. If the [[type]]
+    /// internal slot of key is not same as `expected`, then throw an InvalidAccessError.
+    pub(crate) fn ensure_type(&self, expected: KeyType) -> ErrorResult {
+        if self.key_type == expected {
+            Ok(())
+        } else {
+            Err(Error::InvalidAccess(Some(match expected {
+                KeyType::Public => "The key is not a public key".into(),
+                KeyType::Private => "The key is not a private key".into(),
+                KeyType::Secret => "The key is not a secret key".into(),
+            })))
+        }
+    }
+}
+
+/// <https://w3c.github.io/webcrypto/#cryptokey-interface>
+#[dom_struct]
+pub struct CryptoKey<D: DomTypes> {
+    reflector_: Reflector,
+
+    /// <https://w3c.github.io/webcrypto/#dfn-CryptoKey-slot-algorithm_cached>
+    #[ignore_malloc_size_of = "Defined in mozjs"]
+    algorithm_cached: Heap<*mut JSObject>,
+
     /// <https://w3c.github.io/webcrypto/#dfn-CryptoKey-slot-usages_cached>
     #[ignore_malloc_size_of = "Defined in mozjs"]
     usages_cached: Heap<*mut JSObject>,
 
-    /// <https://w3c.github.io/webcrypto/#dfn-CryptoKey-slot-handle>
+    /// The non-DOM state of the key. Shared so worker threads can use the key without
+    /// cloning secret material.
     #[no_trace]
-    handle: Handle,
+    #[conditional_malloc_size_of]
+    data: Arc<CryptoKeyData>,
 
     #[no_trace = "PhantomData does not exist"]
     phantom: PhantomData<D>,
@@ -138,13 +201,15 @@ where
     ) -> CryptoKey<D> {
         CryptoKey {
             reflector_: Reflector::new(),
-            key_type,
-            extractable,
-            algorithm,
             algorithm_cached: Heap::default(),
-            usages,
             usages_cached: Heap::default(),
-            handle,
+            data: Arc::new(CryptoKeyData::new(
+                key_type,
+                extractable,
+                algorithm,
+                usages,
+                handle,
+            )),
             phantom: PhantomData,
         }
     }
@@ -189,29 +254,26 @@ where
     }
 
     pub(crate) fn algorithm(&self) -> &KeyAlgorithmAndDerivatives {
-        &self.algorithm
+        self.data.algorithm()
     }
 
     pub(crate) fn usages(&self) -> &[KeyUsage] {
-        &self.usages
-    }
-
-    pub(crate) fn handle(&self) -> &Handle {
-        &self.handle
+        self.data.usages()
     }
 
     /// Ensure that the [[type]] internal slot of key is same as `expected`. If the [[type]]
     /// internal slot of key is not same as `expected`, then throw an InvalidAccessError.
     pub(crate) fn ensure_type(&self, expected: KeyType) -> ErrorResult {
-        if self.key_type == expected {
-            Ok(())
-        } else {
-            Err(Error::InvalidAccess(Some(match expected {
-                KeyType::Public => "The key is not a public key".into(),
-                KeyType::Private => "The key is not a private key".into(),
-                KeyType::Secret => "The key is not a secret key".into(),
-            })))
-        }
+        self.data.ensure_type(expected)
+    }
+
+    pub(crate) fn data(&self) -> &CryptoKeyData {
+        &self.data
+    }
+
+    /// Returns a handle to the key data that can be moved to a worker thread.
+    pub(crate) fn data_arc(&self) -> Arc<CryptoKeyData> {
+        self.data.clone()
     }
 }
 
@@ -222,14 +284,14 @@ where
     /// <https://w3c.github.io/webcrypto/#dom-cryptokey-type>
     fn Type(&self) -> KeyType {
         // Reflects the [[type]] internal slot, which contains the type of the underlying key.
-        self.key_type
+        self.data.key_type
     }
 
     /// <https://w3c.github.io/webcrypto/#dom-cryptokey-extractable>
     fn Extractable(&self) -> bool {
         // Reflects the [[extractable]] internal slot, which indicates whether or not the raw
         // keying material may be exported by the application.
-        self.extractable
+        self.data.extractable
     }
 
     /// <https://w3c.github.io/webcrypto/#dom-cryptokey-algorithm>
@@ -263,15 +325,16 @@ where
         // slot of value.
         // Step 5. Set serialized.[[Handle]] to the [[handle]] internal slot of value.
         let serialized = SerializableCryptoKey {
-            key_type: self.key_type.as_str().into(),
-            extractable: self.extractable,
-            algorithm: (&self.algorithm).into(),
+            key_type: self.data.key_type.as_str().into(),
+            extractable: self.data.extractable,
+            algorithm: (&self.data.algorithm).into(),
             usages: self
+                .data
                 .usages
                 .iter()
                 .map(|usage| usage.as_str().into())
                 .collect(),
-            handle: (&self.handle).try_into()?,
+            handle: (&self.data.handle).try_into()?,
         };
         Ok((CryptoKeyId::new(), serialized))
     }
@@ -741,3 +804,4 @@ impl KeyUsageSliceHelper for [KeyUsage] {
         }
     }
 }
+

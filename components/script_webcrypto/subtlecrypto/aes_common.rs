@@ -6,7 +6,7 @@ use aes::cipher::common::{Generate, Key};
 use aes::{Aes128, Aes192, Aes256};
 use js::context::JSContext;
 use script_bindings::codegen::GenericBindings::CryptoKeyBinding::{
-    CryptoKeyMethods, KeyType, KeyUsage,
+    KeyType, KeyUsage,
 };
 use script_bindings::codegen::GenericBindings::SubtleCryptoBinding::{JsonWebKey, KeyFormat};
 use script_bindings::error::Error;
@@ -14,7 +14,7 @@ use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
 use zeroize::Zeroizing;
 
-use crate::cryptokey::{CryptoKey, Handle, KeyUsageSliceHelper};
+use crate::cryptokey::{CryptoKeyData, CryptoKey, Handle, KeyUsageSliceHelper};
 use crate::subtlecrypto::{
     AesDerivedKeyParams, AesKeyAlgorithm, AesKeyGenParams, CryptoAlgorithm, ExportedKey,
     JsonWebKeyHelper, JwkStringField, KeyAlgorithmAndDerivatives,
@@ -496,10 +496,10 @@ pub(crate) fn import_key<D: Equivalence>(
 /// <https://w3c.github.io/webcrypto/#aes-gcm-operations-export-key>
 /// <https://w3c.github.io/webcrypto/#aes-kw-operations-export-key>
 /// <https://wicg.github.io/webcrypto-modern-algos/#aes-ocb-operations-export-key>
-pub(crate) fn export_key<D: Equivalence>(
+pub(crate) fn export_key(
     aes_algorithm: AesAlgorithm,
     format: KeyFormat,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
 ) -> Result<ExportedKey, Error> {
     // Step 1. If the underlying cryptographic key material represented by the [[handle]] internal
     // slot of key cannot be accessed, then throw an OperationError.
@@ -706,7 +706,7 @@ pub(crate) fn export_key<D: Equivalence>(
 
             // Step 2.6. Set the ext attribute of jwk to equal the [[extractable]] internal slot of
             // key.
-            jwk.ext = Some(key.Extractable());
+            jwk.ext = Some(key.extractable());
 
             // Step 2.7. Let result be jwk.
             ExportedKey::new_jwk(jwk)

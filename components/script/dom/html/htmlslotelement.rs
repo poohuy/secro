@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
@@ -37,6 +38,8 @@ use crate::dom::node::{
 use crate::dom::{FlatTreeParent, NodeFlags};
 use crate::event_loop::script_thread::ScriptThread;
 
+static NEXT_SLOT_ASSIGNMENT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 /// <https://html.spec.whatwg.org/multipage/#the-slot-element>
 #[dom_struct]
 pub(crate) struct HTMLSlotElement {
@@ -44,6 +47,10 @@ pub(crate) struct HTMLSlotElement {
 
     /// <https://dom.spec.whatwg.org/#slot-assigned-nodes>
     assigned_nodes: RefCell<Vec<Slottable>>,
+
+    /// Generation of the current `assigned_nodes` list, used to validate
+    /// cached flat-tree sibling positions on its slottables.
+    assigned_generation: Cell<u64>,
 
     /// <https://html.spec.whatwg.org/multipage/#manually-assigned-nodes>
     manually_assigned_nodes: RefCell<Vec<Slottable>>,
@@ -169,6 +176,12 @@ pub struct SlottableData {
 
     /// <https://dom.spec.whatwg.org/#slottable-manual-slot-assignment>
     pub(crate) manual_slot_assignment: Option<Dom<HTMLSlotElement>>,
+
+    /// Cached position in the assigned-node list of `assigned_slot`, tagged
+    /// with the slot assignment generation that produced it.
+    pub(crate) flat_tree_index_generation: Cell<u64>,
+    pub(crate) flat_tree_index: Cell<usize>,
+    pub(crate) flat_tree_index_valid: Cell<bool>,
 }
 
 impl HTMLSlotElement {
@@ -180,6 +193,7 @@ impl HTMLSlotElement {
         HTMLSlotElement {
             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
             assigned_nodes: Default::default(),
+            assigned_generation: Default::default(),
             manually_assigned_nodes: Default::default(),
             is_in_agents_signal_slots: Default::default(),
         }
@@ -354,6 +368,9 @@ impl HTMLSlotElement {
 
         // Step 3. Set slot’s assigned nodes to slottables.
         *self.assigned_nodes.borrow_mut() = slottables.iter().cloned().collect();
+        self.assigned_generation.set(
+            NEXT_SLOT_ASSIGNMENT_GENERATION.fetch_add(1, Ordering::Relaxed),
+        );
 
         // Step 4. For each slottable in slottables, set slottable’s assigned slot to slot.
         for slottable in slottables.iter() {
@@ -413,6 +430,10 @@ impl HTMLSlotElement {
     /// is "named", or the manually assigned nodes otherwise
     pub(crate) fn assigned_nodes(&self) -> Ref<'_, [Slottable]> {
         Ref::map(self.assigned_nodes.borrow(), Vec::as_slice)
+    }
+
+    pub(crate) fn assigned_generation(&self) -> u64 {
+        self.assigned_generation.get()
     }
 }
 

@@ -8,6 +8,8 @@
 mod serializable;
 mod transferable;
 
+use std::sync::Arc;
+
 use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -23,12 +25,63 @@ pub use transferable::*;
 
 use crate::PortToken;
 
+/// Immutable serialized bytes shared by broadcast clones. Cloning the
+/// container is cheap; the backing buffer is only duplicated if an exclusive
+/// mutable copy is ever required.
+#[derive(Clone, Default)]
+pub struct SerializedBytes(Arc<Vec<u8>>);
+
+impl SerializedBytes {
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+}
+
+impl std::ops::Deref for SerializedBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Vec<u8>> for SerializedBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(bytes))
+    }
+}
+
+impl From<SerializedBytes> for Vec<u8> {
+    fn from(bytes: SerializedBytes) -> Self {
+        Arc::try_unwrap(bytes.0).unwrap_or_else(|shared| (*shared).clone())
+    }
+}
+
+impl Serialize for SerializedBytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SerializedBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<u8>::deserialize(deserializer).map(SerializedBytes::from)
+    }
+}
+
+impl malloc_size_of::MallocSizeOf for SerializedBytes {
+    fn size_of(&self, ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
+        use malloc_size_of::MallocConditionalSizeOf;
+        self.0.conditional_size_of(ops)
+    }
+}
+
 /// A data-holder for serialized data and transferred objects.
 /// <https://html.spec.whatwg.org/multipage/#structuredserializewithtransfer>
 #[derive(Default, Deserialize, MallocSizeOf, Serialize)]
 pub struct StructuredSerializedData {
     /// Data serialized by SpiderMonkey.
-    pub serialized: Vec<u8>,
+    pub serialized: SerializedBytes,
     /// Serialized in a structured callback,
     pub blobs: Option<FxHashMap<BlobId, BlobImpl>>,
     /// Serialized files.

@@ -94,10 +94,9 @@ pub unsafe extern "C" fn servo_refresh_driver_create(
 ///   and has not yet been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_refresh_driver_start_frame(refresh_driver: *mut ServoRefreshDriver) {
-    assert!(
-        !refresh_driver.is_null(),
-        "refresh_driver pointer must not be null"
-    );
+    if refresh_driver.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `refresh_driver` documented above.
@@ -124,10 +123,9 @@ pub unsafe extern "C" fn servo_refresh_driver_start_frame(refresh_driver: *mut S
 ///   and has not yet been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_refresh_driver_free(refresh_driver: *mut ServoRefreshDriver) {
-    assert!(
-        !refresh_driver.is_null(),
-        "refresh_driver pointer must not be null"
-    );
+    if refresh_driver.is_null() {
+        return;
+    }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `refresh_driver` documented above.

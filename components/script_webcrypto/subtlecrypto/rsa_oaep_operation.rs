@@ -15,7 +15,7 @@ use script_bindings::trace::RootedTraceableBox;
 use sha1::Sha1;
 use sha2::{Sha256, Sha384, Sha512};
 
-use crate::cryptokey::{CryptoKey, Handle};
+use crate::cryptokey::{CryptoKeyData, CryptoKey, Handle};
 use crate::subtlecrypto::rsa_common::{self, RsaAlgorithm};
 use crate::subtlecrypto::{
     CryptoAlgorithm, ExportedKey, KeyAlgorithmAndDerivatives, NormalizedAlgorithm,
@@ -24,9 +24,9 @@ use crate::subtlecrypto::{
 use crate::traits::Equivalence;
 
 /// <https://w3c.github.io/webcrypto/#rsa-oaep-operations-encrypt>
-pub(crate) fn encrypt<D: Equivalence>(
+pub(crate) fn encrypt(
     normalized_algorithm: &RsaOaepParams,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, Error> {
     // Step 1. If the [[type]] internal slot of key is not "public", then throw an
@@ -86,9 +86,9 @@ pub(crate) fn encrypt<D: Equivalence>(
 }
 
 /// <https://w3c.github.io/webcrypto/#rsa-oaep-operations-decrypt>
-pub(crate) fn decrypt<D: Equivalence>(
+pub(crate) fn decrypt(
     normalized_algorithm: &RsaOaepParams,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, Error> {
     // Step 1. If the [[type]] internal slot of key is not "private", then throw an
@@ -190,9 +190,9 @@ pub(crate) fn import_key<D: Equivalence>(
 }
 
 /// <https://w3c.github.io/webcrypto/#rsa-oaep-operations-export-key>
-pub(crate) fn export_key<D: Equivalence>(
+pub(crate) fn export_key(
     format: KeyFormat,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
 ) -> Result<ExportedKey, Error> {
     rsa_common::export_key(RsaAlgorithm::RsaOaep, format, key)
 }
@@ -202,7 +202,7 @@ pub(crate) fn export_key<D: Equivalence>(
 pub(crate) fn get_public_key<D: Equivalence>(
     cx: &mut JSContext,
     global: &D::GlobalScope,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     algorithm: &KeyAlgorithmAndDerivatives,
     usages: Vec<KeyUsage>,
 ) -> Result<DomRoot<CryptoKey<D>>, Error> {

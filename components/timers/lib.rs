@@ -7,8 +7,9 @@
 
 #![deny(unsafe_code)]
 
+use std::cell::RefCell;
 use std::cmp::{self, Ord};
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, after, never};
@@ -58,14 +59,17 @@ impl PartialEq for ScheduledEvent {
     }
 }
 
-#[derive(Clone, Copy, MallocSizeOf, PartialEq)]
+#[derive(Clone, Copy, Hash, MallocSizeOf, Eq, PartialEq)]
 pub struct TimerId(usize);
 
 /// A queue of [`TimerEventRequest`]s that are stored in order of next-to-fire.
 #[derive(Default, MallocSizeOf)]
 pub struct TimerScheduler {
     /// A priority queue of future events, sorted by due time.
-    queue: BinaryHeap<ScheduledEvent>,
+    queue: RefCell<BinaryHeap<ScheduledEvent>>,
+    /// Cancelled ids are tombstoned and discarded lazily from the heap top.
+    #[ignore_malloc_size_of = "Transient cancellation tombstones"]
+    cancelled: RefCell<HashSet<TimerId>>,
 
     /// The current timer id, used to generate new ones.
     current_id: usize,
@@ -79,7 +83,7 @@ impl TimerScheduler {
         let id = TimerId(self.current_id);
         self.current_id += 1;
 
-        self.queue.push(ScheduledEvent {
+        self.queue.borrow_mut().push(ScheduledEvent {
             id,
             request,
             for_time,
@@ -90,13 +94,43 @@ impl TimerScheduler {
     /// Cancel a timer with the given [`TimerId`]. If a timer with that id is not
     /// currently waiting to fire, do nothing.
     pub fn cancel_timer(&mut self, id: TimerId) {
-        self.queue.retain(|event| event.id != id);
+        self.cancelled.borrow_mut().insert(id);
+        // Bound tombstone growth by compacting once cancelled ids are a large
+        // fraction of the heap.
+        let cancelled_len = self.cancelled.borrow().len();
+        let queue_len = self.queue.borrow().len();
+        if cancelled_len > 32 && cancelled_len * 2 > queue_len {
+            let cancelled = std::mem::take(&mut *self.cancelled.borrow_mut());
+            let mut queue = self.queue.borrow_mut();
+            let remaining: Vec<_> = queue
+                .drain()
+                .filter(|event| !cancelled.contains(&event.id))
+                .collect();
+            *queue = BinaryHeap::from(remaining);
+        }
+    }
+
+    fn discard_cancelled(&self) {
+        let mut queue = self.queue.borrow_mut();
+        let mut cancelled = self.cancelled.borrow_mut();
+        loop {
+            let Some(id) = queue.peek().map(|event| event.id) else {
+                break;
+            };
+            if cancelled.remove(&id) {
+                queue.pop();
+            } else {
+                break;
+            }
+        }
     }
 
     /// Get a [`Receiver<Instant>`] that receives a message after waiting for the next timer
     /// to fire. If there are no timers, the channel will *never* send a message.
     pub fn wait_channel(&self) -> Receiver<Instant> {
+        self.discard_cancelled();
         self.queue
+            .borrow()
             .peek()
             .map(|event| {
                 let now = Instant::now();
@@ -111,27 +145,27 @@ impl TimerScheduler {
 
     /// The deadline of the next scheduled timer, or `None` if the queue is empty.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.queue.peek().map(|event| event.for_time)
+        self.discard_cancelled();
+        self.queue.borrow().peek().map(|event| event.for_time)
     }
 
     /// Dispatch any timer events from this [`TimerScheduler`]'s `queue` when `now` is
     /// past the due time of the event.
     pub fn dispatch_completed_timers(&mut self) {
+        self.discard_cancelled();
         let now = Instant::now();
         loop {
-            match self.queue.peek() {
-                // Dispatch the event if its due time is past.
-                Some(event) if event.for_time <= now => {},
-                // Otherwise, we're done dispatching events.
-                _ => break,
-            }
-            // Remove the event from the priority queue (Note this only executes when the
-            // first event has been dispatched
-            self.queue
-                .pop()
-                .expect("Expected request")
-                .request
-                .dispatch();
+            let event = {
+                let mut queue = self.queue.borrow_mut();
+                match queue.peek() {
+                    Some(event) if event.for_time <= now => queue.pop(),
+                    _ => None,
+                }
+            };
+            let Some(event) = event else {
+                break;
+            };
+            event.request.dispatch();
         }
     }
 }

@@ -8,6 +8,8 @@ use std::f32::consts::PI;
 use std::sync::{Arc, OnceLock};
 
 use malloc_size_of_derive::MallocSizeOf;
+use realfft::RealFftPlanner;
+use realfft::num_complex::Complex32;
 use servo_base::generic_channel::GenericCallback;
 
 use crate::audio_node::{
@@ -38,10 +40,9 @@ impl AudioNodeEngine for AnalyserNode {
     fn process(&mut self, inputs: Chunk, _: &BlockInfo) -> Chunk {
         debug_assert!(inputs.len() == 1);
 
-        let mut push = inputs.blocks[0].clone();
-        push.mix(1, ChannelInterpretation::Speakers);
-
         if let Some(callback) = self.callback.get() {
+            let mut push = inputs.blocks[0].clone();
+            push.mix(1, ChannelInterpretation::Speakers);
             let _ = callback.send(push);
         }
 
@@ -84,6 +85,17 @@ pub struct AnalysisEngine {
     /// The windowed time domain data
     /// Used during FFT computation
     windowed: Vec<f32>,
+    /// Reusable real-input FFT planner.
+    #[ignore_malloc_size_of = "FFT planner internals"]
+    fft_planner: RealFftPlanner<f32>,
+    /// Reusable real FFT scratch space. Not measured because `Complex32` has
+    /// no `MallocSizeOf` implementation.
+    #[ignore_malloc_size_of = "Complex32 lacks MallocSizeOf"]
+    fft_scratch: Vec<Complex32>,
+    /// Reusable real FFT output buffer. Not measured because `Complex32` has
+    /// no `MallocSizeOf` implementation.
+    #[ignore_malloc_size_of = "Complex32 lacks MallocSizeOf"]
+    fft_output: Vec<Complex32>,
 }
 
 impl AnalysisEngine {
@@ -110,6 +122,9 @@ impl AnalysisEngine {
             computed_fft_data: Vec::with_capacity(fft_size / 2),
             smoothed_fft_data: Vec::with_capacity(fft_size / 2),
             windowed: Vec::with_capacity(fft_size),
+            fft_planner: RealFftPlanner::new(),
+            fft_scratch: Vec::new(),
+            fft_output: Vec::new(),
         }
     }
 
@@ -227,27 +242,31 @@ impl AnalysisEngine {
         if self.fft_computed {
             return;
         }
-        self.fft_computed = true;
         self.apply_blackman_window();
         self.computed_fft_data.resize(self.fft_size / 2, 0.);
         self.smoothed_fft_data.resize(self.fft_size / 2, 0.);
 
+        let plan = self.fft_planner.plan_fft_forward(self.fft_size);
+        let mut input = std::mem::take(&mut self.windowed);
+        let mut output = std::mem::take(&mut self.fft_output);
+        output.clear();
+        output.resize(self.fft_size / 2 + 1, Complex32::new(0.0, 0.0));
+        let mut scratch = std::mem::take(&mut self.fft_scratch);
+        scratch.resize(plan.get_scratch_len(), Complex32::new(0.0, 0.0));
+        plan.process_with_scratch(&mut input, &mut output, &mut scratch)
+            .expect("FFT buffers have the planned size");
+        self.windowed = input;
+        self.fft_scratch = scratch;
+
         for k in 0..(self.fft_size / 2) {
-            let mut sum_real = 0.;
-            let mut sum_imaginary = 0.;
-            let factor = -2. * PI * k as f32 / self.fft_size as f32;
-            for n in 0..(self.fft_size) {
-                sum_real += self.windowed[n] * (factor * n as f32).cos();
-                sum_imaginary += self.windowed[n] * (factor * n as f32).sin();
-            }
-            let sum_real = sum_real / self.fft_size as f32;
-            let sum_imaginary = sum_imaginary / self.fft_size as f32;
-            let magnitude = (sum_real * sum_real + sum_imaginary * sum_imaginary).sqrt();
+            let magnitude = output[k].norm() / self.fft_size as f32;
             self.smoothed_fft_data[k] = (self.smoothing_constant * self.smoothed_fft_data[k] as f64 +
                 (1. - self.smoothing_constant) * magnitude as f64)
                 as f32;
             self.computed_fft_data[k] = 20. * self.smoothed_fft_data[k].log(10.);
         }
+        self.fft_output = output;
+        self.fft_computed = true;
     }
 
     pub fn fill_time_domain_data(&self, dest: &mut [f32]) {

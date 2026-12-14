@@ -48,6 +48,14 @@ impl FileScope {
 
     pub(crate) fn selected(url: &ServoUrl) -> Option<Self> {
         let path = Self::local_path(url)?;
+        // The selected root itself must not be a symlink.
+        if std::fs::symlink_metadata(&path)
+            .ok()?
+            .file_type()
+            .is_symlink()
+        {
+            return None;
+        }
         let (root, directory) =
             if let Ok(dir) = Dir::open_ambient_dir(&path, cap_std::ambient_authority()) {
                 (path, dir)
@@ -134,7 +142,9 @@ impl ProtocolHandler for FileProtocolHander {
             #[cfg(unix)]
             {
                 use cap_std::fs::OpenOptionsExt;
-                options.custom_flags(libc::O_NONBLOCK);
+                // Refuse a symlink in the final component even if its target would
+                // otherwise be reachable through the directory capability.
+                options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
             }
             if let Ok(file) = scope.directory.open_with(&path, &options) {
                 let file = file.into_std();
@@ -229,8 +239,23 @@ mod tests {
 
         #[cfg(unix)]
         {
+            use cap_std::fs::OpenOptionsExt;
             std::os::unix::fs::symlink("../sibling", dir.join("linked")).unwrap();
             assert!(scope.directory.read("linked").is_err());
+            let outside = temp.path().join("outside-secret");
+            std::fs::write(&outside, b"outside").unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("absolute-linked")).unwrap();
+            let mut options = OpenOptions::new();
+            options.read(true);
+            options.custom_flags(libc::O_NOFOLLOW);
+            assert!(
+                scope
+                    .directory
+                    .open_with("absolute-linked", &options)
+                    .is_err()
+            );
+            let link_url = ServoUrl::from_file_path(dir.join("absolute-linked")).unwrap();
+            assert!(FileScope::selected(&link_url).is_none());
             std::fs::rename(&dir, temp.path().join("moved")).unwrap();
             std::fs::create_dir(&dir).unwrap();
             std::fs::write(dir.join("asset"), b"replacement").unwrap();

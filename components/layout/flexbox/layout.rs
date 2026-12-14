@@ -1369,9 +1369,22 @@ impl InitialFlexLineLayout<'_> {
         };
 
         let initial_free_space = free_space(false);
+        // Track the contribution of frozen items incrementally instead of
+        // rescanning every item on each pass. Au arithmetic is exact, so this
+        // is identical to recomputing `free_space(false)`.
+        let base_free_space = items
+            .iter()
+            .map(|item| item.item.pbm_auto_is_zero.main + item.item.flex_base_size)
+            .sum::<Au>();
+        let base_free_space = container_main_size - base_free_space;
+        let mut frozen_adjustment: Au = items
+            .iter()
+            .filter(|item| item.frozen.get())
+            .map(|item| item.target_main_size.get() - item.item.flex_base_size)
+            .sum();
         loop {
             // https://drafts.csswg.org/css-flexbox/#remaining-free-space
-            let mut remaining_free_space = free_space(false);
+            let mut remaining_free_space = base_free_space - frozen_adjustment;
             // > 5. a. Check for flexible items. If all the flex items on the line are
             // >       frozen, free space has been distributed; exit this loop.
             if frozen_count >= items.len() {
@@ -1473,6 +1486,8 @@ impl InitialFlexLineLayout<'_> {
                     for item in unfrozen_items() {
                         if item.min_max_violation_kind.get() == total_violation_kind {
                             item.frozen.set(true);
+                            frozen_adjustment +=
+                                item.target_main_size.get() - item.item.flex_base_size;
                             frozen_count += 1;
                         }
                     }

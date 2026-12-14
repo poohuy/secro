@@ -87,6 +87,24 @@ typedef struct {
     int failed;
 } javascript_state_t;
 
+// State passed to `visit_object_entry`.
+typedef struct {
+    int visited;
+    int matches;
+} object_visit_state_t;
+
+static void visit_object_entry(const char* key, size_t key_length,
+    const ServoJSValue* value, void* user_data)
+{
+    object_visit_state_t* state = (object_visit_state_t*)user_data;
+    state->visited++;
+    if (key_length == 4 && memcmp(key, "blah", 4) == 0
+        && servo_js_value_kind(value) == SERVO_JS_VALUE_KIND_NUMBER
+        && servo_js_value_number(value) == 123.0) {
+        state->matches++;
+    }
+}
+
 static void on_javascript_result(const ServoJSValue* value, int32_t error, void* user_data)
 {
     javascript_state_t* state = (javascript_state_t*)user_data;
@@ -152,11 +170,9 @@ static void on_javascript_result(const ServoJSValue* value, int32_t error, void*
         log("  [javascript] item 5 is not an object with 1 entry\n");
         return;
     }
-    const char* key = servo_js_value_object_key(item, 0, &length);
-    const ServoJSValue* entry = servo_js_value_object_value(item, 0);
-    if (length != 4 || memcmp(key, "blah", 4) != 0
-        || servo_js_value_kind(entry) != SERVO_JS_VALUE_KIND_NUMBER
-        || servo_js_value_number(entry) != 123.0) {
+    object_visit_state_t visit = {0, 0};
+    servo_js_value_object_visit(item, visit_object_entry, &visit);
+    if (visit.visited != 1 || visit.matches != 1) {
         log("  [javascript] item 5 is not {blah: 123}\n");
         return;
     }

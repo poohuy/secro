@@ -17,7 +17,7 @@ use js::context::JSContext;
 use js::rust::MutableHandleValue;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::request::{
-    CredentialsMode, Destination, MAX_KEEPALIVE_BYTES, RequestBuilder, RequestId, RequestMode,
+    CredentialsMode, Destination, RequestBuilder, RequestId, RequestMode,
     is_cors_safelisted_request_header,
 };
 use net_traits::{FetchMetadata, NetworkError, ResourceFetchTiming};
@@ -573,18 +573,10 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
             let extracted_body = data.extract(cx, &global, true)?;
             // Step 6.2. If the amount of data that can be queued to be sent by keepalive enabled requests
             // is exceeded by the size of transmittedData (as defined in HTTP-network-or-cache fetch),
-            // set the return value to false and terminate these steps.
-            if let Some(total_bytes) = extracted_body.total_bytes {
-                let Some(in_flight_keep_alive_bytes) =
-                    global.total_size_of_in_flight_keep_alive_records()
-                else {
-                    return Ok(false);
-                };
-                if total_bytes as u64 >
-                    MAX_KEEPALIVE_BYTES.saturating_sub(in_flight_keep_alive_bytes)
-                {
-                    return Ok(false);
-                }
+            // set the return value to false and terminate these steps. Empty requests are
+            // bounded by the same per-group request count in the network layer.
+            if !global.can_send_keepalive(extracted_body.total_bytes.unwrap_or(0) as u64) {
+                return Ok(false);
             }
             // Step 6.3. If contentType is not null:
             if let Some(content_type) = extracted_body.content_type.as_ref() {
@@ -607,6 +599,8 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
                 }
             }
             request_body = Some(extracted_body.into_net_request_body(cx).0);
+        } else if !global.can_send_keepalive(0) {
+            return Ok(false);
         }
         // Step 7.1. Let req be a new request, initialized as follows:
         let request = RequestBuilder::new(

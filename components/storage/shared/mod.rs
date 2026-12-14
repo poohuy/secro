@@ -15,11 +15,13 @@ pub const DB_INIT_PRAGMAS: [&str; 2] =
 pub const DB_IN_MEMORY_INIT_PRAGMAS: [&str; 1] = ["PRAGMA encoding = 'UTF-16';"];
 
 // These pragmas need to be run once per connection.
-pub const DB_PRAGMAS: [&str; 4] = [
+pub const DB_PRAGMAS: [&str; 6] = [
     "PRAGMA synchronous = NORMAL;",
     "PRAGMA journal_size_limit = 67108864 -- 64 megabytes;",
     "PRAGMA mmap_size = 67108864 -- 64 megabytes;",
     "PRAGMA cache_size = 2000;",
+    "PRAGMA trusted_schema = OFF;",
+    "PRAGMA secure_delete = ON;",
 ];
 
 // These pragmas need to be run once per connection for in memory databases.

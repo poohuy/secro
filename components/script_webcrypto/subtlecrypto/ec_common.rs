@@ -11,9 +11,9 @@ use p384::NistP384;
 use p521::NistP521;
 use script_bindings::trace::RootedTraceableBox;
 
-use crate::cryptokey::{CryptoKey, Handle, KeyUsageSliceHelper};
+use crate::cryptokey::{CryptoKeyData, CryptoKey, Handle, KeyUsageSliceHelper};
 use crate::dom::bindings::codegen::GenericBindings::CryptoKeyBinding::{
-    CryptoKeyMethods, CryptoKeyPair, KeyType, KeyUsage,
+    CryptoKeyPair, KeyType, KeyUsage,
 };
 use crate::dom::bindings::codegen::GenericBindings::SubtleCryptoBinding::{JsonWebKey, KeyFormat};
 use crate::dom::bindings::error::{Error, ErrorResult};
@@ -833,9 +833,9 @@ pub(crate) fn import_key<D: Equivalence>(
 
 /// <https://w3c.github.io/webcrypto/#ecdsa-operations-export-key>
 /// <https://w3c.github.io/webcrypto/#ecdh-operations-export-key>
-pub(crate) fn export_key<D: Equivalence>(
+pub(crate) fn export_key(
     format: KeyFormat,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
 ) -> Result<ExportedKey, Error> {
     // Step 1. Let key be the CryptoKey to be exported.
 
@@ -1068,7 +1068,7 @@ pub(crate) fn export_key<D: Equivalence>(
                 // If the [[type]] internal slot of key is "private"
                 //     Set the d attribute of jwk according to the definition in Section 6.2.2.1 of
                 //     JSON Web Algorithms [JWA].
-                if key.Type() == KeyType::Private {
+                if key.key_type() == KeyType::Private {
                     let d = match key.handle() {
                         Handle::P256PrivateKey(private_key) => {
                             private_key.to_bytes().as_slice().to_vec()
@@ -1102,7 +1102,7 @@ pub(crate) fn export_key<D: Equivalence>(
             jwk.set_key_ops(key.usages());
 
             // Step 3.4. Set the ext attribute of jwk to the [[extractable]] internal slot of key.
-            jwk.ext = Some(key.Extractable());
+            jwk.ext = Some(key.extractable());
 
             // Step 3.4. Let result be jwk.
             ExportedKey::new_jwk(jwk)
@@ -1167,7 +1167,7 @@ pub(crate) fn get_public_key<D: Equivalence>(
     cx: &mut JSContext,
     global: &D::GlobalScope,
     ec_algorithm: EcAlgorithm,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     algorithm: &KeyAlgorithmAndDerivatives,
     usages: Vec<KeyUsage>,
 ) -> Result<DomRoot<CryptoKey<D>>, Error> {

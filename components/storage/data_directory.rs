@@ -43,7 +43,15 @@ impl DataDirectory {
 
     /// Keep private storage in an owner-only namespace. A missing session lease never
     /// grants authority to delete an unrelated directory.
+    ///
+    /// Private IndexedDB/Service Worker/CacheStorage SQLite files live in this
+    /// 0700-per-UID directory until the session is dropped. A clean shutdown
+    /// removes it; after a crash the directory is swept at the next private
+    /// session creation (including at engine startup). Embedders should keep
+    /// the cache and system temporary directories private to the user and rely
+    /// on OS disk encryption for at-rest protection.
     pub fn private_session(profile_cache: Option<&Path>) -> io::Result<Self> {
+        Self::sweep_stale_private_sessions(profile_cache);
         let system = std::env::temp_dir();
         if let Some(cache) = profile_cache {
             match PrivateSession::create(cache) {
@@ -57,6 +65,19 @@ impl DataDirectory {
             }
         }
         PrivateSession::create(&system).map(Self::Private)
+    }
+
+    /// Reclaim abandoned private-session directories from the profile cache and
+    /// the system temporary directory without creating a new session. Live
+    /// sessions are protected by their exclusive lease.
+    pub fn sweep_stale_private_sessions(profile_cache: Option<&Path>) {
+        let system = std::env::temp_dir();
+        if let Some(cache) = profile_cache
+            && cache != system
+        {
+            PrivateSession::sweep_if_present(cache);
+        }
+        PrivateSession::sweep_if_present(&system);
     }
 
     /// Create a [`DataDirectory`] from a [`PathBuf`].
@@ -266,6 +287,55 @@ mod tests {
         let normal = new.root.join(new.id.to_string());
         drop(new);
         assert!(!normal.exists());
+        drop(live);
+        assert!(!live_data.exists());
+    }
+
+    #[test]
+    fn sweep_stale_private_sessions_reclaims_crashed_without_creating_session() {
+        let base = tempfile::tempdir().unwrap();
+        let live = PrivateSession::create(base.path()).unwrap();
+        let live_data = live.root.join(live.id.to_string()).join("live");
+        std::fs::write(&live_data, b"live").unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "data_directory::tests::session_subprocess"])
+            .env(CRASH_ROOT, base.path())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let ready = base.path().join("ready");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() && Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let id = std::fs::read_to_string(ready).unwrap();
+        child.kill().ok();
+        child.wait().unwrap();
+        let id = Uuid::parse_str(&id).unwrap();
+        let abandoned = live.root.join(id.to_string());
+        assert!(abandoned.join("profile.sqlite").is_file());
+        DataDirectory::sweep_stale_private_sessions(Some(base.path()));
+        assert!(!abandoned.exists());
+        assert!(!live.root.join(PrivateSession::lease_name(id)).exists());
+        assert!(live_data.exists());
+        assert_eq!(std::fs::read(&live_data).unwrap(), b"live");
+        // Sweeping must not create a new private session or lease.
+        let remaining = std::fs::read_dir(&live.root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(remaining.iter().any(|name| name == &live.id.to_string()));
+        assert!(
+            remaining
+                .iter()
+                .any(|name| name == &PrivateSession::lease_name(live.id))
+        );
+        assert!(!remaining.iter().any(|name| name == &id.to_string()));
+        assert!(
+            !remaining
+                .iter()
+                .any(|name| name == &PrivateSession::lease_name(id))
+        );
         drop(live);
         assert!(!live_data.exists());
     }

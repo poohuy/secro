@@ -8,7 +8,7 @@ use js::context::JSContext;
 use rand::TryRng;
 use rand::rngs::SysRng;
 use script_bindings::codegen::GenericBindings::CryptoKeyBinding::{
-    CryptoKeyMethods, KeyType, KeyUsage,
+    KeyType, KeyUsage,
 };
 use script_bindings::codegen::GenericBindings::SubtleCryptoBinding::{JsonWebKey, KeyFormat};
 use script_bindings::domstring::DOMString;
@@ -16,7 +16,7 @@ use script_bindings::error::Error;
 use script_bindings::root::DomRoot;
 use zeroize::Zeroizing;
 
-use crate::cryptokey::{CryptoKey, Handle, KeyUsageSliceHelper};
+use crate::cryptokey::{CryptoKeyData, CryptoKey, Handle, KeyUsageSliceHelper};
 use crate::subtlecrypto::{
     CryptoAlgorithm, ExportedKey, HmacImportParams, HmacKeyAlgorithm, HmacKeyGenParams,
     JsonWebKeyHelper, JwkStringField, KeyAlgorithmAndDerivatives, NormalizedAlgorithm,
@@ -24,7 +24,7 @@ use crate::subtlecrypto::{
 use crate::traits::Equivalence;
 
 /// <https://w3c.github.io/webcrypto/#hmac-operations-sign>
-pub(crate) fn sign<D: Equivalence>(key: &CryptoKey<D>, message: &[u8]) -> Result<Vec<u8>, Error> {
+pub(crate) fn sign(key: &CryptoKeyData, message: &[u8]) -> Result<Vec<u8>, Error> {
     // Step 1. Let mac be the result of performing the HMAC function described in Section 2 of
     // [NIST-SP800-224] using the key represented by the [[handle]] internal slot of key, the hash
     // function identified by the hash attribute of the [[algorithm]] internal slot of key and
@@ -68,8 +68,8 @@ pub(crate) fn sign<D: Equivalence>(key: &CryptoKey<D>, message: &[u8]) -> Result
 }
 
 /// <https://w3c.github.io/webcrypto/#hmac-operations-verify>
-pub(crate) fn verify<D: Equivalence>(
-    key: &CryptoKey<D>,
+pub(crate) fn verify(
+    key: &CryptoKeyData,
     message: &[u8],
     signature: &[u8],
 ) -> Result<bool, Error> {
@@ -390,9 +390,9 @@ pub(crate) fn import_key<D: Equivalence>(
 }
 
 /// <https://w3c.github.io/webcrypto/#hmac-operations-export-key>
-pub(crate) fn export_key<D: Equivalence>(
+pub(crate) fn export_key(
     format: KeyFormat,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
 ) -> Result<ExportedKey, Error> {
     // Step 1. If the underlying cryptographic key material represented by the [[handle]] internal
     // slot of key cannot be accessed, then throw an OperationError.
@@ -467,7 +467,7 @@ pub(crate) fn export_key<D: Equivalence>(
             jwk.set_key_ops(key.usages());
 
             // Step 4.8. Set the ext attribute of jwk to the [[extractable]] internal slot of key.
-            jwk.ext = Some(key.Extractable());
+            jwk.ext = Some(key.extractable());
 
             // Step 4.9. Let result be jwk.
             ExportedKey::new_jwk(jwk)

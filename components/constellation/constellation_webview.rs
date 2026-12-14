@@ -54,6 +54,9 @@ pub(crate) struct ConstellationWebView {
     /// The [`WebViewId`] of this [`ConstellationWebView`].
     webview_id: WebViewId,
 
+    /// Whether this WebView belongs to the private browsing profile.
+    pub is_private: bool,
+
     /// The [`PipelineId`] of the currently active pipeline at the top level of this WebView.
     pub active_top_level_pipeline_id: Option<PipelineId>,
 
@@ -146,6 +149,7 @@ impl ConstellationWebView {
     ) -> Self {
         Self {
             webview_id,
+            is_private: false,
             user_content_manager_id,
             active_top_level_pipeline_id: None,
             active_top_level_pipeline_epoch: Epoch::default(),

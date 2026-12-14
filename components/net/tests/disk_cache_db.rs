@@ -16,6 +16,7 @@ fn database() -> Connection {
         );",
     )
     .unwrap();
+    cache_db::initialize(&db).unwrap();
     db
 }
 
@@ -82,6 +83,29 @@ fn disk_cache_rolls_back_insert_when_pruning_fails() {
     db.execute_batch("DROP TRIGGER reject_delete;").unwrap();
     assert_eq!(cache_db::take(&db, "new", 3).unwrap(), None);
     assert_eq!(cache_db::take(&db, "old", 3).unwrap(), Some(vec![1, 2, 3]));
+}
+
+#[test]
+fn disk_cache_accounts_malformed_rows_as_blob_bytes() {
+    let mut db = database();
+    // Legacy/malformed rows may store text in the BLOB column. Accounting must
+    // use the UTF-8 byte length and must not break DELETE triggers.
+    db.execute("INSERT INTO disk_cache VALUES ('bad', 'тест', -1, 1)", [])
+        .unwrap();
+    let total: i64 = db
+        .query_row("SELECT bytes FROM disk_cache_totals WHERE id = 1", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(total, 11); // key 3 bytes + data 8 UTF-8 bytes
+
+    let transaction = db.transaction().unwrap();
+    cache_db::prune(&transaction, 0).unwrap();
+    transaction.commit().unwrap();
+
+    let total: i64 = db
+        .query_row("SELECT bytes FROM disk_cache_totals WHERE id = 1", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(total, 0);
+    assert_eq!(cache_db::take(&db, "bad", 64).unwrap(), None);
 }
 
 #[test]

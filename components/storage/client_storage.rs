@@ -7,6 +7,7 @@ use log::warn;
 use net_traits::pub_domains::Site;
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
 use servo_base::id::{BrowsingContextId, WebViewId};
+use servo_base::threadpool::ThreadPool;
 use storage_traits::client_storage::{
     ClientStorageThreadHandle, ClientStorageThreadMessage, StorageKey, StorageProxyMap, StorageType,
 };
@@ -45,6 +46,7 @@ struct ClientStorageThread<E: RegistryEngine> {
     receiver: GenericReceiver<ClientStorageThreadMessage>,
     sender: GenericSender<ClientStorageThreadMessage>,
     engine: E,
+    worker_pool: std::sync::Arc<ThreadPool>,
 }
 
 /// <https://storage.spec.whatwg.org/#obtain-a-storage-bottle-map>
@@ -106,6 +108,7 @@ where
             sender,
             receiver,
             engine,
+            worker_pool: ThreadPool::global(),
         }
     }
 
@@ -179,9 +182,22 @@ where
                     let _ = sender.send(result);
                 },
                 ClientStorageThreadMessage::Estimate { origin, sender } => {
-                    let result = local_storage_origin(&origin)
-                        .and_then(|origin| self.engine.estimate(&origin));
-                    let _ = sender.send(result);
+                    let prepared = local_storage_origin(&origin)
+                        .and_then(|origin| self.engine.prepare_estimate(&origin));
+                    match prepared {
+                        Ok((job, quota)) => {
+                            // Directory traversal can involve many files; keep it
+                            // off the storage message loop while the snapshot of
+                            // database ids and quota stays coherent.
+                            self.worker_pool.spawn(move || {
+                                let result = job.usage().map(|usage| (usage, quota));
+                                let _ = sender.send(result);
+                            });
+                        },
+                        Err(error) => {
+                            let _ = sender.send(Err(error));
+                        },
+                    }
                 },
                 ClientStorageThreadMessage::Exit(sender) => {
                     let _ = sender.send(());

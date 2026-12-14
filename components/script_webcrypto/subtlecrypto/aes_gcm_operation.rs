@@ -14,7 +14,7 @@ use script_bindings::codegen::GenericBindings::SubtleCryptoBinding::KeyFormat;
 use script_bindings::error::Error;
 use script_bindings::root::DomRoot;
 
-use crate::cryptokey::{CryptoKey, Handle};
+use crate::cryptokey::{CryptoKeyData, CryptoKey, Handle};
 use crate::subtlecrypto::aes_common::AesAlgorithm;
 use crate::subtlecrypto::{
     AesDerivedKeyParams, AesGcmParams, AesKeyGenParams, ExportedKey, aes_common,
@@ -22,9 +22,9 @@ use crate::subtlecrypto::{
 use crate::traits::Equivalence;
 
 /// <https://w3c.github.io/webcrypto/#aes-gcm-operations-encrypt>
-pub(crate) fn encrypt<D: Equivalence>(
+pub(crate) fn encrypt(
     normalized_algorithm: &AesGcmParams,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, Error> {
     // Step 1. If the iv member of normalizedAlgorithm has a length greater than 2^64 - 1 bytes,
@@ -235,9 +235,9 @@ where
 }
 
 /// <https://w3c.github.io/webcrypto/#aes-gcm-operations-decrypt>
-pub(crate) fn decrypt<D: Equivalence>(
+pub(crate) fn decrypt(
     normalized_algorithm: &AesGcmParams,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, Error> {
     // Step 1.
@@ -498,9 +498,9 @@ pub(crate) fn import_key<D: Equivalence>(
 }
 
 /// <https://w3c.github.io/webcrypto/#aes-gcm-operations-export-key>
-pub(crate) fn export_key<D: Equivalence>(
+pub(crate) fn export_key(
     format: KeyFormat,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
 ) -> Result<ExportedKey, Error> {
     aes_common::export_key(AesAlgorithm::AesGcm, format, key)
 }

@@ -239,6 +239,56 @@ fn test_reset_start_time() {
 }
 
 #[test]
+fn tao_failure_clears_all_restricted_resource_timing_attributes() {
+    let mut timing = ResourceFetchTiming::new(ResourceTimingType::Resource);
+    timing.set_attribute(ResourceAttribute::FetchStart);
+    timing.set_attribute(ResourceAttribute::ResponseEnd);
+    timing.set_attribute(ResourceAttribute::StartTime(ResourceTimeValue::FetchStart));
+    timing.set_attribute(ResourceAttribute::RequestStart);
+    timing.set_attribute(ResourceAttribute::ResponseStart);
+    timing.set_attribute(ResourceAttribute::RedirectStart(
+        net_traits::RedirectStartValue::FetchStart,
+    ));
+    timing.set_attribute(ResourceAttribute::RedirectEnd(
+        net_traits::RedirectEndValue::ResponseEnd,
+    ));
+    timing.set_attribute(ResourceAttribute::RedirectCount(2));
+    timing.set_attribute(ResourceAttribute::DomainLookupStart);
+    let now = CrossProcessInstant::now();
+    timing.set_attribute(ResourceAttribute::ConnectStart(now));
+    timing.set_attribute(ResourceAttribute::ConnectEnd(now));
+    timing.set_attribute(ResourceAttribute::SecureConnectionStart);
+    assert!(
+        timing
+            .final_connection_timing_info
+            .as_ref()
+            .is_some_and(|info| info.secure_connection_start_time.is_some())
+    );
+
+    timing.mark_timing_check_failed();
+
+    assert_eq!(timing.redirect_count, 0);
+    assert!(timing.request_start.is_none());
+    assert!(timing.response_start.is_none());
+    assert!(timing.redirect_start.is_none());
+    assert!(timing.redirect_end.is_none());
+    let connection = timing.final_connection_timing_info.as_ref().unwrap();
+    assert!(connection.domain_lookup_start_time.is_none());
+    assert!(connection.connection_start_time.is_none());
+    assert!(connection.connection_end_time.is_none());
+    assert!(connection.secure_connection_start_time.is_none());
+    // Attributes that remain observable without Timing-Allow-Origin are preserved.
+    assert!(timing.fetch_start.is_some());
+    assert!(timing.response_end.is_some());
+    assert!(timing.start_time.is_some());
+}
+
+#[test]
+fn local_network_access_denial_is_a_permanent_failure() {
+    assert!(net_traits::NetworkError::LocalNetworkAccessDenied.is_permanent_failure());
+}
+
+#[test]
 fn parse_blob_url_with_opaque_origin() {
     let input = ServoUrl::parse("blob:null/93947d57-a49f-4b00-bdcc-fbf1ed8b60ab").unwrap();
     let expected_uuid = Uuid::from_str("93947d57-a49f-4b00-bdcc-fbf1ed8b60ab").unwrap();

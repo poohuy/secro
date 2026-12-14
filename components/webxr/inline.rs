@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euclid::RigidTransform3D;
 use profile_traits::generic_callback::GenericCallback;
@@ -38,6 +38,7 @@ impl<GL: 'static> DiscoveryAPI<GL> for InlineDiscovery {
 pub struct InlineDevice {
     events: EventBuffer,
     granted_features: Vec<String>,
+    next_frame_deadline: Option<Instant>,
 }
 
 impl InlineDevice {
@@ -45,6 +46,7 @@ impl InlineDevice {
         Self {
             granted_features,
             events: EventBuffer::default(),
+            next_frame_deadline: None,
         }
     }
 }
@@ -79,7 +81,20 @@ impl DeviceAPI for InlineDevice {
     }
 
     fn end_animation_frame(&mut self, _layers: &[(ContextId, LayerId)]) {
-        thread::sleep(Duration::from_millis(15)); // ~60 FPS
+        // Pace against an absolute 60 Hz deadline so callback duration and
+        // wake jitter do not accumulate as drift.
+        let interval = Duration::from_secs_f64(1.0 / 60.0);
+        let now = Instant::now();
+        let deadline = self.next_frame_deadline.unwrap_or(now + interval);
+        if deadline > now {
+            thread::sleep(deadline - now);
+        }
+        let next = deadline + interval;
+        self.next_frame_deadline = Some(if next <= Instant::now() {
+            Instant::now() + interval
+        } else {
+            next
+        });
     }
 
     fn initial_inputs(&self) -> Vec<InputSource> {

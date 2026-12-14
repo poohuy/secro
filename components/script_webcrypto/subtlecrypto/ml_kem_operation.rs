@@ -10,7 +10,7 @@ use ml_kem::{
     MlKem768, MlKem1024, TryKeyInit,
 };
 use script_bindings::codegen::GenericBindings::CryptoKeyBinding::{
-    CryptoKeyMethods, CryptoKeyPair, KeyType, KeyUsage,
+    CryptoKeyPair, KeyType, KeyUsage,
 };
 use script_bindings::codegen::GenericBindings::SubtleCryptoBinding::{JsonWebKey, KeyFormat};
 use script_bindings::error::Error;
@@ -18,7 +18,7 @@ use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
 use script_bindings::trace::RootedTraceableBox;
 
-use crate::cryptokey::{CryptoKey, Handle, KeyUsageSliceHelper};
+use crate::cryptokey::{CryptoKeyData, CryptoKey, Handle, KeyUsageSliceHelper};
 use crate::subtlecrypto::{
     Algorithm, CryptoAlgorithm, EncapsulatedBits, ExportedKey, JsonWebKeyHelper, JwkStringField,
     KeyAlgorithm, KeyAlgorithmAndDerivatives,
@@ -26,9 +26,9 @@ use crate::subtlecrypto::{
 use crate::traits::Equivalence;
 
 /// <https://wicg.github.io/webcrypto-modern-algos/#ml-kem-operations-encapsulate>
-pub(crate) fn encapsulate<D: Equivalence>(
+pub(crate) fn encapsulate(
     normalized_algorithm: &Algorithm,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
 ) -> Result<EncapsulatedBits, Error> {
     // Step 1. If the [[type]] internal slot of key is not "public", then throw an
     // InvalidAccessError.
@@ -94,9 +94,9 @@ pub(crate) fn encapsulate<D: Equivalence>(
 }
 
 /// <https://wicg.github.io/webcrypto-modern-algos/#ml-kem-operations-decapsulate>
-pub(crate) fn decapsulate<D: Equivalence>(
+pub(crate) fn decapsulate(
     normalized_algorithm: &Algorithm,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, Error> {
     // Step 1. If the [[type]] internal slot of key is not "private", then throw an
@@ -906,9 +906,9 @@ pub(crate) fn import_key<D: Equivalence>(
 }
 
 /// <https://wicg.github.io/webcrypto-modern-algos/#ml-kem-operations-export-key>
-pub(crate) fn export_key<D: Equivalence>(
+pub(crate) fn export_key(
     format: KeyFormat,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
 ) -> Result<ExportedKey, Error> {
     // Step 1. If the underlying cryptographic key material represented by the [[handle]] internal
     // slot of key cannot be accessed, then throw an OperationError.
@@ -1158,7 +1158,7 @@ pub(crate) fn export_key<D: Equivalence>(
             // If the [[type]] internal slot of key is "private":
             //     Set the priv attribute of jwk to the base64url encoded seed represented by the
             //     [[handle]] internal slot of key.
-            if key.Type() == KeyType::Private {
+            if key.key_type() == KeyType::Private {
                 match key.handle() {
                     Handle::MlKem512PrivateKey(private_key) => {
                         jwk.encode_string_field(
@@ -1237,7 +1237,7 @@ pub(crate) fn export_key<D: Equivalence>(
             jwk.set_key_ops(key.usages());
 
             // Step 2.8. Set the ext attribute of jwk to the [[extractable]] internal slot of key.
-            jwk.ext = Some(key.Extractable());
+            jwk.ext = Some(key.extractable());
 
             // Step 2.9. Let result be jwk.
             ExportedKey::new_jwk(jwk)
@@ -1260,7 +1260,7 @@ pub(crate) fn export_key<D: Equivalence>(
 pub(crate) fn get_public_key<D: Equivalence>(
     cx: &mut JSContext,
     global: &D::GlobalScope,
-    key: &CryptoKey<D>,
+    key: &CryptoKeyData,
     algorithm: &KeyAlgorithmAndDerivatives,
     usages: Vec<KeyUsage>,
 ) -> Result<DomRoot<CryptoKey<D>>, Error> {
