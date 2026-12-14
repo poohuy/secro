@@ -116,6 +116,21 @@ pub(crate) fn prune(db: &Transaction<'_>, max_size: i64) -> rusqlite::Result<()>
     }
 }
 
+/// Deletes the oldest `fraction_quarters / 4` of rows (at least one row when
+/// the table is non-empty) to recover physical pages after SQLITE_FULL.
+pub(crate) fn reclaim_oldest(
+    db: &Transaction<'_>,
+    fraction_quarters: i64,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "DELETE FROM disk_cache WHERE rowid IN (
+            SELECT rowid FROM disk_cache ORDER BY insertion_timestamp ASC, rowid ASC
+            LIMIT (SELECT max(1, count(*) * ?1 / 4) FROM disk_cache))",
+        [fraction_quarters],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn clear(db: &Connection) -> rusqlite::Result<()> {
     db.execute("DELETE FROM disk_cache", [])?;
     Ok(())

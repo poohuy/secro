@@ -132,6 +132,12 @@ pub(crate) struct Painter {
     /// for animated images, which only need to update their offset in the data.
     animation_image_cache: FxHashMap<ImageKey, Arc<Vec<u8>>>,
 
+    /// Scroll offsets last published as non-zero through either a scroll update
+    /// or a display list transaction. Publishing a zero offset is only needed
+    /// when this set contains the node, which keeps per-display-list scroll
+    /// offset updates proportional to the active scroll positions.
+    published_nonzero_scroll_offsets: FxHashSet<ExternalScrollId>,
+
     /// A [`WebContentAnimator`] used to manage web content-derived animations. Currently this only
     /// manages blinking caret animations.
     web_content_animator: WebContentAnimator,
@@ -296,6 +302,7 @@ impl Painter {
             last_mouse_move_position: None,
             frame_delayer: Default::default(),
             animation_image_cache: FxHashMap::default(),
+            published_nonzero_scroll_offsets: FxHashSet::default(),
             web_content_animator: WebContentAnimator::new(
                 paint.event_loop_waker.clone_box(),
                 (*timer_refresh_driver).clone(),
@@ -674,7 +681,7 @@ impl Painter {
     /// Set the root pipeline for our WebRender scene to a display list that consists of an iframe
     /// for each visible top-level browsing context, applying a transformation on the root for
     /// pinch zoom, page zoom, and HiDPI scaling.
-    fn send_root_pipeline_display_list_in_transaction(&self, transaction: &mut Transaction) {
+    fn send_root_pipeline_display_list_in_transaction(&mut self, transaction: &mut Transaction) {
         // Every display list needs a pipeline, but we'd like to choose one that is unlikely
         // to conflict with our content pipelines, which start at (1, 1). (0, 0) is WebRender's
         // dummy pipeline, so we choose (0, 1).
@@ -772,10 +779,16 @@ impl Painter {
     /// offsets between scroll tree modifications. If a display list could potentially
     /// modify a scroll tree branch, WebRender needs to have scroll offsets for that
     /// branch.
-    fn update_transaction_with_all_scroll_offsets(&self, transaction: &mut Transaction) {
+    fn update_transaction_with_all_scroll_offsets(&mut self, transaction: &mut Transaction) {
+        let previously_nonzero = std::mem::take(&mut self.published_nonzero_scroll_offsets);
         for webview_renderer in self.webview_renderers.values() {
             for details in webview_renderer.pipelines.values() {
-                Self::update_transaction_with_scroll_tree_offsets(transaction, &details.scroll_tree);
+                Self::update_transaction_with_scroll_tree_offsets(
+                    transaction,
+                    &details.scroll_tree,
+                    &previously_nonzero,
+                    &mut self.published_nonzero_scroll_offsets,
+                );
             }
         }
     }
@@ -783,15 +796,31 @@ impl Painter {
     fn update_transaction_with_scroll_tree_offsets(
         transaction: &mut Transaction,
         scroll_tree: &paint_api::display_list::ScrollTree,
+        previously_nonzero: &FxHashSet<ExternalScrollId>,
+        current_nonzero: &mut FxHashSet<ExternalScrollId>,
     ) {
         for node in scroll_tree.nodes.iter() {
             let (Some(offset), Some(external_id)) = (node.offset(), node.external_id()) else {
                 continue;
             };
-            // Skip scroll offsets that are zero, as they are the default.
+            // WebRender can drop non-zero offsets when a merged scene spatial
+            // tree is rebuilt, so publish every current non-zero offset. Zero
+            // offsets only need to be published when we previously published a
+            // non-zero offset for the same node, resetting WebRender's state
+            // without publishing every zero-offset scroll node on every update.
             if offset == LayoutVector2D::zero() {
+                if previously_nonzero.contains(&external_id) {
+                    transaction.set_scroll_offsets(
+                        external_id,
+                        vec![SampledScrollOffset {
+                            offset,
+                            generation: 0,
+                        }],
+                    );
+                }
                 continue;
             }
+            current_nonzero.insert(external_id);
             transaction.set_scroll_offsets(
                 external_id,
                 vec![SampledScrollOffset {
@@ -817,6 +846,13 @@ impl Painter {
         }
 
         for update in scroll_offset_updates {
+            if update.offset == LayoutVector2D::zero() {
+                self.published_nonzero_scroll_offsets
+                    .remove(&update.external_scroll_id);
+            } else {
+                self.published_nonzero_scroll_offsets
+                    .insert(update.external_scroll_id);
+            }
             transaction.set_scroll_offsets(
                 update.external_scroll_id,
                 vec![SampledScrollOffset {
@@ -1000,6 +1036,14 @@ impl Painter {
             return;
         };
 
+        if offset == LayoutVector2D::zero() {
+            self.published_nonzero_scroll_offsets
+                .remove(&external_scroll_id);
+        } else {
+            self.published_nonzero_scroll_offsets
+                .insert(external_scroll_id);
+        }
+
         let mut transaction = Transaction::new();
         transaction.set_scroll_offsets(
             external_scroll_id,
@@ -1123,44 +1167,23 @@ impl Painter {
             &self.web_content_animator,
         );
 
-        // Snapshot this pipeline's offsets before ending the mutable borrow of
-        // its details. Non-root updates only need to publish these offsets.
-        let pipeline_scroll_offsets: Vec<_> = details
-            .scroll_tree
-            .nodes
-            .iter()
-            .filter_map(|node| {
-                let offset = node.offset()?;
-                if offset == LayoutVector2D::zero() {
-                    return None;
-                }
-                Some((node.external_id()?, offset))
-            })
-            .collect();
-
         let mut transaction = Transaction::new();
         let is_root_pipeline = Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
-        if is_root_pipeline && old_scale != webview_renderer.device_pixels_per_page_pixel() {
+        let root_scale_changed =
+            is_root_pipeline && old_scale != webview_renderer.device_pixels_per_page_pixel();
+        if root_scale_changed {
             self.send_root_pipeline_display_list_in_transaction(&mut transaction);
         }
 
         transaction.set_display_list(epoch, (pipeline_id, built_display_list));
 
-        if is_root_pipeline {
-            // The root display list references every visible top-level view.
+        // WebRender rebuilds the merged scene spatial tree when any pipeline's
+        // display list changes. Republish current non-zero offsets and reset
+        // offsets that became zero, rather than assuming unchanged sibling
+        // pipelines keep their offsets. The root scale change path above
+        // already published them in this transaction.
+        if !root_scale_changed {
             self.update_transaction_with_all_scroll_offsets(&mut transaction);
-        } else {
-            // Only this pipeline's scroll tree was replaced; unrelated views
-            // and sibling pipelines keep their WebRender scroll offsets.
-            for (external_id, offset) in pipeline_scroll_offsets {
-                transaction.set_scroll_offsets(
-                    external_id,
-                    vec![SampledScrollOffset {
-                        offset,
-                        generation: 0,
-                    }],
-                );
-            }
         }
         self.send_transaction(transaction);
     }

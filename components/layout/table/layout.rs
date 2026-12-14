@@ -197,6 +197,7 @@ type CollapsedBorders = LogicalVec2<Vec<CollapsedBorderLine>>;
 /// <https://drafts.csswg.org/css-tables/#table-layout-algorithm>
 pub(crate) struct TableLayout<'a> {
     table: &'a Table,
+    writing_mode: WritingMode,
     pbm: PaddingBorderMargin,
     rows: Vec<RowLayout>,
     columns: Vec<ColumnLayout>,
@@ -250,6 +251,7 @@ impl<'a> TableLayout<'a> {
             );
         Self {
             table,
+            writing_mode: table.style.writing_mode,
             pbm: PaddingBorderMargin::zero(),
             rows: Vec::new(),
             columns: Vec::new(),
@@ -2151,6 +2153,7 @@ impl<'a> TableLayout<'a> {
     }
 
     fn compute_border_collapse(&mut self, writing_mode: WritingMode) {
+        self.writing_mode = writing_mode;
         if self.table.style.get_inherited_table().border_collapse != BorderCollapse::Collapse {
             self.collapsed_borders = None;
             return;
@@ -2683,12 +2686,15 @@ impl Table {
         containing_block_for_children: &ContainingBlock,
         containing_block_for_table: &ContainingBlock,
     ) -> IndependentFormattingContextLayoutResult {
-        TableLayout::new(self).layout(
+        self.clear_collapsed_border_widths_cache();
+        let result = TableLayout::new(self).layout(
             layout_context,
             positioning_context,
             containing_block_for_children,
             containing_block_for_table,
-        )
+        );
+        self.clear_collapsed_border_widths_cache();
+        result
     }
 
     pub(crate) fn attached_to_tree(&self, layout_box: WeakLayoutBox) {
@@ -2759,6 +2765,7 @@ impl ComputeInlineContentSizes for Table {
         constraint_space: &ConstraintSpace,
     ) -> InlineContentSizesResult {
         let writing_mode = constraint_space.style.writing_mode;
+        self.clear_collapsed_border_widths_cache();
         let mut layout = TableLayout::new(self);
         layout.compute_border_collapse(writing_mode);
         layout.pbm = self
@@ -2779,10 +2786,12 @@ impl ComputeInlineContentSizes for Table {
                 layout.pbm.padding_border_sums.inline,
         );
 
-        InlineContentSizesResult {
+        let result = InlineContentSizesResult {
             sizes: grid_content_sizes.max(caption_content_sizes),
             depends_on_block_constraints: false,
-        }
+        };
+        self.clear_collapsed_border_widths_cache();
+        result
     }
 }
 
@@ -2831,26 +2840,35 @@ impl TableLayoutStyle<'_> {
 
     pub(crate) fn halved_collapsed_border_widths(&self) -> LogicalSides<Au> {
         debug_assert!(self.collapses_borders());
-        let writing_mode = self.style().writing_mode;
-        if let Some((cached_writing_mode, widths)) = *self.table.collapsed_border_widths_cache.borrow() &&
-            cached_writing_mode == writing_mode
-        {
-            return widths;
-        }
         let area = LogicalSides {
             inline_start: 0,
             inline_end: self.table.size.width,
             block_start: 0,
             block_end: self.table.size.height,
         };
-        let widths = if let Some(layout) = self.layout {
-            layout.get_collapsed_border_widths_for_area(area)
-        } else {
+        let Some(layout) = self.layout else {
+            // Outside a `Table::layout` pass (for example while the parent
+            // resolves border widths) do not cache: restyling cells or rows can
+            // change collapsed borders without going through `Table::layout`.
+            let writing_mode = self.style().writing_mode;
             let mut layout = TableLayout::new(self.table);
             layout.compute_border_collapse(writing_mode);
-            layout.get_collapsed_border_widths_for_area(area)
+            return layout
+                .get_collapsed_border_widths_for_area(area)
+                .expect("Collapsed borders should be computed");
+        };
+        // Cache only within a layout pass, keyed by the writing mode used to
+        // compute the collapsed borders. `Table::layout` clears this cache at
+        // both boundaries.
+        let writing_mode = layout.writing_mode;
+        if let Some((cached_writing_mode, widths)) = *self.table.collapsed_border_widths_cache.borrow() &&
+            cached_writing_mode == writing_mode
+        {
+            return widths;
         }
-        .expect("Collapsed borders should be computed");
+        let widths = layout
+            .get_collapsed_border_widths_for_area(area)
+            .expect("Collapsed borders should be computed");
         *self.table.collapsed_border_widths_cache.borrow_mut() = Some((writing_mode, widths));
         widths
     }

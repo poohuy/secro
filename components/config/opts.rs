@@ -324,6 +324,15 @@ pub fn get() -> &'static Opts {
     OPTIONS.get_or_init(uninitialized_fallback_options)
 }
 
+/// Returns the global options if they were already initialized.
+///
+/// Callers that must not trigger the unit-test fallback (or pin behavior before
+/// the embedder configures `Opts`) can use this instead of [`get`].
+#[inline]
+pub fn try_get() -> Option<&'static Opts> {
+    OPTIONS.get()
+}
+
 fn uninitialized_fallback_options() -> Opts {
     Opts {
         multiprocess: false,

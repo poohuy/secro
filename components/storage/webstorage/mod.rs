@@ -5,6 +5,7 @@
 mod engines;
 
 use std::borrow::ToOwned;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
@@ -215,15 +216,27 @@ impl StorageOrigins {
     }
 }
 
-#[derive(Clone, Default, MallocSizeOf)]
+#[derive(Default, MallocSizeOf)]
 pub struct OriginEntry {
     tree: BTreeMap<String, String>,
     size: usize,
-    /// Cached sorted key sequence used by indexed `key(i)` lookups.
+    /// Cached sorted key sequence used by indexed `key(i)` lookups. It is
+    /// interior-mutable so read-only lookups can populate it without forcing
+    /// the shared session entry to clone itself.
     #[ignore_malloc_size_of = "Cache of keys already stored in the tree"]
-    keys_cache: Vec<String>,
-    #[ignore_malloc_size_of = "Scalar flag"]
-    keys_cache_valid: bool,
+    keys_cache: RefCell<Option<Vec<String>>>,
+}
+
+impl Clone for OriginEntry {
+    fn clone(&self) -> Self {
+        Self {
+            tree: self.tree.clone(),
+            size: self.size,
+            // The cache is derived from `tree`; rebuilding it lazily is
+            // cheaper than cloning it on copy-on-write paths.
+            keys_cache: RefCell::new(None),
+        }
+    }
 }
 
 impl OriginEntry {
@@ -236,7 +249,7 @@ impl OriginEntry {
         let value_len = value.len();
         let old_value = self.tree.insert(key, value);
         if old_value.is_none() {
-            self.keys_cache_valid = false;
+            *self.keys_cache.borrow_mut() = None;
         }
         let size_change = match &old_value {
             Some(old) => value_len as isize - old.len() as isize,
@@ -249,7 +262,7 @@ impl OriginEntry {
     pub fn remove(&mut self, key: &str) -> Option<String> {
         let old_value = self.tree.remove(key);
         if let Some(old) = &old_value {
-            self.keys_cache_valid = false;
+            *self.keys_cache.borrow_mut() = None;
             self.size -= key.len() + old.len();
         }
         old_value
@@ -257,17 +270,24 @@ impl OriginEntry {
 
     pub fn clear(&mut self) {
         self.tree.clear();
-        self.keys_cache.clear();
-        self.keys_cache_valid = true;
+        *self.keys_cache.borrow_mut() = None;
         self.size = 0;
     }
 
-    pub fn key_at(&mut self, index: usize) -> Option<&String> {
-        if !self.keys_cache_valid {
-            self.keys_cache = self.tree.keys().cloned().collect();
-            self.keys_cache_valid = true;
+    pub fn key_at(&self, index: usize) -> Option<String> {
+        let mut cache = self.keys_cache.borrow_mut();
+        if cache.is_none() {
+            *cache = Some(self.tree.keys().cloned().collect());
         }
-        self.keys_cache.get(index)
+        cache.as_ref()?.get(index).cloned()
+    }
+
+    pub fn keys_snapshot(&self) -> Vec<String> {
+        let mut cache = self.keys_cache.borrow_mut();
+        if cache.is_none() {
+            *cache = Some(self.tree.keys().cloned().collect());
+        }
+        cache.as_ref().cloned().unwrap_or_default()
     }
 
     pub fn size(&self) -> usize {
@@ -476,9 +496,8 @@ impl WebStorageManager {
                 return None;
             }
             // Publish the area in the cleanup index before creating its database.
-            if self.local_storage_origins.ensure_origin_descriptor(area) &&
-                let Err(error) = self.save_local_storage_origins()
-            {
+            let added_to_index = self.local_storage_origins.ensure_origin_descriptor(area);
+            if added_to_index && let Err(error) = self.save_local_storage_origins() {
                 self.local_storage_origins.forget_descriptor(area);
                 warn!("Could not index local storage: {:?}", error.kind());
                 return None;
@@ -496,12 +515,41 @@ impl WebStorageManager {
                 },
                 Err(error) => {
                     warn!("Could not open local storage: {error}");
+                    if added_to_index {
+                        // Do not leave a phantom origin in the cleanup index if
+                        // its database could not be created.
+                        self.local_storage_origins.forget_descriptor(area);
+                        if let Err(save_error) = self.save_local_storage_origins() {
+                            warn!(
+                                "Could not update local storage index: {:?}",
+                                save_error.kind()
+                            );
+                        }
+                    }
                     return None;
                 },
             }
         }
         let env = self.environments.get_mut(area)?;
         Some((&mut env.data, Some(&mut env.engine)))
+    }
+
+    /// Read-only lookup that never forces a shared session entry to clone.
+    fn read_entry(
+        &mut self,
+        storage: WebStorageType,
+        view: WebViewId,
+        area: &WebStorageArea,
+    ) -> Option<&OriginEntry> {
+        if storage == WebStorageType::Session {
+            return self
+                .session_data
+                .get(&view)
+                .and_then(|entries| entries.get(area))
+                .map(|entry| &*entry.0);
+        }
+        let (entry, _) = self.entry(storage, view, area, false)?;
+        Some(entry)
     }
 
     fn length(
@@ -511,9 +559,7 @@ impl WebStorageManager {
         webview_id: WebViewId,
         origin: WebStorageArea,
     ) {
-        let data = self
-            .entry(storage_type, webview_id, &origin, false)
-            .map(|(entry, _)| entry);
+        let data = self.read_entry(storage_type, webview_id, &origin);
         let _ = sender.send(data.map_or(0, |entry| entry.inner().len()));
     }
 
@@ -525,10 +571,9 @@ impl WebStorageManager {
         origin: WebStorageArea,
         index: u32,
     ) {
-        let data = self
-            .entry(storage_type, webview_id, &origin, false)
-            .map(|(entry, _)| entry);
-        let key = data.and_then(|entry| entry.key_at(index as usize).cloned());
+        let key = self
+            .read_entry(storage_type, webview_id, &origin)
+            .and_then(|entry| entry.key_at(index as usize));
         let _ = sender.send(key);
     }
 
@@ -539,10 +584,8 @@ impl WebStorageManager {
         webview_id: WebViewId,
         origin: WebStorageArea,
     ) {
-        let data = self
-            .entry(storage_type, webview_id, &origin, false)
-            .map(|(entry, _)| entry);
-        let keys = data.map_or(vec![], |entry| entry.inner().keys().cloned().collect());
+        let data = self.read_entry(storage_type, webview_id, &origin);
+        let keys = data.map_or(vec![], |entry| entry.keys_snapshot());
 
         let _ = sender.send(keys);
     }
@@ -599,9 +642,7 @@ impl WebStorageManager {
         origin: WebStorageArea,
         name: String,
     ) {
-        let data = self
-            .entry(storage_type, webview_id, &origin, false)
-            .map(|(entry, _)| entry);
+        let data = self.read_entry(storage_type, webview_id, &origin);
         let _ = sender.send(data.and_then(|entry| entry.inner().get(&name)).cloned());
     }
 

@@ -249,23 +249,26 @@ pub unsafe extern "C" fn servo_builder_set_event_loop_waker(
 ///   passed to another API that takes ownership of it.
 /// - `scheme` is a non-null pointer to a C string that remains unmodified
 ///   for the duration of the call.
-/// - `callback` is a valid C ABI function matching the signature of
-///   `ServoProtocolHandlerCallback`, remains valid for the lifetime of the
-///   `Servo` instance, is safe to invoke from any thread, and does not
-///   unwind across the FFI boundary.
+/// - `callback` is either null (in which case the call returns -1) or a valid
+///   C ABI function matching the signature of `ServoProtocolHandlerCallback`,
+///   remains valid for the lifetime of the `Servo` instance, is safe to invoke
+///   from any thread, and does not unwind across the FFI boundary.
 /// - `user_data` is either null or remains valid for the lifetime of the
 ///   `Servo` instance, and is safe to use from any thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_builder_add_protocol_handler(
     builder: *mut ServoBuilder,
     scheme: *const c_char,
-    callback: ServoProtocolHandlerCallback,
+    callback: Option<ServoProtocolHandlerCallback>,
     user_data: *mut c_void,
     is_fetchable: bool,
 ) -> i32 {
-    if builder.is_null() || scheme.is_null() || (callback as usize) == 0 {
+    if builder.is_null() || scheme.is_null() {
         return -1;
     }
+    let Some(callback) = callback else {
+        return -1;
+    };
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `builder` documented above.

@@ -46,6 +46,47 @@ use crate::traits::{
     WebGPUPromiseCallbackTrait,
 };
 
+/// Byte range to stage for a texture upload with a known row pitch. Returns
+/// `None` when the layout does not fit the source buffer, in which case the
+/// caller keeps the original buffer and layout so downstream validation reports
+/// the same error.
+fn staged_write_range(
+    offset: u64,
+    bytes_per_row: u32,
+    rows_per_image: Option<u32>,
+    height: u32,
+    depth_or_array_layers: u32,
+    len: usize,
+) -> Option<std::ops::Range<usize>> {
+    if bytes_per_row == 0 ||
+        height == 0 ||
+        depth_or_array_layers == 0 ||
+        (depth_or_array_layers > 1 && rows_per_image == Some(0))
+    {
+        return None;
+    }
+    // wgpu requires `bytes_per_row * (rows_per_image * (layers - 1) + height - 1) + last_row`.
+    // Using full rows for the last row and ignoring `rows_per_image` for a single
+    // layer yields a superset of that span without needing the texture format.
+    let total_rows = if depth_or_array_layers <= 1 {
+        u64::from(height)
+    } else {
+        // WriteTexture only calls this with `rows_per_image` set for multiple
+        // layers; the fallback keeps the helper total for tests and callers.
+        let rows_per_image = u64::from(rows_per_image.unwrap_or(height));
+        rows_per_image
+            .saturating_mul(u64::from(depth_or_array_layers - 1))
+            .saturating_add(u64::from(height))
+    };
+    let end = offset.saturating_add(u64::from(bytes_per_row).saturating_mul(total_rows));
+    if end > len as u64 {
+        return None;
+    }
+    let start = usize::try_from(offset).ok()?;
+    let end = usize::try_from(end).ok()?;
+    (start < end).then_some(start..end)
+}
+
 #[dom_struct]
 pub struct GPUQueue<D: DomTypes> {
     reflector_: Reflector,
@@ -154,29 +195,52 @@ where
             (data_size as GPUSize64)
                 .checked_sub(data_offset)
                 .ok_or(Error::Operation(Some(
-                    "Overflow occured when calculating `contentsSize`".into(),
+                    "`dataOffset` is greater than `dataSize`".into(),
                 )))?
         };
 
         // Step 4
-        if !(data_offset + content_size <= data_size as u64) {
+        let Some(end_offset) = data_offset.checked_add(content_size) else {
+            return Err(Error::Operation(Some(
+                "`dataOffset` + `contentsSize` overflows".into(),
+            )));
+        };
+        if end_offset > data_size as u64 {
             return Err(Error::Operation(Some(
                 "`dataOffset` + `contentsSize` is greater than `dataSize`".into(),
             )));
         }
 
-        if !((content_size * sizeof_element as u64).is_multiple_of(COPY_BUFFER_ALIGNMENT)) {
+        let Some(content_bytes) = content_size.checked_mul(sizeof_element as u64) else {
+            return Err(Error::Operation(Some(
+                "`contentSize` bytes overflows".into(),
+            )));
+        };
+        if !content_bytes.is_multiple_of(COPY_BUFFER_ALIGNMENT) {
             return Err(Error::Operation(Some(
                 "`contentSize` as bytes is not a multiple of 4 bytes".into(),
             )));
         }
 
         // Step 5&6
-        let byte_start = (data_offset as usize) * sizeof_element;
-        let byte_end = ((data_offset + content_size) as usize) * sizeof_element;
-        let contents = GenericSharedMemory::from_bytes(
-            &get_buffer_source_slice(&data, cx.no_gc())[byte_start..byte_end],
-        );
+        let byte_start = usize::try_from(data_offset)
+            .ok()
+            .and_then(|offset| offset.checked_mul(sizeof_element));
+        let byte_end = usize::try_from(end_offset)
+            .ok()
+            .and_then(|offset| offset.checked_mul(sizeof_element));
+        let source = get_buffer_source_slice(&data, cx.no_gc());
+        let (Some(byte_start), Some(byte_end)) = (byte_start, byte_end) else {
+            return Err(Error::Operation(Some(
+                "buffer slice range overflows".into(),
+            )));
+        };
+        let Some(contents_slice) = source.get(byte_start..byte_end) else {
+            return Err(Error::Operation(Some(
+                "`dataOffset` + `contentsSize` is out of bounds".into(),
+            )));
+        };
+        let contents = GenericSharedMemory::from_bytes(contents_slice);
         if let Err(e) = self.channel.0.send(WebGPURequest::WriteBuffer {
             device_id: self.device.get().unwrap().id().0,
             queue_id: self.queue.0,
@@ -210,35 +274,41 @@ where
                 "`dataLayout`'s offset is greater than texture buffer length".into(),
             )));
         }
+        if !data_layout.offset.is_multiple_of(COPY_BUFFER_ALIGNMENT) {
+            return Err(Error::Operation(Some(
+                "`dataLayout`'s offset is not a multiple of 4 bytes".into(),
+            )));
+        }
 
         let texture_cv = destination.try_convert()?;
-        let texture_layout = data_layout.convert();
+        let mut texture_layout = data_layout.convert();
         let write_size = (&size).try_convert()?;
         // Stage only the byte range the upload can consume. For layouts whose
         // required size depends on format block geometry (no bytes_per_row, or
-        // multiple depth layers without rows_per_image), keep the full view so
-        // downstream validation reports the same errors.
+        // multiple depth layers without rows_per_image), or for zero-sized
+        // writes, keep the full view so no-op writes remain no-ops and
+        // downstream validation reports the same errors for invalid layouts.
         let staged = if write_size.width == 0 ||
             write_size.height == 0 ||
             write_size.depth_or_array_layers == 0
         {
-            &bytes[0..0]
-        } else if let Some(bytes_per_row) = data_layout.bytes_per_row &&
-            (write_size.depth_or_array_layers <= 1 || data_layout.rows_per_image.is_some())
+            bytes
+        } else if let Some(bytes_per_row) = data_layout.bytesPerRow &&
+            (write_size.depth_or_array_layers <= 1 || data_layout.rowsPerImage.is_some())
         {
-            let rows_per_image = data_layout
-                .rows_per_image
-                .unwrap_or(write_size.height) as u64;
-            let total_rows = rows_per_image
-                .saturating_mul(write_size.depth_or_array_layers as u64);
-            let staged_end = data_layout
-                .offset
-                .saturating_add((bytes_per_row as u64).saturating_mul(total_rows));
-            let staged_start = data_layout.offset as usize;
-            if staged_end <= len &&
-                staged_start <= staged_end as usize
-            {
-                &bytes[staged_start..staged_end as usize]
+            if let Some(range) = staged_write_range(
+                data_layout.offset,
+                bytes_per_row,
+                data_layout.rowsPerImage,
+                write_size.height,
+                write_size.depth_or_array_layers,
+                bytes.len(),
+            ) {
+                // The offset was validated as 4-byte aligned above. Downstream
+                // wgpu applies `data_layout.offset` to the buffer we send, so
+                // reset it after slicing the prefix off here.
+                texture_layout.offset = 0;
+                &bytes[range]
             } else {
                 bytes
             }
@@ -468,5 +538,36 @@ impl<D: Equivalence> RoutedPromiseListener<D, ()> for GPUQueue<D> {
         promise: &<D::Promise as PromiseHelpers<D>>::StackRoot,
     ) {
         promise.resolve_native(cx, &());
+    }
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::staged_write_range;
+
+    #[test]
+    fn staged_range_starts_at_offset() {
+        assert_eq!(staged_write_range(0, 8, None, 2, 1, 32), Some(0..16));
+        assert_eq!(staged_write_range(5, 8, None, 2, 1, 32), Some(5..21));
+        assert_eq!(staged_write_range(5, 8, Some(2), 2, 2, 37), Some(5..37));
+    }
+
+    #[test]
+    fn staged_range_covers_rows_per_image_rules() {
+        // rowsPerImage is ignored for a single depth layer.
+        assert_eq!(staged_write_range(0, 256, Some(1), 4, 1, 1024), Some(0..1024));
+        // Multi-layer span uses rowsPerImage * (layers - 1) + height rows.
+        assert_eq!(staged_write_range(0, 256, Some(2), 2, 2, 1024), Some(0..1024));
+        assert_eq!(staged_write_range(0, 256, Some(2), 2, 2, 1023), None);
+    }
+
+    #[test]
+    fn staged_range_falls_back_when_layout_does_not_fit() {
+        assert_eq!(staged_write_range(5, 8, None, 2, 1, 20), None);
+        assert_eq!(staged_write_range(u64::MAX, 8, None, 1, 1, 100), None);
+        assert_eq!(staged_write_range(0, 0, None, 1, 1, 64), None);
+        // rowsPerImage is ignored for a single depth layer.
+        assert_eq!(staged_write_range(0, 8, Some(0), 1, 1, 64), Some(0..8));
+        assert_eq!(staged_write_range(0, 8, Some(0), 1, 2, 64), None);
     }
 }

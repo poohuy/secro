@@ -15,21 +15,5 @@ path = "lib.rs"
 [lints]
 workspace = true
 
-[dependencies]
-log = { workspace = true }
-
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-    "Win32_Security_Isolation",
-    "Win32_Storage_FileSystem",
-    "Win32_System_Console",
-    "Win32_System_JobObjects",
-    "Win32_System_Pipes",
-    "Win32_System_Threading",
-] }

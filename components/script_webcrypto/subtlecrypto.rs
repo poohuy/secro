@@ -444,11 +444,14 @@ where
 
     /// Runs `operation` on a WebCrypto worker thread when one is available,
     /// then queues a crypto task that settles `promise` with its result. If the
-    /// bounded worker queue is full, the operation runs from a DOM manipulation
-    /// task instead so the script thread is not blocked synchronously.
+    /// bounded worker queue rejects the job, the operation is queued on the
+    /// crypto task source instead and later runs on the script thread; this
+    /// avoids blocking the caller synchronously, though a heavy fallback
+    /// operation still occupies the script thread while it runs.
     fn run_worker_operation<T, F, S>(
         &self,
         promise: &<D::Promise as PromiseHelpers<D>>::StackRoot,
+        weight: usize,
         operation: F,
         settle: S,
     ) where
@@ -465,6 +468,7 @@ where
         let trusted_subtle = Trusted::new(self);
         let trusted_promise = promise.to_trusted();
         let task_source = self.global_from_reflector().sendable_crypto_task_source();
+        let fallback_task_source = task_source.clone();
         let job: worker::Job = Box::new(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation))
                 .unwrap_or_else(|_| {
@@ -479,11 +483,10 @@ where
             }));
         });
 
-        if let Err(job) = worker::submit(job) {
-            self.global_from_reflector()
-                .queue_dom_manipulation_task_source(task!(run_crypto_operation: move |_cx| {
-                    job();
-                }));
+        if let Err(job) = worker::submit(job, weight) {
+            fallback_task_source.queue(task!(run_crypto_operation: move |_cx| {
+                job();
+            }));
         }
     }
 }
@@ -560,8 +563,10 @@ where
         // specified by normalizedAlgorithm using algorithm and key and with data as
         // plaintext. This runs on a worker when one is available.
         let key_data = key.data_arc();
+        let weight = data.len();
         self.run_worker_operation(
             &promise,
+            weight,
             move || normalized_algorithm.encrypt(key_data.as_ref(), &data),
             |subtle, _cx, promise, result| match result {
                 Ok(ciphertext) => {
@@ -642,8 +647,10 @@ where
         // specified by normalizedAlgorithm using key and algorithm and with data as
         // ciphertext. This runs on a worker when one is available.
         let key_data = key.data_arc();
+        let weight = data.len();
         self.run_worker_operation(
             &promise,
+            weight,
             move || normalized_algorithm.decrypt(key_data.as_ref(), &data),
             |subtle, _cx, promise, result| match result {
                 Ok(plaintext) => {
@@ -724,8 +731,10 @@ where
         // by normalizedAlgorithm using key and algorithm and with data as message. This
         // runs on a worker when one is available.
         let key_data = key.data_arc();
+        let weight = data.len();
         self.run_worker_operation(
             &promise,
+            weight,
             move || normalized_algorithm.sign(key_data.as_ref(), &data),
             |subtle, _cx, promise, result| match result {
                 Ok(signature) => {
@@ -811,8 +820,10 @@ where
         // by normalizedAlgorithm using key, algorithm and signature and with data as
         // message. This runs on a worker when one is available.
         let key_data = key.data_arc();
+        let weight = data.len().saturating_add(signature.len());
         self.run_worker_operation(
             &promise,
+            weight,
             move || normalized_algorithm.verify(key_data.as_ref(), &data, &signature),
             |subtle, _cx, promise, result| match result {
                 Ok(result) => subtle.resolve_promise_with_bool(promise, result),
@@ -863,8 +874,10 @@ where
         // Step 9. Let digest be the result of performing the digest operation specified by
         // normalizedAlgorithm using algorithm, with data as message. This runs on a worker
         // when one is available.
+        let weight = data.len();
         self.run_worker_operation(
             &promise,
+            weight,
             move || normalized_algorithm.digest(&data),
             |subtle, _cx, promise, result| match result {
                 Ok(digest) => subtle.resolve_promise_with_data(promise, digest.into()),
@@ -908,7 +921,7 @@ where
         let trusted_subtle = Trusted::new(self);
         let trusted_promise = promise.to_trusted();
         self.global_from_reflector()
-            .queue_dom_manipulation_task_source(task!(generate_key: move |cx| {
+            .queue_crypto_task_source(task!(generate_key: move |cx| {
                 let subtle = trusted_subtle.root();
                 let promise = &trusted_promise.root(cx);
 
@@ -1090,8 +1103,10 @@ where
         // specified by normalizedAlgorithm using key, algorithm and length.
         let key_data = base_key.data_arc();
         let public_key_data = normalized_algorithm.public_key_data();
+        let weight = length.map_or(0, |bits| (bits as usize).div_ceil(8));
         self.run_worker_operation(
             &promise,
+            weight,
             move || {
                 normalized_algorithm
                     .derive_bits(key_data.as_ref(), public_key_data.as_deref(), length)
@@ -1185,8 +1200,10 @@ where
         // specified by normalizedAlgorithm using baseKey, algorithm and length.
         let key_data = base_key.data_arc();
         let public_key_data = normalized_algorithm.public_key_data();
+        let weight = length.map_or(0, |bits| (bits as usize).div_ceil(8));
         self.run_worker_operation(
             &promise,
+            weight,
             move || {
                 normalized_algorithm
                     .derive_bits(key_data.as_ref(), public_key_data.as_deref(), length)
@@ -1299,7 +1316,7 @@ where
         let this = Trusted::new(self);
         let trusted_promise = promise.to_trusted();
         self.global_from_reflector()
-            .queue_dom_manipulation_task_source(task!(import_key: move |cx| {
+            .queue_crypto_task_source(task!(import_key: move |cx| {
                 let subtle = this.root();
                 let promise = &trusted_promise.root(cx);
 
@@ -1405,7 +1422,7 @@ where
             let trusted_promise = promise.to_trusted();
             let trusted_key = Trusted::new(key);
             self.global_from_reflector()
-                .queue_dom_manipulation_task_source(task!(export_key_jwk: move |cx| {
+                .queue_crypto_task_source(task!(export_key_jwk: move |cx| {
                     let subtle = trusted_subtle.root();
                     let promise = &trusted_promise.root(cx);
                     let key = trusted_key.root();
@@ -1423,6 +1440,7 @@ where
             let key_data = key.data_arc();
             self.run_worker_operation(
                 &promise,
+                0,
                 move || {
                     match export_key_algorithm.export_key(format, key_data.as_ref())? {
                         ExportedKey::Bytes(bytes) => Ok(bytes),
@@ -1489,7 +1507,7 @@ where
         let trusted_wrapping_key = Trusted::new(wrapping_key);
         let trusted_promise = promise.to_trusted();
         self.global_from_reflector()
-            .queue_dom_manipulation_task_source(task!(wrap_key: move |cx| {
+            .queue_crypto_task_source(task!(wrap_key: move |cx| {
                 let subtle = trusted_subtle.root();
                 let key = trusted_key.root();
                 let wrapping_key = trusted_wrapping_key.root();
@@ -1690,7 +1708,7 @@ where
         let trusted_unwrapping_key = Trusted::new(unwrapping_key);
         let trusted_promise = promise.to_trusted();
         self.global_from_reflector()
-            .queue_dom_manipulation_task_source(task!(unwrap_key: move |cx| {
+            .queue_crypto_task_source(task!(unwrap_key: move |cx| {
                 let subtle = trusted_subtle.root();
                 let unwrapping_key = trusted_unwrapping_key.root();
                 let promise = &trusted_promise.root(cx);
@@ -1865,7 +1883,7 @@ where
         let trusted_subtle = Trusted::new(self);
         let trusted_encapsulated_key = Trusted::new(encapsulation_key);
         let trusted_promise = promise.to_trusted();
-        self.global_from_reflector().queue_dom_manipulation_task_source(
+        self.global_from_reflector().queue_crypto_task_source(
             task!(encapsulate_keys: move |cx| {
                 let subtle = trusted_subtle.root();
                 let encapsulation_key = trusted_encapsulated_key.root();
@@ -2039,6 +2057,7 @@ where
         let key_data = encapsulation_key.data_arc();
         self.run_worker_operation(
             &promise,
+            0,
             move || normalized_encapsulation_algorithm.encapsulate(key_data.as_ref()),
             |subtle, _cx, promise, result| match result {
                 Ok(encapsulated_bits) => {
@@ -2109,7 +2128,7 @@ where
         let trusted_decapsulation_key = Trusted::new(decapsulation_key);
         let trusted_promise = promise.to_trusted();
         self.global_from_reflector()
-            .queue_dom_manipulation_task_source(task!(decapsulate_key: move |cx| {
+            .queue_crypto_task_source(task!(decapsulate_key: move |cx| {
                 let subtle = trusted_subtle.root();
                 let promise = &trusted_promise.root(cx);
                 let decapsulation_key = trusted_decapsulation_key.root();
@@ -2269,8 +2288,10 @@ where
         // operation specified by the [[algorithm]] internal slot of decapsulationKey using
         // decapsulationKey and ciphertext.
         let key_data = decapsulation_key.data_arc();
+        let weight = ciphertext.len();
         self.run_worker_operation(
             &promise,
+            weight,
             move || {
                 normalized_decapsulation_algorithm
                     .decapsulate(key_data.as_ref(), &ciphertext)
@@ -2328,7 +2349,7 @@ where
         let trusted_promise = promise.to_trusted();
         let trusted_key = Trusted::new(key);
         self.global_from_reflector()
-            .queue_dom_manipulation_task_source(task!(get_public_key: move |cx| {
+            .queue_crypto_task_source(task!(get_public_key: move |cx| {
                 let subtle = trusted_subtle.root();
                 let promise = &trusted_promise.root(cx);
                 let key = trusted_key.root();

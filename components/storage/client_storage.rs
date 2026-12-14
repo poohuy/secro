@@ -1,6 +1,7 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use log::warn;
@@ -42,11 +43,48 @@ impl ClientStorageThreadFactory for ClientStorageThreadHandle {
     }
 }
 
+#[derive(Default)]
+struct ActiveEstimateJobs {
+    count: Mutex<usize>,
+    done: Condvar,
+}
+
+impl ActiveEstimateJobs {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn guard(self: &Arc<Self>) -> ActiveEstimateJobGuard {
+        *self.count.lock().unwrap_or_else(|error| error.into_inner()) += 1;
+        ActiveEstimateJobGuard(self.clone())
+    }
+
+    fn wait(&self) {
+        let mut count = self.count.lock().unwrap_or_else(|error| error.into_inner());
+        while *count > 0 {
+            count = self.done.wait(count).unwrap_or_else(|error| error.into_inner());
+        }
+    }
+}
+
+struct ActiveEstimateJobGuard(Arc<ActiveEstimateJobs>);
+
+impl Drop for ActiveEstimateJobGuard {
+    fn drop(&mut self) {
+        let mut count = self.0.count.lock().unwrap_or_else(|error| error.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.0.done.notify_all();
+        }
+    }
+}
+
 struct ClientStorageThread<E: RegistryEngine> {
     receiver: GenericReceiver<ClientStorageThreadMessage>,
     sender: GenericSender<ClientStorageThreadMessage>,
     engine: E,
-    worker_pool: std::sync::Arc<ThreadPool>,
+    worker_pool: Arc<ThreadPool>,
+    active_estimates: Arc<ActiveEstimateJobs>,
 }
 
 /// <https://storage.spec.whatwg.org/#obtain-a-storage-bottle-map>
@@ -109,11 +147,16 @@ where
             receiver,
             engine,
             worker_pool: ThreadPool::global(),
+            active_estimates: ActiveEstimateJobs::new(),
         }
     }
 
-    pub fn start(&mut self) {
-        while let Ok(message) = self.receiver.recv() {
+    pub fn start(mut self) {
+        let exit_sender = loop {
+            let Ok(message) = self.receiver.recv() else {
+                self.active_estimates.wait();
+                break None;
+            };
             match message {
                 ClientStorageThreadMessage::ObtainBottleMap {
                     storage_type,
@@ -188,8 +231,12 @@ where
                         Ok((job, quota)) => {
                             // Directory traversal can involve many files; keep it
                             // off the storage message loop while the snapshot of
-                            // database ids and quota stays coherent.
+                            // database ids and quota stays coherent. Exit waits for
+                            // these jobs so shutdown cannot delete a directory being
+                            // walked and estimate results are delivered first.
+                            let guard = self.active_estimates.guard();
                             self.worker_pool.spawn(move || {
+                                let _guard = guard;
                                 let result = job.usage().map(|usage| (usage, quota));
                                 let _ = sender.send(result);
                             });
@@ -200,10 +247,16 @@ where
                     }
                 },
                 ClientStorageThreadMessage::Exit(sender) => {
-                    let _ = sender.send(());
-                    break;
+                    self.active_estimates.wait();
+                    break Some(sender);
                 },
             }
+        };
+        // Drop the engine and its open SQLite handles before acknowledging
+        // shutdown, so callers can remove the storage directory immediately.
+        drop(self);
+        if let Some(sender) = exit_sender {
+            let _ = sender.send(());
         }
     }
 }
@@ -215,7 +268,8 @@ mod tests {
     use servo_base::generic_channel;
 
     use super::{
-        ClientStorageThreadFactory, ClientStorageThreadHandle, ClientStorageThreadMessage,
+        ActiveEstimateJobs, ClientStorageThreadFactory, ClientStorageThreadHandle,
+        ClientStorageThreadMessage,
     };
     use crate::DataDirectory;
 
@@ -235,9 +289,39 @@ mod tests {
         handle
             .send(ClientStorageThreadMessage::Exit(sender))
             .unwrap();
-        receiver.recv().unwrap();
+        assert!(
+            receiver
+                .try_recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok(),
+            "client storage thread did not exit"
+        );
 
         drop(storage_directory);
         assert!(matches!(fs::read_dir(directory), std::io::Result::Err(_)));
+    }
+
+    #[test]
+    fn exit_wait_tracks_active_estimate_jobs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let active = ActiveEstimateJobs::new();
+        let guard = active.guard();
+        let active_for_waiter = active.clone();
+        let finished = std::sync::Arc::new(AtomicBool::new(false));
+        let finished_for_waiter = finished.clone();
+        let (started_sender, started_receiver) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            started_sender.send(()).unwrap();
+            active_for_waiter.wait();
+            finished_for_waiter.store(true, Ordering::SeqCst);
+        });
+
+        started_receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(!finished.load(Ordering::SeqCst));
+        drop(guard);
+        waiter.join().unwrap();
+        assert!(finished.load(Ordering::SeqCst));
     }
 }

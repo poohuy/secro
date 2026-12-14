@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use embedder_traits::{self, AllowOrDeny, EmbedderMsg, PermissionFeature, WakeLockType};
+use embedder_traits::{AllowOrDeny, WakeLockType};
 use js::context::JSContext;
 use js::conversions::ConversionResult;
 use js::jsapi::JSObject;
@@ -16,7 +16,6 @@ use servo_base::generic_channel::GenericCallback;
 use servo_config::pref;
 use servo_constellation_traits::ScriptToConstellationMessage;
 
-use crate::conversions::Convert;
 use crate::dom::RootedPromise;
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
     PermissionDescriptor, PermissionName, PermissionState, PermissionStatusMethods,
@@ -273,20 +272,24 @@ impl PermissionAlgorithm for Permissions {
         // Step 1.
         Permissions::permission_query(cx, promise, descriptor, status);
 
-        match status.State() {
-            // Step 3.
-            PermissionState::Prompt => {
-                let permission_name = status.get_query();
-                let globalscope = GlobalScope::current().expect("No current global object");
-                request_permission_to_use(permission_name, &globalscope);
-            },
+        // Step 2.
+        let PermissionState::Prompt = status.State() else {
+            return;
+        };
 
-            // Step 2.
-            _ => return,
-        }
+        // Step 3.
+        let permission_name = status.get_query();
+        let Some(globalscope) = GlobalScope::current() else {
+            status.set_state(PermissionState::Denied);
+            return;
+        };
+        let state = request_permission_to_use(permission_name, &globalscope);
 
-        // Step 4.
-        Permissions::permission_query(cx, promise, descriptor, status);
+        // Step 4: apply the result of "request permission to use". Features
+        // without a document-bound prompt return `Denied` without memoizing it,
+        // so re-running the query here would report `Prompt` again and resolve
+        // the promise with the wrong state.
+        status.set_state(state);
     }
 
     fn permission_revoke(
@@ -305,7 +308,10 @@ pub(crate) fn descriptor_permission_state(
     // Step 1. If settings wasn't passed, set it to the current settings object.
     let global_scope = match env_settings_obj {
         Some(env_settings_obj) => DomRoot::from_ref(env_settings_obj),
-        None => GlobalScope::current().expect("No current global object"),
+        None => match GlobalScope::current() {
+            Some(global_scope) => global_scope,
+            None => return PermissionState::Denied,
+        },
     };
 
     if feature == PermissionName::Notifications && !pref!(dom_notification_enabled) {
@@ -363,7 +369,17 @@ pub(crate) fn request_permission_to_use(
         return state;
     }
 
-    let state = prompt_user_from_embedder(name, global_scope);
+    if !has_document_permission_prompt(name) {
+        // Deny fail-closed without memoizing the result: a future
+        // document-bound prompt must not be poisoned by a denial recorded for
+        // a feature that currently has no verified prompt path.
+        return PermissionState::Denied;
+    }
+    let Some(state) = prompt_user_from_embedder(name, global_scope) else {
+        // Prompt infrastructure failed: deny this request without memoizing a
+        // denial that would poison future prompts for the same feature.
+        return PermissionState::Denied;
+    };
     global_scope
         .permission_state_invocation_results()
         .borrow_mut()
@@ -371,62 +387,74 @@ pub(crate) fn request_permission_to_use(
     descriptor_permission_state(name, Some(global_scope))
 }
 
-fn document_permission_message(
-    name: PermissionName,
-    callback: GenericCallback<AllowOrDeny>,
-) -> Option<ScriptToConstellationMessage> {
+/// A feature that has a document-bound constellation permission prompt.
+///
+/// Using this enum as the single feature list keeps the "has a prompt" check
+/// and the message construction in sync.
+#[derive(Clone, Copy)]
+enum DocumentPermission {
+    Geolocation,
+    ScreenWakeLock,
+}
+
+fn document_permission(name: PermissionName) -> Option<DocumentPermission> {
     match name {
-        PermissionName::Geolocation => {
-            Some(ScriptToConstellationMessage::RequestGeolocationPermission(callback))
-        },
-        PermissionName::Screen_wake_lock => Some(
-            ScriptToConstellationMessage::RequestWakeLockPermission(WakeLockType::Screen, callback),
-        ),
+        PermissionName::Geolocation => Some(DocumentPermission::Geolocation),
+        PermissionName::Screen_wake_lock => Some(DocumentPermission::ScreenWakeLock),
         _ => None,
     }
 }
 
-fn prompt_user_from_embedder(name: PermissionName, global_scope: &GlobalScope) -> PermissionState {
-    let Some(webview_id) = global_scope.webview_id() else {
-        warn!("Requesting permissions from non-webview-associated global scope");
-        return PermissionState::Denied;
-    };
-    let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel!");
-    let callback_sender = sender.clone();
-    if let Some(message) =
-        document_permission_message(name, GenericCallback::new_once(move |response| {
-            let _ = callback_sender.send(response.unwrap_or(AllowOrDeny::Deny));
-        })
-        .expect("Failed to create permission callback"))
-    {
-        if global_scope
-            .script_to_constellation_chan()
-            .send(message)
-            .is_err()
-        {
-            return PermissionState::Denied;
-        }
-        return match receiver.recv() {
-            Ok(AllowOrDeny::Allow) => PermissionState::Granted,
-            _ => PermissionState::Denied,
-        };
-    }
-    global_scope.send_to_embedder(EmbedderMsg::PromptPermission(
-        webview_id,
-        name.convert(),
-        sender,
-    ));
+/// Whether `name` has a document-bound constellation permission prompt.
+///
+/// Only these prompts carry a verified origin and participate in focus
+/// cancellation; other features are denied fail-closed by the Permissions API.
+fn has_document_permission_prompt(name: PermissionName) -> bool {
+    document_permission(name).is_some()
+}
 
-    match receiver.recv() {
-        Ok(AllowOrDeny::Allow) => PermissionState::Granted,
-        Ok(AllowOrDeny::Deny) => PermissionState::Denied,
-        Err(e) => {
-            warn!(
-                "Failed to receive permission state from embedder ({:?}).",
-                e
-            );
-            PermissionState::Denied
+fn document_permission_message(
+    permission: DocumentPermission,
+    callback: GenericCallback<AllowOrDeny>,
+) -> ScriptToConstellationMessage {
+    match permission {
+        DocumentPermission::Geolocation => {
+            ScriptToConstellationMessage::RequestGeolocationPermission(callback)
         },
+        DocumentPermission::ScreenWakeLock => {
+            ScriptToConstellationMessage::RequestWakeLockPermission(WakeLockType::Screen, callback)
+        },
+    }
+}
+
+fn prompt_user_from_embedder(
+    name: PermissionName,
+    global_scope: &GlobalScope,
+) -> Option<PermissionState> {
+    if global_scope.webview_id().is_none() {
+        warn!("Requesting permissions from non-webview-associated global scope");
+        return None;
+    }
+    // Features without a document-bound constellation prompt have no verified
+    // origin and no focus binding, so they must be denied rather than asking
+    // the embedder through an unattributed legacy message. Moving the only
+    // sender into the callback ensures a dropped callback unblocks `recv` with
+    // an error instead of hanging the script thread forever.
+    let permission = document_permission(name)?;
+    let (sender, receiver) = generic_channel::channel()?;
+    let callback = GenericCallback::new_once(move |response| {
+        let _ = sender.send(response.unwrap_or(AllowOrDeny::Deny));
+    })
+    .ok()?;
+    let message = document_permission_message(permission, callback);
+    global_scope
+        .script_to_constellation_chan()
+        .send(message)
+        .ok()?;
+    match receiver.recv() {
+        Ok(AllowOrDeny::Allow) => Some(PermissionState::Granted),
+        Ok(AllowOrDeny::Deny) => Some(PermissionState::Denied),
+        Err(_) => None,
     }
 }
 
@@ -453,26 +481,23 @@ pub(crate) fn request_permission_to_use_async(
         return AsyncPermissionRequest::Settled(state);
     }
 
-    let Some(webview_id) = global_scope.webview_id() else {
+    if global_scope.webview_id().is_none() {
         warn!("Requesting permissions from non-webview-associated global scope");
         return AsyncPermissionRequest::Settled(PermissionState::Denied);
-    };
-    if let Some(message) = document_permission_message(name, callback.clone()) {
-        if global_scope
-            .script_to_constellation_chan()
-            .send(message)
-            .is_err()
-        {
-            return AsyncPermissionRequest::Settled(PermissionState::Denied);
-        }
-        return AsyncPermissionRequest::Prompting;
     }
-
-    global_scope.send_to_embedder(EmbedderMsg::RequestPermission(
-        webview_id,
-        name.convert(),
-        callback,
-    ));
+    let Some(permission) = document_permission(name) else {
+        // Only document-bound constellation permission flows carry a verified
+        // origin and participate in focus cancellation.
+        return AsyncPermissionRequest::Settled(PermissionState::Denied);
+    };
+    let message = document_permission_message(permission, callback);
+    if global_scope
+        .script_to_constellation_chan()
+        .send(message)
+        .is_err()
+    {
+        return AsyncPermissionRequest::Settled(PermissionState::Denied);
+    }
     AsyncPermissionRequest::Prompting
 }
 
@@ -492,26 +517,4 @@ pub(crate) fn record_permission_request_result(
         .borrow_mut()
         .insert(name, state);
     descriptor_permission_state(name, Some(global_scope))
-}
-
-impl Convert<PermissionFeature> for PermissionName {
-    fn convert(self) -> PermissionFeature {
-        match self {
-            PermissionName::Geolocation => PermissionFeature::Geolocation,
-            PermissionName::Notifications => PermissionFeature::Notifications,
-            PermissionName::Push => PermissionFeature::Push,
-            PermissionName::Midi => PermissionFeature::Midi,
-            PermissionName::Camera => PermissionFeature::Camera,
-            PermissionName::Microphone => PermissionFeature::Microphone,
-            PermissionName::Speaker => PermissionFeature::Speaker,
-            PermissionName::Device_info => PermissionFeature::DeviceInfo,
-            PermissionName::Background_sync => PermissionFeature::BackgroundSync,
-            PermissionName::Bluetooth => PermissionFeature::Bluetooth,
-            PermissionName::Persistent_storage => PermissionFeature::PersistentStorage,
-            PermissionName::Screen_wake_lock => {
-                PermissionFeature::ScreenWakeLock(WakeLockType::Screen)
-            },
-            PermissionName::Gamepad => PermissionFeature::Gamepad,
-        }
-    }
 }

@@ -8307,8 +8307,6 @@ name = "servo-sandbox"
 version = "0.9.0"
 dependencies = [
  "libc",
- "log",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -8857,6 +8855,7 @@ dependencies = [
  "log",
  "malloc_size_of_derive",
  "markup5ever",
+ "rustc-hash 2.1.4",
  "servo-malloc-size-of",
 ]
 

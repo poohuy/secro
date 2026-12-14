@@ -59,7 +59,7 @@ pub unsafe extern "C" fn servo_preferences_free(preferences: *mut ServoPreferenc
 /// The ownership of `preferences` remains with the caller after the call.
 ///
 /// `name` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8, unknown or mistyped preference names are ignored (getters return a default value).
 /// The ownership of `name` remains with the caller after the call.
 ///
 /// # Safety
@@ -107,7 +107,7 @@ pub unsafe extern "C" fn servo_preferences_set_bool(
 /// The ownership of `preferences` remains with the caller after the call.
 ///
 /// `name` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8, unknown or mistyped preference names are ignored (getters return a default value).
 /// The ownership of `name` remains with the caller after the call.
 ///
 /// # Safety
@@ -157,11 +157,11 @@ pub unsafe extern "C" fn servo_preferences_get_bool(
 /// The ownership of `preferences` remains with the caller after the call.
 ///
 /// `name` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8, unknown or mistyped preference names are ignored (getters return a default value).
 /// The ownership of `name` remains with the caller after the call.
 ///
 /// `value` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8 in `name` or `value`, unknown or mistyped preference names are ignored (getters return a default value).
 /// The ownership of `value` remains with the caller after the call.
 ///
 /// # Safety
@@ -219,7 +219,7 @@ pub unsafe extern "C" fn servo_preferences_set_string(
 /// The ownership of `preferences` remains with the caller after the call.
 ///
 /// `name` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8, unknown or mistyped preference names are ignored (getters return a default value).
 /// The ownership of `name` remains with the caller after the call.
 ///
 /// Returns a newly allocated NUL terminated UTF-8 string.
@@ -306,7 +306,7 @@ fn create_libc_string(string: &str) -> *mut c_char {
 /// The ownership of `preferences` remains with the caller after the call.
 ///
 /// `name` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8, unknown or mistyped preference names are ignored (getters return a default value).
 /// The ownership of `name` remains with the caller after the call.
 ///
 /// # Safety
@@ -354,7 +354,7 @@ pub unsafe extern "C" fn servo_preferences_set_i64(
 /// The ownership of `preferences` remains with the caller after the call.
 ///
 /// `name` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8, unknown or mistyped preference names are ignored (getters return a default value).
 /// The ownership of `name` remains with the caller after the call.
 ///
 /// # Safety
@@ -404,7 +404,7 @@ pub unsafe extern "C" fn servo_preferences_get_i64(
 /// The ownership of `preferences` remains with the caller after the call.
 ///
 /// `name` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8, unknown or mistyped preference names are ignored (getters return a default value).
 /// The ownership of `name` remains with the caller after the call.
 ///
 /// # Safety
@@ -452,7 +452,7 @@ pub unsafe extern "C" fn servo_preferences_set_u64(
 /// The ownership of `preferences` remains with the caller after the call.
 ///
 /// `name` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8, unknown or mistyped preference names are ignored (getters return a default value).
 /// The ownership of `name` remains with the caller after the call.
 ///
 /// # Safety
@@ -502,7 +502,7 @@ pub unsafe extern "C" fn servo_preferences_get_u64(
 /// The ownership of `preferences` remains with the caller after the call.
 ///
 /// `name` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8, unknown or mistyped preference names are ignored (getters return a default value).
 /// The ownership of `name` remains with the caller after the call.
 ///
 /// # Safety
@@ -550,7 +550,7 @@ pub unsafe extern "C" fn servo_preferences_set_f64(
 /// The ownership of `preferences` remains with the caller after the call.
 ///
 /// `name` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8, unknown or mistyped preference names are ignored (getters return a default value).
 /// The ownership of `name` remains with the caller after the call.
 ///
 /// # Safety
@@ -600,11 +600,11 @@ pub unsafe extern "C" fn servo_preferences_get_f64(
 /// The ownership of `preferences` remains with the caller after the call.
 ///
 /// `name` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8, unknown or mistyped preference names are ignored (getters return a default value).
 /// The ownership of `name` remains with the caller after the call.
 ///
 /// `values` points to `count` f64 values.
-/// The function panics if `count` is not the length of the preference's array.
+/// If `count` does not match the preference's array length, the function returns without changing the preference.
 /// The ownership of `values` remains with the caller after the call.
 ///
 /// # Safety
@@ -675,7 +675,7 @@ pub unsafe extern "C" fn servo_preferences_set_f64_array(
 /// The ownership of `preferences` remains with the caller after the call.
 ///
 /// `name` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8, unknown or mistyped preference names are ignored (getters return a default value).
 /// The ownership of `name` remains with the caller after the call.
 ///
 /// Copies up to `capacity` values into `values` and returns the length of
@@ -724,11 +724,13 @@ pub unsafe extern "C" fn servo_preferences_get_f64_array(
     let PrefValue::Array(current) = unsafe { &*preferences }.get_value(name) else {
         return 0;
     };
-    for (index, value) in current.iter().enumerate() {
-        let PrefValue::Float(value) = value else {
-            return 0;
-        };
-        if index < capacity {
+    // Validate every element before writing so a malformed array never
+    // leaves the caller with a partially written buffer.
+    if !current.iter().all(|value| matches!(value, PrefValue::Float(_))) {
+        return 0;
+    }
+    for (index, value) in current.iter().take(capacity).enumerate() {
+        if let PrefValue::Float(value) = value {
             // SAFETY: The caller is assumed to uphold the safety requirements
             // for `values` documented above, and `index` is below `capacity`.
             unsafe { values.add(index).write(*value) };

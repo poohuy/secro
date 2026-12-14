@@ -166,7 +166,12 @@ pub unsafe extern "C" fn servo_js_value_string(
     value: *const ServoJSValue,
     length: *mut usize,
 ) -> *const c_char {
-    if value.is_null() || length.is_null() {
+    if length.is_null() {
+        return std::ptr::null();
+    }
+    if value.is_null() {
+        // SAFETY: `length` is non-null.
+        unsafe { length.write(0) };
         return std::ptr::null();
     }
 
@@ -275,12 +280,15 @@ pub type ServoJSValueObjectVisitor = unsafe extern "C" fn(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_js_value_object_visit(
     value: *const ServoJSValue,
-    visitor: ServoJSValueObjectVisitor,
+    visitor: Option<ServoJSValueObjectVisitor>,
     user_data: *mut c_void,
 ) {
-    if value.is_null() || (visitor as usize) == 0 {
+    if value.is_null() {
         return;
     }
+    let Some(visitor) = visitor else {
+        return;
+    };
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `value` documented above.
@@ -325,7 +333,12 @@ pub unsafe extern "C" fn servo_js_value_object_key(
     index: usize,
     length: *mut usize,
 ) -> *const c_char {
-    if value.is_null() || length.is_null() {
+    if length.is_null() {
+        return std::ptr::null();
+    }
+    if value.is_null() {
+        // SAFETY: `length` is non-null.
+        unsafe { length.write(0) };
         return std::ptr::null();
     }
 

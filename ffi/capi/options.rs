@@ -30,8 +30,8 @@ pub use servo::DiagnosticsLoggingOption;
 /// dispatch the `--content-process <token>` child invocation to
 /// [`crate::servo_run_content_process`] before creating any Servo instance.
 /// Building Servo fails closed (`servo_builder_build` returns `NULL`) when the
-/// sandbox backend is unavailable or when `sandbox` is enabled without
-/// multiprocess.
+/// sandbox backend is unavailable, when `sandbox` is enabled without
+/// multiprocess, or when `multiprocess` is explicitly enabled on iOS.
 ///
 /// Returns a newly allocated `ServoOptions` handle.
 /// The ownership of the returned handle is transferred to the caller, who
@@ -49,7 +49,7 @@ pub extern "C" fn servo_options_create() -> *mut ServoOptions {
 /// The ownership of `options` remains with the caller after the call.
 ///
 /// `file_path` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8 is ignored (the call returns without changing `options`).
 /// The ownership of `file_path` remains with the caller after the call.
 ///
 /// # Safety
@@ -93,7 +93,7 @@ pub unsafe extern "C" fn servo_options_enable_time_profiling_to_file(
 /// The ownership of `options` remains with the caller after the call.
 ///
 /// `trace_path` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8 is ignored (the call returns without changing `options`).
 /// The ownership of `trace_path` remains with the caller after the call.
 ///
 /// # Safety
@@ -180,9 +180,11 @@ pub unsafe extern "C" fn servo_options_set_hard_fail(options: *mut ServoOptions,
 
 /// Enables or disables the multiprocess mode.
 ///
-/// Multiprocess mode is enabled by default. Disabling it requires also
-/// disabling `sandbox` (see [`servo_options_set_sandbox`]); otherwise
-/// [`crate::servo_builder_build`] refuses to start and returns `NULL`.
+/// Multiprocess mode is enabled by default except on iOS, where it is
+/// unavailable. Disabling it requires also disabling `sandbox` (see
+/// [`servo_options_set_sandbox`]); otherwise [`crate::servo_builder_build`]
+/// refuses to start and returns `NULL`. Enabling `multiprocess` on iOS also
+/// makes [`crate::servo_builder_build`] return `NULL`.
 /// C embedders that keep multiprocess enabled must handle the child
 /// `--content-process <token>` invocation with [`crate::servo_run_content_process`].
 ///
@@ -290,6 +292,10 @@ pub unsafe extern "C" fn servo_options_set_sandbox(options: *mut ServoOptions, s
 /// Enables or disables the option to ignore SSL certificate
 /// validation errors.
 ///
+/// This is a test-only escape hatch: builds with debug assertions disabled
+/// (release builds) keep certificate validation enabled and log a warning if
+/// the option is requested.
+///
 /// `options` is a handle to a `ServoOptions` object.
 /// The ownership of `options` remains with the caller after the call.
 ///
@@ -369,7 +375,7 @@ pub unsafe extern "C" fn servo_options_set_unminify_css(
 /// The ownership of `options` remains with the caller after the call.
 ///
 /// `certificate_path` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8 is ignored (the call returns without changing `options`).
 /// The ownership of `certificate_path` remains with the caller after the
 /// call.
 ///
@@ -412,7 +418,7 @@ pub unsafe extern "C" fn servo_options_set_certificate_path(
 /// The ownership of `options` remains with the caller after the call.
 ///
 /// `local_script_source` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8 is ignored (the call returns without changing `options`).
 /// The ownership of `local_script_source` remains with the caller after
 /// the call.
 ///
@@ -455,7 +461,7 @@ pub unsafe extern "C" fn servo_options_set_local_script_source(
 /// The ownership of `options` remains with the caller after the call.
 ///
 /// `shaders_path` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8 is ignored (the call returns without changing `options`).
 /// The ownership of `shaders_path` remains with the caller after the call.
 ///
 /// # Safety
@@ -497,7 +503,7 @@ pub unsafe extern "C" fn servo_options_set_shaders_path(
 /// The ownership of `options` remains with the caller after the call.
 ///
 /// `storage_directory` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8 is ignored (the call returns without changing `options`).
 /// The ownership of `storage_directory` remains with the caller after the call.
 ///
 /// # Safety
@@ -539,7 +545,7 @@ pub unsafe extern "C" fn servo_options_set_storage_dir(
 /// The ownership of `options` remains with the caller after the call.
 ///
 /// `cache_directory` is a NUL terminated UTF-8 string.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8 is ignored (the call returns without changing `options`).
 /// The ownership of `cache_directory` remains with the caller after the call.
 ///
 /// # Safety

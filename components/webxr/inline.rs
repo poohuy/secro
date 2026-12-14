@@ -90,8 +90,9 @@ impl DeviceAPI for InlineDevice {
             thread::sleep(deadline - now);
         }
         let next = deadline + interval;
-        self.next_frame_deadline = Some(if next <= Instant::now() {
-            Instant::now() + interval
+        let now = Instant::now();
+        self.next_frame_deadline = Some(if next <= now {
+            now + interval
         } else {
             next
         });

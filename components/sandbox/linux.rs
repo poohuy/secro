@@ -2,7 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Linux/Android/ohos sandbox backend.
+//! Linux/Android sandbox backend. OpenHarmony and other Unix targets use the
+//! `unsupported` fallback and fail closed when sandboxing is requested.
 //!
 //! The backend combines:
 //! * Landlock ABI v3+ for filesystem allow-listing (unprivileged, available

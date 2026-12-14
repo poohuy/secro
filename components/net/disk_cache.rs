@@ -345,18 +345,15 @@ impl DiskCache {
             return;
         }
         let timestamp = i64::try_from(encoded.timestamp).unwrap_or(i64::MAX);
-        let mut insert = |reclaim_pages: bool| -> rusqlite::Result<()> {
+        let mut insert = |reclaim_quarters: i64| -> rusqlite::Result<()> {
             let tx = db.connection.transaction()?;
             disk_cache_db::remove(&tx, &encoded.key)?;
-            if reclaim_pages {
+            if reclaim_quarters > 0 {
                 // Indexes and row headers can fill the physical file before its
-                // logical byte budget. Roll eviction back if the retry also fails.
-                tx.execute(
-                    "DELETE FROM disk_cache WHERE rowid IN (
-                    SELECT rowid FROM disk_cache ORDER BY insertion_timestamp, rowid
-                    LIMIT (SELECT max(1, count(*) / 4) FROM disk_cache))",
-                    [],
-                )?;
+                // logical byte budget. Each retry starts from the original
+                // table state, so delete a strictly larger share of the oldest
+                // rows until SQLite can allocate pages for the new row.
+                disk_cache_db::reclaim_oldest(&tx, reclaim_quarters)?;
             }
             disk_cache_db::prune(&tx, self.max_size - encoded.footprint)?;
             tx.execute(
@@ -370,13 +367,19 @@ impl DiskCache {
             )?;
             tx.commit()
         };
-        let result = insert(false).or_else(|error| {
-            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
-                insert(true)
-            } else {
+        let mut reclaim_quarters = 0;
+        let result = loop {
+            match insert(reclaim_quarters) {
+                Ok(()) => break Ok(()),
                 Err(error)
+                    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) &&
+                        reclaim_quarters < 4 =>
+                {
+                    reclaim_quarters += 1;
+                },
+                Err(error) => break Err(error),
             }
-        });
+        };
         if let Err(err) = result {
             error!("Could not store disk cache entry: {err}");
         }
@@ -412,19 +415,16 @@ impl DiskCache {
         if jobs.is_empty() {
             return;
         }
-        let mut insert = |reclaim_pages: bool| -> rusqlite::Result<()> {
+        let mut insert = |reclaim_quarters: i64| -> rusqlite::Result<()> {
             let tx = db.connection.transaction()?;
+            if reclaim_quarters > 0 {
+                // Reclaim once before inserting the batch so entries already
+                // inserted by this transaction are never treated as old rows.
+                disk_cache_db::reclaim_oldest(&tx, reclaim_quarters)?;
+            }
             for (_, encoded) in &jobs {
                 let timestamp = i64::try_from(encoded.timestamp).unwrap_or(i64::MAX);
                 disk_cache_db::remove(&tx, &encoded.key)?;
-                if reclaim_pages {
-                    tx.execute(
-                        "DELETE FROM disk_cache WHERE rowid IN (
-                        SELECT rowid FROM disk_cache ORDER BY insertion_timestamp, rowid
-                        LIMIT (SELECT max(1, count(*) / 4) FROM disk_cache))",
-                        [],
-                    )?;
-                }
                 disk_cache_db::prune(&tx, self.max_size - encoded.footprint)?;
                 tx.execute(
                     "INSERT INTO disk_cache (key,data,size,insertion_timestamp) VALUES (?1,?2,?3,?4)",
@@ -438,13 +438,19 @@ impl DiskCache {
             }
             tx.commit()
         };
-        let result = insert(false).or_else(|error| {
-            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
-                insert(true)
-            } else {
+        let mut reclaim_quarters = 0;
+        let result = loop {
+            match insert(reclaim_quarters) {
+                Ok(()) => break Ok(()),
                 Err(error)
+                    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) &&
+                        reclaim_quarters < 4 =>
+                {
+                    reclaim_quarters += 1;
+                },
+                Err(error) => break Err(error),
             }
-        });
+        };
         if let Err(err) = result {
             error!("Could not store disk cache batch: {err}");
         }

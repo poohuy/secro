@@ -141,6 +141,10 @@ impl StructuredSerializedData {
     }
 
     /// Retained heap plus mapped bitmap storage. The main byte buffer requires no traversal.
+    ///
+    /// Broadcast clones share [`SerializedBytes`] through an `Arc`, but each
+    /// queued message is conservatively charged the capacity of its logical
+    /// payload so one port cannot exceed its queue quota through fan-out.
     pub fn queued_bytes(&mut self) -> usize {
         use malloc_size_of::MallocSizeOf;
         let serialized = std::mem::take(&mut self.serialized);

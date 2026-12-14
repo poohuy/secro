@@ -42,7 +42,10 @@ struct ScheduledEvent {
 
 impl Ord for ScheduledEvent {
     fn cmp(&self, other: &ScheduledEvent) -> cmp::Ordering {
-        self.for_time.cmp(&other.for_time).reverse()
+        self.for_time
+            .cmp(&other.for_time)
+            .then_with(|| self.id.cmp(&other.id))
+            .reverse()
     }
 }
 
@@ -55,11 +58,11 @@ impl PartialOrd for ScheduledEvent {
 impl Eq for ScheduledEvent {}
 impl PartialEq for ScheduledEvent {
     fn eq(&self, other: &ScheduledEvent) -> bool {
-        std::ptr::eq(self, other)
+        self.id == other.id
     }
 }
 
-#[derive(Clone, Copy, Hash, MallocSizeOf, Eq, PartialEq)]
+#[derive(Clone, Copy, Hash, MallocSizeOf, Eq, PartialEq, PartialOrd, Ord)]
 pub struct TimerId(usize);
 
 /// A queue of [`TimerEventRequest`]s that are stored in order of next-to-fire.
@@ -81,7 +84,7 @@ impl TimerScheduler {
         let for_time = Instant::now() + request.duration;
 
         let id = TimerId(self.current_id);
-        self.current_id += 1;
+        self.current_id = self.current_id.wrapping_add(1);
 
         self.queue.borrow_mut().push(ScheduledEvent {
             id,
@@ -91,12 +94,15 @@ impl TimerScheduler {
         id
     }
 
-    /// Cancel a timer with the given [`TimerId`]. If a timer with that id is not
-    /// currently waiting to fire, do nothing.
+    /// Cancel a timer with the given [`TimerId`]. The id is tombstoned and its
+    /// callback is never dispatched; tombstones are reclaimed lazily or on
+    /// compaction.
     pub fn cancel_timer(&mut self, id: TimerId) {
         self.cancelled.borrow_mut().insert(id);
         // Bound tombstone growth by compacting once cancelled ids are a large
-        // fraction of the heap.
+        // fraction of the heap. A pure absolute cap would rebuild a very large
+        // heap every ~1024 cancels; amortizing compaction over the cancelled
+        // fraction keeps total work linear.
         let cancelled_len = self.cancelled.borrow().len();
         let queue_len = self.queue.borrow().len();
         if cancelled_len > 32 && cancelled_len * 2 > queue_len {
@@ -157,9 +163,19 @@ impl TimerScheduler {
         loop {
             let event = {
                 let mut queue = self.queue.borrow_mut();
-                match queue.peek() {
-                    Some(event) if event.for_time <= now => queue.pop(),
-                    _ => None,
+                let mut cancelled = self.cancelled.borrow_mut();
+                loop {
+                    match queue.peek() {
+                        Some(event) if event.for_time <= now => {
+                            let id = event.id;
+                            let event = queue.pop().expect("Expected request");
+                            if cancelled.remove(&id) {
+                                continue;
+                            }
+                            break Some(event);
+                        },
+                        _ => break None,
+                    }
                 }
             };
             let Some(event) = event else {
@@ -167,5 +183,79 @@ impl TimerScheduler {
             };
             event.request.dispatch();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn request(counter: Arc<AtomicUsize>) -> TimerEventRequest {
+        TimerEventRequest {
+            callback: Box::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+            duration: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn dispatch_skips_cancelled_events_not_at_the_heap_top() {
+        let mut scheduler = TimerScheduler::default();
+        let first = Arc::new(AtomicUsize::new(0));
+        let second = Arc::new(AtomicUsize::new(0));
+        let _first_id = scheduler.schedule_timer(request(first.clone()));
+        let second_id = scheduler.schedule_timer(request(second.clone()));
+        scheduler.cancel_timer(second_id);
+        scheduler.dispatch_completed_timers();
+        assert_eq!(first.load(Ordering::SeqCst), 1);
+        assert_eq!(second.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn cancel_before_dispatch_does_not_run_callback() {
+        let mut scheduler = TimerScheduler::default();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let id = scheduler.schedule_timer(request(counter.clone()));
+        scheduler.cancel_timer(id);
+        scheduler.dispatch_completed_timers();
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn equal_deadlines_dispatch_in_id_order() {
+        let mut scheduler = TimerScheduler::default();
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deadline = Instant::now();
+        for id in [2usize, 1] {
+            let order = order.clone();
+            scheduler.queue.borrow_mut().push(ScheduledEvent {
+                id: TimerId(id),
+                request: TimerEventRequest {
+                    callback: Box::new(move || order.lock().unwrap().push(id)),
+                    duration: Duration::ZERO,
+                },
+                for_time: deadline,
+            });
+        }
+        scheduler.dispatch_completed_timers();
+        assert_eq!(*order.lock().unwrap(), vec![1, 2]);
+    }
+
+    #[test]
+    fn cancellation_compacts_tombstones_within_a_bounded_heap() {
+        let mut scheduler = TimerScheduler::default();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let ids: Vec<_> = (0..100)
+            .map(|_| scheduler.schedule_timer(request(counter.clone())))
+            .collect();
+        for id in ids {
+            scheduler.cancel_timer(id);
+        }
+        assert!(scheduler.queue.borrow().len() <= 32);
+        scheduler.dispatch_completed_timers();
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
     }
 }

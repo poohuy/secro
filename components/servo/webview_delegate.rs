@@ -243,17 +243,6 @@ impl AllowOrDenyRequest {
         )
     }
 
-    pub(crate) fn new_from_callback(
-        callback: GenericCallback<AllowOrDeny>,
-        default_response: AllowOrDeny,
-        error_sender: ServoErrorSender,
-    ) -> Self {
-        Self(
-            AutomaticResponder::new_same_process(Box::new(callback), default_response),
-            error_sender,
-        )
-    }
-
     /// Allow the action requested by Servo.
     pub fn allow(mut self) {
         if let Err(error) = self.0.send(AllowOrDeny::Allow) {

@@ -548,7 +548,11 @@ fn usage_for_ids(directories: &DatabaseDirectories, ids: &[Uuid]) -> Result<u64,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.to_string()),
         };
-        usage = usage.saturating_add(directory_size(dir, 0).map_err(|e| e.to_string())?);
+        usage = usage.saturating_add(match directory_size(dir, 0) {
+            Ok(size) => size,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        });
     }
     Ok(usage)
 }
@@ -593,17 +597,32 @@ fn directory_size(directory: Dir, depth: usize) -> io::Result<u64> {
     if depth > 64 {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    let entries = match directory.entries() {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
     let mut size = 0_u64;
-    for entry in directory.entries()? {
-        let entry = entry?;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         let name = entry.file_name();
-        let metadata = directory.symlink_metadata(&name)?;
+        let metadata = match directory.symlink_metadata(&name) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         if metadata.is_file() {
             size = size.saturating_add(metadata.len());
         } else if metadata.is_dir() {
             match DatabaseDirectories::open_child(&directory, Path::new(&name)) {
-                Ok(child) => {
-                    size = size.saturating_add(directory_size(child, depth + 1)?);
+                Ok(child) => match directory_size(child, depth + 1) {
+                    Ok(child_size) => size = size.saturating_add(child_size),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+                    Err(error) => return Err(error),
                 },
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {},
                 Err(error) => return Err(error),

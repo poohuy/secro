@@ -57,12 +57,15 @@ Explicitly setting `sandbox=false` (and `multiprocess=false` for
 single-process mode) is allowed but prints a warning to stderr. C embedders
 that keep multiprocess enabled must detect the `--content-process <token>`
 child invocation and call `servo_run_content_process(token)` before creating a
-Servo instance.
+Servo instance; that entry point exits the child with a non-zero status on an
+invalid token or internal failure.
 
 A sandboxed content process starts with a cleared environment (only
 `RUST_BACKTRACE` and `RUST_LOG` are forwarded), read-only access to system
 fonts, shared libraries and embedder resources, and no network access.
-Sandbox activation failure terminates the content process.
+AF_UNIX sockets remain available because ipc-channel uses them for content IPC,
+including abstract namespace sockets; IP and other non-UNIX socket families are
+denied. Sandbox activation failure terminates the content process.
 
 Standard Rust test binaries and the C API test programs set both
 `multiprocess=false` and `sandbox=false` because their harnesses cannot act as

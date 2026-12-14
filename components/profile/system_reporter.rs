@@ -180,13 +180,18 @@ fn proportional_set_size() -> Option<usize> {
     let mut file = File::open("/proc/self/smaps_rollup").ok()?;
     let mut contents = String::new();
     file.read_to_string(&mut contents).ok()?;
-    let pss_line = contents
-        .split("\n")
-        .find(|string| string.contains("Pss:"))?;
+    parse_smaps_rollup_pss_bytes(&contents)
+}
 
-    // String looks like: "Pss:                 227 kB"
-    let pss_str = pss_line.split_whitespace().nth(1)?;
-    pss_str.parse().ok()
+/// Parses the `Pss` entry of `/proc/self/smaps_rollup`, which is reported in kB,
+/// and converts it to bytes to match the other reported memory measurements.
+#[cfg(any(target_os = "linux", test))]
+fn parse_smaps_rollup_pss_bytes(contents: &str) -> Option<usize> {
+    // Lines look like: "Pss:                 227 kB". Match the line prefix so
+    // `SwapPss:` is not mistaken for `Pss:`.
+    let pss_line = contents.lines().find(|line| line.starts_with("Pss:"))?;
+    let pss_kb: usize = pss_line.split_whitespace().nth(1)?.parse().ok()?;
+    pss_kb.checked_mul(1024)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -264,11 +269,14 @@ fn resident_segments() -> Vec<(String, usize)> {
         Err(_) => return vec![],
     };
 
-    let seg_re = Regex::new(
-        r"^[[:xdigit:]]+-[[:xdigit:]]+ (....) [[:xdigit:]]+ [[:xdigit:]]+:[[:xdigit:]]+ \d+ +(.*)",
-    )
-    .unwrap();
-    let rss_re = Regex::new(r"^Rss: +(\d+) kB").unwrap();
+    static SEG_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r"^[[:xdigit:]]+-[[:xdigit:]]+ (....) [[:xdigit:]]+ [[:xdigit:]]+:[[:xdigit:]]+ \d+ +(.*)",
+        )
+        .unwrap()
+    });
+    static RSS_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"^Rss: +(\d+) kB").unwrap());
 
     // We record each segment's resident size.
     let mut seg_map: HashMap<String, usize> = HashMap::new();
@@ -315,7 +323,7 @@ fn resident_segments() -> Vec<(String, usize)> {
             looking_for = LookingFor::Rss;
         } else {
             // Look for an "Rss:" line.
-            let cap = match rss_re.captures(&line) {
+            let cap = match RSS_RE.captures(&line) {
                 Some(cap) => cap,
                 None => continue,
             };
@@ -349,4 +357,20 @@ fn resident_segments() -> Vec<(String, usize)> {
 #[cfg(not(target_os = "linux"))]
 fn resident_segments() -> Vec<(String, usize)> {
     vec![]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pss_is_parsed_in_bytes_and_ignores_swap_pss() {
+        assert_eq!(
+            parse_smaps_rollup_pss_bytes("Rss: 10 kB\nPss: 227 kB\nSwapPss: 12 kB\n"),
+            Some(227 * 1024)
+        );
+        assert_eq!(parse_smaps_rollup_pss_bytes("SwapPss: 12 kB\n"), None);
+        let overflowing = format!("Pss: {} kB\n", usize::MAX / 1024 + 1);
+        assert_eq!(parse_smaps_rollup_pss_bytes(&overflowing), None);
+    }
 }

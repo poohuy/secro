@@ -8,20 +8,19 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::sync::OnceLock;
 
 use http::Uri;
 use http::uri::Authority;
 use parking_lot::Mutex;
 use servo_config::opts;
 
-static HOST_TABLE: LazyLock<Mutex<Option<HashMap<String, IpAddr>>>> =
-    LazyLock::new(|| Mutex::new(create_host_table()));
+static HOST_TABLE: OnceLock<Mutex<Option<HashMap<String, IpAddr>>>> = OnceLock::new();
 
 fn create_host_table() -> Option<HashMap<String, IpAddr>> {
     let path = env::var_os("HOST_FILE")
         .map(PathBuf::from)
-        .or_else(|| opts::get().host_file.clone())?;
+        .or_else(|| opts::try_get().and_then(|opts| opts.host_file.clone()))?;
 
     let file = File::open(path).ok()?;
     let mut reader = BufReader::new(file);
@@ -32,9 +31,16 @@ fn create_host_table() -> Option<HashMap<String, IpAddr>> {
     Some(parse_hostsfile(&lines))
 }
 
+fn normalize_host_table(table: HashMap<String, IpAddr>) -> HashMap<String, IpAddr> {
+    table
+        .into_iter()
+        .map(|(host, ip)| (host.to_ascii_lowercase(), ip))
+        .collect()
+}
+
 #[cfg_attr(not(feature = "test-util"), expect(dead_code))]
 pub fn replace_host_table(table: HashMap<String, IpAddr>) {
-    *HOST_TABLE.lock() = Some(table);
+    *HOST_TABLE.get_or_init(|| Mutex::new(None)).lock() = Some(normalize_host_table(table));
 }
 
 pub fn parse_hostsfile(hostsfile_content: &str) -> HashMap<String, IpAddr> {
@@ -59,21 +65,28 @@ pub fn parse_hostsfile(hostsfile_content: &str) -> HashMap<String, IpAddr> {
 
 fn lookup_host_replacement(table: &HashMap<String, IpAddr>, host: &str) -> Option<IpAddr> {
     table.get(host).copied().or_else(|| {
-        // <https://www.w3.org/TR/CSP/#grammardef-host-part>
-        // host-part   = "*" / [ "*." ] 1*host-char *( "." 1*host-char ) [ "." ]
+        // Hosts entries are matched literally; only a trailing dot is ignored.
+        // Wildcard CSP host-part patterns are not implemented here.
         host.strip_suffix('.')
             .filter(|host_without_trailing_dot| !host_without_trailing_dot.is_empty())
             .and_then(|host_without_trailing_dot| table.get(host_without_trailing_dot).copied())
     })
 }
 
+/// Whether the hosts-file override may still need a blocking initialization.
+///
+/// Returns `false` once the host table has been initialized, so callers can
+/// avoid scheduling blocking work after the first lookup.
 pub(crate) fn host_override_configured() -> bool {
-    env::var_os("HOST_FILE").is_some() || opts::get().host_file.is_some()
+    HOST_TABLE.get().is_none() &&
+        (env::var_os("HOST_FILE").is_some() ||
+            opts::try_get().is_some_and(|opts| opts.host_file.is_some()))
 }
 
 pub(crate) fn connection_destination(uri: Uri) -> Result<Uri, http::Error> {
+    let table = HOST_TABLE.get_or_init(|| Mutex::new(create_host_table()));
     let replacement = uri.host().and_then(|host| {
-        HOST_TABLE
+        table
             .lock()
             .as_ref()
             .and_then(|table| lookup_host_replacement(table, &host.to_ascii_lowercase()))
@@ -109,6 +122,7 @@ mod tests {
     #[test]
     fn hosts_override_preserves_address_family_port_and_request_path() {
         let table = parse_hostsfile("::1 V6.Example\n127.0.0.1 v4.example");
+
         for (source, expected) in [
             ("http://v6.example:9080/x?q=1", "http://[::1]:9080/x?q=1"),
             ("https://v6.example./", "https://[::1]/"),
@@ -127,5 +141,12 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn normalize_host_table_lowercases_host_names() {
+        let ip: IpAddr = "::1".parse().unwrap();
+        let table = normalize_host_table(HashMap::from([("V6.Example".to_owned(), ip)]));
+        assert_eq!(table.get("v6.example"), Some(&ip));
     }
 }

@@ -42,9 +42,22 @@ static USE_IPC: OnceLock<bool> = OnceLock::new();
 /// Return if we should be in IPC Mode
 #[cfg(feature = "multiprocess")]
 fn use_ipc() -> bool {
-    *USE_IPC.get_or_init(|| {
-        servo_config::opts::get().multiprocess || servo_config::opts::get().force_ipc
-    })
+    let Some(opts) = servo_config::opts::try_get() else {
+        // Do not initialize (and pin) the global options from channel creation.
+        static WARNED_UNINITIALIZED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !WARNED_UNINITIALIZED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let message = "generic_channel created before Servo options were initialized; \
+                           using an in-process channel";
+            if log::log_enabled!(log::Level::Warn) {
+                log::warn!("{message}");
+            } else {
+                eprintln!("Secro: warning: {message}");
+            }
+        }
+        return false;
+    };
+    *USE_IPC.get_or_init(|| opts.multiprocess || opts.force_ipc)
 }
 
 #[cfg(not(feature = "multiprocess"))]

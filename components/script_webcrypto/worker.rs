@@ -10,9 +10,9 @@
 //! submitted here and the completion is posted back to the script thread.
 //!
 //! The pool is shared by every realm in the process. Its queue is bounded; when
-//! the queue is full or a worker cannot be started, [`submit`] hands the job
-//! back to the caller so the caller can fall back to running it on the script
-//! thread without blocking on the pool.
+//! the queue is full or rejects a job, [`submit`] hands the job back to the
+//! caller so the caller can fall back to running it on the script thread. Some
+//! operations (notably key generation) still run on the script thread directly.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,11 +22,22 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 /// counted, so at most `MAX_QUEUED_JOBS + workers` jobs exist at once.
 const MAX_QUEUED_JOBS: usize = 64;
 
+/// Upper bound on the input bytes retained by queued jobs. A job whose weight
+/// exceeds this budget is rejected; running jobs are not counted. Callers fall
+/// back to the script thread when the queue rejects a job.
+const MAX_QUEUED_JOB_BYTES: usize = 32 * 1024 * 1024;
+
 /// A unit of work that runs on a WebCrypto worker thread.
 pub(crate) type Job = Box<dyn FnOnce() + Send + 'static>;
 
+#[derive(Default)]
+struct QueueState {
+    queue: VecDeque<(Job, usize)>,
+    queued_bytes: usize,
+}
+
 struct WorkerPool {
-    queue: Mutex<VecDeque<Job>>,
+    queue: Mutex<QueueState>,
     available: Condvar,
 }
 
@@ -40,7 +51,7 @@ fn pool() -> Option<Arc<WorkerPool>> {
             .unwrap_or(1)
             .clamp(1, 4);
         let pool = Arc::new(WorkerPool {
-            queue: Mutex::new(VecDeque::new()),
+            queue: Mutex::new(QueueState::default()),
             available: Condvar::new(),
         });
 
@@ -68,22 +79,29 @@ fn pool() -> Option<Arc<WorkerPool>> {
 /// Submit a job to the WebCrypto worker pool.
 ///
 /// Returns `Ok(())` if the job was queued for a worker. If the pool is not
-/// available or its bounded queue is full, the job is returned to the caller,
-/// which can then run it on the current thread.
-pub(crate) fn submit(job: Job) -> Result<(), Job> {
+/// available, `weight` exceeds the queued-input budget, or the bounded queue
+/// (job count or queued-input bytes) is full, the job is returned to the
+/// caller, which can then run it on the current thread.
+pub(crate) fn submit(job: Job, weight: usize) -> Result<(), Job> {
+    if weight > MAX_QUEUED_JOB_BYTES {
+        return Err(job);
+    }
     let Some(pool) = pool() else {
         return Err(job);
     };
 
-    let mut queue = pool
+    let mut state = pool
         .queue
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if queue.len() >= MAX_QUEUED_JOBS {
+    if state.queue.len() >= MAX_QUEUED_JOBS ||
+        state.queued_bytes.saturating_add(weight) > MAX_QUEUED_JOB_BYTES
+    {
         return Err(job);
     }
-    queue.push_back(job);
-    drop(queue);
+    state.queued_bytes = state.queued_bytes.saturating_add(weight);
+    state.queue.push_back((job, weight));
+    drop(state);
     pool.available.notify_one();
     Ok(())
 }
@@ -91,17 +109,18 @@ pub(crate) fn submit(job: Job) -> Result<(), Job> {
 fn worker_loop(pool: Arc<WorkerPool>) {
     loop {
         let job = {
-            let mut queue = pool
+            let mut state = pool
                 .queue
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             loop {
-                if let Some(job) = queue.pop_front() {
+                if let Some((job, weight)) = state.queue.pop_front() {
+                    state.queued_bytes = state.queued_bytes.saturating_sub(weight);
                     break job;
                 }
-                queue = pool
+                state = pool
                     .available
-                    .wait(queue)
+                    .wait(state)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
         };
@@ -121,11 +140,14 @@ mod tests {
     #[test]
     fn job_runs_on_a_worker() {
         let (sender, receiver) = mpsc::channel();
-        if submit(Box::new(move || {
-            sender
-                .send(std::thread::current().name().map(str::to_owned))
-                .unwrap();
-        }))
+        if submit(
+            Box::new(move || {
+                sender
+                    .send(std::thread::current().name().map(str::to_owned))
+                    .unwrap();
+            }),
+            0,
+        )
         .is_err()
         {
             // A platform without worker threads falls back to the script thread.
@@ -142,23 +164,36 @@ mod tests {
         let (gate_sender, gate_receiver) = mpsc::channel::<()>();
         let gate_receiver = Arc::new(Mutex::new(gate_receiver));
         let mut submitted = 0;
-        let mut rejected = false;
         for _ in 0..MAX_QUEUED_JOBS + 16 {
             let gate_receiver = gate_receiver.clone();
             let job: Job = Box::new(move || {
                 let _ = gate_receiver.lock().unwrap().recv();
             });
-            match submit(job) {
+            match submit(job, 0) {
                 Ok(()) => submitted += 1,
-                Err(job) => {
-                    // Rejected jobs are handed back so callers can run them.
-                    drop(job);
-                    rejected = true;
-                    break;
-                },
+                Err(_) => break,
             }
         }
+
+        let (probe_sender, probe_receiver) = mpsc::channel();
+        let probe_job: Job = Box::new(move || {
+            let _ = probe_sender.send(());
+        });
+        if let Err(job) = submit(probe_job, 0) {
+            // Rejected jobs are handed back so callers can run them.
+            job();
+            probe_receiver
+                .recv_timeout(Duration::from_secs(1))
+                .expect("returned job should be runnable by the caller");
+        } else {
+            assert_eq!(submitted, 0, "a full queue should reject the probe job");
+        }
         drop(gate_sender);
-        assert!(submitted == 0 || rejected);
+    }
+
+    #[test]
+    fn job_over_byte_budget_is_rejected() {
+        let job: Job = Box::new(|| {});
+        assert!(submit(job, MAX_QUEUED_JOB_BYTES + 1).is_err());
     }
 }

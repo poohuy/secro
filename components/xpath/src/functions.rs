@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use markup5ever::{LocalName, Prefix};
+use rustc_hash::FxHashMap;
 
 use crate::ast::CoreFunction;
 use crate::context::EvaluationCtx;
@@ -54,7 +55,7 @@ fn namespace_uri<N: Node>(node: &N) -> Option<String> {
     }
 }
 
-/// If s2 is found inside s1, return everything *before* s2. Return all of s1 otherwise.
+/// If s2 is found inside s1, return everything *before* s2. Return the empty string otherwise.
 fn substring_before(s1: &str, s2: &str) -> String {
     match s1.find(s2) {
         Some(pos) => s1[..pos].to_string(),
@@ -62,7 +63,7 @@ fn substring_before(s1: &str, s2: &str) -> String {
     }
 }
 
-/// If s2 is found inside s1, return everything *after* s2. Return all of s1 otherwise.
+/// If s2 is found inside s1, return everything *after* s2. Return the empty string otherwise.
 fn substring_after(s1: &str, s2: &str) -> String {
     match s1.find(s2) {
         Some(pos) => s1[pos + s2.len()..].to_string(),
@@ -70,23 +71,58 @@ fn substring_after(s1: &str, s2: &str) -> String {
     }
 }
 
+/// Rounds a number the way XPath 1.0 `round()` does: halves round toward
+/// positive infinity rather than away from zero.
+fn xpath_round(number: f64) -> f64 {
+    if number.is_nan() || number.is_infinite() {
+        return number;
+    }
+    // XPath 1.0 requires negative zero for -0.5 <= number < 0.
+    if (-0.5..0.0).contains(&number) {
+        return -0.0;
+    }
+    // Avoid adding 0.5 first: `0.49999999999999994 + 0.5` rounds to 1.0 and
+    // would round the largest float below 0.5 up instead of down.
+    let floor = number.floor();
+    if number - floor >= 0.5 {
+        floor + 1.0
+    } else {
+        floor
+    }
+}
+
 /// <https://www.w3.org/TR/xpath-10/#function-substring>
-fn substring(source: &str, start: isize, length: Option<isize>) -> String {
-    let start_index = start.max(0) as usize;
-    let length = length
-        .map(|length| length.max(0) as usize)
-        .unwrap_or(usize::MAX);
+///
+/// XPath positions are 1-based: a character at position `p` is included when
+/// `round(start) <= p < round(start) + round(length)`. This naturally handles
+/// zero, negative, infinite and NaN arguments.
+fn substring(source: &str, start: f64, length: Option<f64>) -> String {
+    let start = xpath_round(start);
+    let end = length
+        .map(|length| start + xpath_round(length))
+        .unwrap_or(f64::INFINITY);
+    if start.is_nan() || end.is_nan() {
+        return String::new();
+    }
 
     // The specification doesn't tell us whether the term "length" refers
     // to bytes, codepoints, graphemes etc. We choose code points.
     // Firefox uses bytes and allows slicing at indices that are not char boundaries... Let's not do that.
-    source.chars().skip(start_index).take(length).collect()
+    source
+        .chars()
+        .enumerate()
+        .filter_map(|(index, character)| {
+            let position = (index + 1) as f64;
+            (position >= start && position < end).then_some(character)
+        })
+        .collect()
 }
 
 /// <https://www.w3.org/TR/1999/REC-xpath-19991116/#function-normalize-space>
 pub(crate) fn normalize_space(input: &str) -> String {
-    // Trim leading and trailing whitespace
-    let input = input.trim_ascii();
+    // XPath whitespace is limited to space, tab, CR and LF; other ASCII
+    // whitespace such as form feed is preserved as part of the text.
+    let input = input.trim_matches(|character| matches!(character, ' ' | '\t' | '\r' | '\n'));
 
     let mut result = String::with_capacity(input.len());
     input
@@ -117,12 +153,10 @@ fn lang_matches(context_lang: Option<&str>, target_lang: &str) -> bool {
     }
 
     // Check if context is target with additional suffix
-    if context_lower.starts_with(&target_lower) {
+    if let Some(rest) = context_lower.strip_prefix(&target_lower) {
         // Make sure the next character is a hyphen to avoid matching
-        // e.g. "england" when target is "en"
-        if let Some(next_char) = context_lower.chars().nth(target_lower.len()) {
-            return next_char == '-';
-        }
+        // e.g. "england" when target is "en".
+        return rest.starts_with('-');
     }
 
     false
@@ -152,8 +186,8 @@ fn translate(input: &str, from: &str, to: &str) -> String {
     }
 
     let to_chars: Vec<char> = to.chars().collect();
-    let mut replacements: std::collections::HashMap<char, Option<char>> =
-        std::collections::HashMap::with_capacity(from_len);
+    let mut replacements: FxHashMap<char, Option<char>> =
+        FxHashMap::with_capacity_and_hasher(from_len, Default::default());
     for (index, source) in from.chars().enumerate() {
         replacements
             .entry(source)
@@ -295,16 +329,12 @@ impl CoreFunction {
                 let source = source_expression
                     .evaluate(cx, context)?
                     .convert_to_string(cx);
-                let start_idx =
-                    start.evaluate(cx, context)?.convert_to_number(cx).round() as isize - 1;
+                let start = start.evaluate(cx, context)?.convert_to_number(cx);
                 let result = if let Some(length_expression) = length {
-                    let length = length_expression
-                        .evaluate(cx, context)?
-                        .convert_to_number(cx)
-                        .round() as isize;
-                    substring(&source, start_idx, Some(length))
+                    let length = length_expression.evaluate(cx, context)?.convert_to_number(cx);
+                    substring(&source, start, Some(length))
                 } else {
-                    substring(&source, start_idx, None)
+                    substring(&source, start, None)
                 };
                 Ok(Value::String(result))
             },
@@ -354,7 +384,7 @@ impl CoreFunction {
             },
             CoreFunction::Round(expr) => {
                 let num = expr.evaluate(cx, context)?.convert_to_number(cx);
-                Ok(Value::Number(num.round()))
+                Ok(Value::Number(xpath_round(num)))
             },
             CoreFunction::Boolean(expr) => Ok(Value::Boolean(
                 expr.evaluate(cx, context)?.convert_to_boolean(),
@@ -374,7 +404,7 @@ impl CoreFunction {
 }
 #[cfg(test)]
 mod tests {
-    use super::{lang_matches, substring, substring_after, substring_before};
+    use super::{lang_matches, substring, substring_after, substring_before, xpath_round};
     use crate::functions::{normalize_space, translate};
 
     #[test]
@@ -399,26 +429,51 @@ mod tests {
 
     #[test]
     fn test_substring() {
-        assert_eq!(substring("hello world", 0, Some(5)), "hello");
-        assert_eq!(substring("hello world", 6, Some(5)), "world");
-        assert_eq!(substring("hello", 1, Some(3)), "ell");
-        assert_eq!(substring("hello", -5, Some(2)), "he");
-        assert_eq!(substring("hello", 0, None), "hello");
-        assert_eq!(substring("hello", 2, Some(10)), "llo");
-        assert_eq!(substring("hello", 5, Some(1)), "");
-        assert_eq!(substring("", 0, Some(5)), "");
-        assert_eq!(substring("hello", 0, Some(0)), "");
-        assert_eq!(substring("hello", 0, Some(-5)), "");
+        // Positions are 1-based and round half toward positive infinity.
+        assert_eq!(substring("hello world", 1.0, Some(5.0)), "hello");
+        assert_eq!(substring("hello world", 7.0, Some(5.0)), "world");
+        assert_eq!(substring("hello", 2.0, Some(3.0)), "ell");
+        assert_eq!(substring("hello", -4.0, Some(2.0)), "");
+        assert_eq!(substring("hello", 1.0, None), "hello");
+        assert_eq!(substring("hello", 3.0, Some(10.0)), "llo");
+        assert_eq!(substring("hello", 6.0, Some(1.0)), "");
+        assert_eq!(substring("", 1.0, Some(5.0)), "");
+        assert_eq!(substring("hello", 1.0, Some(0.0)), "");
+        assert_eq!(substring("hello", 1.0, Some(-5.0)), "");
+        assert_eq!(substring("12345", 0.0, Some(3.0)), "12");
+        assert_eq!(substring("12345", 1.5, Some(2.6)), "234");
+        assert_eq!(substring("12345", 0.49999999999999994, Some(3.0)), "12");
+        assert_eq!(substring("12345", 0.0, None), "12345");
+        assert_eq!(substring("12345", -42.0, Some(f64::INFINITY)), "12345");
+        assert_eq!(substring("12345", f64::NEG_INFINITY, Some(f64::INFINITY)), "");
+        assert_eq!(substring("12345", f64::NAN, Some(3.0)), "");
+        assert_eq!(substring("12345", 1.0, Some(f64::NAN)), "");
     }
 
     #[test]
     fn test_substring_with_out_of_bounds_index() {
-        assert_eq!(substring("Servo", 42, None), "");
+        assert_eq!(substring("Servo", 43.0, None), "");
     }
 
     #[test]
     fn test_substring_with_multi_byte_characters() {
-        assert_eq!(substring("🦞🦞🦞", 1, None), "🦞🦞");
+        assert_eq!(substring("🦞🦞🦞", 1.0, None), "🦞🦞🦞");
+        assert_eq!(substring("🦞🦞🦞", 2.0, Some(1.0)), "🦞");
+    }
+
+    #[test]
+    fn test_xpath_round() {
+        assert_eq!(xpath_round(2.5), 3.0);
+        assert_eq!(xpath_round(-1.5), -1.0);
+        assert_eq!(xpath_round(-2.5), -2.0);
+        assert_eq!(xpath_round(0.49999999999999994), 0.0);
+        assert_eq!(xpath_round(-0.5), 0.0);
+        assert!(xpath_round(-0.5).is_sign_negative());
+        assert!(xpath_round(-0.49999999999999994).is_sign_negative());
+        assert!(xpath_round(-0.0).is_sign_negative());
+        assert_eq!(xpath_round(-1.0), -1.0);
+        assert!(xpath_round(f64::NAN).is_nan());
+        assert_eq!(xpath_round(f64::INFINITY), f64::INFINITY);
     }
 
     #[test]
@@ -428,7 +483,9 @@ mod tests {
         assert!(lang_matches(Some("en"), "EN"));
         assert!(lang_matches(Some("en-US"), "en"));
         assert!(lang_matches(Some("en-GB"), "en"));
+        assert!(lang_matches(Some("ру-RU"), "ру"));
 
+        assert!(!lang_matches(Some("ру-RU"), "ру-RU-x"));
         assert!(!lang_matches(Some("eng"), "en"));
         assert!(!lang_matches(Some("fr"), "en"));
         assert!(!lang_matches(Some("fr-en"), "en"));
@@ -446,6 +503,8 @@ mod tests {
             normalize_space("  \t leading  and trailing\n"),
             "leading and trailing"
         );
+        assert_eq!(normalize_space("\x0cfoo\x0c"), "\x0cfoo\x0c");
+        assert_eq!(normalize_space("a \x0c b"), "a \x0c b");
     }
 
     #[test]
@@ -455,6 +514,16 @@ mod tests {
         assert_eq!(translate("abcd", "abc", ""), "d");
         assert_eq!(translate("abcd", "abc", "cba"), "cbad");
         assert_eq!(translate("abc", "", "abc"), "abc");
+    }
+
+    #[test]
+    fn test_translate_long_alphabet() {
+        assert_eq!(
+            translate("hello world", "abcdefghij", "ABCDEFGHIJ"),
+            "HEllo worlD"
+        );
+        assert_eq!(translate("a", "aa", "bc"), "b");
+        assert_eq!(translate("abcdef", "abcdefghij", "xyz"), "xyz");
     }
 
     #[test]

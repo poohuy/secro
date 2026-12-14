@@ -69,29 +69,40 @@ pub unsafe extern "C" fn servo_spin_event_loop(servo: *mut Servo) {
 /// When Servo runs with multiprocess content processes (the default), it
 /// re-executes the embedder executable with `--content-process <token>`.
 /// The C embedder must detect those arguments before creating a `Servo` or a
-/// WebView and call this function with the token. Panics are caught and
-/// reported to stderr rather than crossing the C boundary.
+/// WebView and call this function with the token.
 ///
-/// `token` is a NUL terminated UTF-8 string. Null or invalid pointers are
-/// ignored with an error message.
+/// Panics are caught and reported to stderr rather than crossing the C
+/// boundary. Because this function is the content-process entry point, an
+/// invalid token or an internal failure terminates the process with a
+/// non-zero exit status (fail closed). On normal completion it returns, and the
+/// embedder should exit its `main` function.
+///
+/// `token` is a NUL terminated C string. A null pointer or invalid UTF-8 is
+/// rejected with a non-zero exit status.
 ///
 /// # Safety
 ///
 /// The caller must ensure that `token` is either null or a valid pointer to a
-/// NUL terminated UTF-8 string for the duration of the call.
+/// NUL terminated C string for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_run_content_process(token: *const c_char) {
     if token.is_null() {
         eprintln!("Secro: missing content-process token");
-        return;
+        std::process::exit(1);
     }
     // SAFETY: the caller guarantees `token` is a valid NUL-terminated string.
     let Ok(token) = (unsafe { CStr::from_ptr(token) }).to_str() else {
         eprintln!("Secro: invalid content-process token");
-        return;
+        std::process::exit(1);
     };
     let token = token.to_owned();
-    crate::catch_unwind_or((), move || servo_api::run_content_process(token));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        servo_api::run_content_process(token)
+    }));
+    if result.is_err() {
+        eprintln!("Secro: content process failed");
+        std::process::exit(1);
+    }
 }
 
 /// Initialize logging for the Servo instance.

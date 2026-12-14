@@ -629,72 +629,15 @@ impl ServoInner {
                     );
                 }
             },
-            EmbedderMsg::PromptPermission(webview_id, requested_feature, response_sender) => {
-                if matches!(
-                    requested_feature,
-                    embedder_traits::PermissionFeature::Notifications
-                        | embedder_traits::PermissionFeature::PersistentStorage
-                        | embedder_traits::PermissionFeature::LocalNetwork
-                        | embedder_traits::PermissionFeature::ClipboardRead
-                        | embedder_traits::PermissionFeature::ClipboardWrite
-                        | embedder_traits::PermissionFeature::Camera
-                        | embedder_traits::PermissionFeature::Microphone
-                        | embedder_traits::PermissionFeature::CameraAndMicrophone
-                        | embedder_traits::PermissionFeature::Geolocation
-                        | embedder_traits::PermissionFeature::ScreenWakeLock(_)
-                ) {
-                    let _ = response_sender.send(AllowOrDeny::Deny);
-                    return;
-                }
-                if let Some(webview) = self.get_webview_handle(webview_id) {
-                    let permission_request = PermissionRequest {
-                        local_network_target: None,
-                        requested_feature,
-                        requesting_origin: None,
-                        allow_deny_request: AllowOrDenyRequest::new(
-                            response_sender,
-                            AllowOrDeny::Deny,
-                            self.servo_errors.sender(),
-                        ),
-                    };
-                    webview
-                        .delegate()
-                        .request_permission(webview, permission_request);
-                }
+            // Permission prompts must travel through the document-bound
+            // constellation flow so the embedder receives a verified origin,
+            // a focus-bound request and cancellation on focus loss. Legacy
+            // messages carry no such attribution and are denied fail-closed.
+            EmbedderMsg::PromptPermission(_, _, response_sender) => {
+                let _ = response_sender.send(AllowOrDeny::Deny);
             },
-            EmbedderMsg::RequestPermission(webview_id, requested_feature, callback) => {
-                if matches!(
-                    requested_feature,
-                    embedder_traits::PermissionFeature::Notifications
-                        | embedder_traits::PermissionFeature::LocalNetwork
-                        | embedder_traits::PermissionFeature::ClipboardRead
-                        | embedder_traits::PermissionFeature::ClipboardWrite
-                        | embedder_traits::PermissionFeature::Camera
-                        | embedder_traits::PermissionFeature::Microphone
-                        | embedder_traits::PermissionFeature::CameraAndMicrophone
-                        | embedder_traits::PermissionFeature::Geolocation
-                        | embedder_traits::PermissionFeature::ScreenWakeLock(_)
-                ) {
-                    let _ = callback.send(AllowOrDeny::Deny);
-                    return;
-                }
-                if let Some(webview) = self.get_webview_handle(webview_id) {
-                    let permission_request = PermissionRequest {
-                        local_network_target: None,
-                        requested_feature,
-                        requesting_origin: None,
-                        allow_deny_request: AllowOrDenyRequest::new_from_callback(
-                            callback,
-                            AllowOrDeny::Deny,
-                            self.servo_errors.sender(),
-                        ),
-                    };
-                    webview
-                        .delegate()
-                        .request_permission(webview, permission_request);
-                } else {
-                    let _ = callback.send(AllowOrDeny::Deny);
-                }
+            EmbedderMsg::RequestPermission(_, _, callback) => {
+                let _ = callback.send(AllowOrDeny::Deny);
             },
             EmbedderMsg::RequestGeolocationPosition(webview_id, options, result_sender) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
@@ -1173,6 +1116,14 @@ fn validate_options(opts: &Opts) -> Result<(), String> {
                 .into(),
         );
     }
+    #[cfg(target_os = "ios")]
+    if opts.multiprocess {
+        return Err(
+            "multiprocess=true is unavailable on iOS; disable `multiprocess` and `sandbox` \
+             explicitly to run in single-process mode"
+                .into(),
+        );
+    }
     #[cfg(feature = "multiprocess")]
     if opts.sandbox && !servo_sandbox::is_supported() {
         let reason = servo_sandbox::unsupported_reason()
@@ -1183,6 +1134,19 @@ fn validate_options(opts: &Opts) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Emits a configuration warning through the logger when warnings are enabled,
+/// or directly to stderr when logging has not been set up yet (warnings are
+/// emitted during `ServoBuilder::build`, before embedders typically call
+/// `Servo::setup_logging`). Security-relevant warnings intentionally fall back
+/// to stderr even if an installed logger filters warnings out.
+fn warn_visible(message: &str) {
+    if log::log_enabled!(log::Level::Warn) {
+        log::warn!("{message}");
+    } else {
+        eprintln!("Secro: warning: {message}");
+    }
 }
 
 impl Servo {
@@ -1206,14 +1170,19 @@ impl Servo {
         let opts = opts::get();
 
         if opts.multiprocess && !opts.sandbox {
-            eprintln!(
-                "Secro: warning: multiprocess content processes are running without OS sandboxing \
-                 (sandbox=false)"
+            warn_visible(
+                "multiprocess content processes are running without OS sandboxing (sandbox=false)",
             );
         } else if !opts.multiprocess {
-            eprintln!(
-                "Secro: warning: single-process mode is running without OS content-process \
-                 isolation; enable multiprocess and sandbox for untrusted content"
+            warn_visible(
+                "single-process mode is running without OS content-process isolation; \
+                 enable multiprocess and sandbox for untrusted content",
+            );
+        }
+        if opts.sandbox && !servo_sandbox::filesystem_isolation_supported() {
+            warn_visible(
+                "content-process sandbox does not isolate the filesystem on this platform; \
+                 relying on the OS application sandbox",
             );
         }
 
@@ -1421,7 +1390,11 @@ impl Servo {
         let filter = max(env_logger.filter(), con_logger.filter());
         let logger = BothLogger(env_logger, con_logger);
 
-        log::set_boxed_logger(Box::new(logger)).expect("Failed to set logger.");
+        // `servo_setup_logging` can be called more than once or after another
+        // logger was installed; do not panic across the C ABI in that case.
+        if log::set_boxed_logger(Box::new(logger)).is_err() {
+            return;
+        }
         log::set_max_level(filter);
     }
 

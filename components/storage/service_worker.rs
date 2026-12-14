@@ -12,6 +12,9 @@ use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_url::ServoUrl;
 use storage_traits::service_worker::{InstalledWorker, WorkerRegistrationStore};
 
+/// Version of the aggregate trigger and totals layout stored in `PRAGMA user_version`.
+const SCHEMA_VERSION: i64 = 1;
+
 /// One SQLite transaction replaces the last usable worker and all of its imported scripts.
 pub struct RegistrationStore {
     path: PathBuf,
@@ -35,6 +38,9 @@ impl RegistrationStore {
             let path = servo_base::canonicalize_parent_join(&self.path).map_err(db_error)?;
             let connection = Connection::open_with_flags(path, flags).map_err(db_error)?;
             connection
+                .busy_timeout(std::time::Duration::from_millis(500))
+                .map_err(db_error)?;
+            connection
                 .execute_batch(
                     "PRAGMA trusted_schema=OFF;
                 PRAGMA secure_delete=ON;
@@ -51,8 +57,20 @@ impl RegistrationStore {
                 CREATE TABLE IF NOT EXISTS profile_totals (
                     id INTEGER PRIMARY KEY CHECK(id = 1), bytes INTEGER NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS registrations_top_site ON registrations(top_site);
-                CREATE TRIGGER IF NOT EXISTS registrations_totals_insert AFTER INSERT ON registrations BEGIN
+                CREATE INDEX IF NOT EXISTS registrations_top_site ON registrations(top_site);",
+                )
+                .map_err(db_error)?;
+            let schema_version: i64 = connection
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .map_err(db_error)?;
+            if schema_version < SCHEMA_VERSION {
+                // Recreate the aggregate triggers and rebuild the totals once
+                // to migrate databases created before the update trigger
+                // tracked partition changes. Later opens stay read-only.
+                let migration = format!(
+                    "BEGIN IMMEDIATE;
+                DROP TRIGGER IF EXISTS registrations_totals_insert;
+                CREATE TRIGGER registrations_totals_insert AFTER INSERT ON registrations BEGIN
                     INSERT OR IGNORE INTO partition_totals VALUES (
                         NEW.origin, NEW.top_site, NEW.cross_site, 0, 0
                     );
@@ -62,7 +80,8 @@ impl RegistrationStore {
                         cross_site = NEW.cross_site;
                     UPDATE profile_totals SET bytes = bytes + length(NEW.record) WHERE id = 1;
                 END;
-                CREATE TRIGGER IF NOT EXISTS registrations_totals_delete AFTER DELETE ON registrations BEGIN
+                DROP TRIGGER IF EXISTS registrations_totals_delete;
+                CREATE TRIGGER registrations_totals_delete AFTER DELETE ON registrations BEGIN
                     UPDATE partition_totals
                     SET count = count - 1, bytes = bytes - length(OLD.record)
                     WHERE origin = OLD.origin AND top_site = OLD.top_site AND
@@ -72,9 +91,20 @@ impl RegistrationStore {
                         cross_site = OLD.cross_site AND count <= 0;
                     UPDATE profile_totals SET bytes = bytes - length(OLD.record) WHERE id = 1;
                 END;
-                CREATE TRIGGER IF NOT EXISTS registrations_totals_update AFTER UPDATE ON registrations BEGIN
+                DROP TRIGGER IF EXISTS registrations_totals_update;
+                CREATE TRIGGER registrations_totals_update AFTER UPDATE ON registrations BEGIN
                     UPDATE partition_totals
-                    SET bytes = bytes - length(OLD.record) + length(NEW.record)
+                    SET count = count - 1, bytes = bytes - length(OLD.record)
+                    WHERE origin = OLD.origin AND top_site = OLD.top_site AND
+                        cross_site = OLD.cross_site;
+                    DELETE FROM partition_totals
+                    WHERE origin = OLD.origin AND top_site = OLD.top_site AND
+                        cross_site = OLD.cross_site AND count <= 0;
+                    INSERT OR IGNORE INTO partition_totals VALUES (
+                        NEW.origin, NEW.top_site, NEW.cross_site, 0, 0
+                    );
+                    UPDATE partition_totals
+                    SET count = count + 1, bytes = bytes + length(NEW.record)
                     WHERE origin = NEW.origin AND top_site = NEW.top_site AND
                         cross_site = NEW.cross_site;
                     UPDATE profile_totals
@@ -86,9 +116,15 @@ impl RegistrationStore {
                     SELECT origin, top_site, cross_site, COUNT(*), COALESCE(SUM(length(record)), 0)
                     FROM registrations GROUP BY origin, top_site, cross_site;
                 INSERT OR REPLACE INTO profile_totals (id, bytes)
-                    SELECT 1, COALESCE((SELECT SUM(length(record)) FROM registrations), 0);",
-                )
-                .map_err(db_error)?;
+                    SELECT 1, COALESCE((SELECT SUM(length(record)) FROM registrations), 0);
+                COMMIT;
+                PRAGMA user_version = {SCHEMA_VERSION};"
+                );
+                if let Err(error) = connection.execute_batch(&migration) {
+                    let _ = connection.execute_batch("ROLLBACK;");
+                    return Err(db_error(error));
+                }
+            }
             self.connection = Some(connection);
         }
         Ok(self.connection.as_mut())
@@ -210,9 +246,11 @@ impl WorkerRegistrationStore for RegistrationStore {
             )
             .map_err(db_error)?;
         let total: i64 = tx
-            .query_row("SELECT bytes FROM profile_totals WHERE id = 1", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT COALESCE((SELECT bytes FROM profile_totals WHERE id = 1), 0)",
+                [],
+                |row| row.get(0),
+            )
             .map_err(db_error)?;
         if count > 256 || size > MAX_PARTITION_BYTES || total > MAX_PROFILE_BYTES {
             return Err("Registration exceeds quota".into());

@@ -202,12 +202,20 @@ impl Table {
         }
     }
 
+    /// Clear the collapsed border width cache; the cache depends on table and
+    /// cell styles and on the table grid dimensions, so it is cleared at the
+    /// boundaries of each layout/intrinsic-size pass and on table restyle.
+    pub(crate) fn clear_collapsed_border_widths_cache(&self) {
+        *self.collapsed_border_widths_cache.borrow_mut() = None;
+    }
+
     pub(crate) fn repair_style(
         &mut self,
         context: &SharedStyleContext,
         new_style: &Arc<ComputedValues>,
         base: &LayoutBoxBase,
     ) {
+        self.clear_collapsed_border_widths_cache();
         self.style = new_style.clone();
         let new_grid_style = context
             .stylist

@@ -42,8 +42,10 @@ pub mod fetch {
 /// Whether certificate errors may be ignored in this build.
 ///
 /// Ignoring certificate validation is a test-only escape hatch (used by WPT).
-/// Release builds always enforce certificate validation; an embedder request
-/// is recorded and reported but not honoured.
+/// Builds without debug assertions (release and production) always enforce
+/// certificate validation and only log the ignored request. The
+/// `checked-release` test profile keeps debug assertions enabled, so it keeps
+/// the test escape hatch.
 pub fn effective_ignore_certificate_errors(requested: bool) -> bool {
     if requested && !cfg!(debug_assertions) {
         log::warn!(

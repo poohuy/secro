@@ -167,11 +167,24 @@ impl LayoutBoxBase {
             .store(true, Ordering::Relaxed);
     }
 
+    /// Replaces the style and invalidates intrinsic-size caches. Clearing is
+    /// unconditional because restyle can change inline content sizes without
+    /// going through `invalidate_caches`.
     pub(crate) fn repair_style(&mut self, new_style: &ServoArc<ComputedValues>) {
         self.style = new_style.clone();
+        self.cached_layout_result_dirty
+            .store(true, Ordering::Relaxed);
+        self.clear_inline_content_sizes();
         for fragment in self.fragments.borrow().iter() {
             fragment.repair_style(new_style);
         }
+    }
+
+    /// Clear both cached inline content size entries. The alternate entry
+    /// caches a second constraint space, so invalidation must clear both.
+    pub(crate) fn clear_inline_content_sizes(&self) {
+        *self.cached_inline_content_size.borrow_mut() = None;
+        *self.cached_inline_content_size_alternate.borrow_mut() = None;
     }
 
     pub(crate) fn parent_box(&self) -> Option<LayoutBox> {
@@ -192,8 +205,7 @@ impl LayoutBoxBase {
                 .from_children
                 .contains(LayoutDamage::RecomputeInlineContentSizes)
         {
-            *self.cached_inline_content_size.borrow_mut() = None;
-            *self.cached_inline_content_size_alternate.borrow_mut() = None;
+            self.clear_inline_content_sizes();
         }
 
         // When a block container has a mix of inline-level and block-level contents, the

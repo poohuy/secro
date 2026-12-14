@@ -120,16 +120,35 @@ impl PolicyAllowlist {
             (Self::All, other) => other.clone(),
             (this, Self::All) => this.clone(),
             (Self::Origins(left), Self::Origins(right)) => {
+                // Keep the narrower pattern for every overlapping pair. Keeping
+                // the left pattern whenever either side covers the other would
+                // let a broad wildcard survive an intersection with a narrow
+                // origin.
                 let mut result = Vec::new();
                 for candidate in left {
-                    if right.iter().any(|pattern| {
-                        pattern_covers(pattern, candidate) || pattern_covers(candidate, pattern)
-                    }) {
-                        result.push(candidate.clone());
+                    for pattern in right {
+                        if pattern_covers(pattern, candidate) {
+                            result.push(candidate.clone());
+                        } else if pattern_covers(candidate, pattern) {
+                            result.push(pattern.clone());
+                        }
                     }
                 }
                 result.sort();
                 result.dedup();
+                // Remove patterns already covered by another entry in the
+                // result; the allowlist is a disjunction, so covered entries
+                // are redundant.
+                let result = result
+                    .iter()
+                    .filter(|candidate| {
+                        !result.iter().any(|other| {
+                            other != *candidate
+                                && pattern_covers(other.as_str(), candidate.as_str())
+                        })
+                    })
+                    .cloned()
+                    .collect();
                 Self::Origins(result)
             },
         }
@@ -353,13 +372,17 @@ fn parse_origin_pattern(value: &str) -> Option<String> {
     Some(url.origin().ascii_serialization())
 }
 
+/// Splits an origin into scheme, host and optional port.
+///
+/// Callers pass origins that were already normalized by `parse_origin_pattern`
+/// or `Url::origin().ascii_serialization()`.
 fn split_originish(value: &str) -> Option<(&str, &str, Option<&str>)> {
     let (scheme, rest) = value.split_once("://")?;
     let rest = rest.strip_suffix('/').unwrap_or(rest);
-    if let Some(rest) = rest.strip_prefix('[') {
+    if rest.starts_with('[') {
         let end = rest.find(']')?;
-        let host = &rest[..end + 2];
-        let tail = &rest[end + 2..];
+        let host = &rest[..=end];
+        let tail = &rest[end + 1..];
         let port = match tail {
             "" => None,
             _ => Some(tail.strip_prefix(':')?),
@@ -624,8 +647,125 @@ mod permissions_policy_tests {
             &parent,
             &child,
         );
+        // The parent policy only allows `self`, so the allow attribute cannot
+        // delegate the feature to the cross-origin child.
         assert!(!denied.allows("geolocation", &child));
-        assert!(denied.allows("geolocation", &parent));
+        assert!(!denied.allows("geolocation", &parent));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "permissions-policy",
+            "geolocation=(self \"https://child.example\")".parse().unwrap(),
+        );
+        let delegating = PermissionsPolicy::from_headers(
+            Some(&headers),
+            &ServoUrl::parse("https://parent.example/").unwrap(),
+        )
+        .apply_iframe_allow(Some("geolocation https://child.example"), &parent, &child);
+        assert!(delegating.allows("geolocation", &child));
+        assert!(!delegating.allows("geolocation", &parent));
+    }
+
+    #[test]
+    fn ipv6_origins_match_and_do_not_panic() {
+        assert_eq!(
+            super::split_originish("http://[::1]:8080"),
+            Some(("http", "[::1]", Some("8080")))
+        );
+        assert_eq!(
+            super::split_originish("http://[::1]"),
+            Some(("http", "[::1]", None))
+        );
+        let ipv6 = ServoUrl::parse("http://[::1]/").unwrap();
+        let ipv6_port = ServoUrl::parse("http://[::1]:8080/").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "permissions-policy",
+            "geolocation=(self \"http://[::1]:8080\")"
+                .parse()
+                .unwrap(),
+        );
+        let policy = PermissionsPolicy::from_headers(Some(&headers), &ipv6);
+        assert!(policy.allows("geolocation", &ipv6.origin()));
+        assert!(policy.allows("geolocation", &ipv6_port.origin()));
+        assert!(!policy.allows("geolocation", &origin("http://[::2]/")));
+
+        let child_ipv6 = ServoUrl::parse("http://[::2]/").unwrap();
+        let delegated = PermissionsPolicy::default().apply_iframe_allow(
+            Some("geolocation http://[::2]"),
+            &ipv6.origin(),
+            &child_ipv6.origin(),
+        );
+        assert!(delegated.allows("geolocation", &child_ipv6.origin()));
+        assert!(!delegated.allows("geolocation", &ipv6.origin()));
+    }
+
+    #[test]
+    fn wildcard_intersections_keep_the_narrower_allowlist() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "permissions-policy",
+            "geolocation=(\"https://*.example.com\")".parse().unwrap(),
+        );
+        let parent_policy = PermissionsPolicy::from_headers(
+            Some(&headers),
+            &ServoUrl::parse("https://parent.example/").unwrap(),
+        );
+        assert!(parent_policy.allows("geolocation", &origin("https://sub.example.com")));
+        assert!(!parent_policy.allows("geolocation", &origin("https://example.com")));
+
+        let child = origin("https://sub.example.com");
+        let policy = parent_policy.apply_iframe_allow(
+            Some("geolocation https://sub.example.com"),
+            &origin("https://parent.example"),
+            &child,
+        );
+        assert!(policy.allows("geolocation", &child));
+        assert!(!policy.allows("geolocation", &origin("https://evil.example.com")));
+    }
+
+    #[test]
+    fn wildcard_intersections_drop_covered_patterns_and_handle_all() {
+        let narrow = PolicyAllowlist::Origins(vec!["https://*.sub.example.com".to_owned()]);
+        let intersected = PolicyAllowlist::Origins(vec![
+            "https://*.example.com".to_owned(),
+            "https://*.sub.example.com".to_owned(),
+        ])
+        .intersect(&narrow);
+        let PolicyAllowlist::Origins(patterns) = intersected else {
+            panic!("intersection must stay an origin allowlist");
+        };
+        assert_eq!(patterns, vec!["https://*.sub.example.com".to_owned()]);
+
+        // A wildcard covered by another entry in the result is redundant.
+        let intersected = PolicyAllowlist::Origins(vec!["https://*.example.com".to_owned()])
+            .intersect(&PolicyAllowlist::Origins(vec![
+                "https://*.example.com".to_owned(),
+                "https://*.sub.example.com".to_owned(),
+            ]));
+        let PolicyAllowlist::Origins(patterns) = intersected else {
+            panic!("intersection must stay an origin allowlist");
+        };
+        assert_eq!(patterns, vec!["https://*.example.com".to_owned()]);
+
+        assert!(matches!(
+            PolicyAllowlist::All.intersect(&narrow),
+            PolicyAllowlist::Origins(patterns)
+                if patterns == vec!["https://*.sub.example.com".to_owned()]
+        ));
+        assert!(matches!(
+            narrow.intersect(&PolicyAllowlist::All),
+            PolicyAllowlist::Origins(patterns)
+                if patterns == vec!["https://*.sub.example.com".to_owned()]
+        ));
+
+        // Disjoint wildcard families fail closed.
+        let intersected = PolicyAllowlist::Origins(vec!["https://*.a.example".to_owned()])
+            .intersect(&PolicyAllowlist::Origins(vec!["https://*.b.example".to_owned()]));
+        assert!(matches!(
+            intersected,
+            PolicyAllowlist::Origins(patterns) if patterns.is_empty()
+        ));
     }
 }
 

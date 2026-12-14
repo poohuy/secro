@@ -58,7 +58,6 @@ impl SendableCryptoTaskSource {
 #[cfg(feature = "subtlecrypto")]
 pub trait WebCryptoGlobalTrait<D: DomTypes>: Sized + DomObject {
     fn queue_crypto_task_source(&self, task: impl TaskOnce + 'static);
-    fn queue_dom_manipulation_task_source(&self, task: impl TaskOnce + 'static);
     /// Returns a sendable handle for queuing tasks on this global's crypto task
     /// source from a worker thread.
     fn sendable_crypto_task_source(&self) -> SendableCryptoTaskSource;

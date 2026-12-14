@@ -31,12 +31,6 @@ impl WebCryptoGlobalTrait<crate::DomTypeHolder> for GlobalScope {
         self.task_manager().crypto_task_source().queue(task);
     }
 
-    fn queue_dom_manipulation_task_source(&self, task: impl TaskOnce + 'static) {
-        self.task_manager()
-            .dom_manipulation_task_source()
-            .queue(task);
-    }
-
     fn sendable_crypto_task_source(&self) -> SendableCryptoTaskSource {
         let source = self.task_manager().crypto_task_source().to_sendable();
         let source = std::sync::Arc::new(std::sync::Mutex::new(source));

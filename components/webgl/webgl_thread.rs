@@ -1085,6 +1085,10 @@ impl WebGLContextInfo {
     }
 }
 
+/// Maximum staging buffer size used when zero-initializing textures, to avoid
+/// OOM crashes on huge textures.
+const MAX_ZERO_INIT_CHUNK_BYTES: usize = 1024 * 1024;
+
 /// WebGL Commands Implementation
 pub struct WebGLImpl;
 
@@ -2687,8 +2691,9 @@ impl WebGLImpl {
         level_width: u32,
         max_chunk_bytes: usize,
     ) -> u32 {
+        debug_assert!(block_width > 0 && bytes_per_block > 0);
         let blocks_x = level_width.div_ceil(block_width) as usize;
-        let row_bytes = blocks_x * bytes_per_block as usize;
+        let row_bytes = blocks_x.saturating_mul(bytes_per_block as usize);
         let blocks_per_chunk = (max_chunk_bytes / row_bytes).max(1);
         let rows_per_chunk = blocks_per_chunk.saturating_mul(block_height as usize);
         u32::try_from(rows_per_chunk).unwrap_or(u32::MAX)
@@ -2775,7 +2780,6 @@ impl WebGLImpl {
         };
 
         // Upload in bands of rows using a buffer capped to at most 1 MiB to avoid OOM crashes on huge textures.
-        const MAX_CHUNK_BYTES: usize = 1024 * 1024;
         let mut zeros = Vec::new();
 
         let is_3d_target = target == gl::TEXTURE_3D || target == gl::TEXTURE_2D_ARRAY;
@@ -2784,7 +2788,7 @@ impl WebGLImpl {
             let level_width = (width >> level).max(1);
             let level_height = (height >> level).max(1);
             let row_bytes = level_width as usize * bpp;
-            let rows_per_chunk = (MAX_CHUNK_BYTES / row_bytes).clamp(1, level_height as usize);
+            let rows_per_chunk = (MAX_ZERO_INIT_CHUNK_BYTES / row_bytes).clamp(1, level_height as usize);
             let chunk_bytes = rows_per_chunk * row_bytes;
 
             if zeros.len() < chunk_bytes {
@@ -2865,7 +2869,6 @@ impl WebGLImpl {
         let format = internal_format.as_gl_constant();
 
         // Upload in bands of block rows using a buffer capped to at most 1 MiB to avoid OOM crashes on huge textures.
-        const MAX_CHUNK_BYTES: usize = 1024 * 1024;
         let mut zeros = Vec::new();
 
         let is_3d_target = target == gl::TEXTURE_3D || target == gl::TEXTURE_2D_ARRAY;
@@ -2873,13 +2876,15 @@ impl WebGLImpl {
         for level in 0..levels {
             let level_width = (width >> level).max(1);
             let level_height = (height >> level).max(1);
-            let blocks_x = level_width.div_ceil(block_width) as usize;
-            let row_bytes = blocks_x * bytes_per_block as usize;
             // Offsets must stay aligned to block rows; the last band may end at the
             // texture edge with a partial block row.
-            let blocks_per_chunk = (MAX_CHUNK_BYTES / row_bytes).max(1);
-            let rows_per_chunk = blocks_per_chunk.saturating_mul(block_height as usize);
-            let rows_per_chunk = u32::try_from(rows_per_chunk).unwrap_or(u32::MAX);
+            let rows_per_chunk = Self::compressed_chunk_rows(
+                block_width,
+                block_height,
+                bytes_per_block,
+                level_width,
+                MAX_ZERO_INIT_CHUNK_BYTES,
+            );
 
             let level_depth = if target == gl::TEXTURE_3D {
                 (depth >> level).max(1)
@@ -3990,7 +3995,6 @@ mod tests {
 
     #[test]
     fn test_compressed_chunking_covers_level_once() {
-        const MAX_CHUNK_BYTES: usize = 1024 * 1024;
         for (format, width, height) in [
             (TexFormat::CompressedRgbS3tcDxt1, 4, 4),
             (TexFormat::CompressedRgbS3tcDxt1, 5, 7),
@@ -4005,7 +4009,7 @@ mod tests {
                 block_height,
                 bytes_per_block,
                 width,
-                MAX_CHUNK_BYTES,
+                MAX_ZERO_INIT_CHUNK_BYTES,
             );
             assert!(rows_per_chunk >= block_height);
             assert!(rows_per_chunk.is_multiple_of(block_height));
@@ -4020,7 +4024,7 @@ mod tests {
                 assert!(rows.is_multiple_of(block_height) || y + rows == height);
                 let bytes = WebGLImpl::compressed_image_size(format, width, rows).unwrap();
                 if rows.is_multiple_of(block_height) {
-                    assert!(bytes <= MAX_CHUNK_BYTES);
+                    assert!(bytes <= MAX_ZERO_INIT_CHUNK_BYTES);
                 }
                 uploaded += bytes;
                 y += rows;
