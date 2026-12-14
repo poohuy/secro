@@ -1142,6 +1142,12 @@ impl WindowProxy {
             }
             let remote = DissimilarOriginWindow::new(cx, &global, self);
             self.set_window(cx, remote.upcast());
+        } else if active.is_some() && active != self.currently_active() {
+            // The proxy was left pointing at a dissimilar-origin window by a
+            // suspend or an earlier remote transition; switching to another
+            // remote pipeline must still discard any cached local name.
+            self.clear_name();
+            *self.active_origin.borrow_mut() = None;
         }
         self.currently_active.set(active);
     }

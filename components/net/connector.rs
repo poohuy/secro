@@ -73,17 +73,27 @@ impl Service<Destination> for ServoHttpConnector {
         std::pin::Pin<Box<dyn Future<Output = Result<TokioIo<TcpStream>, ConnectionError>> + Send>>;
 
     fn call(&mut self, dest: Destination) -> Self::Future {
-        let destination = match connection_destination(dest) {
-            Ok(destination) => destination,
-            Err(error) => {
-                return Box::pin(async move { Err(ConnectionError::HttpError(error.into())) });
-            },
-        };
-        Box::pin(
-            self.inner
+        let mut inner = self.inner.clone();
+        Box::pin(async move {
+            let destination = if crate::hosts::host_override_configured() {
+                // The table is still uninitialized, so reading a configured hosts file
+                // must not block the async runtime thread.
+                match tokio::task::spawn_blocking(move || connection_destination(dest)).await {
+                    Ok(Ok(destination)) => destination,
+                    Ok(Err(error)) => return Err(ConnectionError::HttpError(error.into())),
+                    Err(error) => return Err(ConnectionError::HttpError(BoxError::from(error))),
+                }
+            } else {
+                match connection_destination(dest) {
+                    Ok(destination) => destination,
+                    Err(error) => return Err(ConnectionError::HttpError(error.into())),
+                }
+            };
+            inner
                 .call(destination)
-                .map_err(|error| ConnectionError::HttpError(BoxError::from(error))),
-        )
+                .await
+                .map_err(|error| ConnectionError::HttpError(BoxError::from(error)))
+        })
     }
 
     fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {

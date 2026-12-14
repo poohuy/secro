@@ -4618,12 +4618,12 @@ impl ScriptThread {
 
     fn handle_set_network_online_state(&self, online: bool) {
         let previous = self.online.replace(online);
-        if previous == online || !servo_config::pref!(dom_network_online_state_enabled) {
+        if previous == online {
             return;
         }
 
         for (_, document) in self.documents.borrow().iter() {
-            document.queue_online_offline_events(online);
+            document.set_network_online_state(online);
         }
     }
 
