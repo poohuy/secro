@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "model_version": "2.2.0",
+  "model_version": "2.2.1",
   "baseline_version": "v1",
   "baseline_tag": "threat-model-baseline-v1",
   "baseline_date": "2026-12-14",
@@ -105,6 +105,7 @@
     "Validate C API inputs (null/UTF-8/indices/types/callbacks); do not use the builder after passing it to servo_builder_build and do not free it twice; the engine may panic when the contract is violated where catch_unwind_or does not wrap the entry point.",
     "Update vendored dependencies and system libraries; monitor CVEs in SpiderMonkey/GStreamer/fonts/images.",
     "For every release run cargo check --locked -p servo -p servo-capi, cargo test --locked -p servo-system-resolver -p servo-storage -p vedro, cargo test -p servo-sandbox, cargo test --locked -p servo-net -- --test-threads=1 and (if cargo-c is available) tests/capi; check git status and review the diff.",
+    "For the privacy-specific integration tests run cargo test -p servo --test window_name_privacy --test network_online_privacy -- --test-threads=1 and cargo test -p servo --test device_api_privacy --features gamepad,webxr -- --test-threads=1.",
     "WebIDL [Pref] guards enforce dom_permissions_enabled, dom_fontface_enabled, dom_offscreen_canvas_enabled, dom_gamepad_enabled, dom_webxr_enabled, dom_webgl2_enabled, dom_webgpu_enabled, and dom_canvas_text_enabled when interface objects are created. Keep privacy-sensitive prefs off by default and treat enabling them as an explicit embedder decision.",
     "If anti-fingerprinting is required beyond the default hardening, the embedder must restrict canvas/fonts/navigator/hardware/WebGL/WebGPU and history itself (T-24–T-27, T-29); WebXR/gamepad APIs are hidden by default (T-30), window.name is cleared on cross-origin navigation (T-31), and network online state is normalized by default (T-33)."
   ],
@@ -464,7 +465,7 @@
       "boundary": "Trusted embedder configuration (opts.host_file) → address resolution and network connections.",
       "attacker_capability": "A misconfigured embedder or local attacker controlling the host_file path or file contents substitutes a hosts entry or supplies a symlink/FIFO/huge file.",
       "attack_path": "Before mitigation, HOST_FILE took precedence over opts.host_file, create_host_table opened the file with File::open (following symlinks) and read it with unbounded read_to_string, and lazy OnceLock initialization could block a runtime thread. Hosts substitution changes the destination before LNA classification, although LNA checks the new IP and HTTPS checks the certificate for the original authority.",
-      "mitigation": "Only trusted opts.host_file is read; the implicit HOST_FILE environment override was removed. servo_base::read_bounded_string_from_file opens with O_NOFOLLOW|O_NONBLOCK (Windows reparse-point flag), requires metadata.is_file(), and reads at most 1 MiB via take(max+1); failures leave the override table empty. LNA checks the rewritten IP and requires consent for non-public addresses; HTTPS verifies the certificate for the original host; blocking initialization is offloaded.",
+      "mitigation": "Only trusted opts.host_file is read; the implicit HOST_FILE environment override was removed. servo_base::read_bounded_string_from_file opens with O_NOFOLLOW|O_NONBLOCK (Windows reparse-point flag), requires metadata.is_file(), and reads at most 1 MiB via take(max+1); failures leave the override table empty. Both async route resolution and direct ServoHttpConnector calls offload the first configured hosts-file read to the blocking pool. LNA checks the rewritten IP and requires consent for non-public addresses; HTTPS verifies the certificate for the original host.",
       "test_ref": [
         "components/shared/base/lib.rs::bounded_text_reads_reject_oversized_and_non_regular_files",
         "components/shared/base/lib.rs::bounded_text_reads_do_not_follow_symlinks",
@@ -473,10 +474,10 @@
         "components/net/connector.rs::direct_socket_uses_the_ipv6_address_from_the_hosts_file"
       ],
       "status": "mitigated",
-      "status_commit": "1db3959df7",
+      "status_commit": "5e8a5971a4",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "Only a trusted embedder sets opts.host_file to a private regular file with no final symlink and at most 1 MiB; the environment cannot override it. Hosts configuration must not bypass LNA, which remains mandatory for localhost/LAN."
+      "assumption": "Only a trusted embedder sets opts.host_file to a private regular file with no final symlink and at most 1 MiB; the environment cannot override it. Hosts configuration must not bypass LNA, which remains mandatory for localhost/LAN; a hosts override may bypass a configured proxy for mapped hosts, which is trusted embedder configuration."
     },
     {
       "threat_id": "T-19",
@@ -688,14 +689,14 @@
       "boundary": "Web content → navigation/history → network requests and DOM.",
       "attacker_capability": "A site reads window.name, document.referrer, history.length, and :visited styles to link transitions and visits across sites.",
       "attack_path": "Before mitigation, window.name was stored in WindowProxy and survived cross-origin navigation, including round-trips through another event loop and iframe replacement; Referer defaults to strict-origin-when-cross-origin, but a site can set unsafe-url; history.length returns the joint session history length; :visited could reveal visits through styles.",
-      "mitigation": "WindowProxy tracks the active document origin and clears name when activating a document with a different origin or switching to a remote pipeline. The constellation includes the replacement document's committed origin with UnloadDocument, and script clears name on unload when the origin changed (or is unknown) and the proxy still represents the old document; same-origin navigation is preserved. ReferrerPolicy defaults to strict-origin-when-cross-origin; determine_requests_referrer strips path/query for cross-origin and limits length to 4096; the policy container applies referrer policy. :visited styles are disabled (visited_styles_enabled=false, NonTSPseudoClass::Visited => false), and history.length is the standard joint history length.",
+      "mitigation": "WindowProxy tracks the active document origin and clears name when activating a document with a different origin or switching to a remote pipeline. The constellation includes the replacement document's committed origin with UnloadDocument, and script clears name on unload when the origin changed (or is unknown) and the proxy still represents the old document; same-origin navigation is preserved. A proxy already pointing at a dissimilar-origin window clears cached name when switching to a different remote pipeline after suspend or a prior remote transition. ReferrerPolicy defaults to strict-origin-when-cross-origin; determine_requests_referrer strips path/query for cross-origin and limits length to 4096; the policy container applies referrer policy. :visited styles are disabled (visited_styles_enabled=false, NonTSPseudoClass::Visited => false), and history.length is the standard joint history length.",
       "test_ref": [
         "components/net/tests/http_loader.rs::test_determine_requests_referrer_shorter_than_4k",
         "components/net/tests/http_loader.rs::test_determine_requests_referrer_longer_than_4k",
         "components/servo/tests/window_name_privacy.rs::cross_origin_navigation_clears_window_name"
       ],
       "status": "mitigated",
-      "status_commit": "1db3959df7",
+      "status_commit": "5e8a5971a4",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
       "assumption": "Same-origin navigation preserves window.name and cross-origin navigation clears it, including iframe and site-isolated pipelines; Referrer-Policy defaults are correct, visited styles remain disabled, and the embedder does not enable unsafe referrer policies."
@@ -723,7 +724,7 @@
       "boundary": "Web content → navigator.onLine/network requests and HTTP cache.",
       "attacker_capability": "A site observes navigator.onLine and online/offline events, as well as response times and cache presence, to learn about network state and environment.",
       "attack_path": "Before mitigation, navigator.onLine returned ScriptThread::online/worker online state from the embedder and online/offline events propagated to windows and workers. NetworkInformation/navigator.connection is not implemented; HTTP cache and connection pools are partitioned (T-21); timings are quantized (T-32).",
-      "mitigation": "New dom_network_online_state_enabled pref defaults to false: Navigator.onLine and WorkerNavigator.onLine return true and online/offline event delivery is suppressed in ScriptThread and WorkerGlobalScope while internal embedder state still updates; setting the pref to true restores real onLine values and events. NetworkInformation API is absent; HTTP cache/connections are partitioned, private cache is memory-only, and timings are quantized to 100 µs.",
+      "mitigation": "New dom_network_online_state_enabled pref defaults to false: Navigator.onLine and WorkerNavigator.onLine return true, document/window online/offline events are suppressed, and WorkerGlobalScope suppresses worker events while internal embedder state still updates and is propagated to dedicated, shared, and service workers; setting the pref to true restores current real onLine values and future events. NetworkInformation API is absent; HTTP cache/connections are partitioned, private cache is memory-only, and timings are quantized to 100 µs.",
       "test_ref": [
         "components/config/prefs.rs::privacy_sensitive_device_and_network_prefs_default_off",
         "components/servo/tests/network_online_privacy.rs::network_online_state_is_hidden_by_default_and_respects_opt_in_pref",
@@ -732,10 +733,10 @@
         "components/script/dom/performance/performance.rs::exposed_timestamps_have_one_hundred_microsecond_resolution"
       ],
       "status": "mitigated",
-      "status_commit": "1db3959df7",
+      "status_commit": "5e8a5971a4",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "Web content observes a constant online state unless the trusted embedder explicitly sets dom_network_online_state_enabled=true to disclose real network state; NetworkInformation remains unimplemented, and cache/timing partitioning and quantization remain in effect."
+      "assumption": "Web content observes a constant online state unless the trusted embedder explicitly sets dom_network_online_state_enabled=true to disclose real network state; enabling the pref restores current state and future events, while transitions suppressed earlier are not replayed. NetworkInformation remains unimplemented, and cache/timing partitioning and quantization remain in effect."
     }
   ]
 }
