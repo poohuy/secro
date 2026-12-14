@@ -913,6 +913,9 @@ impl WorkerGlobalScope {
         if previously_online == online {
             return false;
         }
+        if !servo_config::pref!(dom_network_online_state_enabled) {
+            return true;
+        }
 
         let event_name = Atom::from(if online { "online" } else { "offline" });
         self.globalscope

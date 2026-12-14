@@ -3,32 +3,33 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::collections::HashMap;
-use std::env;
-use std::fs::File;
-use std::io::{BufReader, Read};
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use http::Uri;
 use http::uri::Authority;
+use log::warn;
 use parking_lot::Mutex;
 use servo_config::opts;
 
+const MAX_HOSTS_FILE_BYTES: u64 = 1024 * 1024;
+
 static HOST_TABLE: OnceLock<Mutex<Option<HashMap<String, IpAddr>>>> = OnceLock::new();
 
+fn read_hosts_file(path: &Path) -> Option<HashMap<String, IpAddr>> {
+    match servo_base::read_bounded_string_from_file(path, MAX_HOSTS_FILE_BYTES) {
+        Ok(lines) => Some(parse_hostsfile(&lines)),
+        Err(error) => {
+            warn!("Failed to read hosts file: {error}");
+            None
+        },
+    }
+}
+
 fn create_host_table() -> Option<HashMap<String, IpAddr>> {
-    let path = env::var_os("HOST_FILE")
-        .map(PathBuf::from)
-        .or_else(|| opts::try_get().and_then(|opts| opts.host_file.clone()))?;
-
-    let file = File::open(path).ok()?;
-    let mut reader = BufReader::new(file);
-
-    let mut lines = String::new();
-    reader.read_to_string(&mut lines).ok()?;
-
-    Some(parse_hostsfile(&lines))
+    let path = opts::try_get().and_then(|opts| opts.host_file.clone())?;
+    read_hosts_file(&path)
 }
 
 fn normalize_host_table(table: HashMap<String, IpAddr>) -> HashMap<String, IpAddr> {
@@ -78,9 +79,7 @@ fn lookup_host_replacement(table: &HashMap<String, IpAddr>, host: &str) -> Optio
 /// Returns `false` once the host table has been initialized, so callers can
 /// avoid scheduling blocking work after the first lookup.
 pub(crate) fn host_override_configured() -> bool {
-    HOST_TABLE.get().is_none() &&
-        (env::var_os("HOST_FILE").is_some() ||
-            opts::try_get().is_some_and(|opts| opts.host_file.is_some()))
+    HOST_TABLE.get().is_none() && opts::try_get().is_some_and(|opts| opts.host_file.is_some())
 }
 
 pub(crate) fn connection_destination(uri: Uri) -> Result<Uri, http::Error> {
@@ -148,5 +147,33 @@ mod tests {
         let ip: IpAddr = "::1".parse().unwrap();
         let table = normalize_host_table(HashMap::from([("V6.Example".to_owned(), ip)]));
         assert_eq!(table.get("v6.example"), Some(&ip));
+    }
+
+    #[test]
+    fn hosts_file_reader_limits_size_and_rejects_non_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = dir.path().join("hosts");
+        std::fs::write(&valid, "127.0.0.1 example.test\n").unwrap();
+        let table = read_hosts_file(&valid).unwrap();
+        assert_eq!(
+            table.get("example.test"),
+            Some(&"127.0.0.1".parse().unwrap())
+        );
+
+        let oversized = dir.path().join("oversized");
+        std::fs::write(
+            &oversized,
+            vec![b'#'; MAX_HOSTS_FILE_BYTES as usize + 1],
+        )
+        .unwrap();
+        assert!(read_hosts_file(&oversized).is_none());
+        assert!(read_hosts_file(dir.path()).is_none());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&valid, &link).unwrap();
+            assert!(read_hosts_file(&link).is_none());
+        }
     }
 }

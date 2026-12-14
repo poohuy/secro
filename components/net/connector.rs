@@ -1195,6 +1195,7 @@ mod websocket_proxy_tests {
         // The hosts table is initialized once per process. Give this test its own
         // process so other network tests keep their resolver configuration.
         const CHILD: &str = "SECRO_TEST_IPV6_HOSTS_CHILD";
+        const HOSTS_PATH: &str = "SECRO_TEST_IPV6_HOSTS_PATH";
         if std::env::var_os(CHILD).is_none() {
             let profile = tempfile::tempdir().unwrap();
             let hosts = profile.path().join("hosts");
@@ -1202,7 +1203,9 @@ mod websocket_proxy_tests {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "connector::websocket_proxy_tests::direct_socket_uses_the_ipv6_address_from_the_hosts_file"])
                 .env(CHILD, "1")
-                .env("HOST_FILE", hosts)
+                .env(HOSTS_PATH, &hosts)
+                // The implicit environment override was removed; only opts.host_file is trusted.
+                .env("HOST_FILE", profile.path().join("ignored-hosts"))
                 .output().unwrap();
             assert!(
                 output.status.success()
@@ -1212,6 +1215,9 @@ mod websocket_proxy_tests {
             );
             return;
         }
+        let mut opts = servo_config::opts::Opts::default();
+        opts.host_file = Some(std::env::var_os(HOSTS_PATH).unwrap().into());
+        servo_config::opts::initialize_options(opts);
         let listener = TcpListener::bind("[::1]:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let port = address.port();

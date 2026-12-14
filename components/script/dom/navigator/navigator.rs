@@ -393,6 +393,9 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-online>
     fn OnLine(&self) -> bool {
+        if !pref!(dom_network_online_state_enabled) {
+            return true;
+        }
         ScriptThread::online()
     }
 

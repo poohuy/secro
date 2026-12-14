@@ -191,7 +191,9 @@ pub enum ScriptThreadMessage {
     /// Window switched from fullscreen mode.
     ExitFullScreen(PipelineId),
     /// Notifies the script that the document associated with this pipeline should 'unload'.
-    UnloadDocument(PipelineId),
+    /// The optional origin is the replacement document's committed origin, used to clear
+    /// the browsing context name when navigation crosses origins.
+    UnloadDocument(PipelineId, Option<ImmutableOrigin>),
     /// Notifies the script that a pipeline should be closed.
     ExitPipeline(WebViewId, PipelineId, DiscardBrowsingContext),
     /// Notifies the script that the whole thread should be closed.

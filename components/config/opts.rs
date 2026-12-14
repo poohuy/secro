@@ -83,7 +83,7 @@ pub struct Opts {
     pub certificate_path: Option<String>,
 
     /// Path to a hosts file (like `/etc/hosts`).
-    /// Ignored if the `HOST_FILE` environment variable is set.
+    /// The final path component must not be a symlink and the file must be a regular file no larger than 1 MiB.
     pub host_file: Option<PathBuf>,
 
     /// Whether or not to completely ignore SSL certificate validation errors.

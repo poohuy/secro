@@ -131,6 +131,12 @@ pub(crate) struct WindowProxy {
     /// The name of the browsing context (sometimes, but not always,
     /// equal to the name of a container element)
     name: DomRefCell<TracedDOMString>,
+
+    /// Origin of the last local document that was active in this browsing context.
+    /// Used to clear `name` when navigation replaces the document with one from a
+    /// different origin, while preserving it across same-origin and BFCache transitions.
+    #[no_trace]
+    active_origin: DomRefCell<Option<ImmutableOrigin>>,
     /// The pipeline id of the currently active document.
     /// May be None, when the currently active document is in another script thread.
     /// We do not try to keep the pipeline id for documents in other threads,
@@ -190,6 +196,7 @@ impl WindowProxy {
             browsing_context_id,
             webview_id,
             name: DomRefCell::new(name.traced()),
+            active_origin: DomRefCell::new(None),
             currently_active: Cell::new(currently_active),
             discarded: Cell::new(false),
             disowned: Cell::new(false),
@@ -1093,14 +1100,26 @@ impl WindowProxy {
     }
 
     pub(crate) fn set_currently_active(&self, cx: &mut JSContext, window: &Window) {
+        let new_origin = window.origin().immutable().clone();
         if let Some(pipeline_id) = self.currently_active() &&
             pipeline_id == window.pipeline_id() &&
             self.global().is::<Window>()
         {
+            *self.active_origin.borrow_mut() = Some(new_origin);
             return debug!(
                 "Attempt to set the currently active window to the currently active window."
             );
         }
+
+        if self
+            .active_origin
+            .borrow()
+            .as_ref()
+            .is_some_and(|previous_origin| previous_origin != &new_origin)
+        {
+            self.clear_name();
+        }
+        *self.active_origin.borrow_mut() = Some(new_origin);
 
         let global_scope = window.as_global_scope();
         self.set_window(cx, global_scope);
@@ -1114,6 +1133,12 @@ impl WindowProxy {
         if global.is::<Window>() {
             if active.is_some() && active == self.currently_active() {
                 return;
+            }
+            if active.is_some() {
+                // Another event loop is always cross-site or isolated; the remote
+                // document must not inherit the previous document's window.name.
+                self.clear_name();
+                *self.active_origin.borrow_mut() = None;
             }
             let remote = DissimilarOriginWindow::new(cx, &global, self);
             self.set_window(cx, remote.upcast());
@@ -1131,6 +1156,10 @@ impl WindowProxy {
 
     pub(crate) fn set_name(&self, name: &TracedDOMString) {
         *self.name.borrow_mut() = name.clone();
+    }
+
+    pub(crate) fn clear_name(&self) {
+        *self.name.borrow_mut() = DOMString::new().traced();
     }
 }
 

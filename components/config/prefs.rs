@@ -214,6 +214,9 @@ pub struct Preferences {
     pub dom_microdata_testing_enabled: bool,
     // feature: Navigator.registerProtocolHandler() | #40615 | Web/API/Navigator/registerProtocolHandler
     pub dom_navigator_protocol_handlers_enabled: bool,
+    /// Expose the embedder's real network state through navigator.onLine and online/offline events.
+    /// Disabled by default so web content always observes an online state.
+    pub dom_network_online_state_enabled: bool,
     // feature: Notification API | #34841 | Web/API/Notifications_API
     pub dom_notification_enabled: bool,
     // feature: OffscreenCanvas | #34111 | Web/API/OffscreenCanvas
@@ -503,7 +506,7 @@ impl Preferences {
             dom_exec_command_enabled: false,
             dom_fontface_enabled: false,
             dom_fullscreen_test: false,
-            dom_gamepad_enabled: true,
+            dom_gamepad_enabled: false,
             dom_geolocation_enabled: false,
             dom_geolocation_test_position_enabled: false,
             dom_geolocation_test_accuracy: 0.0,
@@ -516,6 +519,7 @@ impl Preferences {
             dom_intersection_observer_enabled: false,
             dom_microdata_testing_enabled: false,
             dom_navigator_protocol_handlers_enabled: false,
+            dom_network_online_state_enabled: false,
             dom_notification_enabled: false,
             dom_parallel_css_parsing_enabled: true,
             dom_offscreen_canvas_enabled: false,
@@ -556,7 +560,7 @@ impl Preferences {
             dom_webrtc_enabled: false,
             dom_webrtc_network_enabled: false,
             dom_webrtc_transceiver_enabled: false,
-            dom_webxr_enabled: true,
+            dom_webxr_enabled: false,
             dom_webxr_first_person_observer_view: false,
             dom_webxr_glwindow_cubemap: false,
             dom_webxr_glwindow_enabled: true,
@@ -684,6 +688,14 @@ impl Preferences {
             None
         }
     }
+}
+
+#[test]
+fn privacy_sensitive_device_and_network_prefs_default_off() {
+    let preferences = Preferences::default();
+    assert!(!preferences.dom_gamepad_enabled);
+    assert!(!preferences.dom_webxr_enabled);
+    assert!(!preferences.dom_network_online_state_enabled);
 }
 
 impl Default for Preferences {

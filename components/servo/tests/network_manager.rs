@@ -441,6 +441,7 @@ fn blank_start_and_connectivity_changes_make_no_http_proxy_connection() {
                 network_http_proxy_uri: proxy.clone(),
                 network_https_proxy_uri: proxy,
                 network_connection_timeout: LOOPBACK_TIMEOUT.as_secs(),
+                dom_network_online_state_enabled: true,
                 ..Default::default()
             })
     });
@@ -523,7 +524,12 @@ fn blank_start_and_connectivity_changes_make_no_http_proxy_connection() {
 
 #[test]
 fn test_set_network_online() {
-    let servo_test = ServoTest::new();
+    let servo_test = ServoTest::new_with_builder(|builder| {
+        builder.preferences(Preferences {
+            dom_network_online_state_enabled: true,
+            ..Default::default()
+        })
+    });
     let delegate = Rc::new(WebViewDelegateImpl::default());
 
     let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())

@@ -1840,8 +1840,8 @@ impl ScriptThread {
                 history_handling,
                 target_snapshot_params,
             ),
-            ScriptThreadMessage::UnloadDocument(pipeline_id) => {
-                self.handle_unload_document(cx, pipeline_id)
+            ScriptThreadMessage::UnloadDocument(pipeline_id, replacement_origin) => {
+                self.handle_unload_document(cx, pipeline_id, replacement_origin)
             },
             ScriptThreadMessage::ResizeInactive(id, new_size) => {
                 self.handle_resize_inactive_msg(id, new_size)
@@ -3139,10 +3139,29 @@ impl ScriptThread {
         }
     }
 
-    fn handle_unload_document(&self, cx: &mut JSContext, pipeline_id: PipelineId) {
-        let document = self.documents.borrow().find_document(pipeline_id);
-        if let Some(document) = document {
-            document.unload(cx, false);
+    fn handle_unload_document(
+        &self,
+        cx: &mut JSContext,
+        pipeline_id: PipelineId,
+        replacement_origin: Option<ImmutableOrigin>,
+    ) {
+        let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
+            return;
+        };
+        let old_origin = document.origin().immutable().clone();
+        let window_proxy = document.window().undiscarded_window_proxy();
+        document.unload(cx, false);
+        let origin_changed = match replacement_origin {
+            Some(replacement_origin) => old_origin != replacement_origin,
+            None => true,
+        };
+        if origin_changed
+            && let Some(window_proxy) = window_proxy
+            && window_proxy
+                .currently_active()
+                .is_none_or(|active| active == pipeline_id)
+        {
+            window_proxy.clear_name();
         }
     }
 
@@ -4599,7 +4618,7 @@ impl ScriptThread {
 
     fn handle_set_network_online_state(&self, online: bool) {
         let previous = self.online.replace(online);
-        if previous == online {
+        if previous == online || !servo_config::pref!(dom_network_online_state_enabled) {
             return;
         }
 

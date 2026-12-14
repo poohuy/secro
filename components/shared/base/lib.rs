@@ -52,6 +52,48 @@ pub fn read_bounded_json<T: for<'de> Deserialize<'de>>(
     Ok(value)
 }
 
+/// Decode bounded UTF-8 text from a regular file, including any concurrent file growth.
+pub fn read_bounded_string(mut file: File, max_bytes: u64) -> io::Result<String> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    if metadata.len() > max_bytes {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Open a path without following a symlink in the final component.
+fn open_bounded_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
+}
+
+/// Read bounded UTF-8 text from `path` without following a symlink in the final component.
+pub fn read_bounded_string_from_file(path: &Path, max_bytes: u64) -> io::Result<String> {
+    read_bounded_string(open_bounded_file(path)?, max_bytes)
+}
+
 /// Resolve symlinked ancestor directories while leaving the final path component
 /// untouched, so final-component symlink checks (such as `SQLITE_OPEN_NOFOLLOW`)
 /// accept paths below directory aliases like macOS `/var`.
@@ -74,15 +116,7 @@ pub fn read_bounded_json_from_file<T>(
 where
     T: for<'de> Deserialize<'de>,
 {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(config_dir.join(filename))?;
-    read_bounded_json(file, max_bytes)
+    read_bounded_json(open_bounded_file(&config_dir.join(filename))?, max_bytes)
 }
 
 pub fn read_json_from_file<T>(config_dir: &Path, filename: &str) -> Result<T, ReadJSONFromFileError>
@@ -198,6 +232,39 @@ fn bounded_profile_reads_do_not_follow_symlinks() {
     let err = read_bounded_json_from_file::<String>(dir.path(), "linked.json", 16).unwrap_err();
     assert_ne!(err.kind(), io::ErrorKind::InvalidData);
     assert!(err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(libc::ELOOP));
+}
+
+#[test]
+fn bounded_text_reads_reject_oversized_and_non_regular_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hosts");
+    std::fs::write(&path, "127.0.0.1 example.test\n").unwrap();
+    assert_eq!(
+        read_bounded_string_from_file(&path, 64).unwrap(),
+        "127.0.0.1 example.test\n"
+    );
+    assert!(read_bounded_string_from_file(&path, 8).is_err());
+    assert!(read_bounded_string_from_file(dir.path(), 64).is_err());
+    let large = dir.path().join("large");
+    std::fs::write(&large, vec![b'#'; 65]).unwrap();
+    assert!(read_bounded_string_from_file(&large, 64).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn bounded_text_reads_do_not_follow_symlinks() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    std::fs::write(&outside, "127.0.0.1 example.test\n").unwrap();
+    let link = dir.path().join("link");
+    symlink(&outside, &link).unwrap();
+    let error = read_bounded_string_from_file(&link, 64).unwrap_err();
+    assert_ne!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        error.kind() == io::ErrorKind::PermissionDenied ||
+            error.raw_os_error() == Some(libc::ELOOP)
+    );
 }
 
 #[test]

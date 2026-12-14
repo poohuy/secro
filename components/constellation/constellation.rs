@@ -7360,7 +7360,7 @@ where
                 },
             };
 
-        self.unload_document(old_pipeline_id);
+        self.unload_document(old_pipeline_id, new_pipeline_id);
 
         if let Some(new_pipeline) = self.pipelines.get_mut(&new_pipeline_id) {
             #[cfg(feature = "devtools")]
@@ -8091,7 +8091,7 @@ where
             };
 
         if let Some(old_pipeline_id) = old_pipeline_id {
-            self.unload_document(old_pipeline_id);
+            self.unload_document(old_pipeline_id, change.new_pipeline_id);
         }
 
         let Some(webview) = self.webviews.get_mut(&change.webview_id) else {
@@ -8695,12 +8695,19 @@ where
 
     /// Send a message to script requesting the document associated with this pipeline runs the 'unload' algorithm.
     #[servo_tracing::instrument(skip_all)]
-    fn unload_document(&mut self, pipeline_id: PipelineId) {
+    fn unload_document(&mut self, pipeline_id: PipelineId, replacement_pipeline_id: PipelineId) {
+        let replacement_origin = self
+            .pipelines
+            .get(&replacement_pipeline_id)
+            .and_then(|pipeline| pipeline.service_worker_document.committed_origin.clone());
         if let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) {
             pipeline.set_has_active_document(false);
             let _ = pipeline
                 .event_loop
-                .send(ScriptThreadMessage::UnloadDocument(pipeline_id));
+                .send(ScriptThreadMessage::UnloadDocument(
+                    pipeline_id,
+                    replacement_origin,
+                ));
         }
     }
 
