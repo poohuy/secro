@@ -139,9 +139,7 @@ impl HTMLOptionElement {
 
         // This is not specified, but Servo needs to update the cached validity state and shadow
         // tree of select elements when their descendants change.
-        select
-            .validity_state(cx)
-            .perform_validation_and_update(cx, ValidationFlags::all());
+        select.perform_validation_and_update(cx, ValidationFlags::all());
         select.update_shadow_tree(cx);
     }
 
@@ -170,9 +168,7 @@ impl HTMLOptionElement {
 
     fn update_select_validity(&self, cx: &mut JSContext) {
         if let Some(select) = self.cached_nearest_ancestor_select() {
-            select
-                .validity_state(cx)
-                .perform_validation_and_update(cx, ValidationFlags::all());
+            select.perform_validation_and_update(cx, ValidationFlags::all());
         }
     }
 
@@ -249,8 +245,8 @@ impl HTMLOptionElement {
         // * option's selectedness is true; and
         // * select's enabled selectedcontent is not null,
         // * then run clone an option into a selectedcontent given option and select's enabled selectedcontent.
-        if self.selectedness.get() &&
-            let Some(selectedcontent) =
+        if self.selectedness.get()
+            && let Some(selectedcontent) =
                 select.and_then(|select| select.get_enabled_selectedcontent())
         {
             self.clone_an_option_into_selectedcontent(cx, &selectedcontent);
@@ -321,9 +317,7 @@ impl HTMLOptionElement {
 
             // This is not specified, but Servo needs to update the cached validity state and shadow
             // tree of select elements when their descendants change.
-            select
-                .validity_state(cx)
-                .perform_validation_and_update(cx, ValidationFlags::all());
+            select.perform_validation_and_update(cx, ValidationFlags::all());
             select.update_shadow_tree(cx);
 
             // Step 6.3. If option's selectedness is true or hasChanged is true, then append select
@@ -352,9 +346,7 @@ impl HTMLOptionElement {
 
         // Note: This is unspecified, but this is where we update the cached validity
         // and shadow tree when things change in this option element.
-        select
-            .validity_state(cx)
-            .perform_validation_and_update(cx, ValidationFlags::all());
+        select.perform_validation_and_update(cx, ValidationFlags::all());
         select.update_shadow_tree(cx);
     }
 
@@ -376,10 +368,10 @@ impl HTMLOptionElement {
             match *ancestor.local_name() {
                 // Step 2.1. If ancestor is a select, hr, datalist, or option element, then return
                 // false.
-                local_name!("select") |
-                local_name!("hr") |
-                local_name!("datalist") |
-                local_name!("option") => return false,
+                local_name!("select")
+                | local_name!("hr")
+                | local_name!("datalist")
+                | local_name!("option") => return false,
                 // Step 2.2. If ancestor is an optgroup element, then return true if ancestor's
                 // disabled attribute is present; otherwise false.
                 local_name!("optgroup") => {
@@ -447,8 +439,8 @@ impl HTMLOptionElementMethods<crate::DomTypeHolder> for HTMLOptionElement {
         while let Some(node) = iterator.peek() {
             if let Some(element) = node.downcast::<Element>() {
                 let html_script = element.is::<HTMLScriptElement>();
-                let svg_script = *element.namespace() == ns!(svg) &&
-                    element.local_name() == &local_name!("script");
+                let svg_script = *element.namespace() == ns!(svg)
+                    && element.local_name() == &local_name!("script");
                 if html_script || svg_script {
                     iterator.next_skipping_children();
                     continue;
@@ -643,9 +635,9 @@ impl VirtualMethods for HTMLOptionElement {
         // if it does not have a label attribute
         if !self
             .upcast::<Element>()
-            .has_attribute(&local_name!("label")) &&
-            let Some(owner_select) = self.cached_nearest_ancestor_select() &&
-            owner_select
+            .has_attribute(&local_name!("label"))
+            && let Some(owner_select) = self.cached_nearest_ancestor_select()
+            && owner_select
                 .selected_option(cx.no_gc())
                 .is_some_and(|selected_option| *self == **selected_option)
         {

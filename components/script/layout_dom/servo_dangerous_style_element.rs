@@ -18,13 +18,12 @@ use script_bindings::root::DomRoot;
 use selectors::Element as _;
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
 use selectors::bloom::{BLOOM_HASH_MASK, BloomFilter};
-use selectors::matching::{ElementSelectorFlags, MatchingContext, VisitedHandlingMode};
+use selectors::matching::{ElementSelectorFlags, MatchingContext};
 use selectors::sink::Push;
 use servo_arc::{Arc, ArcBorrow};
 use style::CaseSensitivityExt;
 use style::animation::AnimationSetKey;
 use style::applicable_declarations::ApplicableDeclarationBlock;
-use style::attr::AttrValue;
 use style::bloom::each_relevant_element_hash;
 use style::context::SharedStyleContext;
 use style::data::{ElementDataMut, ElementDataRef};
@@ -367,8 +366,8 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     fn has_animations(&self, context: &SharedStyleContext) -> bool {
         // This is not used for pseudo elements currently so we can use the non-pseudo key.
         let key = AnimationSetKey::new_for_non_pseudo(self.as_node().opaque());
-        self.may_have_animations() &&
-            context
+        self.may_have_animations()
+            && context
                 .animations
                 .has_active_animations_or_transitions(&key)
     }
@@ -432,11 +431,8 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         self.element.is_body_element_of_html_element_root()
     }
 
-    fn synthesize_presentational_hints_for_legacy_attributes<'a, V>(
-        &self,
-        _visited_handling: VisitedHandlingMode,
-        hints: &mut V,
-    ) where
+    fn synthesize_presentational_hints_for_legacy_attributes<'a, V>(&self, hints: &mut V)
+    where
         V: Push<ApplicableDeclarationBlock<'a>>,
     {
         self.element
@@ -526,22 +522,22 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
             let old_box = old.get_box();
             let new_box = new.get_box();
 
-            if old_box.display != new_box.display ||
-                old_box.float != new_box.float ||
-                old_box.position != new_box.position
+            if old_box.display != new_box.display
+                || old_box.float != new_box.float
+                || old_box.position != new_box.position
             {
                 return true;
             }
 
-            if new_box.position.is_absolutely_positioned() &&
-                old_box.original_display != new_box.original_display
+            if new_box.position.is_absolutely_positioned()
+                && old_box.original_display != new_box.original_display
             {
                 // The original display only affects the static position, which is only used
                 // when both insets in some axis are auto.
                 // <https://drafts.csswg.org/css-position/#resolving-insets>
                 let position = new.get_position();
-                if (position.top.is_auto() && position.bottom.is_auto()) ||
-                    (position.left.is_auto() && position.right.is_auto())
+                if (position.top.is_auto() && position.bottom.is_auto())
+                    || (position.left.is_auto() && position.right.is_auto())
                 {
                     return true;
                 }
@@ -568,8 +564,8 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
             // NOTE: This should be kept in sync with the checks in `impl
             // StyleExt::establishes_block_formatting_context` for `ComputedValues` in
             // `components/layout/style_ext.rs`.
-            if new_box.display.outside() == DisplayOutside::Block &&
-                new_box.display.inside() == DisplayInside::Flow
+            if new_box.display.outside() == DisplayOutside::Block
+                && new_box.display.inside() == DisplayInside::Flow
             {
                 let alignment_establishes_new_block_formatting_context =
                     |style: &ComputedValues| {
@@ -578,11 +574,11 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
 
                 let old_column = old.get_column();
                 let new_column = new.get_column();
-                if old_box.overflow_x.is_scrollable() != new_box.overflow_x.is_scrollable() ||
-                    old_column.is_multicol() != new_column.is_multicol() ||
-                    old_column.column_span != new_column.column_span ||
-                    alignment_establishes_new_block_formatting_context(old) !=
-                        alignment_establishes_new_block_formatting_context(new)
+                if old_box.overflow_x.is_scrollable() != new_box.overflow_x.is_scrollable()
+                    || old_column.is_multicol() != new_column.is_multicol()
+                    || old_column.column_span != new_column.column_span
+                    || alignment_establishes_new_block_formatting_context(old)
+                        != alignment_establishes_new_block_formatting_context(new)
                 {
                     return true;
                 }
@@ -591,10 +587,10 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
             if old_box.display.is_list_item() {
                 let old_list = old.get_list();
                 let new_list = new.get_list();
-                if old_list.list_style_position != new_list.list_style_position ||
-                    old_list.list_style_image != new_list.list_style_image ||
-                    (new_list.list_style_image == Image::None &&
-                        old_list.list_style_type != new_list.list_style_type)
+                if old_list.list_style_position != new_list.list_style_position
+                    || old_list.list_style_image != new_list.list_style_image
+                    || (new_list.list_style_image == Image::None
+                        && old_list.list_style_type != new_list.list_style_type)
                 {
                     return true;
                 }
@@ -624,23 +620,23 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         };
 
         let text_shaping_needs_recollect = || {
-            if !old.writing_mode_equals(new) ||
-                !old.direction_equals(new) ||
-                !old.unicode_bidi_equals(new) ||
-                !old.text_orientation_equals(new)
+            if !old.writing_mode_equals(new)
+                || !old.direction_equals(new)
+                || !old.unicode_bidi_equals(new)
+                || !old.text_orientation_equals(new)
             {
                 return true;
             }
 
             let old_text = old.get_inherited_text().clone();
             let new_text = new.get_inherited_text().clone();
-            if old_text.white_space_collapse != new_text.white_space_collapse ||
-                old_text.text_transform != new_text.text_transform ||
-                old_text.word_break != new_text.word_break ||
-                old_text.overflow_wrap != new_text.overflow_wrap ||
-                old_text.letter_spacing != new_text.letter_spacing ||
-                old_text.word_spacing != new_text.word_spacing ||
-                old_text.text_rendering != new_text.text_rendering
+            if old_text.white_space_collapse != new_text.white_space_collapse
+                || old_text.text_transform != new_text.text_transform
+                || old_text.word_break != new_text.word_break
+                || old_text.overflow_wrap != new_text.overflow_wrap
+                || old_text.letter_spacing != new_text.letter_spacing
+                || old_text.word_spacing != new_text.word_spacing
+                || old_text.text_rendering != new_text.text_rendering
             {
                 return true;
             }
@@ -686,8 +682,8 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
 
     fn parent_node_is_shadow_root(&self) -> bool {
         self.as_node().parent_node().is_some_and(|parent_node| {
-            parent_node.node.type_id_for_layout() ==
-                NodeTypeId::DocumentFragment(DocumentFragmentTypeId::ShadowRoot)
+            parent_node.node.type_id_for_layout()
+                == NodeTypeId::DocumentFragment(DocumentFragmentTypeId::ShadowRoot)
         })
     }
 
@@ -784,8 +780,8 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
 
     #[inline]
     fn is_same_type(&self, other: &Self) -> bool {
-        self.element.local_name() == other.element.local_name() &&
-            self.element.namespace() == other.element.namespace()
+        self.element.local_name() == other.element.local_name()
+            && self.element.namespace() == other.element.namespace()
     }
 
     fn match_non_ts_pseudo_class(
@@ -801,48 +797,47 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
             NonTSPseudoClass::CustomState(ref state) => self.has_custom_state(&state.0),
             NonTSPseudoClass::Lang(ref lang) => self.match_element_lang(None, lang),
 
-            NonTSPseudoClass::ServoNonZeroBorder => !matches!(
-                self.element
-                    .get_attr_for_layout(&ns!(), &local_name!("border")),
-                None | Some(&AttrValue::UInt(_, 0))
+            NonTSPseudoClass::MozTableBorderNonzero => Element::is_table_border_nonzero(
+                self.as_node().node.type_id_for_layout(),
+                |namespace, local_name| self.element.get_attr_for_layout(namespace, local_name),
             ),
             NonTSPseudoClass::ReadOnly => !self
                 .element
                 .get_state_for_layout()
                 .contains(NonTSPseudoClass::ReadWrite.state_flag()),
 
-            NonTSPseudoClass::Active |
-            NonTSPseudoClass::Autofill |
-            NonTSPseudoClass::Checked |
-            NonTSPseudoClass::Default |
-            NonTSPseudoClass::Defined |
-            NonTSPseudoClass::Disabled |
-            NonTSPseudoClass::Enabled |
-            NonTSPseudoClass::Focus |
-            NonTSPseudoClass::FocusVisible |
-            NonTSPseudoClass::FocusWithin |
-            NonTSPseudoClass::Fullscreen |
-            NonTSPseudoClass::Hover |
-            NonTSPseudoClass::InRange |
-            NonTSPseudoClass::Indeterminate |
-            NonTSPseudoClass::Invalid |
-            NonTSPseudoClass::Modal |
-            NonTSPseudoClass::MozInert |
-            NonTSPseudoClass::MozMeterOptimum |
-            NonTSPseudoClass::MozMeterSubOptimum |
-            NonTSPseudoClass::MozMeterSubSubOptimum |
-            NonTSPseudoClass::MozTopmostModal |
-            NonTSPseudoClass::Open |
-            NonTSPseudoClass::Optional |
-            NonTSPseudoClass::OutOfRange |
-            NonTSPseudoClass::PlaceholderShown |
-            NonTSPseudoClass::PopoverOpen |
-            NonTSPseudoClass::ReadWrite |
-            NonTSPseudoClass::Required |
-            NonTSPseudoClass::Target |
-            NonTSPseudoClass::UserInvalid |
-            NonTSPseudoClass::UserValid |
-            NonTSPseudoClass::Valid => self
+            NonTSPseudoClass::Active
+            | NonTSPseudoClass::Autofill
+            | NonTSPseudoClass::Checked
+            | NonTSPseudoClass::Default
+            | NonTSPseudoClass::Defined
+            | NonTSPseudoClass::Disabled
+            | NonTSPseudoClass::Enabled
+            | NonTSPseudoClass::Focus
+            | NonTSPseudoClass::FocusVisible
+            | NonTSPseudoClass::FocusWithin
+            | NonTSPseudoClass::Fullscreen
+            | NonTSPseudoClass::Hover
+            | NonTSPseudoClass::InRange
+            | NonTSPseudoClass::Indeterminate
+            | NonTSPseudoClass::Invalid
+            | NonTSPseudoClass::Modal
+            | NonTSPseudoClass::MozInert
+            | NonTSPseudoClass::MozMeterOptimum
+            | NonTSPseudoClass::MozMeterSubOptimum
+            | NonTSPseudoClass::MozMeterSubSubOptimum
+            | NonTSPseudoClass::MozTopmostModal
+            | NonTSPseudoClass::Open
+            | NonTSPseudoClass::Optional
+            | NonTSPseudoClass::OutOfRange
+            | NonTSPseudoClass::PlaceholderShown
+            | NonTSPseudoClass::PopoverOpen
+            | NonTSPseudoClass::ReadWrite
+            | NonTSPseudoClass::Required
+            | NonTSPseudoClass::Target
+            | NonTSPseudoClass::UserInvalid
+            | NonTSPseudoClass::UserValid
+            | NonTSPseudoClass::Valid => self
                 .element
                 .get_state_for_layout()
                 .contains(pseudo_class.state_flag()),
@@ -928,8 +923,8 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
 
         // Handle flags that apply to the parent.
         let parent_flags = flags.for_parent();
-        if !parent_flags.is_empty() &&
-            let Some(p) = self.as_node().parent_element()
+        if !parent_flags.is_empty()
+            && let Some(p) = self.as_node().parent_element()
         {
             p.element.insert_selector_flags(flags);
         }

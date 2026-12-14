@@ -445,8 +445,9 @@ where
             return 0;
         }
 
-        self.shallow_size_of(ops) +
-            self.iter()
+        self.shallow_size_of(ops)
+            + self
+                .iter()
                 .map(|element| element.conditional_size_of(ops))
                 .sum::<usize>()
     }
@@ -634,10 +635,10 @@ where
                 // We estimate the size here by assuming that each LinkedHashMap entry costs the
                 // slot itself plus one pointers for each of the two links, and then the size of the
                 // key and value.
-                (3 * pointer_size) +
-                    size_of::<(K, V)>() +
-                    key.conditional_size_of(ops) +
-                    value.conditional_size_of(ops)
+                (3 * pointer_size)
+                    + size_of::<(K, V)>()
+                    + key.conditional_size_of(ops)
+                    + value.conditional_size_of(ops)
             })
             .sum()
     }
@@ -897,10 +898,10 @@ impl<T: MallocSizeOf, U> MallocSizeOf for euclid::Rect<T, U> {
 
 impl<T: MallocSizeOf, U> MallocSizeOf for euclid::SideOffsets2D<T, U> {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
-        self.top.size_of(ops) +
-            self.right.size_of(ops) +
-            self.bottom.size_of(ops) +
-            self.left.size_of(ops)
+        self.top.size_of(ops)
+            + self.right.size_of(ops)
+            + self.bottom.size_of(ops)
+            + self.left.size_of(ops)
     }
 }
 
@@ -912,45 +913,45 @@ impl<T: MallocSizeOf, U> MallocSizeOf for euclid::Size2D<T, U> {
 
 impl<T: MallocSizeOf, Src, Dst> MallocSizeOf for euclid::Transform2D<T, Src, Dst> {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
-        self.m11.size_of(ops) +
-            self.m12.size_of(ops) +
-            self.m21.size_of(ops) +
-            self.m22.size_of(ops) +
-            self.m31.size_of(ops) +
-            self.m32.size_of(ops)
+        self.m11.size_of(ops)
+            + self.m12.size_of(ops)
+            + self.m21.size_of(ops)
+            + self.m22.size_of(ops)
+            + self.m31.size_of(ops)
+            + self.m32.size_of(ops)
     }
 }
 
 impl<T: MallocSizeOf, Src, Dst> MallocSizeOf for euclid::Transform3D<T, Src, Dst> {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
-        self.m11.size_of(ops) +
-            self.m12.size_of(ops) +
-            self.m13.size_of(ops) +
-            self.m14.size_of(ops) +
-            self.m21.size_of(ops) +
-            self.m22.size_of(ops) +
-            self.m23.size_of(ops) +
-            self.m24.size_of(ops) +
-            self.m31.size_of(ops) +
-            self.m32.size_of(ops) +
-            self.m33.size_of(ops) +
-            self.m34.size_of(ops) +
-            self.m41.size_of(ops) +
-            self.m42.size_of(ops) +
-            self.m43.size_of(ops) +
-            self.m44.size_of(ops)
+        self.m11.size_of(ops)
+            + self.m12.size_of(ops)
+            + self.m13.size_of(ops)
+            + self.m14.size_of(ops)
+            + self.m21.size_of(ops)
+            + self.m22.size_of(ops)
+            + self.m23.size_of(ops)
+            + self.m24.size_of(ops)
+            + self.m31.size_of(ops)
+            + self.m32.size_of(ops)
+            + self.m33.size_of(ops)
+            + self.m34.size_of(ops)
+            + self.m41.size_of(ops)
+            + self.m42.size_of(ops)
+            + self.m43.size_of(ops)
+            + self.m44.size_of(ops)
     }
 }
 
 impl<T: MallocSizeOf, Src, Dst> MallocSizeOf for euclid::RigidTransform3D<T, Src, Dst> {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
-        self.rotation.i.size_of(ops) +
-            self.rotation.j.size_of(ops) +
-            self.rotation.k.size_of(ops) +
-            self.rotation.r.size_of(ops) +
-            self.translation.x.size_of(ops) +
-            self.translation.y.size_of(ops) +
-            self.translation.z.size_of(ops)
+        self.rotation.i.size_of(ops)
+            + self.rotation.j.size_of(ops)
+            + self.rotation.k.size_of(ops)
+            + self.rotation.r.size_of(ops)
+            + self.translation.x.size_of(ops)
+            + self.translation.y.size_of(ops)
+            + self.translation.z.size_of(ops)
     }
 }
 
@@ -994,13 +995,13 @@ impl MallocSizeOf for usvg::Tree {
         let filters = self.filters();
         let fontdb = self.fontdb();
 
-        let mut sum = root.size_of(ops) +
-            linear_gradients.size_of(ops) +
-            radial_gradients.size_of(ops) +
-            patterns.size_of(ops) +
-            clip_paths.size_of(ops) +
-            masks.size_of(ops) +
-            filters.size_of(ops);
+        let mut sum = root.size_of(ops)
+            + linear_gradients.size_of(ops)
+            + radial_gradients.size_of(ops)
+            + patterns.size_of(ops)
+            + clip_paths.size_of(ops)
+            + masks.size_of(ops)
+            + filters.size_of(ops);
 
         sum += fontdb.conditional_size_of(ops);
 
@@ -1167,11 +1168,11 @@ impl MallocSizeOf for usvg::ClipPath {
 
 impl<'a> MallocSizeOf for usvg::Options<'a> {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
-        self.font_family.size_of(ops) +
-            self.languages.size_of(ops) +
-            self.style_sheet.size_of(ops) +
-            self.fontdb.conditional_size_of(ops) +
-            self.resources_dir.size_of(ops)
+        self.font_family.size_of(ops)
+            + self.languages.size_of(ops)
+            + self.style_sheet.size_of(ops)
+            + self.fontdb.conditional_size_of(ops)
+            + self.resources_dir.size_of(ops)
     }
 }
 
@@ -1394,6 +1395,7 @@ malloc_size_of_is_0!(unicode_bidi::Level);
 malloc_size_of_is_0!(unicode_script::Script);
 malloc_size_of_is_0!(std::net::TcpStream);
 malloc_size_of_is_0!(memmap2::Mmap);
+malloc_size_of_is_0!(webrender_api::FontInstanceOptions);
 
 malloc_size_of_is_0!(taffy::Layout);
 malloc_size_of_is_0!(taffy::Baselines);
@@ -1411,23 +1413,23 @@ where
     T: MallocSizeOf + taffy::CheapCloneStr,
 {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
-        self.items.size_of(ops) +
-            self.rows.positions.size_of(ops) +
-            self.columns.positions.size_of(ops)
+        self.items.size_of(ops)
+            + self.rows.positions.size_of(ops)
+            + self.columns.positions.size_of(ops)
     }
 }
 
 impl MallocSizeOf for urlpattern::UrlPattern {
     fn size_of(&self, _ops: &mut MallocSizeOfOps) -> usize {
         // This is an approximation
-        self.protocol().len() +
-            self.username().len() +
-            self.password().len() +
-            self.hostname().len() +
-            self.port().len() +
-            self.pathname().len() +
-            self.search().len() +
-            self.hash().len()
+        self.protocol().len()
+            + self.username().len()
+            + self.password().len()
+            + self.hostname().len()
+            + self.port().len()
+            + self.pathname().len()
+            + self.search().len()
+            + self.hash().len()
     }
 }
 
@@ -1604,6 +1606,7 @@ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::font::SingleFon
 malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::align::AlignFlags);
 malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::box_::Overflow);
 malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::font::FontSynthesis);
+malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::font::FontSynthesisStyle);
 malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::font::XLang);
 malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::TextDecorationLine);
 malloc_size_of_is_stylo_malloc_size_of!(stylo_dom::ElementState);
@@ -1637,13 +1640,13 @@ impl MallocSizeOf for resvg::usvg::fontdb::Source {
 
 impl MallocSizeOf for resvg::usvg::fontdb::FaceInfo {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
-        self.id.size_of(ops) +
-            self.source.size_of(ops) +
-            self.families.size_of(ops) +
-            self.post_script_name.size_of(ops) +
-            self.style.size_of(ops) +
-            self.weight.size_of(ops) +
-            self.stretch.size_of(ops)
+        self.id.size_of(ops)
+            + self.source.size_of(ops)
+            + self.families.size_of(ops)
+            + self.post_script_name.size_of(ops)
+            + self.style.size_of(ops)
+            + self.weight.size_of(ops)
+            + self.stretch.size_of(ops)
     }
 }
 

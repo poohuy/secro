@@ -92,8 +92,8 @@ impl HTMLFormControlsCollectionMethods<crate::DomTypeHolder> for HTMLFormControl
                 .collection
                 .elements_iter(cx.no_gc())
                 .filter_map(|elem| {
-                    if elem.get_name().is_some_and(|n| n == name) ||
-                        elem.get_id().is_some_and(|i| i == name)
+                    if elem.get_name().is_some_and(|n| n == name)
+                        || elem.get_id().is_some_and(|i| i == name)
                     {
                         Some(elem)
                     } else {
@@ -136,7 +136,7 @@ impl HTMLFormControlsCollectionMethods<crate::DomTypeHolder> for HTMLFormControl
 
     // FIXME: This shouldn't need to be implemented here since HTMLCollection (the parent of
     // HTMLFormControlsCollection) implements IndexedGetter.
-    // https://github.com/servo/servo/issues/5875
+    /// <https://github.com/servo/servo/issues/5875>
     //
     /// <https://dom.spec.whatwg.org/#dom-htmlcollection-item>
     fn IndexedGetter(&self, cx: &JSContext, index: u32) -> Option<DomRoot<Element>> {

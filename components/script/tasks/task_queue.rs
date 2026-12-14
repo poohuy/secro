@@ -133,8 +133,8 @@ impl<T: QueuedTaskConversion> TaskQueue<T> {
         }
 
         for msg in incoming {
-            if let Some(pipeline_id) = msg.pipeline_id() &&
-                !fully_active.contains(&pipeline_id)
+            if let Some(pipeline_id) = msg.pipeline_id()
+                && !fully_active.contains(&pipeline_id)
             {
                 self.store_task_for_inactive_pipeline(msg, &pipeline_id);
                 continue;
@@ -166,7 +166,6 @@ impl<T: QueuedTaskConversion> TaskQueue<T> {
     }
 
     pub(crate) fn run_task(
-        &self,
         cx: &mut JSContext,
         pipeline_id: Option<PipelineId>,
         global: Option<DomRoot<GlobalScope>>,

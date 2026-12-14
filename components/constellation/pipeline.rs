@@ -92,6 +92,7 @@ pub(crate) struct ServiceWorkerAncestors {
 pub(crate) struct ServiceWorkerDocument {
     is_private: bool,
     navigation_origin: Option<ImmutableOrigin>,
+    pub(crate) inherited_cookie_url: Option<ServoUrl>,
     pub(crate) committed_origin: Option<ImmutableOrigin>,
     pub(crate) capture_policy: net_traits::CapturePolicy,
     closed: bool,
@@ -125,6 +126,7 @@ impl ServiceWorkerDocument {
         Self {
             is_private,
             navigation_origin,
+            inherited_cookie_url: None,
             committed_origin: None,
             capture_policy: Default::default(),
             closed: false,
@@ -588,7 +590,17 @@ impl Pipeline {
                 self.url = url;
             }
         }
-        self.cookie_creation_url = self.cookie_url().cloned();
+        self.cookie_creation_url = self.cookie_url().cloned().or_else(|| {
+            let document = &self.service_worker_document;
+            document
+                .inherited_cookie_url
+                .as_ref()
+                .filter(|url| {
+                    (self.url.matches_about_blank() || self.url.matches_about_srcdoc())
+                        && document.committed_origin.as_ref() == Some(&url.origin())
+                })
+                .cloned()
+        });
         self.history_owner = Rc::new(());
         true
     }

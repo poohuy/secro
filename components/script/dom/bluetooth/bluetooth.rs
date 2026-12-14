@@ -156,7 +156,7 @@ where
     }
 }
 
-// https://webbluetoothcg.github.io/web-bluetooth/#bluetooth
+/// <https://webbluetoothcg.github.io/web-bluetooth/#bluetooth>
 #[dom_struct]
 pub(crate) struct Bluetooth {
     eventtarget: EventTarget,
@@ -300,7 +300,7 @@ pub(crate) fn response_async<T: AsyncBluetoothListener + DomObject + 'static>(
     .expect("Could not create callback")
 }
 
-// https://webbluetoothcg.github.io/web-bluetooth/#getgattchildren
+/// <https://webbluetoothcg.github.io/web-bluetooth/#getgattchildren>
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn get_gatt_children<T, F>(
     cx: &mut CurrentRealm,
@@ -366,11 +366,11 @@ where
 /// <https://webbluetoothcg.github.io/web-bluetooth/#bluetoothlescanfilterinit-canonicalizing>
 fn canonicalize_filter(filter: &BluetoothLEScanFilterInit) -> Fallible<BluetoothScanfilter> {
     // Step 1.
-    if filter.services.is_none() &&
-        filter.name.is_none() &&
-        filter.namePrefix.is_none() &&
-        filter.manufacturerData.is_none() &&
-        filter.serviceData.is_none()
+    if filter.services.is_none()
+        && filter.name.is_none()
+        && filter.namePrefix.is_none()
+        && filter.manufacturerData.is_none()
+        && filter.serviceData.is_none()
     {
         return Err(Type(FILTER_ERROR.to_owned()));
     }
@@ -555,8 +555,8 @@ impl BluetoothMethods<crate::DomTypeHolder> for Bluetooth {
     fn RequestDevice(&self, cx: &mut CurrentRealm, option: &RequestDeviceOptions) -> RootedPromise {
         let p = Promise::new_in_realm(cx);
         // Step 1.
-        if (option.filters.is_some() && option.acceptAllDevices) ||
-            (option.filters.is_none() && !option.acceptAllDevices)
+        if (option.filters.is_some() && option.acceptAllDevices)
+            || (option.filters.is_none() && !option.acceptAllDevices)
         {
             p.reject_error(cx, Error::Type(OPTIONS_ERROR.to_owned()));
             return p;
@@ -684,8 +684,8 @@ impl PermissionAlgorithm for Bluetooth {
         // Step 6.
         for allowed_device in allowed_devices.iter() {
             // Step 6.1.
-            if let Some(ref id) = descriptor.deviceId &&
-                allowed_device.deviceId != **id
+            if let Some(ref id) = descriptor.deviceId
+                && allowed_device.deviceId != **id
             {
                 continue;
             }
@@ -783,8 +783,8 @@ impl PermissionAlgorithm for Bluetooth {
         let device_map = bluetooth.get_device_map().borrow();
         for (id, device) in device_map.iter() {
             // Step 2.1.
-            if allowed_devices.iter().any(|d| d.deviceId == *id) &&
-                !device.is_represented_device_null()
+            if allowed_devices.iter().any(|d| d.deviceId == *id)
+                && !device.is_represented_device_null()
             {
                 // Note: We don't need to update the allowed_services,
                 // because we store it in the lower level

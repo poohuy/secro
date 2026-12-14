@@ -83,7 +83,7 @@ use crate::dom::nodelist::NodeList;
 use crate::dom::text_input::EmbedderClipboardProvider;
 use crate::dom::types::{FocusEvent, InputEvent};
 use crate::dom::validation::{Validatable, is_barred_by_datalist_ancestor};
-use crate::dom::validitystate::{ValidationFlags, ValidityState};
+use crate::dom::validitystate::{ValidationFlags, ValidityState, ValidityStateData};
 use crate::realms::enter_auto_realm;
 
 #[derive(Debug, PartialEq)]
@@ -136,7 +136,7 @@ pub(crate) struct HTMLInputElement {
     text_input: AtomicRefCell<TextInput<EmbedderClipboardProvider>>,
     form_owner: MutNullableDom<HTMLFormElement>,
     labels_node_list: MutNullableDom<NodeList>,
-    validity_state: MutNullableDom<ValidityState>,
+    validity_state: ValidityStateData,
     #[no_trace]
     pending_webdriver_response: RefCell<Option<Box<PendingWebDriverResponse>>>,
     /// <https://html.spec.whatwg.org/multipage/#concept-input-value-dirty-flag>
@@ -260,28 +260,28 @@ impl HTMLInputElement {
     /// <https://html.spec.whatwg.org/multipage/#concept-input-apply>
     pub(crate) fn value_mode(&self) -> ValueMode {
         match *self.input_type() {
-            InputType::Submit(_) |
-            InputType::Reset(_) |
-            InputType::Button(_) |
-            InputType::Image(_) |
-            InputType::Hidden(_) => ValueMode::Default,
+            InputType::Submit(_)
+            | InputType::Reset(_)
+            | InputType::Button(_)
+            | InputType::Image(_)
+            | InputType::Hidden(_) => ValueMode::Default,
 
             InputType::Checkbox(_) | InputType::Radio(_) => ValueMode::DefaultOn,
 
-            InputType::Color(_) |
-            InputType::Date(_) |
-            InputType::DatetimeLocal(_) |
-            InputType::Email(_) |
-            InputType::Month(_) |
-            InputType::Number(_) |
-            InputType::Password(_) |
-            InputType::Range(_) |
-            InputType::Search(_) |
-            InputType::Tel(_) |
-            InputType::Text(_) |
-            InputType::Time(_) |
-            InputType::Url(_) |
-            InputType::Week(_) => ValueMode::Value,
+            InputType::Color(_)
+            | InputType::Date(_)
+            | InputType::DatetimeLocal(_)
+            | InputType::Email(_)
+            | InputType::Month(_)
+            | InputType::Number(_)
+            | InputType::Password(_)
+            | InputType::Range(_)
+            | InputType::Search(_)
+            | InputType::Tel(_)
+            | InputType::Text(_)
+            | InputType::Time(_)
+            | InputType::Url(_)
+            | InputType::Week(_) => ValueMode::Value,
 
             InputType::File(_) => ValueMode::Filename,
         }
@@ -296,16 +296,16 @@ impl HTMLInputElement {
     pub(crate) fn is_nontypeable(&self) -> bool {
         matches!(
             *self.input_type(),
-            InputType::Button(_) |
-                InputType::Checkbox(_) |
-                InputType::Color(_) |
-                InputType::File(_) |
-                InputType::Hidden(_) |
-                InputType::Image(_) |
-                InputType::Radio(_) |
-                InputType::Range(_) |
-                InputType::Reset(_) |
-                InputType::Submit(_)
+            InputType::Button(_)
+                | InputType::Checkbox(_)
+                | InputType::Color(_)
+                | InputType::File(_)
+                | InputType::Hidden(_)
+                | InputType::Image(_)
+                | InputType::Radio(_)
+                | InputType::Range(_)
+                | InputType::Reset(_)
+                | InputType::Submit(_)
         )
     }
 
@@ -321,40 +321,40 @@ impl HTMLInputElement {
     pub(crate) fn is_auto_directionality_form_associated_element(&self) -> bool {
         matches!(
             *self.input_type(),
-            InputType::Hidden(_) |
-                InputType::Text(_) |
-                InputType::Search(_) |
-                InputType::Tel(_) |
-                InputType::Url(_) |
-                InputType::Email(_) |
-                InputType::Password(_) |
-                InputType::Submit(_) |
-                InputType::Reset(_) |
-                InputType::Button(_)
+            InputType::Hidden(_)
+                | InputType::Text(_)
+                | InputType::Search(_)
+                | InputType::Tel(_)
+                | InputType::Url(_)
+                | InputType::Email(_)
+                | InputType::Password(_)
+                | InputType::Submit(_)
+                | InputType::Reset(_)
+                | InputType::Button(_)
         )
     }
 
     fn does_minmaxlength_apply(&self) -> bool {
         matches!(
             *self.input_type(),
-            InputType::Text(_) |
-                InputType::Search(_) |
-                InputType::Url(_) |
-                InputType::Tel(_) |
-                InputType::Email(_) |
-                InputType::Password(_)
+            InputType::Text(_)
+                | InputType::Search(_)
+                | InputType::Url(_)
+                | InputType::Tel(_)
+                | InputType::Email(_)
+                | InputType::Password(_)
         )
     }
 
     fn does_pattern_apply(&self) -> bool {
         matches!(
             *self.input_type(),
-            InputType::Text(_) |
-                InputType::Search(_) |
-                InputType::Url(_) |
-                InputType::Tel(_) |
-                InputType::Email(_) |
-                InputType::Password(_)
+            InputType::Text(_)
+                | InputType::Search(_)
+                | InputType::Url(_)
+                | InputType::Tel(_)
+                | InputType::Email(_)
+                | InputType::Password(_)
         )
     }
 
@@ -366,21 +366,21 @@ impl HTMLInputElement {
     fn does_required_apply(&self) -> bool {
         matches!(
             *self.input_type(),
-            InputType::Text(_) |
-                InputType::Search(_) |
-                InputType::Tel(_) |
-                InputType::Url(_) |
-                InputType::Email(_) |
-                InputType::Password(_) |
-                InputType::Date(_) |
-                InputType::Month(_) |
-                InputType::Week(_) |
-                InputType::Time(_) |
-                InputType::DatetimeLocal(_) |
-                InputType::Number(_) |
-                InputType::Checkbox(_) |
-                InputType::Radio(_) |
-                InputType::File(_)
+            InputType::Text(_)
+                | InputType::Search(_)
+                | InputType::Tel(_)
+                | InputType::Url(_)
+                | InputType::Email(_)
+                | InputType::Password(_)
+                | InputType::Date(_)
+                | InputType::Month(_)
+                | InputType::Week(_)
+                | InputType::Time(_)
+                | InputType::DatetimeLocal(_)
+                | InputType::Number(_)
+                | InputType::Checkbox(_)
+                | InputType::Radio(_)
+                | InputType::File(_)
         )
     }
 
@@ -389,23 +389,23 @@ impl HTMLInputElement {
     pub(crate) fn does_change_event_apply(&self) -> bool {
         matches!(
             *self.input_type(),
-            InputType::Text(_) |
-                InputType::Search(_) |
-                InputType::Tel(_) |
-                InputType::Url(_) |
-                InputType::Email(_) |
-                InputType::Password(_) |
-                InputType::Date(_) |
-                InputType::Month(_) |
-                InputType::Week(_) |
-                InputType::Time(_) |
-                InputType::DatetimeLocal(_) |
-                InputType::Number(_) |
-                InputType::Range(_) |
-                InputType::Color(_) |
-                InputType::Checkbox(_) |
-                InputType::Radio(_) |
-                InputType::File(_)
+            InputType::Text(_)
+                | InputType::Search(_)
+                | InputType::Tel(_)
+                | InputType::Url(_)
+                | InputType::Email(_)
+                | InputType::Password(_)
+                | InputType::Date(_)
+                | InputType::Month(_)
+                | InputType::Week(_)
+                | InputType::Time(_)
+                | InputType::DatetimeLocal(_)
+                | InputType::Number(_)
+                | InputType::Range(_)
+                | InputType::Color(_)
+                | InputType::Checkbox(_)
+                | InputType::Radio(_)
+                | InputType::File(_)
         )
     }
 
@@ -414,18 +414,18 @@ impl HTMLInputElement {
     fn does_readonly_apply(&self) -> bool {
         matches!(
             *self.input_type(),
-            InputType::Text(_) |
-                InputType::Search(_) |
-                InputType::Tel(_) |
-                InputType::Url(_) |
-                InputType::Email(_) |
-                InputType::Password(_) |
-                InputType::Date(_) |
-                InputType::Month(_) |
-                InputType::Week(_) |
-                InputType::Time(_) |
-                InputType::DatetimeLocal(_) |
-                InputType::Number(_)
+            InputType::Text(_)
+                | InputType::Search(_)
+                | InputType::Tel(_)
+                | InputType::Url(_)
+                | InputType::Email(_)
+                | InputType::Password(_)
+                | InputType::Date(_)
+                | InputType::Month(_)
+                | InputType::Week(_)
+                | InputType::Time(_)
+                | InputType::DatetimeLocal(_)
+                | InputType::Number(_)
         )
     }
 
@@ -470,13 +470,13 @@ impl HTMLInputElement {
     fn does_value_as_number_apply(&self) -> bool {
         matches!(
             *self.input_type(),
-            InputType::Date(_) |
-                InputType::Month(_) |
-                InputType::Week(_) |
-                InputType::Time(_) |
-                InputType::DatetimeLocal(_) |
-                InputType::Number(_) |
-                InputType::Range(_)
+            InputType::Date(_)
+                | InputType::Month(_)
+                | InputType::Week(_)
+                | InputType::Time(_)
+                | InputType::DatetimeLocal(_)
+                | InputType::Number(_)
+                | InputType::Range(_)
         )
     }
 
@@ -697,8 +697,8 @@ impl HTMLInputElement {
             // Step 4. If the element has a minimum and a maximum and there is no value greater than or equal to the
             // element's minimum and less than or equal to the element's maximum that, when subtracted from the step
             // base, is an integral multiple of the allowed value step, then return.
-            if let Some(stepped_minimum) = self.stepped_minimum() &&
-                stepped_minimum > max
+            if let Some(stepped_minimum) = self.stepped_minimum()
+                && stepped_minimum > max
             {
                 return Ok(());
             }
@@ -749,8 +749,8 @@ impl HTMLInputElement {
         // Step 8. If the element has a minimum, and value is less than that minimum, then set value to the smallest
         // value that, when subtracted from the step base, is an integral multiple of the allowed value step, and that
         // is more than or equal to that minimum.
-        if let Some(min) = minimum &&
-            value < min
+        if let Some(min) = minimum
+            && value < min
         {
             value = self.stepped_minimum().unwrap_or(value);
         }
@@ -758,8 +758,8 @@ impl HTMLInputElement {
         // Step 9. If the element has a maximum, and value is greater than that maximum, then set value to the largest
         // value that, when subtracted from the step base, is an integral multiple of the allowed value step, and that
         // is less than or equal to that maximum.
-        if let Some(max) = maximum &&
-            value > max
+        if let Some(max) = maximum
+            && value > max
         {
             value = self.stepped_maximum().unwrap_or(value);
         }
@@ -924,14 +924,14 @@ impl HTMLInputElement {
             }
         } else {
             // https://html.spec.whatwg.org/multipage/#the-min-and-max-attributes%3Asuffering-from-an-underflow-2
-            if let Some(min_value) = min_value &&
-                value_as_number < min_value
+            if let Some(min_value) = min_value
+                && value_as_number < min_value
             {
                 failed_flags.insert(ValidationFlags::RANGE_UNDERFLOW);
             }
             // https://html.spec.whatwg.org/multipage/#the-min-and-max-attributes%3Asuffering-from-an-overflow-2
-            if let Some(max_value) = max_value &&
-                value_as_number > max_value
+            if let Some(max_value) = max_value
+                && value_as_number > max_value
             {
                 failed_flags.insert(ValidationFlags::RANGE_OVERFLOW);
             }
@@ -964,11 +964,11 @@ impl HTMLInputElement {
     pub(crate) fn value_for_shadow_dom(&self) -> DOMString {
         let input_type = &*self.input_type();
         match input_type {
-            InputType::Checkbox(_) |
-            InputType::Radio(_) |
-            InputType::Image(_) |
-            InputType::Hidden(_) |
-            InputType::Range(_) => input_type.as_specific().value_for_shadow_dom(self),
+            InputType::Checkbox(_)
+            | InputType::Radio(_)
+            | InputType::Image(_)
+            | InputType::Hidden(_)
+            | InputType::Range(_) => input_type.as_specific().value_for_shadow_dom(self),
             _ => {
                 if let Some(attribute_value) = self
                     .upcast::<Element>()
@@ -1178,6 +1178,10 @@ impl<'dom> LayoutDom<'dom, HTMLInputElement> {
             .cloned()
             .unwrap_or(LengthOrPercentageOrAuto::Auto)
     }
+
+    pub(crate) fn is_textual_or_password(self) -> bool {
+        self.unsafe_get().is_textual_or_password()
+    }
 }
 
 impl TextControlElement for HTMLInputElement {
@@ -1197,11 +1201,11 @@ impl TextControlElement for HTMLInputElement {
     fn selection_api_applies(&self) -> bool {
         matches!(
             *self.input_type(),
-            InputType::Text(_) |
-                InputType::Search(_) |
-                InputType::Url(_) |
-                InputType::Tel(_) |
-                InputType::Password(_)
+            InputType::Text(_)
+                | InputType::Search(_)
+                | InputType::Url(_)
+                | InputType::Tel(_)
+                | InputType::Password(_)
         )
     }
 
@@ -1209,7 +1213,7 @@ impl TextControlElement for HTMLInputElement {
         self.is_textual_or_password() && self.text_input.borrow().has_active_composition()
     }
 
-    // https://html.spec.whatwg.org/multipage/#concept-input-apply
+    /// <https://html.spec.whatwg.org/multipage/#concept-input-apply>
     //
     // Defines input types to which the select() IDL method applies. These are a superset of the
     // types for which selection_api_applies() returns true.
@@ -1262,8 +1266,8 @@ impl TextControlElement for HTMLInputElement {
         // exist (or the layout box is for different element type), it indicates that
         // layout is not up-to-date and layout will get the selection value from the DOM
         // when it rebuilds the box tree.
-        if let Some(text_input_widget) = self.input_type.borrow().as_specific().text_input_widget() &&
-            text_input_widget.borrow().set_text_run_selection(selection)
+        if let Some(text_input_widget) = self.input_type.borrow().as_specific().text_input_widget()
+            && text_input_widget.borrow().set_text_run_selection(selection)
         {
             self.owner_window().layout().set_needs_new_display_list();
         }
@@ -1896,7 +1900,7 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-cva-setcustomvalidity>
     fn SetCustomValidity(&self, cx: &mut JSContext, error: DOMString) {
-        self.validity_state(cx).set_custom_error_message(cx, error);
+        self.set_custom_error_message(cx, error);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-showpicker>
@@ -1913,8 +1917,8 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
         // and this is a select element, or this's type attribute is not in
         // the File Upload state or Color state, then throw a "SecurityError" DOMException.
         let document = self.owner_document();
-        if Some(document.origin().immutable()) != document.top_level_origin().as_ref() &&
-            !matches!(*self.input_type(), InputType::File(_) | InputType::Color(_))
+        if Some(document.origin().immutable()) != document.top_level_origin().as_ref()
+            && !matches!(*self.input_type(), InputType::File(_) | InputType::Color(_))
         {
             return Err(Error::Security(Some(
                 "Input element cannot show picker for cross-origin iframe".into(),
@@ -2359,21 +2363,21 @@ impl HTMLInputElement {
                     .traverse_preorder(ShadowIncluding::No)
                     .filter_map(DomRoot::downcast::<HTMLInputElement>)
                     .filter(|input| {
-                        input.form_owner() == owner &&
-                            matches!(
+                        input.form_owner() == owner
+                            && matches!(
                                 *input.input_type(),
-                                InputType::Text(_) |
-                                    InputType::Search(_) |
-                                    InputType::Url(_) |
-                                    InputType::Tel(_) |
-                                    InputType::Email(_) |
-                                    InputType::Password(_) |
-                                    InputType::Date(_) |
-                                    InputType::Month(_) |
-                                    InputType::Week(_) |
-                                    InputType::Time(_) |
-                                    InputType::DatetimeLocal(_) |
-                                    InputType::Number(_)
+                                InputType::Text(_)
+                                    | InputType::Search(_)
+                                    | InputType::Url(_)
+                                    | InputType::Tel(_)
+                                    | InputType::Email(_)
+                                    | InputType::Password(_)
+                                    | InputType::Date(_)
+                                    | InputType::Month(_)
+                                    | InputType::Week(_)
+                                    | InputType::Time(_)
+                                    | InputType::DatetimeLocal(_)
+                                    | InputType::Number(_)
                             )
                     });
 
@@ -2411,8 +2415,7 @@ impl HTMLInputElement {
                 perform_radio_group_validation(cx, self, self.radio_group_name().as_ref())
             },
             _ => {
-                self.validity_state(cx)
-                    .perform_validation_and_update(cx, ValidationFlags::all());
+                self.perform_validation_and_update(cx, ValidationFlags::all());
             },
         }
         self.update_user_valid_state(cx.no_gc());
@@ -2523,8 +2526,8 @@ impl HTMLInputElement {
             // and there are quite a few open specification issues about the interaction
             // of input and Document selection:
             // See <https://github.com/w3c/selection-api/issues/83>.
-            if self.is_textual_or_password() &&
-                let Some(selection) = document.selection()
+            if self.is_textual_or_password()
+                && let Some(selection) = document.selection()
             {
                 let _ = selection.Collapse(cx, None, 0);
             }
@@ -2625,8 +2628,7 @@ impl VirtualMethods for HTMLInputElement {
                 self.update_default_state_indirectly(cx.no_gc());
             },
             local_name!("min") | local_name!("max") => {
-                self.validity_state(cx)
-                    .perform_validation_and_update(cx, ValidationFlags::all());
+                self.perform_validation_and_update(cx, ValidationFlags::all());
             },
             local_name!("size") => {
                 let new_size = mutation
@@ -2673,8 +2675,8 @@ impl VirtualMethods for HTMLInputElement {
                         let new_value_mode = self.value_mode();
                         match (&old_value_mode, old_idl_value.is_empty(), new_value_mode) {
                             // Step 1
-                            (&ValueMode::Value, false, ValueMode::Default) |
-                            (&ValueMode::Value, false, ValueMode::DefaultOn) => {
+                            (&ValueMode::Value, false, ValueMode::Default)
+                            | (&ValueMode::Value, false, ValueMode::DefaultOn) => {
                                 self.SetValue(cx, old_idl_value)
                                     .expect("Failed to set input value on type change to a default ValueMode.");
                             },
@@ -2747,8 +2749,7 @@ impl VirtualMethods for HTMLInputElement {
                     .as_specific()
                     .update_placeholder_contents(cx, self);
 
-                self.validity_state(cx)
-                    .perform_validation_and_update(cx, ValidationFlags::all());
+                self.perform_validation_and_update(cx, ValidationFlags::all());
                 self.update_checked_state(cx.no_gc());
                 self.update_indeterminate_state(cx.no_gc());
                 self.update_default_state_indirectly(cx.no_gc());
@@ -2866,10 +2867,10 @@ impl VirtualMethods for HTMLInputElement {
             local_name!("minlength") => {
                 AttrValue::from_limited_i32(value.into(), DEFAULT_MIN_LENGTH)
             },
-            local_name!("width") |
-            local_name!("height") |
-            local_name!("hspace") |
-            local_name!("vspace") => AttrValue::from_dimension(value.into()),
+            local_name!("width")
+            | local_name!("height")
+            | local_name!("hspace")
+            | local_name!("vspace") => AttrValue::from_dimension(value.into()),
             _ => self
                 .super_type()
                 .unwrap()
@@ -2909,14 +2910,13 @@ impl VirtualMethods for HTMLInputElement {
             .as_specific()
             .unbind_from_tree(cx, self, form_owner, context);
 
-        self.validity_state(cx)
-            .perform_validation_and_update(cx, ValidationFlags::all());
+        self.perform_validation_and_update(cx, ValidationFlags::all());
     }
 
     // This represents behavior for which the UIEvents spec and the
     // DOM/HTML specs are out of sync.
     // Compare:
-    // https://w3c.github.io/uievents/#default-action
+    /// <https://w3c.github.io/uievents/#default-action>
     /// <https://dom.spec.whatwg.org/#action-versus-occurance>
     fn handle_event(&self, cx: &mut JSContext, event: &Event) {
         if let Some(event) = event.downcast::<FocusEvent>() {
@@ -2968,10 +2968,10 @@ impl VirtualMethods for HTMLInputElement {
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         match attr.local_name() {
             &local_name!("type") => true,
-            &local_name!("width") |
-            &local_name!("height") |
-            &local_name!("hspace") |
-            &local_name!("vspace") => {
+            &local_name!("width")
+            | &local_name!("height")
+            | &local_name!("hspace")
+            | &local_name!("vspace") => {
                 matches!(*self.input_type(), InputType::Image(_))
             },
             _ => self
@@ -3011,16 +3011,8 @@ impl Validatable for HTMLInputElement {
         self.does_value_as_number_apply() && (self.minimum().is_some() || self.maximum().is_some())
     }
 
-    fn validity_state(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
-        self.validity_state
-            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
-    }
-
-    fn satisfies_constraints(&self) -> bool {
-        let Some(validity_state) = self.validity_state.get() else {
-            return true;
-        };
-        validity_state.invalid_flags().is_empty()
+    fn validity_data(&self) -> &ValidityStateData {
+        &self.validity_state
     }
 
     fn is_instance_validatable(&self, no_gc: &NoGC) -> bool {
@@ -3035,9 +3027,9 @@ impl Validatable for HTMLInputElement {
             _ => {
                 // See https://github.com/whatwg/html/issues/8133 why we should
                 // not check whether readonly applies
-                !(self.ReadOnly() ||
-                    self.is_form_element_disabled() ||
-                    is_barred_by_datalist_ancestor(no_gc, self.upcast()))
+                !(self.ReadOnly()
+                    || self.is_form_element_disabled()
+                    || is_barred_by_datalist_ancestor(no_gc, self.upcast()))
             },
         }
     }
@@ -3050,26 +3042,26 @@ impl Validatable for HTMLInputElement {
         let mut failed_flags = ValidationFlags::empty();
         let value = self.Value();
 
-        if validate_flags.contains(ValidationFlags::VALUE_MISSING) &&
-            self.suffers_from_being_missing(cx.no_gc(), &value)
+        if validate_flags.contains(ValidationFlags::VALUE_MISSING)
+            && self.suffers_from_being_missing(cx.no_gc(), &value)
         {
             failed_flags.insert(ValidationFlags::VALUE_MISSING);
         }
 
-        if validate_flags.contains(ValidationFlags::TYPE_MISMATCH) &&
-            self.suffers_from_type_mismatch(&value)
+        if validate_flags.contains(ValidationFlags::TYPE_MISMATCH)
+            && self.suffers_from_type_mismatch(&value)
         {
             failed_flags.insert(ValidationFlags::TYPE_MISMATCH);
         }
 
-        if validate_flags.contains(ValidationFlags::PATTERN_MISMATCH) &&
-            self.suffers_from_pattern_mismatch(cx, &value)
+        if validate_flags.contains(ValidationFlags::PATTERN_MISMATCH)
+            && self.suffers_from_pattern_mismatch(cx, &value)
         {
             failed_flags.insert(ValidationFlags::PATTERN_MISMATCH);
         }
 
-        if validate_flags.contains(ValidationFlags::BAD_INPUT) &&
-            self.suffers_from_bad_input(&value)
+        if validate_flags.contains(ValidationFlags::BAD_INPUT)
+            && self.suffers_from_bad_input(&value)
         {
             failed_flags.insert(ValidationFlags::BAD_INPUT);
         }
@@ -3079,9 +3071,9 @@ impl Validatable for HTMLInputElement {
         }
 
         if validate_flags.intersects(
-            ValidationFlags::RANGE_UNDERFLOW |
-                ValidationFlags::RANGE_OVERFLOW |
-                ValidationFlags::STEP_MISMATCH,
+            ValidationFlags::RANGE_UNDERFLOW
+                | ValidationFlags::RANGE_OVERFLOW
+                | ValidationFlags::STEP_MISMATCH,
         ) {
             failed_flags |= self.suffers_from_range_issues(&value);
         }
@@ -3133,8 +3125,8 @@ impl Activatable for HTMLInputElement {
         let ty = self.input_type();
         let cache = match cache {
             Some(cache) => {
-                if (cache.was_radio && !matches!(*ty, InputType::Radio(_))) ||
-                    (cache.was_checkbox && !matches!(*ty, InputType::Checkbox(_)))
+                if (cache.was_radio && !matches!(*ty, InputType::Radio(_)))
+                    || (cache.was_checkbox && !matches!(*ty, InputType::Checkbox(_)))
                 {
                     // Type changed, abandon ship
                     // https://www.w3.org/Bugs/Public/show_bug.cgi?id=27414
@@ -3176,8 +3168,8 @@ impl Activatable for HTMLInputElement {
 
         // Step 3. If element has a form owner and element's type attribute
         // is not in the Button state, then return.
-        if self.form_owner_unrooted(cx.no_gc()).is_some() &&
-            !matches!(*self.input_type(), InputType::Button(_))
+        if self.form_owner_unrooted(cx.no_gc()).is_some()
+            && !matches!(*self.input_type(), InputType::Button(_))
         {
             return;
         }

@@ -72,6 +72,12 @@ pub fn set(preferences: Preferences) {
         "layout.css.font-variations.enabled",
         preferences.layout_css_font_variations_enabled
     );
+    // The `display: math` CSS value is part of the same experimental MathML feature
+    // as the `MathMLElement` interface, so a single pref enables both.
+    stylo_static_prefs::set_pref!(
+        "layout.css.display-math.enabled",
+        preferences.mathml_core_enabled
+    );
     stylo_static_prefs::set_pref!(
         "layout.css.webkit-text-fill-color.enabled",
         preferences.layout_css_webkit_text_fill_color_enabled
@@ -92,6 +98,7 @@ pub fn set(preferences: Preferences) {
         "layout.css.writing-mode.text-orientation.enabled",
         preferences.layout_css_writing_mode_enabled
     );
+    stylo_static_prefs::set_pref!("layout.css.baseline-metric.modern.enabled", true);
 
     *PREFERENCES.write().unwrap() = preferences;
 
@@ -127,12 +134,6 @@ pub struct Preferences {
     pub fonts_monospace: String,
     pub fonts_default_size: u64,
     pub fonts_default_monospace_size: u64,
-    /// Shaping backend:
-    ///
-    /// - harfrust - Use HarfRust shaper
-    /// - harfbuzz - Use HarfBuzz shaper
-    /// - compare  - debug setting which runs both shaping backends, diffs output and compares performance.
-    pub fonts_shaping_backend: String,
     /// The amount of time that a half cycle of a text caret blink takes in milliseconds.
     /// If this value is less than or equal to zero, then caret blink is disabled.
     pub editing_caret_blink_time: u64,
@@ -536,8 +537,8 @@ impl Preferences {
             dom_testutils_enabled: false,
             // Following Firefox and Chrome, we are enabling the touch events legacy APIs for android.
             // Additionally, enabling it in ohos for compatibility as well.
-            dom_touch_events_legacy_apis_enabled: cfg!(target_os = "android") |
-                cfg!(target_env = "ohos"),
+            dom_touch_events_legacy_apis_enabled: cfg!(target_os = "android")
+                | cfg!(target_env = "ohos"),
             dom_transient_activation_duration_ms: 5000,
             dom_web_animations_enabled: false,
             dom_webgl2_enabled: false,
@@ -571,7 +572,6 @@ impl Preferences {
             fonts_monospace: String::new(),
             fonts_sans_serif: String::new(),
             fonts_serif: String::new(),
-            fonts_shaping_backend: String::new(),
             gfx_precache_shaders: false,
             gfx_text_antialiasing_enabled: true,
             gfx_subpixel_text_antialiasing_enabled: true,

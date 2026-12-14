@@ -15,7 +15,7 @@ path = "lib.rs"
 cap-primitives = { workspace = true }
 cap-std = { workspace = true }
 rusqlite = { workspace = true }
-uuid = { version = "1", features = ["v4"] }
+uuid = { workspace = true, features = ["v4"] }
 vedro-types = { workspace = true }
 
 [lints]

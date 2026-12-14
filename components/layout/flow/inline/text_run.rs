@@ -39,7 +39,9 @@ use crate::context::LayoutContext;
 use crate::dom::WeakLayoutBox;
 use crate::flow::inline::shaping_queue::{ShapingQueueEntry, breaks_for_break_spaces};
 use crate::flow::inline::text_transform::OffsetMap;
-use crate::flow::inline::{BidiLevels, LineBlockSizes, LineItem, SegmentContentFlags};
+use crate::flow::inline::{
+    BidiLevels, LineBlockSizes, LineItem, SegmentContentFlags, TypesetOrientation,
+};
 use crate::fragment_tree::BaseFragmentInfo;
 use crate::style_ext::ComputedValuesExt;
 
@@ -62,6 +64,8 @@ enum SegmentStartSoftWrapPolicy {
 pub(crate) struct FontAndScriptInfo {
     /// The script used when shaping a [`TextRunSegment`].
     pub script: Script,
+    /// The orientation to use when shaping a [`TextRunSegment`].
+    pub orientation: TypesetOrientation,
     /// The rest of the font information which is never modified.
     #[conditional_malloc_size_of]
     pub font_info: Arc<FontInfo>,
@@ -74,6 +78,7 @@ impl FontAndScriptInfo {
     pub(crate) fn simple_for_font(font: FontRef) -> Self {
         Self {
             script: Script::Common,
+            orientation: TypesetOrientation::Horizontal,
             font_info: Arc::new(FontInfo::simple_for_font(font)),
         }
     }
@@ -145,6 +150,9 @@ impl From<&FontAndScriptInfo> for ShapingOptions {
         let mut flags = ShapingFlags::empty();
         if info.font_info.bidi_level.is_rtl() {
             flags.insert(ShapingFlags::RTL_FLAG);
+        }
+        if info.orientation == TypesetOrientation::VerticalUpright {
+            flags.insert(ShapingFlags::TOP_TO_BOTTOM);
         }
 
         // From https://www.w3.org/TR/css-text-3/#cursive-script:
@@ -234,6 +242,7 @@ impl TextRunSegment {
         &self,
         new_font: &Option<FontRef>,
         new_script: Script,
+        new_orientation: TypesetOrientation,
         new_bidi_level: Level,
     ) -> bool {
         if self.info.font_info.bidi_level != new_bidi_level {
@@ -246,9 +255,13 @@ impl TextRunSegment {
             return false;
         }
 
-        !script_is_specific(self.info.script) ||
-            !script_is_specific(new_script) ||
-            self.info.script == new_script
+        if new_orientation != self.info.orientation {
+            return false;
+        }
+
+        !script_is_specific(self.info.script)
+            || !script_is_specific(new_script)
+            || self.info.script == new_script
     }
 
     /// Update this segment to end at the given byte and character index. The update will only ever
@@ -262,6 +275,7 @@ impl TextRunSegment {
         if !script_is_specific(self.info.script) && script_is_specific(new_script) {
             self.info = FontAndScriptInfo {
                 script: new_script,
+                orientation: self.info.orientation,
                 font_info: self.info.font_info.clone(),
             };
         }
@@ -570,8 +584,8 @@ impl TextRun {
         let mut next_byte_index = self.text_range.start;
         for (relative_character_index, (character, next_character)) in char_iterator.enumerate() {
             // The current character index within the entire inline formatting context's text.
-            let current_character_index = self.run_data.character_range_in_ifc_text.start +
-                Utf32CodeUnits(relative_character_index as u32);
+            let current_character_index = self.run_data.character_range_in_ifc_text.start
+                + Utf32CodeUnits(relative_character_index as u32);
 
             let current_byte_index = next_byte_index;
             next_byte_index += Utf8CodeUnits::length_of_char(character);
@@ -596,9 +610,9 @@ impl TextRun {
 
                 // There is a soft wrap opportunity between a preceding space and a tab
                 // under `break-spaces`.
-                let break_at_start = *parent_style.get_white_space_collapse() ==
-                    WhiteSpaceCollapse::BreakSpaces &&
-                    formatting_context_text[0..current_byte_index.0 as usize]
+                let break_at_start = *parent_style.get_white_space_collapse()
+                    == WhiteSpaceCollapse::BreakSpaces
+                    && formatting_context_text[0..current_byte_index.0 as usize]
                         .chars()
                         .next_back()
                         .is_some_and(breaks_for_break_spaces);
@@ -610,11 +624,19 @@ impl TextRun {
                 continue;
             }
 
-            let (font, script, bidi_level) = if character_cannot_change_font(character) {
+            let orientation_from_character =
+                || TypesetOrientation::from_character_and_style(character, parent_style);
+            let (font, script, bidi_level, orientation) = if character_cannot_change_font(character)
+            {
                 (
                     None,
                     Script::Common,
                     bidi_levels.level(current_byte_index.into()),
+                    current
+                        .as_ref()
+                        .map_or_else(orientation_from_character, |current| {
+                            current.info.orientation
+                        }),
                 )
             } else {
                 (
@@ -626,12 +648,13 @@ impl TextRun {
                     ),
                     Script::from(character),
                     bidi_levels.level(current_byte_index.into()),
+                    orientation_from_character(),
                 )
             };
 
             // If the existing segment is compatible with the character, just merge the character into it.
-            if let Some(current) = current.as_mut() &&
-                current.is_compatible(&font, script, bidi_level)
+            if let Some(current) = current.as_mut()
+                && current.is_compatible(&font, script, orientation, bidi_level)
             {
                 current.update(
                     next_byte_index,
@@ -654,6 +677,7 @@ impl TextRun {
                 );
             let info = FontAndScriptInfo {
                 script,
+                orientation,
                 font_info: Arc::new(FontInfo {
                     font,
                     bidi_level,
@@ -755,8 +779,8 @@ impl TextRun {
             (SegmentContentFlags::Contentful, advance)
         } else {
             (
-                SegmentContentFlags::Contentful |
-                    SegmentContentFlags::IncorporateTrailingWhiteSpace,
+                SegmentContentFlags::Contentful
+                    | SegmentContentFlags::IncorporateTrailingWhiteSpace,
                 Au::zero(),
             )
         };
@@ -778,8 +802,8 @@ impl TextRun {
         if *ifc_layout
             .current_inline_container_state()
             .style
-            .get_white_space_collapse() ==
-            WhiteSpaceCollapse::BreakSpaces
+            .get_white_space_collapse()
+            == WhiteSpaceCollapse::BreakSpaces
         {
             ifc_layout.process_soft_wrap_opportunity();
         }
@@ -793,13 +817,13 @@ impl TextRun {
 fn is_cursive_script(script: Script) -> bool {
     matches!(
         script,
-        Script::Arabic |
-            Script::Hanifi_Rohingya |
-            Script::Mandaic |
-            Script::Mongolian |
-            Script::Nko |
-            Script::Phags_Pa |
-            Script::Syriac
+        Script::Arabic
+            | Script::Hanifi_Rohingya
+            | Script::Mandaic
+            | Script::Mongolian
+            | Script::Nko
+            | Script::Phags_Pa
+            | Script::Syriac
     )
 }
 
@@ -819,11 +843,11 @@ fn character_cannot_change_font(character: char) -> bool {
 
     matches!(
         LineBreak::for_char(character),
-        LineBreak::CombiningMark |
-            LineBreak::Glue |
-            LineBreak::ZWSpace |
-            LineBreak::WordJoiner |
-            LineBreak::ZWJ
+        LineBreak::CombiningMark
+            | LineBreak::Glue
+            | LineBreak::ZWSpace
+            | LineBreak::WordJoiner
+            | LineBreak::ZWJ
     )
 }
 

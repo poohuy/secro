@@ -267,6 +267,7 @@ impl ServoParser {
             Some(url.clone()),
             context_document.about_base_url(),
             context_document.origin().clone(),
+            None,
             IsHTMLDocument::HTMLDocument,
             None,
             None,
@@ -961,6 +962,9 @@ struct NavigationParams {
     resource_header: Vec<u8>,
     /// <https://html.spec.whatwg.org/multipage/#navigation-params-about-base-url>
     about_base_url: Option<ServoUrl>,
+    /// The cookie URL of the document an `about:blank` or `about:srcdoc`
+    /// document inherits its origin from.
+    inherited_cookie_url: Option<ServoUrl>,
     /// <https://html.spec.whatwg.org/multipage/#navigation-params-iframe-referrer-policy>
     iframe_element_referrer_policy: ReferrerPolicy,
 }
@@ -1024,6 +1028,7 @@ impl ParserContext {
                 final_sandboxing_flag_set: creation_sandboxing_flag_set,
                 resource_header: vec![],
                 about_base_url: Default::default(),
+                inherited_cookie_url: Default::default(),
                 iframe_element_referrer_policy: Default::default(),
                 redirect_taint: Default::default(),
             },
@@ -1042,6 +1047,10 @@ impl ParserContext {
 
     pub(crate) fn set_about_base_url(&mut self, about_base_url: Option<ServoUrl>) {
         self.navigation_params.about_base_url = about_base_url;
+    }
+
+    pub(crate) fn set_inherited_cookie_url(&mut self, url: Option<ServoUrl>) {
+        self.navigation_params.inherited_cookie_url = url;
     }
 
     pub(crate) fn get_document(&self) -> Option<DomRoot<Document>> {
@@ -1471,6 +1480,7 @@ impl ParserContext {
             self.pipeline_id,
             metadata.as_ref(),
             origin.clone(),
+            self.navigation_params.inherited_cookie_url.clone(),
         ) else {
             return;
         };
@@ -1543,6 +1553,7 @@ impl ParserContext {
             final_sandboxing_flag_set,
             link_headers,
             about_base_url: document.about_base_url(),
+            inherited_cookie_url: self.navigation_params.inherited_cookie_url.take(),
             resource_header: vec![],
             iframe_element_referrer_policy: self
                 .target_snapshot_params

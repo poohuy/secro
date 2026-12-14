@@ -8,7 +8,7 @@ use net_traits::pub_domains::Site;
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
 use servo_base::id::{BrowsingContextId, WebViewId};
 use storage_traits::client_storage::{
-    ClientStorageThreadHandle, ClientStorageThreadMessage, StorageProxyMap, StorageType,
+    ClientStorageThreadHandle, ClientStorageThreadMessage, StorageKey, StorageProxyMap, StorageType,
 };
 use storage_traits::webstorage_thread::WebStorageArea;
 use vedro::{ClientStorageError, RegistryEngine, Shed, SqliteEngine};
@@ -80,13 +80,12 @@ fn storage_shed<E>(
 /// Storage is unavailable for opaque origins, see
 /// <https://storage.spec.whatwg.org/#obtain-a-storage-key>.
 fn local_storage_origin(area: &WebStorageArea) -> Result<String, String> {
-    if !area.origin.is_tuple() {
-        return Err("Storage is unavailable for opaque origins".to_owned());
-    }
-    let origin = area.origin.ascii_serialization();
+    let origin = StorageKey::new(area.origin.clone())
+        .ok_or_else(|| "Storage is unavailable for opaque origins".to_owned())?
+        .serialize();
     match &area.top_level_site {
         // Preserve the shelf names of existing first-party profiles.
-        None => Ok(origin.into_owned()),
+        None => Ok(origin),
         Some(Site::Tuple { scheme, host }) => Ok(format!("partition {scheme}://{host} {origin}")),
         Some(Site::Opaque(_)) => {
             Err("An opaque top-level site has no persistent storage key".into())
@@ -197,7 +196,11 @@ where
 mod tests {
     use std::fs;
 
-    use super::{ClientStorageThreadFactory, ClientStorageThreadHandle};
+    use servo_base::generic_channel;
+
+    use super::{
+        ClientStorageThreadFactory, ClientStorageThreadHandle, ClientStorageThreadMessage,
+    };
     use crate::DataDirectory;
 
     /// <https://github.com/servo/servo/issues/49656>
@@ -207,7 +210,17 @@ mod tests {
         let directory = storage_directory.path();
         let handle =
             <ClientStorageThreadHandle as ClientStorageThreadFactory>::new(&storage_directory);
-        drop(handle);
+
+        // Shut the thread down the way the constellation does before Servo
+        // drops its data directories: send Exit and wait for the reply.
+        // Dropping the handle alone doesn't stop the thread, which keeps a
+        // sender of its own, so it could still be creating its files.
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        handle
+            .send(ClientStorageThreadMessage::Exit(sender))
+            .unwrap();
+        receiver.recv().unwrap();
+
         drop(storage_directory);
         assert!(matches!(fs::read_dir(directory), std::io::Result::Err(_)));
     }

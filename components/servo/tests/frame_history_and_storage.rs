@@ -163,6 +163,18 @@ fn same_origin_frames_restore_history_and_deliver_storage_events() {
                 .push(request.uri().path().to_owned());
             let (kind, body) = match request.uri().path() {
                 "/history.html" => ("text/html", HISTORY_PAGE),
+                "/fragment-history.html" => (
+                    "text/html",
+                    include_str!(
+                        "../../../tests/wpt/tests/html/browsers/history/the-history-interface/history-state-after-fragment-navigation.html"
+                    ),
+                ),
+                "/replace-history.html" => (
+                    "text/html",
+                    include_str!(
+                        "../../../tests/wpt/tests/html/browsers/history/the-history-interface/replacestate-replaces-current-entry.html"
+                    ),
+                ),
                 "/fetch/api/headers/no-cors.html" => (
                     "text/html",
                     r#"<!doctype html><html data-expected="27">
@@ -253,6 +265,10 @@ fn same_origin_frames_restore_history_and_deliver_storage_events() {
         );
     };
     await_pass("/history.html");
+    for path in ["/fragment-history.html", "/replace-history.html"] {
+        webview.load(url.join(path).unwrap());
+        await_pass(path);
+    }
     let storage = "/webstorage/event_local_key.html";
     webview.load(url.join(storage).unwrap());
     await_pass(storage);
@@ -294,6 +310,7 @@ fn script_cookies_observe_cross_site_ancestors_including_a_b_a() {
         ("first.test", "frame"),
         ("storage.test", "nested"),
         ("storage.test", "verify"),
+        ("storage.test", "inherited"),
     ] {
         if step != "seed" {
             view.load(

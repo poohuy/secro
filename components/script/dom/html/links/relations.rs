@@ -15,8 +15,6 @@ use style::str::HTML_SPACE_CHARACTERS;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::element::referrer_policy_for_element;
-use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
-use crate::dom::html::htmlareaelement::HTMLAreaElement;
 use crate::dom::html::htmlformelement::HTMLFormElement;
 use crate::dom::html::htmllinkelement::HTMLLinkElement;
 use crate::dom::node::NodeTraits;
@@ -205,7 +203,7 @@ impl LinkRelations {
 
         let allowed_relations = if element.is::<HTMLLinkElement>() {
             Self::ALLOWED_LINK_RELATIONS
-        } else if element.is::<HTMLAnchorElement>() || element.is::<HTMLAreaElement>() {
+        } else if element.as_maybe_hyperlink().is_some() {
             Self::ALLOWED_ANCHOR_OR_AREA_RELATIONS
         } else if element.is::<HTMLFormElement>() {
             Self::ALLOWED_FORM_RELATIONS
@@ -236,9 +234,9 @@ impl LinkRelations {
             Self::EXTERNAL
         } else if keyword.eq_ignore_ascii_case("help") {
             Self::HELP
-        } else if keyword.eq_ignore_ascii_case("icon") ||
-            keyword.eq_ignore_ascii_case("shortcut icon") ||
-            keyword.eq_ignore_ascii_case("apple-touch-icon")
+        } else if keyword.eq_ignore_ascii_case("icon")
+            || keyword.eq_ignore_ascii_case("shortcut icon")
+            || keyword.eq_ignore_ascii_case("apple-touch-icon")
         {
             // TODO: "apple-touch-icon" is not in the spec. Where did it come from? Do we need it?
             //       There is also "apple-touch-icon-precomposed" listed in
@@ -248,8 +246,8 @@ impl LinkRelations {
             Self::MANIFEST
         } else if keyword.eq_ignore_ascii_case("modulepreload") {
             Self::MODULE_PRELOAD
-        } else if keyword.eq_ignore_ascii_case("license") ||
-            keyword.eq_ignore_ascii_case("copyright")
+        } else if keyword.eq_ignore_ascii_case("license")
+            || keyword.eq_ignore_ascii_case("copyright")
         {
             Self::LICENSE
         } else if keyword.eq_ignore_ascii_case("next") {
@@ -333,10 +331,10 @@ pub(crate) fn valid_navigable_target_name_or_keyword(target: &DOMString) -> bool
     if valid_navigable_target_name(target) {
         return true;
     }
-    target.eq_ignore_ascii_case("_blank") ||
-        target.eq_ignore_ascii_case("_self") ||
-        target.eq_ignore_ascii_case("_parent") ||
-        target.eq_ignore_ascii_case("_top")
+    target.eq_ignore_ascii_case("_blank")
+        || target.eq_ignore_ascii_case("_self")
+        || target.eq_ignore_ascii_case("_parent")
+        || target.eq_ignore_ascii_case("_top")
 }
 
 /// <https://html.spec.whatwg.org/multipage/#get-an-element%27s-target>
@@ -344,11 +342,7 @@ pub(crate) fn get_element_target(
     subject: &Element,
     target: Option<DOMString>,
 ) -> Option<DOMString> {
-    assert!(
-        subject.is::<HTMLAreaElement>() ||
-            subject.is::<HTMLAnchorElement>() ||
-            subject.is::<HTMLFormElement>()
-    );
+    assert!(subject.as_maybe_hyperlink().is_some() || subject.is::<HTMLFormElement>());
 
     // Step 1. If target is null, then:
     let target = target.or_else(|| {
@@ -376,9 +370,9 @@ pub(crate) fn get_element_target(
         }
     });
     // Step 2. If target is not null, and contains an ASCII tab or newline and a U+003C (<), then set target to "_blank".
-    if let Some(ref target) = target &&
-        target.contains_tab_or_newline() &&
-        target.contains("\u{003C}")
+    if let Some(ref target) = target
+        && target.contains_tab_or_newline()
+        && target.contains("\u{003C}")
     {
         return Some(DOMString::from_static("_blank"));
     }
@@ -407,19 +401,16 @@ pub(crate) fn follow_hyperlink(
     // Also allow the user to open links in a new WebView by pressing either the meta or
     // control key (depending on the platform).
     let document = subject.owner_document();
-    let target_attribute_value =
-        if subject.is::<HTMLAreaElement>() || subject.is::<HTMLAnchorElement>() {
-            if document
-                .event_handler()
-                .alternate_action_keyboard_modifier_active()
-            {
-                Some(DOMString::from_static("_blank"))
-            } else {
-                get_element_target(subject, None)
-            }
+    let target_attribute_value = subject.as_maybe_hyperlink().and_then(|_| {
+        if document
+            .event_handler()
+            .alternate_action_keyboard_modifier_active()
+        {
+            Some(DOMString::from_static("_blank"))
         } else {
-            None
-        };
+            get_element_target(subject, None)
+        }
+    });
 
     // Step 4: Let urlRecord be the result of encoding-parsing a URL given subject's href
     //         attribute value, relative to subject's node document.

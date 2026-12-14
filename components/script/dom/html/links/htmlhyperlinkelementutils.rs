@@ -32,6 +32,7 @@ use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 pub(crate) trait HyperlinkElement {
     fn get_url(&self) -> &DomRefCell<Option<UrlWithBlobClaim>>;
     fn relations(&self) -> LinkRelations;
+    fn full_href_url_for_user_interface(&self) -> Option<ServoUrl>;
 }
 
 /// <https://html.spec.whatwg.org/multipage/#htmlhyperlinkelementutils>
@@ -65,7 +66,6 @@ pub(crate) trait HyperlinkElementTraits {
         attr: AttrRef<'_>,
         mutation: AttributeMutation,
     );
-    fn full_href_url_for_user_interface(&self) -> Option<ServoUrl>;
 }
 
 impl<T: HyperlinkElement + DerivedFrom<Element> + Castable + NodeTraits> HyperlinkElementTraits
@@ -555,18 +555,6 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable + NodeTraits> Hyperli
         // then consider speculative loads given element's node document.
         // TODO
     }
-
-    /// Get the full URL of the `href` attribute of this hyperlink element, returning
-    /// `None` if the URL could not be parsed against the `Document`'s base URL.
-    fn full_href_url_for_user_interface(&self) -> Option<ServoUrl> {
-        let href = self
-            .upcast::<Element>()
-            .get_attribute_string_ref(&local_name!("href"))?;
-        self.owner_document()
-            .base_url()
-            .join(href.value().as_ref())
-            .ok()
-    }
 }
 
 impl<T: HyperlinkElement + DerivedFrom<Element> + Castable> Activatable for T {
@@ -594,10 +582,10 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable> Activatable for T {
 
         // Step 3. If element is an a element, and event's target is an img
         // with an ismap attribute specified:
-        let hyperlink_suffix = if (element.is::<HTMLAnchorElement>() || element.is::<SVGAElement>()) &&
-            let Some(target_element) = target.downcast::<Element>() &&
-            target.is::<HTMLImageElement>() &&
-            target_element.has_attribute(&local_name!("ismap"))
+        let hyperlink_suffix = if (element.is::<HTMLAnchorElement>() || element.is::<SVGAElement>())
+            && let Some(target_element) = target.downcast::<Element>()
+            && target.is::<HTMLImageElement>()
+            && target_element.has_attribute(&local_name!("ismap"))
         {
             // Step 3.2. If event's isTrusted attribute is initialized to true,
             // then set x to the distance in CSS pixels from the left edge of the image

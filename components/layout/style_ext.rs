@@ -5,7 +5,7 @@
 use std::sync::LazyLock;
 
 use app_units::Au;
-use fonts::FontMetricsType;
+use fonts::TypographicMode;
 use layout_api::{AxesOverflow, LayoutElementType, LayoutNode, LayoutNodeType};
 use malloc_size_of_derive::MallocSizeOf;
 use servo_config::pref;
@@ -27,8 +27,8 @@ use style::values::CSSFloat;
 use style::values::computed::basic_shape::ClipPath;
 use style::values::computed::image::Image as ComputedImageLayer;
 use style::values::computed::{
-    BorderSideWidth, BorderStyle, Inset, ItemPlacement, LengthPercentage, Margin, SelfAlignment,
-    TextWrapMode, TopLayer, WhiteSpaceCollapse,
+    BorderSideWidth, BorderStyle, Inert, Inset, Interactivity, ItemPlacement, LengthPercentage,
+    Margin, PointerEvents, SelfAlignment, TextWrapMode, TopLayer, Visibility, WhiteSpaceCollapse,
 };
 use style::values::generics::box_::Perspective;
 use style::values::generics::position::{GenericAspectRatio, PreferredRatio};
@@ -107,8 +107,8 @@ impl DisplayGeneratingBox {
                 if matches!(
                     inside,
                     DisplayInside::Flow { .. } | DisplayInside::FlowRoot { .. }
-                ) || info.node.type_id() !=
-                    Some(LayoutNodeType::Element(
+                ) || info.node.type_id()
+                    != Some(LayoutNodeType::Element(
                         LayoutElementType::HTMLButtonElement,
                     )) =>
             {
@@ -229,14 +229,14 @@ impl AspectRatio {
         match ratio_dependent_axis {
             // Calculate the inline size from the block size
             LogicalAxis::Inline => {
-                (ratio_determining_size + self.box_sizing_adjustment.block).scale_by(self.i_over_b) -
-                    self.box_sizing_adjustment.inline
+                (ratio_determining_size + self.box_sizing_adjustment.block).scale_by(self.i_over_b)
+                    - self.box_sizing_adjustment.inline
             },
             // Calculate the block size from the inline size
             LogicalAxis::Block => {
                 (ratio_determining_size + self.box_sizing_adjustment.inline)
-                    .scale_by(1.0 / self.i_over_b) -
-                    self.box_sizing_adjustment.block
+                    .scale_by(1.0 / self.i_over_b)
+                    - self.box_sizing_adjustment.block
             },
         }
     }
@@ -359,7 +359,11 @@ pub(crate) trait ComputedValuesExt {
     fn effective_z_index(&self, fragment_flags: FragmentFlags) -> i32;
     fn effective_overflow(&self, fragment_flags: FragmentFlags) -> AxesOverflow;
     fn used_transform_style(&self, fragment_flags: FragmentFlags) -> ComputedTransformStyle;
-    fn establishes_block_formatting_context(&self, fragment_flags: FragmentFlags) -> bool;
+    fn establishes_block_formatting_context(
+        &self,
+        fragment_flags: FragmentFlags,
+        parent_box_style: &Self,
+    ) -> bool;
     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_scroll_container(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_or_extends_3d_rendering_context(&self, fragment_flags: FragmentFlags) -> bool;
@@ -400,8 +404,11 @@ pub(crate) trait ComputedValuesExt {
     /// Whether or not this style causes conditional hanging in inline layout
     /// i.e. if it is `white-space-collapse: preserve` and `text-wrap-mode: wrap`.
     fn white_space_may_hang_conditionally(&self) -> bool;
-    /// Get the [`FontMetricsType`] for these [`ComputedValues`] based on the writing mode.
-    fn font_metrics_type(&self) -> FontMetricsType;
+    /// Get the [`TypographicMode`] for these [`ComputedValues`] based on the writing mode.
+    fn typographic_mode(&self) -> TypographicMode;
+    /// Whether this style indicates that a `Fragment` will participate in hit testing
+    /// based on the vairous style properties that affect it.
+    fn participates_in_hit_testing(&self, fragment_flags: FragmentFlags) -> bool;
 }
 
 impl ComputedValuesExt for ComputedValues {
@@ -567,19 +574,19 @@ impl ComputedValuesExt for ComputedValues {
     }
 
     fn is_inline_box(&self, fragment_flags: FragmentFlags) -> bool {
-        (self.get_box().display.is_inline_flow() &&
-            !fragment_flags.intersects(
-                FragmentFlags::IS_REPLACED |
-                    FragmentFlags::IS_WIDGET |
-                    FragmentFlags::IS_FLEX_OR_GRID_ITEM,
-            )) ||
-            matches!(self.pseudo(), Some(PseudoElement::FirstLetter))
+        (self.get_box().display.is_inline_flow()
+            && !fragment_flags.intersects(
+                FragmentFlags::IS_REPLACED
+                    | FragmentFlags::IS_WIDGET
+                    | FragmentFlags::IS_FLEX_OR_GRID_ITEM,
+            ))
+            || matches!(self.pseudo(), Some(PseudoElement::FirstLetter))
     }
 
     fn is_atomic_inline_level(&self, fragment_flags: FragmentFlags) -> bool {
-        self.get_box().display.outside() == stylo::DisplayOutside::Inline &&
-            !self.is_inline_box(fragment_flags) &&
-            !fragment_flags.intersects(FragmentFlags::IS_FLEX_OR_GRID_ITEM)
+        self.get_box().display.outside() == stylo::DisplayOutside::Inline
+            && !self.is_inline_box(fragment_flags)
+            && !fragment_flags.intersects(FragmentFlags::IS_FLEX_OR_GRID_ITEM)
     }
 
     /// Returns true if this is a transformable element.
@@ -603,10 +610,10 @@ impl ComputedValuesExt for ComputedValues {
 
     /// Returns true if this style has a transform property set.
     fn has_transform_style(&self) -> bool {
-        !self.get_box().transform.0.is_empty() ||
-            self.get_box().scale != GenericScale::None ||
-            self.get_box().rotate != GenericRotate::None ||
-            self.get_box().translate != GenericTranslate::None
+        !self.get_box().transform.0.is_empty()
+            || self.get_box().scale != GenericScale::None
+            || self.get_box().rotate != GenericRotate::None
+            || self.get_box().translate != GenericTranslate::None
     }
 
     /// Returns true if this style has a transform or perspective property set, and
@@ -692,19 +699,19 @@ impl ComputedValuesExt for ComputedValues {
             // - Tables ignore overflow values different than visible, clip and hidden.
             //   This affects both axes, to ensure they have the same scrollability.
             stylo::DisplayInside::Table => {
-                !matches!(self.pseudo(), Some(PseudoElement::ServoTableGrid)) ||
-                    matches!(overflow.x, Overflow::Auto | Overflow::Scroll) ||
-                    matches!(overflow.y, Overflow::Auto | Overflow::Scroll)
+                !matches!(self.pseudo(), Some(PseudoElement::ServoTableGrid))
+                    || matches!(overflow.x, Overflow::Auto | Overflow::Scroll)
+                    || matches!(overflow.y, Overflow::Auto | Overflow::Scroll)
             },
 
             // <https://drafts.csswg.org/css-tables/#global-style-overrides>
             // Table-track and table-track-group boxes ignore overflow.
-            stylo::DisplayInside::TableColumn |
-            stylo::DisplayInside::TableColumnGroup |
-            stylo::DisplayInside::TableRow |
-            stylo::DisplayInside::TableRowGroup |
-            stylo::DisplayInside::TableHeaderGroup |
-            stylo::DisplayInside::TableFooterGroup => true,
+            stylo::DisplayInside::TableColumn
+            | stylo::DisplayInside::TableColumnGroup
+            | stylo::DisplayInside::TableRow
+            | stylo::DisplayInside::TableRowGroup
+            | stylo::DisplayInside::TableHeaderGroup
+            | stylo::DisplayInside::TableFooterGroup => true,
 
             _ => false,
         };
@@ -743,14 +750,14 @@ impl ComputedValuesExt for ComputedValues {
         // TODO: Support `mask-image`, `mask-border-source`, and `contain`.
         let effects = self.get_effects();
         let overflow = self.effective_overflow(fragment_flags);
-        if !matches!(overflow.x, Overflow::Visible | Overflow::Clip) ||
-            !matches!(overflow.y, Overflow::Visible | Overflow::Clip) ||
-            effects.opacity < 1.0 ||
-            !effects.filter.0.is_empty() ||
-            !effects.clip.is_auto() ||
-            self.get_svg().clip_path != ClipPath::None ||
-            self.get_box().isolation == ComputedIsolation::Isolate ||
-            effects.mix_blend_mode != ComputedMixBlendMode::Normal
+        if !matches!(overflow.x, Overflow::Visible | Overflow::Clip)
+            || !matches!(overflow.y, Overflow::Visible | Overflow::Clip)
+            || effects.opacity < 1.0
+            || !effects.filter.0.is_empty()
+            || !effects.clip.is_auto()
+            || self.get_svg().clip_path != ClipPath::None
+            || self.get_box().isolation == ComputedIsolation::Isolate
+            || effects.mix_blend_mode != ComputedMixBlendMode::Normal
         {
             return ComputedTransformStyle::Flat;
         }
@@ -765,7 +772,11 @@ impl ComputedValuesExt for ComputedValues {
     /// NOTE: This should be kept in sync with the checks in `impl
     /// TElement::compute_layout_damage` for `ServoLayoutElement` in
     /// `components/script/layout_dom/element.rs`.
-    fn establishes_block_formatting_context(&self, fragment_flags: FragmentFlags) -> bool {
+    fn establishes_block_formatting_context(
+        &self,
+        fragment_flags: FragmentFlags,
+        parent_box_style: &Self,
+    ) -> bool {
         if self.establishes_scroll_container(fragment_flags) {
             return true;
         }
@@ -787,6 +798,15 @@ impl ComputedValuesExt for ComputedValues {
             return true;
         }
 
+        // Per <https://www.w3.org/TR/css-writing-modes-4/#block-flow>:
+        // > If a box has a different writing-mode value than its parent box (i.e. nearest
+        // > ancestor without display: contents): [...]
+        // > - If the box is a block container, then it establishes an independent block
+        // >   formatting context.
+        if self.get_writing_mode() != parent_box_style.get_writing_mode() {
+            return true;
+        }
+
         // TODO: We need to handle CSS Contain here.
         false
     }
@@ -803,8 +823,8 @@ impl ComputedValuesExt for ComputedValues {
         // > value for transform-style is preserve-3d and which itself is not part of a 3D
         // > rendering context. An element that establishes a 3D rendering context also
         // > participates in that context.
-        self.is_transformable(fragment_flags) &&
-            self.used_transform_style(fragment_flags) == ComputedTransformStyle::Preserve3d
+        self.is_transformable(fragment_flags)
+            && self.used_transform_style(fragment_flags) == ComputedTransformStyle::Preserve3d
     }
 
     /// Returns true if this fragment establishes a new stacking context and false otherwise.
@@ -821,9 +841,9 @@ impl ComputedValuesExt for ComputedValues {
 
         // From <https://www.w3.org/TR/CSS2/visuren.html#z-index>, values different than `auto`
         // make the box establish a stacking context.
-        if self.z_index_applies(fragment_flags) &&
-            (!self.get_position().z_index.is_auto() ||
-                will_change_bits.intersects(WillChangeBits::Z_INDEX))
+        if self.z_index_applies(fragment_flags)
+            && (!self.get_position().z_index.is_auto()
+                || will_change_bits.intersects(WillChangeBits::Z_INDEX))
         {
             return true;
         }
@@ -851,11 +871,10 @@ impl ComputedValuesExt for ComputedValues {
         // From <https://www.w3.org/TR/css-transforms-2/#transform-style-property>
         // > A computed value of `preserve-3d` for `transform-style` on a transformable element
         // > establishes both a stacking context and a containing block for all descendants.
-        if self.is_transformable(fragment_flags) &&
-            (self.has_transform_or_perspective_style() ||
-                self.used_transform_style(fragment_flags) ==
-                    ComputedTransformStyle::Preserve3d ||
-                will_change_bits
+        if self.is_transformable(fragment_flags)
+            && (self.has_transform_or_perspective_style()
+                || self.used_transform_style(fragment_flags) == ComputedTransformStyle::Preserve3d
+                || will_change_bits
                     .intersects(WillChangeBits::TRANSFORM | WillChangeBits::PERSPECTIVE))
         {
             return true;
@@ -884,8 +903,8 @@ impl ComputedValuesExt for ComputedValues {
         // > context.
         // Note `will-change: backdrop-filter` is handled above by
         // `WillChangeBits::STACKING_CONTEXT_UNCONDITIONAL`.
-        if !effects.backdrop_filter.0.is_empty() &&
-            !fragment_flags.contains(FragmentFlags::IS_ROOT_ELEMENT)
+        if !effects.backdrop_filter.0.is_empty()
+            && !fragment_flags.contains(FragmentFlags::IS_ROOT_ELEMENT)
         {
             return true;
         }
@@ -987,11 +1006,10 @@ impl ComputedValuesExt for ComputedValues {
         // From <https://drafts.csswg.org/css-transforms-2/#transform-style-property>:
         // > A computed value of `preserve-3d` for `transform-style` on a transformable element
         // > establishes both a stacking context and a containing block for all descendants.
-        if self.is_transformable(fragment_flags) &&
-            (self.has_transform_or_perspective_style() ||
-                self.used_transform_style(fragment_flags) ==
-                    ComputedTransformStyle::Preserve3d ||
-                will_change_bits
+        if self.is_transformable(fragment_flags)
+            && (self.has_transform_or_perspective_style()
+                || self.used_transform_style(fragment_flags) == ComputedTransformStyle::Preserve3d
+                || will_change_bits
                     .intersects(WillChangeBits::TRANSFORM | WillChangeBits::PERSPECTIVE))
         {
             return true;
@@ -1007,10 +1025,10 @@ impl ComputedValuesExt for ComputedValues {
         // > a stacking context [CSS21] and a containing block for absolute and
         // > fixed positioned descendants, unless the element it applies to is
         // > a document root element in the current browsing context.
-        if !fragment_flags.contains(FragmentFlags::IS_ROOT_ELEMENT) &&
-            (!self.get_effects().filter.0.is_empty() ||
-                !self.get_effects().backdrop_filter.0.is_empty() ||
-                will_change_bits.intersects(WillChangeBits::FIXPOS_CB_NON_SVG))
+        if !fragment_flags.contains(FragmentFlags::IS_ROOT_ELEMENT)
+            && (!self.get_effects().filter.0.is_empty()
+                || !self.get_effects().backdrop_filter.0.is_empty()
+                || will_change_bits.intersects(WillChangeBits::FIXPOS_CB_NON_SVG))
         {
             return true;
         }
@@ -1116,8 +1134,8 @@ impl ComputedValuesExt for ComputedValues {
     fn background_is_transparent(&self) -> bool {
         let background = self.get_background();
         let color = self.resolve_color(&background.background_color);
-        color.alpha == 0.0 &&
-            background
+        color.alpha == 0.0
+            && background
                 .background_image
                 .0
                 .iter()
@@ -1194,10 +1212,10 @@ impl ComputedValuesExt for ComputedValues {
         let inline_end_direction = self.writing_mode.inline_end_physical_side();
         let block_end_direction = self.writing_mode.block_end_physical_side();
 
-        let rightward = inline_end_direction == PhysicalSide::Right ||
-            block_end_direction == PhysicalSide::Right;
-        let downward = inline_end_direction == PhysicalSide::Bottom ||
-            block_end_direction == PhysicalSide::Bottom;
+        let rightward = inline_end_direction == PhysicalSide::Right
+            || block_end_direction == PhysicalSide::Right;
+        let downward = inline_end_direction == PhysicalSide::Bottom
+            || block_end_direction == PhysicalSide::Bottom;
 
         // TODO(stevennovaryo): We should consider the flex-container's CSS (e.g. flow-direction: column-reverse).
         OverflowDirection {
@@ -1218,16 +1236,40 @@ impl ComputedValuesExt for ComputedValues {
     }
 
     fn white_space_may_hang_conditionally(&self) -> bool {
-        *self.get_white_space_collapse() == WhiteSpaceCollapse::Preserve &&
-            *self.get_text_wrap_mode() == TextWrapMode::Wrap
+        *self.get_white_space_collapse() == WhiteSpaceCollapse::Preserve
+            && *self.get_text_wrap_mode() == TextWrapMode::Wrap
     }
 
-    fn font_metrics_type(&self) -> FontMetricsType {
+    /// <https://www.w3.org/TR/css-writing-modes-3/#typographic-mode>
+    fn typographic_mode(&self) -> TypographicMode {
         if self.writing_mode.is_horizontal() || self.writing_mode.is_sideways() {
-            FontMetricsType::Horizontal
+            TypographicMode::Horizontal
         } else {
-            FontMetricsType::Vertical
+            TypographicMode::Vertical
         }
+    }
+
+    fn participates_in_hit_testing(&self, fragment_flags: FragmentFlags) -> bool {
+        if fragment_flags.contains(FragmentFlags::IS_ROOT_ELEMENT) {
+            return true;
+        }
+        if fragment_flags.contains(FragmentFlags::DO_NOT_PAINT) {
+            return false;
+        }
+
+        // <https://drafts.csswg.org/css-ui-4/#inertness>
+        // > Hit-testing must act as if the pointer-events property were set to none.
+        let inherited_ui = self.get_inherited_ui();
+        if inherited_ui.pointer_events == PointerEvents::None
+            || inherited_ui._moz_inert == Inert::Inert
+            || inherited_ui.interactivity == Interactivity::Inert
+        {
+            return false;
+        }
+        if self.get_inherited_box().visibility != Visibility::Visible {
+            return false;
+        }
+        true
     }
 }
 
@@ -1275,10 +1317,10 @@ impl LayoutStyle<'_> {
                 _ => false,
             }
         };
-        let depends_on_block_constraints = depends_on_block_constraints(&box_size.block) ||
-            depends_on_block_constraints(&min_size.block) ||
-            depends_on_block_constraints(&max_size.block) ||
-            style.depends_on_block_constraints_due_to_relative_positioning(writing_mode);
+        let depends_on_block_constraints = depends_on_block_constraints(&box_size.block)
+            || depends_on_block_constraints(&min_size.block)
+            || depends_on_block_constraints(&max_size.block)
+            || style.depends_on_block_constraints_due_to_relative_positioning(writing_mode);
 
         // <https://quirks.spec.whatwg.org/#the-percentage-height-calculation-quirk>
         // In quirks mode, in order to resolve percentages, if the actual containing block had an
@@ -1478,26 +1520,33 @@ impl From<stylo::Display> for Display {
             stylo::DisplayInside::Flex => DisplayInside::Flex,
             stylo::DisplayInside::Grid => DisplayInside::Grid,
             stylo::DisplayInside::Table => DisplayInside::Table,
+            // Servo doesn't implement MathML math layout yet, so lay out `math` containers
+            // as flow-root boxes: inline math is an atomic inline-level box, block math is
+            // a block-level flow-root.
+            // <https://w3c.github.io/mathml-core/#new-display-math-value>
+            stylo::DisplayInside::Math => DisplayInside::FlowRoot {
+                is_list_item: packed.is_list_item(),
+            },
 
             // These should not be values of DisplayInside, but oh well
             stylo::DisplayInside::None => return Display::None,
             stylo::DisplayInside::Contents => return Display::Contents,
 
-            stylo::DisplayInside::TableRowGroup |
-            stylo::DisplayInside::TableColumn |
-            stylo::DisplayInside::TableColumnGroup |
-            stylo::DisplayInside::TableHeaderGroup |
-            stylo::DisplayInside::TableFooterGroup |
-            stylo::DisplayInside::TableRow |
-            stylo::DisplayInside::TableCell => unreachable!("Internal DisplayInside found"),
+            stylo::DisplayInside::TableRowGroup
+            | stylo::DisplayInside::TableColumn
+            | stylo::DisplayInside::TableColumnGroup
+            | stylo::DisplayInside::TableHeaderGroup
+            | stylo::DisplayInside::TableFooterGroup
+            | stylo::DisplayInside::TableRow
+            | stylo::DisplayInside::TableCell => unreachable!("Internal DisplayInside found"),
 
-            stylo::DisplayInside::GridLanes |
-            stylo::DisplayInside::Ruby |
-            stylo::DisplayInside::RubyBase |
-            stylo::DisplayInside::RubyBaseContainer |
-            stylo::DisplayInside::RubyText |
-            stylo::DisplayInside::RubyTextContainer |
-            stylo::DisplayInside::WebkitBox => {
+            stylo::DisplayInside::GridLanes
+            | stylo::DisplayInside::Ruby
+            | stylo::DisplayInside::RubyBase
+            | stylo::DisplayInside::RubyBaseContainer
+            | stylo::DisplayInside::RubyText
+            | stylo::DisplayInside::RubyTextContainer
+            | stylo::DisplayInside::WebkitBox => {
                 unreachable!("Should be disabled behind a pref")
             },
         };

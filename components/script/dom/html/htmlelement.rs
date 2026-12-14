@@ -266,10 +266,10 @@ impl HTMLElement {
     pub(crate) fn is_disableable_form_control(&self) -> bool {
         match self.upcast::<Node>().type_id() {
             NodeTypeId::Element(ElementTypeId::HTMLElement(
-                HTMLElementTypeId::HTMLButtonElement |
-                HTMLElementTypeId::HTMLInputElement |
-                HTMLElementTypeId::HTMLSelectElement |
-                HTMLElementTypeId::HTMLTextAreaElement,
+                HTMLElementTypeId::HTMLButtonElement
+                | HTMLElementTypeId::HTMLInputElement
+                | HTMLElementTypeId::HTMLSelectElement
+                | HTMLElementTypeId::HTMLTextAreaElement,
             )) => true,
             NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLElement)) => {
                 self.is_form_associated_custom_element()
@@ -288,9 +288,9 @@ impl HTMLElement {
         // > specified, and is not a descendant of that fieldset element's first legend element
         // > child, if any.
         let element = self.as_element();
-        self.is_disableable_form_control() &&
-            (element.has_attribute(&local_name!("disabled")) ||
-                element.is_disabled_by_ancestor_fieldset(no_gc))
+        self.is_disableable_form_control()
+            && (element.has_attribute(&local_name!("disabled"))
+                || element.is_disabled_by_ancestor_fieldset(no_gc))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#attr-popover>
@@ -556,9 +556,9 @@ impl HTMLElement {
 
         // Step 19. If effectiveType is Hint and ancestor's opened in popover mode is "auto", then
         // set document's hint stack parent to ancestor.
-        if effective_type == PopoverState::Hint &&
-            let Some(ancestor) = &ancestor &&
-            ancestor.opened_in_popover_mode() == Some(PopoverState::Auto)
+        if effective_type == PopoverState::Hint
+            && let Some(ancestor) = &ancestor
+            && ancestor.opened_in_popover_mode() == Some(PopoverState::Auto)
         {
             overlay_handler.set_hint_stack_parent(Some(ancestor));
         }
@@ -823,8 +823,8 @@ impl HTMLElement {
 
         // Step 17. If element is document's hint stack parent, or document's showing hint popover
         // list is empty, then set document's hint stack parent to null.
-        if overlay_handler.is_hint_stack_parent(self) ||
-            overlay_handler
+        if overlay_handler.is_hint_stack_parent(self)
+            || overlay_handler
                 .showing_popover_list_unrooted(cx.no_gc(), PopoverState::Hint)
                 .is_empty()
         {
@@ -847,8 +847,8 @@ impl HTMLElement {
             // document's DOM anchor is a shadow-including inclusive descendant of element, then
             // run the focusing steps for previouslyFocusedElement; the viewport should not be
             // scrolled by doing this step.
-            if focus_previous_element &&
-                document
+            if focus_previous_element
+                && document
                     .focus_handler()
                     .focused_area()
                     .dom_anchor(&document)
@@ -945,11 +945,11 @@ impl HTMLElement {
         // - element's fullscreen flag is set.
         // then throw an "InvalidStateError" DOMException.
         let document = self.owner_document();
-        if (!expected_to_be_showing &&
-            (!self.upcast::<Node>().is_connected() || !document.is_fully_active())) ||
-            expected_document.is_some_and(|expected| *expected != *document) ||
-            (self.is::<HTMLDialogElement>() && element.state().contains(ElementState::MODAL)) ||
-            element.state().contains(ElementState::FULLSCREEN)
+        if (!expected_to_be_showing
+            && (!self.upcast::<Node>().is_connected() || !document.is_fully_active()))
+            || expected_document.is_some_and(|expected| *expected != *document)
+            || (self.is::<HTMLDialogElement>() && element.state().contains(ElementState::MODAL))
+            || element.state().contains(ElementState::FULLSCREEN)
         {
             return Err(Error::InvalidState(Some(
                 "Element is not in a valid state to show or hide a popover.".into(),
@@ -977,8 +977,9 @@ impl HTMLElement {
         // 3. If eventTarget is a shadow-including inclusive descendant of popover and popover
         // is a shadow-including descendant of node, then return.
         let popover_node = popover.upcast::<Node>();
-        if popover_node.is_shadow_including_inclusive_ancestor_of(event_target) &&
-            self.upcast::<Node>()
+        if popover_node.is_shadow_including_inclusive_ancestor_of(event_target)
+            && self
+                .upcast::<Node>()
                 .is_shadow_including_inclusive_ancestor_of(popover_node)
         {
             return;
@@ -1098,14 +1099,14 @@ impl HTMLElement {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-button>
     fn is_a_button(&self) -> bool {
-        self.is::<HTMLButtonElement>() ||
-            self.downcast::<HTMLInputElement>().is_some_and(|input| {
+        self.is::<HTMLButtonElement>()
+            || self.downcast::<HTMLInputElement>().is_some_and(|input| {
                 matches!(
                     *input.input_type(),
-                    InputType::Submit(_) |
-                        InputType::Reset(_) |
-                        InputType::Image(_) |
-                        InputType::Button(_)
+                    InputType::Submit(_)
+                        | InputType::Reset(_)
+                        | InputType::Image(_)
+                        | InputType::Button(_)
                 )
             })
     }
@@ -1668,8 +1669,8 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
 
         // Step 7: If next is non-null and next's previous sibling is a Text node, then merge with
         // the next text node given next's previous sibling.
-        if let Some(next_sibling) = next &&
-            let Some(node) = next_sibling.GetPreviousSibling()
+        if let Some(next_sibling) = next
+            && let Some(node) = next_sibling.GetPreviousSibling()
         {
             Self::merge_with_the_next_text_node(cx, &node);
         }
@@ -1715,9 +1716,9 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
         if value.eq_ignore_ascii_case("inherit") {
             // > On setting, if the new value is an ASCII case-insensitive match for the string "inherit", then the content attribute must be removed,
             self.element.remove_attribute_by_name(cx, attr_name);
-        } else if value.eq_ignore_ascii_case("true") ||
-            value.eq_ignore_ascii_case("false") ||
-            value.eq_ignore_ascii_case("plaintext-only")
+        } else if value.eq_ignore_ascii_case("true")
+            || value.eq_ignore_ascii_case("false")
+            || value.eq_ignore_ascii_case("plaintext-only")
         {
             // > if the new value is an ASCII case-insensitive match for the string "true", then the content attribute must be set to the string "true",
             // > if the new value is an ASCII case-insensitive match for the string "plaintext-only", then the content attribute must be set to the string "plaintext-only",
@@ -1848,8 +1849,8 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
 
         // Step 5. If this's popover visibility state is showing, and force is null or false, then
         // run the hide popover algorithm given this, true, true, true, and null.
-        if self.upcast::<Element>().popover_visibility_state_showing() &&
-            force.is_none_or(|force| !force)
+        if self.upcast::<Element>().popover_visibility_state_showing()
+            && force.is_none_or(|force| !force)
         {
             self.hide_popover(cx, true, true, true, None)?
         }
@@ -1877,7 +1878,7 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
         self.popover_state().reflect_attribute()
     }
 
-    // https://html.spec.whatwg.org/multipage/#dom-popover
+    /// <https://html.spec.whatwg.org/multipage/#dom-popover>
     fn SetPopover(&self, cx: &mut JSContext, value: Option<DOMString>) {
         let element = self.upcast::<Element>();
         if let Some(value) = value {
@@ -1969,12 +1970,12 @@ impl HTMLElement {
                     *self.downcast::<HTMLInputElement>().unwrap().input_type(),
                     InputType::Hidden(_)
                 ),
-                HTMLElementTypeId::HTMLButtonElement |
-                HTMLElementTypeId::HTMLMeterElement |
-                HTMLElementTypeId::HTMLOutputElement |
-                HTMLElementTypeId::HTMLProgressElement |
-                HTMLElementTypeId::HTMLSelectElement |
-                HTMLElementTypeId::HTMLTextAreaElement => true,
+                HTMLElementTypeId::HTMLButtonElement
+                | HTMLElementTypeId::HTMLMeterElement
+                | HTMLElementTypeId::HTMLOutputElement
+                | HTMLElementTypeId::HTMLProgressElement
+                | HTMLElementTypeId::HTMLSelectElement
+                | HTMLElementTypeId::HTMLTextAreaElement => true,
                 _ => self.is_form_associated_custom_element(),
             },
             _ => false,
@@ -1994,13 +1995,13 @@ impl HTMLElement {
     pub(crate) fn is_listed_element(&self) -> bool {
         match self.upcast::<Node>().type_id() {
             NodeTypeId::Element(ElementTypeId::HTMLElement(type_id)) => match type_id {
-                HTMLElementTypeId::HTMLButtonElement |
-                HTMLElementTypeId::HTMLFieldSetElement |
-                HTMLElementTypeId::HTMLInputElement |
-                HTMLElementTypeId::HTMLObjectElement |
-                HTMLElementTypeId::HTMLOutputElement |
-                HTMLElementTypeId::HTMLSelectElement |
-                HTMLElementTypeId::HTMLTextAreaElement => true,
+                HTMLElementTypeId::HTMLButtonElement
+                | HTMLElementTypeId::HTMLFieldSetElement
+                | HTMLElementTypeId::HTMLInputElement
+                | HTMLElementTypeId::HTMLObjectElement
+                | HTMLElementTypeId::HTMLOutputElement
+                | HTMLElementTypeId::HTMLSelectElement
+                | HTMLElementTypeId::HTMLTextAreaElement => true,
                 _ => self.is_form_associated_custom_element(),
             },
             _ => false,
@@ -2012,9 +2013,9 @@ impl HTMLElement {
         let self_node = self.upcast::<Node>();
         self_node.GetParentNode().is_some_and(|parent| {
             let parent_node = parent.upcast::<Node>();
-            (self_node.is::<HTMLBodyElement>() || self_node.is::<HTMLFrameSetElement>()) &&
-                parent_node.is::<HTMLHtmlElement>() &&
-                self_node
+            (self_node.is::<HTMLBodyElement>() || self_node.is::<HTMLFrameSetElement>())
+                && parent_node.is::<HTMLHtmlElement>()
+                && self_node
                     .preceding_siblings()
                     .all(|n| !n.is::<HTMLBodyElement>() && !n.is::<HTMLFrameSetElement>())
         })
@@ -2024,17 +2025,17 @@ impl HTMLElement {
     pub(crate) fn is_submittable_element(&self) -> bool {
         match self.upcast::<Node>().type_id() {
             NodeTypeId::Element(ElementTypeId::HTMLElement(type_id)) => match type_id {
-                HTMLElementTypeId::HTMLButtonElement |
-                HTMLElementTypeId::HTMLInputElement |
-                HTMLElementTypeId::HTMLSelectElement |
-                HTMLElementTypeId::HTMLTextAreaElement => true,
+                HTMLElementTypeId::HTMLButtonElement
+                | HTMLElementTypeId::HTMLInputElement
+                | HTMLElementTypeId::HTMLSelectElement
+                | HTMLElementTypeId::HTMLTextAreaElement => true,
                 _ => self.is_form_associated_custom_element(),
             },
             _ => false,
         }
     }
 
-    // https://html.spec.whatwg.org/multipage/#dom-lfe-labels
+    /// <https://html.spec.whatwg.org/multipage/#dom-lfe-labels>
     // This gets the nth label in tree order.
     pub(crate) fn label_at<'a>(
         &self,
@@ -2066,7 +2067,7 @@ impl HTMLElement {
             .map(UnrootedDom::upcast)
     }
 
-    // https://html.spec.whatwg.org/multipage/#dom-lfe-labels
+    /// <https://html.spec.whatwg.org/multipage/#dom-lfe-labels>
     // This counts the labels of the element, to support NodeList::Length
     pub(crate) fn labels_count(&self, no_gc: &NoGC) -> u32 {
         // see label_at comments about performance
@@ -2083,7 +2084,7 @@ impl HTMLElement {
             .count() as u32
     }
 
-    // https://html.spec.whatwg.org/multipage/#the-directionality.
+    /// <https://html.spec.whatwg.org/multipage/#the-directionality.>
     // returns Some if can infer direction by itself or from child nodes
     // returns None if requires to go up to parent
     pub(crate) fn directionality(&self) -> Option<String> {
@@ -2097,8 +2098,8 @@ impl HTMLElement {
             return Some("rtl".to_owned());
         }
 
-        if let Some(input) = self.downcast::<HTMLInputElement>() &&
-            matches!(*input.input_type(), InputType::Tel(_))
+        if let Some(input) = self.downcast::<HTMLInputElement>()
+            && matches!(*input.input_type(), InputType::Tel(_))
         {
             return Some("ltr".to_owned());
         }
@@ -2373,8 +2374,8 @@ impl VirtualMethods for HTMLElement {
                 // https://html.spec.whatwg.org/multipage/#blocked-by-a-modal-dialog
                 // > While document is so blocked, every node that is connected to document, with the
                 // > exception of the subject element and its flat tree descendants, must become inert.
-                let is_blocked_document = element.is_document_element() &&
-                    element
+                let is_blocked_document = element.is_document_element()
+                    && element
                         .owner_document()
                         .overlay_handler()
                         .is_blocked_by_a_modal_dialog();
@@ -2391,8 +2392,9 @@ impl VirtualMethods for HTMLElement {
             // Adding or removing a "contenteditable" attribute might make a 0-size selection
             // render its caret or not.
             (&local_name!("contenteditable"), ..) => {
-                if let Some(selection) = self.owner_document().selection() &&
-                    self.upcast::<Node>()
+                if let Some(selection) = self.owner_document().selection()
+                    && self
+                        .upcast::<Node>()
                         .get_flag(NodeFlags::OVERLAPS_DOCUMENT_SELECTION)
                 {
                     selection.set_visible_selection_dirty();

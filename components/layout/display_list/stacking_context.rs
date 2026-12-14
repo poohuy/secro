@@ -149,8 +149,8 @@ impl StackingContextParentInfo {
         // > Note that text decorations are not propagated to floating and absolutely
         // > positioned descendants, nor to the contents of atomic inline-level descendants
         // > such as inline blocks and inline tables.
-        let inherited_text_decorations = if fragment.is_atomic_inline_level() ||
-            fragment
+        let inherited_text_decorations = if fragment.is_atomic_inline_level()
+            || fragment
                 .base
                 .flags
                 .contains(FragmentFlags::IS_OUTSIDE_LIST_ITEM_MARKER)
@@ -188,9 +188,9 @@ impl StackingContextParentInfo {
         // the perspective gets baked into the spatial node hierarchy.
         let perspective_node = perspective_node.or_else(|| {
             self.perspective_node.filter(|_| {
-                fragment.base.is_anonymous() ||
-                    (participates_in_a_3d_rendering_context &&
-                        !style.has_effective_transform(fragment.base.flags))
+                fragment.base.is_anonymous()
+                    || (participates_in_a_3d_rendering_context
+                        && !style.has_effective_transform(fragment.base.flags))
             })
         });
 
@@ -412,8 +412,8 @@ impl StackingContextTree {
             .cumulative_content_box_rect(
                 CumulativeContentRectCalculation::AlreadyDoneWithStackingContextTree,
             )
-            .origin -
-            reference_frame_origin.cast_unit();
+            .origin
+            - reference_frame_origin.cast_unit();
 
         // Use that to find the offset from the fragment origin.
         Some(transformed_point - fragment_origin)
@@ -1028,13 +1028,16 @@ impl BoxFragmentWithStyle<'_> {
             .cumulative_border_box_rect(
                 CumulativeContentRectCalculation::AlreadyDoneWithStackingContextTree,
             )
-            .origin -
-            border_rect.origin.to_vector();
+            .origin
+            - border_rect.origin.to_vector();
         let scrolling_relative_to = if established_scroll_frame {
             Some(
                 stacking_context_tree
                     .paint_info
-                    .external_scroll_id_for_scroll_tree_node(original_scroll_node_id),
+                    .external_scroll_id_for_scroll_tree_node(
+                        original_scroll_node_id,
+                        false, /* only_user_scrollable */
+                    ),
             )
         } else {
             None
@@ -1265,10 +1268,10 @@ impl BoxFragment {
             return None;
         }
 
-        if offsets.top.is_auto() &&
-            offsets.right.is_auto() &&
-            offsets.bottom.is_auto() &&
-            offsets.left.is_auto()
+        if offsets.top.is_auto()
+            && offsets.right.is_auto()
+            && offsets.bottom.is_auto()
+            && offsets.left.is_auto()
         {
             return None;
         }

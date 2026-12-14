@@ -209,6 +209,7 @@ impl MediaFrameRenderer {
                 image_key,
                 width: image.metadata.width as i32,
                 height: image.metadata.height as i32,
+                load_time: image.load_time,
             })
         });
     }
@@ -222,8 +223,8 @@ impl Drop for MediaFrameRenderer {
 
 impl VideoFrameRenderer for MediaFrameRenderer {
     fn render(&mut self, frame: VideoFrame) {
-        if self.player_id.is_none() ||
-            (frame.is_gl_texture() && self.glplayer_id.read().unwrap().is_none())
+        if self.player_id.is_none()
+            || (frame.is_gl_texture() && self.glplayer_id.read().unwrap().is_none())
         {
             return;
         }
@@ -245,8 +246,8 @@ impl VideoFrameRenderer for MediaFrameRenderer {
 
         match &mut self.current_frame {
             Some(current_frame)
-                if current_frame.width == frame.get_width() &&
-                    current_frame.height == frame.get_height() =>
+                if current_frame.width == frame.get_width()
+                    && current_frame.height == frame.get_height() =>
             {
                 if !frame.is_gl_texture() {
                     updates.push(ImageUpdate::UpdateImage(
@@ -328,6 +329,7 @@ impl VideoFrameRenderer for MediaFrameRenderer {
                     image_key,
                     width: frame.get_width(),
                     height: frame.get_height(),
+                    load_time: None,
                 });
 
                 let image_data = self

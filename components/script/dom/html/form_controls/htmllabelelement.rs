@@ -74,7 +74,7 @@ impl Activatable for HTMLLabelElement {
         true
     }
 
-    // https://html.spec.whatwg.org/multipage/#the-label-element:activation_behaviour
+    /// <https://html.spec.whatwg.org/multipage/#the-label-element:activation_behaviour>
     // Basically this is telling us that if activation bubbles up to the label
     // at all, we are free to do an implementation-dependent thing;
     // firing a click event is an example, and the precise details of that
@@ -151,9 +151,9 @@ impl HTMLLabelElementMethods<crate::DomTypeHolder> for HTMLLabelElement {
             root_node
                 .traverse_preorder_unrooted(no_gc, ShadowIncluding::No)
                 .find_map(|node| {
-                    if let Some(element) = node.downcast::<Element>() &&
-                        let Some(id) = element.get_id() &&
-                        &id == for_value
+                    if let Some(element) = node.downcast::<Element>()
+                        && let Some(id) = element.get_id()
+                        && &id == for_value
                     {
                         Some(DomRoot::from_ref(element))
                     } else {
@@ -163,8 +163,8 @@ impl HTMLLabelElementMethods<crate::DomTypeHolder> for HTMLLabelElement {
         }?;
 
         // Only return the element matching `for` if it's labelable.
-        if let Some(for_html_element) = DomRoot::downcast::<HTMLElement>(for_element) &&
-            (*for_html_element).is_labelable_element()
+        if let Some(for_html_element) = DomRoot::downcast::<HTMLElement>(for_element)
+            && (*for_html_element).is_labelable_element()
         {
             return Some(for_html_element);
         }

@@ -15,7 +15,7 @@ path = "lib.rs"
 crate-type = ["rlib"]
 
 [features]
-default = ["aws-lc-rs", "bundled", "clipboard", "default_tooling", "js_jit", "multiprocess", "harfrust"]
+default = ["aws-lc-rs", "bundled", "clipboard", "default_tooling", "js_jit", "multiprocess"]
 
 ## Convenience feature groups, to select multiple related features for a sensible
 #  configuration with `--no-default-features` build
@@ -46,10 +46,6 @@ background_hang_monitor = ["servo-background-hang-monitor/sampler"]
 
 # Allow brotli to be used for compression and decompression in TransportStream JavaScript API
 brotli-compression-stream = ["script/brotli-compression-stream"]
-
-# Shaping backends
-harfrust = ["fonts/harfrust"]
-harfbuzz = ["fonts/harfbuzz"]
 
 baked-in-resources = ["dep:servo-default-resources"]
 bluetooth = [

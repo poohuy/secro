@@ -60,9 +60,9 @@ impl Range {
         // > node has at least one child; and all its children are effectively contained in range;
         node.children_count() > 0 && node.children().all(|child| self.is_effectively_contained_node(no_gc, &child))
         // > and either range's start node is not a descendant of node or is not a Text node or range's start offset is zero;
-        && (!node.is_ancestor_of(&start_container) || !start_container.is::<Text>() || self.start_offset() == 0)
+        && (!node.is_ancestor_of(no_gc, &start_container) || !start_container.is::<Text>() || self.start_offset() == 0)
         // > and either range's end node is not a descendant of node or is not a Text node or range's end offset is its end node's length.
-        && (!node.is_ancestor_of(&end_container) || !end_container.is::<Text>() || self.end_offset() == end_container.len())
+        && (!node.is_ancestor_of(no_gc, &end_container) || !end_container.is::<Text>() || self.end_offset() == end_container.len())
     }
 
     /// The definition of "effectively contained" contains the recursion of
@@ -178,8 +178,8 @@ impl Range {
         }
         // Step 4. While start offset is zero and start node's parent is not null,
         // set start offset to start node's index, then set start node to its parent.
-        while start_offset == 0 &&
-            let Some(parent) = start_node.GetParentNode()
+        while start_offset == 0
+            && let Some(parent) = start_node.GetParentNode()
         {
             start_offset = start_node.index();
             start_node = parent;
@@ -215,8 +215,8 @@ impl Range {
         }
         // Step 7. While end offset is end node's length and end node's parent is not null,
         // set end offset to one plus end node's index, then set end node to its parent.
-        while end_offset == end_node.len() &&
-            let Some(parent) = end_node.GetParentNode()
+        while end_offset == end_node.len()
+            && let Some(parent) = end_node.GetParentNode()
         {
             end_offset = 1 + end_node.index();
             end_node = parent;
@@ -362,9 +362,9 @@ impl Range {
                             CommandName::FontSize => {
                                 let value_override =
                                     context_object.value_override(&CommandName::FontSize);
-                                if value_override != optional_string ||
-                                    (value_override.is_none() &&
-                                        !CommandName::FontSize.are_loosely_equivalent_values(
+                                if value_override != optional_string
+                                    || (value_override.is_none()
+                                        && !CommandName::FontSize.are_loosely_equivalent_values(
                                             node.effective_command_value(
                                                 cx,
                                                 &CommandName::FontSize,

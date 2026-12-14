@@ -16,6 +16,21 @@ function child(origin, action) {
 }
 async function inspect() {
     const attributes = {plain: "", lax: "; SameSite=Lax", strict: "; SameSite=Strict", shared: "; SameSite=None"};
+    if (step === "inherited") {
+        for (const kind of ["about:blank", "srcdoc"]) {
+            const frame = document.createElement("iframe");
+            const loaded = new Promise(resolve => frame.onload = resolve);
+            if (kind === "srcdoc") frame.srcdoc = "<body></body>";
+            else frame.src = kind;
+            document.body.append(frame);
+            await loaded;
+            const child = frame.contentWindow;
+            if ((await child.cookieStore.get("strict"))?.value !== "original")
+                throw Error("missing inherited cookies in " + kind);
+            frame.remove();
+        }
+        return;
+    }
     if (step === "seed") {
         for (const [name, attr] of Object.entries(attributes)) {
             document.cookie = name + "=original; Path=/; Secure" + attr;

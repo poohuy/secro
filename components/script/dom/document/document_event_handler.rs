@@ -9,11 +9,11 @@ use std::mem;
 use std::time::{Duration, Instant};
 
 use embedder_traits::{
-    Cursor, EditingAction, EmbedderMsg, ImeEvent, InputEvent, InputEventId, InputEventOutcome,
-    InputEventResult, KeyboardEvent as EmbedderKeyboardEvent, MouseButton, MouseButtonAction,
-    MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, TouchEvent as EmbedderTouchEvent,
-    TouchEventType, TouchId, TouchPointerType, UntrustedNodeAddress,
-    WheelEvent as EmbedderWheelEvent,
+    Cursor, CursorMetadata, CursorUpdate, EditingAction, EmbedderMsg, ImeEvent, InputEvent,
+    InputEventId, InputEventOutcome, InputEventResult, KeyboardEvent as EmbedderKeyboardEvent,
+    MouseButton, MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent,
+    TouchEvent as EmbedderTouchEvent, TouchEventType, TouchId, TouchPointerType,
+    UntrustedNodeAddress, WheelEvent as EmbedderWheelEvent,
 };
 #[cfg(feature = "gamepad")]
 use embedder_traits::{
@@ -26,6 +26,12 @@ use keyboard_types::{
     Code, Key, KeyState, KeyboardEvent as KeyboardTypesEvent, Modifiers, NamedKey,
 };
 use layout_api::{HitTestFlags, ScrollContainerQueryFlags, node_id_from_scroll_id};
+use log::warn;
+use net_traits::image_cache::{
+    Image, ImageCacheResult, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
+};
+use net_traits::request::InternalRequest;
+use pixels::PixelFormat;
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
@@ -42,13 +48,17 @@ use script_bindings::num::Finite;
 use script_bindings::root::{Dom, DomRoot, DomSlice};
 use script_bindings::str::DOMString;
 use script_traits::{ConstellationInputEvent, MouseButtons};
+use servo_base::generic_channel::GenericSharedMemory;
+use servo_base::id::CursorId;
 use servo_config::pref;
 use servo_constellation_traits::{
     KeyboardScroll, LoadData, NavigationHistoryBehavior, ScriptToConstellationMessage,
 };
 use servo_url::ServoUrl;
 use style::Atom;
+use style::values::computed::Image as StyleImage;
 use style_traits::CSSPixel;
+use url::Url;
 use webrender_api::ExternalScrollId;
 
 #[cfg(feature = "gamepad")]
@@ -72,15 +82,16 @@ use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::keyboardevent::KeyboardEvent;
-use crate::dom::links::htmlhyperlinkelementutils::HyperlinkElementTraits;
+use crate::dom::layout_image::fetch_image_for_layout;
+use crate::dom::links::htmlhyperlinkelementutils::HyperlinkElement;
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::{self, Node, NodeTraits};
 use crate::dom::pointerevent::{PointerEvent, PointerId};
 #[cfg(feature = "gamepad")]
 use crate::dom::types::GlobalScope;
 use crate::dom::types::{
-    Element, Event, EventTarget, HTMLAnchorElement, HTMLAreaElement, HTMLImageElement,
-    HTMLLabelElement, MouseEvent, Touch, TouchEvent, TouchList, WheelEvent, Window,
+    Document, Element, Event, EventTarget, HTMLAnchorElement, HTMLImageElement, HTMLLabelElement,
+    MouseEvent, Touch, TouchEvent, TouchList, WheelEvent, Window,
 };
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement, ScrollingBoxAxis};
 use crate::dom::window::windowproxy::WindowOpenType;
@@ -152,8 +163,8 @@ impl MouseClickTracker {
         // Calculate distance between this click and the previous click.
         let line = point_in_frame - previous_point;
         let distance = (line.dot(line) as f64).sqrt();
-        if Instant::now().duration_since(previous_time) > double_click_timeout ||
-            distance > double_click_distance_threshold as f64
+        if Instant::now().duration_since(previous_time) > double_click_timeout
+            || distance > double_click_distance_threshold as f64
         {
             state.reset_click_count();
         }
@@ -212,6 +223,19 @@ struct PendingInputEvents {
     coalesced_wheel_event_ids: Vec<InputEventId>,
 }
 
+#[derive(Clone, Debug, Hash, Eq, PartialEq, MallocSizeOf)]
+struct CustomCursorKey {
+    url: Url,
+    hotspot: Option<(u32, u32)>,
+}
+
+#[derive(MallocSizeOf)]
+enum CustomCursorFetchResult {
+    Fail,
+    Pending,
+    Loaded(CursorId),
+}
+
 /// The [`DocumentEventHandler`] is a structure responsible for handling input events for
 /// the [`crate::Document`] and storing data related to event handling. It exists to
 /// decrease the size of the [`crate::Document`] structure.
@@ -244,10 +268,18 @@ pub(crate) struct DocumentEventHandler {
     /// by the cursor.
     #[no_trace]
     current_cursor: Cell<Option<Cursor>>,
+    /// Registry of decoded cursor images. This is populated on demand when the user hovers over an
+    /// item that uses a custom cursor image. The cursor image data is sent to the embedder for
+    /// storage.
+    #[no_trace]
+    custom_cursor_registry: DomRefCell<FxHashMap<CustomCursorKey, CustomCursorFetchResult>>,
     /// <http://w3c.github.io/touch-events/#dfn-active-touch-point>
     active_touch_points: DomRefCell<Vec<Dom<Touch>>>,
     /// Whether the current touch sequence may still generate compatibility mouse events.
     touch_sequence_click_allowed: Cell<bool>,
+    /// Whether the `touchstart` of the current touch sequence was consumed by script,
+    /// which disables the touch slop.
+    touchstart_canceled: Cell<bool>,
     /// The active keyboard modifiers for the WebView. This is updated when receiving any input event.
     #[no_trace]
     active_keyboard_modifiers: Cell<Modifiers>,
@@ -283,8 +315,10 @@ impl DocumentEventHandler {
             most_recently_clicked_element: Default::default(),
             most_recent_mousemove_point: Default::default(),
             current_cursor: Default::default(),
+            custom_cursor_registry: Default::default(),
             active_touch_points: Default::default(),
             touch_sequence_click_allowed: Cell::new(true),
+            touchstart_canceled: Cell::new(false),
             active_keyboard_modifiers: Default::default(),
             active_pointer_ids: Default::default(),
             next_touch_pointer_id: Cell::new(1),
@@ -301,8 +335,8 @@ impl DocumentEventHandler {
         let pending = &mut *self.pending_input_state.borrow_mut();
         if matches!(event.event.event, InputEvent::MouseMove(..)) {
             // First try to replace any existing mouse move event.
-            if let Some(index) = pending.mouse_move_event_index &&
-                let Some(mouse_move_event) = pending.pending_input_events.get_mut(index)
+            if let Some(index) = pending.mouse_move_event_index
+                && let Some(mouse_move_event) = pending.pending_input_events.get_mut(index)
             {
                 pending
                     .coalesced_mouse_move_event_ids
@@ -316,12 +350,12 @@ impl DocumentEventHandler {
 
         if let InputEvent::Wheel(ref new_wheel_event) = event.event.event {
             // Coalesce with any existing pending wheel event by summing deltas.
-            if let Some(index) = pending.wheel_event_index &&
-                let Some(existing_constellation_wheel_event) =
-                    pending.pending_input_events.get_mut(index) &&
-                let InputEvent::Wheel(ref mut existing_wheel_event) =
-                    existing_constellation_wheel_event.event.event &&
-                existing_wheel_event.delta.mode == new_wheel_event.delta.mode
+            if let Some(index) = pending.wheel_event_index
+                && let Some(existing_constellation_wheel_event) =
+                    pending.pending_input_events.get_mut(index)
+                && let InputEvent::Wheel(ref mut existing_wheel_event) =
+                    existing_constellation_wheel_event.event.event
+                && existing_wheel_event.delta.mode == new_wheel_event.delta.mode
             {
                 pending
                     .coalesced_wheel_event_ids
@@ -348,6 +382,16 @@ impl DocumentEventHandler {
             .borrow()
             .pending_input_events
             .is_empty()
+    }
+
+    fn insert_custom_cursor(
+        &self,
+        key: &CustomCursorKey,
+        cursor_fetch_result: CustomCursorFetchResult,
+    ) -> Option<CustomCursorFetchResult> {
+        self.custom_cursor_registry
+            .borrow_mut()
+            .insert(key.clone(), cursor_fetch_result)
     }
 
     pub(crate) fn alternate_action_keyboard_modifier_active(&self) -> bool {
@@ -415,9 +459,9 @@ impl DocumentEventHandler {
         } = self.take_pending_input_events(cx.no_gc());
 
         let mut input_event_outcomes = Vec::with_capacity(
-            pending_input_events.len() +
-                coalesced_mouse_move_event_ids.len() +
-                coalesced_wheel_event_ids.len(),
+            pending_input_events.len()
+                + coalesced_mouse_move_event_ids.len()
+                + coalesced_wheel_event_ids.len(),
         );
         // TODO: For some of these we still aren't properly calculating whether or not
         // the event was handled or if `preventDefault()` was called on it. Each of
@@ -537,10 +581,191 @@ impl DocumentEventHandler {
             return;
         }
         self.current_cursor.set(cursor);
-        self.window.send_to_embedder(EmbedderMsg::SetCursor(
-            self.window.webview_id(),
-            cursor.unwrap_or_default(),
+        self.window
+            .Document()
+            .update_cursor(CursorUpdate::Set(cursor.unwrap_or_default()));
+    }
+
+    /// Clear any loaded cursors from the cursor registry and instructs the embedder to
+    /// clear any references to those cursors.
+    pub(crate) fn clear_custom_cursors(&self, document: &Document) {
+        self.custom_cursor_registry.borrow_mut().clear();
+        document.update_cursor(CursorUpdate::Clear);
+    }
+
+    fn process_hit_test_cursor(&self, hit_test_result: &HitTestResult) -> Cursor {
+        // Process cursor images, looking for the first one that is in the registry, fallback to
+        // querying from the image cache
+        hit_test_result
+            .custom_cursors
+            .iter()
+            .find_map(|cursor_image| {
+                let StyleImage::Url(url) = &cursor_image.image else {
+                    return None;
+                };
+                let url = url.url()?;
+
+                let hotspot = if cursor_image.has_hotspot {
+                    Some((cursor_image.hotspot_x as u32, cursor_image.hotspot_y as u32))
+                } else {
+                    None
+                };
+
+                if url.as_str().len() > embedder_traits::MAX_CURSOR_URL_BYTES {
+                    return None;
+                }
+                let key = CustomCursorKey {
+                    url: (**url).clone(),
+                    hotspot,
+                };
+
+                if let Some(cursor_fetch_result) = self.custom_cursor_registry.borrow().get(&key) {
+                    match cursor_fetch_result {
+                        CustomCursorFetchResult::Fail | CustomCursorFetchResult::Pending => None,
+                        CustomCursorFetchResult::Loaded(cursor_id) => {
+                            Some(Cursor::Image(*cursor_id))
+                        },
+                    }
+                } else {
+                    self.handle_cursor_url(&hit_test_result.node, key)
+                }
+            })
+            .unwrap_or(Cursor::Named(hit_test_result.named_cursor))
+    }
+
+    fn handle_cursor_url(&self, node: &Node, key: CustomCursorKey) -> Option<Cursor> {
+        if self.custom_cursor_registry.borrow().len() >= embedder_traits::MAX_CURSOR_IMAGES {
+            return None;
+        }
+        let cache_result = self.window.image_cache().get_cached_image_status(
+            ServoUrl::from_url(key.url.clone()),
+            self.window.origin().immutable(),
+            None,
+        );
+        match cache_result {
+            ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable {
+                image, ..
+            }) => self.process_cursor_image_response(image, key),
+            ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(_, id))
+            | ImageCacheResult::Pending(id) => {
+                // If there are no cursor image callbacks associated with this pending image id,
+                // register a callback and add a listener for the image load response.
+                self.register_cursor_image_cache_callback(id, key);
+                None
+            },
+            ImageCacheResult::ReadyForRequest(id) => {
+                // If the result is ReadyForRequest, then there are no pending loads for this image
+                // id. Register a callback and add a listener, then trigger the fetch job.
+                let url = key.url.clone().into();
+                self.register_cursor_image_cache_callback(id, key);
+                fetch_image_for_layout(
+                    url,
+                    node,
+                    id,
+                    InternalRequest::No,
+                    self.window.image_cache().clone(),
+                );
+                None
+            },
+            ImageCacheResult::FailedToLoadOrDecode => {
+                self.insert_custom_cursor(&key, CustomCursorFetchResult::Fail);
+                None
+            },
+        }
+    }
+
+    fn register_cursor_image_cache_callback(&self, id: PendingImageId, key: CustomCursorKey) {
+        self.insert_custom_cursor(&key, CustomCursorFetchResult::Pending);
+
+        let document = self.window.Document();
+        self.window
+            .register_image_cache_listener(id, move |response, cx| {
+                // If the Document is no longer tracking the load of this cursor then exit early.
+                let event_handler = document.event_handler();
+                if !matches!(
+                    event_handler.custom_cursor_registry.borrow().get(&key),
+                    Some(CustomCursorFetchResult::Pending)
+                ) {
+                    return;
+                }
+
+                let image = match response.response {
+                    ImageResponse::Loaded(image, ..) => image,
+                    ImageResponse::MetadataLoaded(..) => {
+                        return;
+                    },
+                    ImageResponse::FailedToLoadOrDecode => {
+                        event_handler.insert_custom_cursor(&key, CustomCursorFetchResult::Fail);
+                        return;
+                    },
+                };
+
+                event_handler.process_cursor_image_response(image, key.clone());
+
+                // Trigger a new hit test to update the cursor, if necessary
+                event_handler.handle_refresh_cursor(cx);
+            })
+    }
+
+    /// Rasterizes a loaded cursor file if necessary and notifies the embedder about it.
+    fn process_cursor_image_response(&self, image: Image, key: CustomCursorKey) -> Option<Cursor> {
+        let Image::Raster(raster_image) = image else {
+            self.insert_custom_cursor(&key, CustomCursorFetchResult::Fail);
+            return None;
+        };
+        let frame = raster_image.first_frame();
+        if frame.width > embedder_traits::MAX_CURSOR_DIMENSION
+            || frame.height > embedder_traits::MAX_CURSOR_DIMENSION
+        {
+            self.insert_custom_cursor(&key, CustomCursorFetchResult::Fail);
+            return None;
+        }
+        let format = match raster_image.format {
+            PixelFormat::RGBA8 => embedder_traits::PixelFormat::RGBA8,
+            PixelFormat::BGRA8 => embedder_traits::PixelFormat::BGRA8,
+            _ => {
+                self.insert_custom_cursor(&key, CustomCursorFetchResult::Fail);
+                return None;
+            },
+        };
+        let embedder_image = embedder_traits::Image::new(
+            frame.width,
+            frame.height,
+            std::sync::Arc::new(GenericSharedMemory::from_bytes(frame.bytes)),
+            0..frame.bytes.len(),
+            format,
+        );
+        let cursor_id = CursorId::new();
+        let _ = self.insert_custom_cursor(&key, CustomCursorFetchResult::Loaded(cursor_id));
+
+        // From <https://drafts.csswg.org/css-ui-3/#cursor>:
+        // > If the values are omitted, then the natural hotspot defined inside the
+        // > image resource itself is used. If it has no natural hotspot, the top left
+        // > corner of the image is used, as if 0 0 were provided.
+        //
+        // > If the X or Y coordinates of the hotspot (whether specified explicitly or taken
+        // > from the image) fall outside of the cursor image, they must be clamped
+        // > (independently) to fit.
+        let hotspot = key
+            .hotspot
+            .map(|(x, y)| {
+                (
+                    x.min(embedder_image.width.saturating_sub(1)),
+                    y.min(embedder_image.height.saturating_sub(1)),
+                )
+            })
+            .unwrap_or_default();
+
+        // Register the cursor in the embedder
+        self.window.Document().update_cursor(CursorUpdate::Register(
+            cursor_id,
+            embedder_image,
+            CursorMetadata {
+                url: key.url,
+                hotspot,
+            },
         ));
+        Some(Cursor::Image(cursor_id))
     }
 
     fn handle_mouse_left_viewport_event(
@@ -688,8 +913,8 @@ impl DocumentEventHandler {
         // First check if the capture target is disconnected and release it if so.
         // This must happen before any pointer event fires.
         let pointer_id = PointerId::Mouse as i32;
-        let released_disconnected = !is_compatibility_event_for_touch &&
-            self.release_disconnected_pointer_capture(cx, pointer_id, "mouse", true);
+        let released_disconnected = !is_compatibility_event_for_touch
+            && self.release_disconnected_pointer_capture(cx, pointer_id, "mouse", true);
 
         let hit_test_flags = if self
             .drag_gesture
@@ -727,14 +952,14 @@ impl DocumentEventHandler {
             .replace(Some(hit_test_result.point_in_frame));
         // Always dispatch compatibility `mousemove` events, even at the same
         // point as the previous one.
-        if !is_compatibility_event_for_touch &&
-            old_mouse_move_point == Some(hit_test_result.point_in_frame)
+        if !is_compatibility_event_for_touch
+            && old_mouse_move_point == Some(hit_test_result.point_in_frame)
         {
             return;
         }
 
         // Update the cursor when the mouse moves, if it has changed.
-        self.set_cursor(Some(hit_test_result.cursor));
+        self.set_cursor(Some(self.process_hit_test_cursor(&hit_test_result)));
 
         let Some(new_target) = hit_test_result
             .node
@@ -744,8 +969,8 @@ impl DocumentEventHandler {
             return;
         };
 
-        let capture_is_active = !is_compatibility_event_for_touch &&
-            self.get_pointer_capture_target(pointer_id).is_some();
+        let capture_is_active = !is_compatibility_event_for_touch
+            && self.get_pointer_capture_target(pointer_id).is_some();
         let old_hover_target = self.current_hover_target.get();
         let target_has_changed = old_hover_target
             .as_ref()
@@ -758,7 +983,7 @@ impl DocumentEventHandler {
             if let Some(old_target) = self.current_hover_target.get() {
                 let old_target_is_ancestor_of_new_target = old_target
                     .upcast::<Node>()
-                    .is_ancestor_of(new_target.upcast::<Node>());
+                    .is_ancestor_of(cx.no_gc(), new_target.upcast::<Node>());
 
                 // If the old target is an ancestor of the new target, this can be skipped
                 // completely, since the node's hover state will be reset below.
@@ -906,8 +1131,8 @@ impl DocumentEventHandler {
 
         // If the new hover target is an anchor with a status value, inform the embedder
         // of the new value.
-        if let Some(target) = self.current_hover_target.get() &&
-            let Some(anchor) = target
+        if let Some(target) = self.current_hover_target.get()
+            && let Some(anchor) = target
                 .upcast::<Node>()
                 .inclusive_ancestors(ShadowIncluding::Yes)
                 .find_map(DomRoot::downcast::<HTMLAnchorElement>)
@@ -991,15 +1216,15 @@ impl DocumentEventHandler {
             return;
         };
 
-        self.set_cursor(Some(hit_test_result.cursor));
+        self.set_cursor(Some(self.process_hit_test_cursor(&hit_test_result)));
     }
 
     fn set_active_element(&self, no_gc: &NoGC, original_target: &Element) {
         let find_element_for_activation = |element: &Element| {
             // If the element is a label, the activable element is the control element.
             let node: &Node = element.upcast();
-            if node.type_id() ==
-                NodeTypeId::Element(ElementTypeId::HTMLElement(
+            if node.type_id()
+                == NodeTypeId::Element(ElementTypeId::HTMLElement(
                     HTMLElementTypeId::HTMLLabelElement,
                 ))
             {
@@ -1053,8 +1278,8 @@ impl DocumentEventHandler {
             }
         }
 
-        let flags = if input_event.primary_button_is_pressed() ||
-            input_event.auxiliary_button_is_pressed()
+        let flags = if input_event.primary_button_is_pressed()
+            || input_event.auxiliary_button_is_pressed()
         {
             HitTestFlags::IncludeDomPosition
         } else {
@@ -1139,8 +1364,8 @@ impl DocumentEventHandler {
         let click_count = self
             .button_click_state
             .borrow()
-            .click_count_for(mouse_button) +
-            1;
+            .click_count_for(mouse_button)
+            + 1;
 
         let mouse_event = MouseEvent::for_platform_button_event(
             cx,
@@ -1212,9 +1437,9 @@ impl DocumentEventHandler {
                 // If neither the `mousedown` nor the `pointerdown` event had `preventDefault()`
                 // called on them, call the default mousdown handler on retargeted node
                 // (`mouse_event.target` is mutated by `dispatch` above).
-                if result &&
-                    pointer_event_result &&
-                    let Some(node) = mouse_event
+                if result
+                    && pointer_event_result
+                    && let Some(node) = mouse_event
                         .upcast::<Event>()
                         .GetTarget()
                         .and_then(DomRoot::downcast::<Node>)
@@ -1396,13 +1621,13 @@ impl DocumentEventHandler {
             // > depends upon the pointer device and the environment configuration, e.g., it
             // > MAY depend on the screen location or the delay between the press and
             // > release of the pointing device button.
-            MouseButton::Auxiliary |
-            MouseButton::Back |
-            MouseButton::Forward |
-            MouseButton::Other(..) => {
+            MouseButton::Auxiliary
+            | MouseButton::Back
+            | MouseButton::Forward
+            | MouseButton::Other(..) => {
                 let event_flags = dispatch_button_event(Atom::from("auxclick"), click_count);
-                if !event_flags.intersects(EventFlags::Canceled | EventFlags::Handled) &&
-                    event.button == MouseButton::Auxiliary
+                if !event_flags.intersects(EventFlags::Canceled | EventFlags::Handled)
+                    && event.button == MouseButton::Auxiliary
                 {
                     self.maybe_activate_link_due_to_auxiliary_click(cx, element.upcast());
                 }
@@ -1650,6 +1875,7 @@ impl DocumentEventHandler {
         let (touch_dispatch_target, changed_touch) = match event.event_type {
             TouchEventType::Down => {
                 self.touch_sequence_click_allowed.set(true);
+                self.touchstart_canceled.set(false);
                 // Add a new touch point
                 self.active_touch_points
                     .safe_borrow_mut(cx.no_gc())
@@ -1705,6 +1931,13 @@ impl DocumentEventHandler {
             },
         };
 
+        // The slop withholds only the `touchmove`; `pointermove` was already dispatched
+        // above. The touch point was refreshed by the match above as well.
+        // A `touchstart` consumed by script disables the slop.
+        if event.suppress_touchmove && !self.touchstart_canceled.get() {
+            return Default::default();
+        }
+
         rooted_vec!(let mut target_touches);
         target_touches.extend(
             self.active_touch_points
@@ -1747,20 +1980,26 @@ impl DocumentEventHandler {
         dom_event.fire(cx, &touch_dispatch_target);
         let flags = dom_event.flags();
 
-        // `preventDefault()` on `touchstart` or `touchend` suppresses compat mouse events.
-        if flags.contains(EventFlags::Canceled) &&
-            matches!(event.event_type, TouchEventType::Down | TouchEventType::Up)
-        {
-            self.touch_sequence_click_allowed.set(false);
+        if flags.contains(EventFlags::Canceled) {
+            // `preventDefault()` on `touchstart` or `touchend` suppresses compat mouse
+            // events. On `touchstart` it also disables the touch slop.
+            match event.event_type {
+                TouchEventType::Down => {
+                    self.touch_sequence_click_allowed.set(false);
+                    self.touchstart_canceled.set(true);
+                },
+                TouchEventType::Up => self.touch_sequence_click_allowed.set(false),
+                TouchEventType::Move | TouchEventType::Cancel => {},
+            }
         }
 
         // Generate the compatibility mouse events synchronously as part of
         // `touchend`, before the embedder is told the touch event was handled.
-        let synthesizes_mouse_events = matches!(event.event_type, TouchEventType::Up) &&
-            event.can_synthesize_mouse_events &&
-            self.touch_sequence_click_allowed.get() &&
-            !flags.contains(EventFlags::Canceled) &&
-            self.active_touch_points.borrow().is_empty();
+        let synthesizes_mouse_events = matches!(event.event_type, TouchEventType::Up)
+            && event.can_synthesize_mouse_events
+            && self.touch_sequence_click_allowed.get()
+            && !flags.contains(EventFlags::Canceled)
+            && self.active_touch_points.borrow().is_empty();
 
         if synthesizes_mouse_events {
             self.synthesize_compatibility_mouse_events(cx, &event, input_event);
@@ -1885,8 +2124,8 @@ impl DocumentEventHandler {
         // > must interpret the key being pressed down as the close request, instead of the key being
         // > released. Thus, in the above algorithm, the "relevant events" that are fired must be the
         // > single keydown event.
-        if keyboard_event.event.state == KeyState::Down &&
-            keyboard_event.event.key == Key::Named(NamedKey::Escape)
+        if keyboard_event.event.state == KeyState::Down
+            && keyboard_event.event.key == Key::Named(NamedKey::Escape)
         {
             self.close_request_steps(cx, Some((event, target)));
         } else {
@@ -2012,8 +2251,8 @@ impl DocumentEventHandler {
             ImeEvent::Update(string, _)
                 if string.is_empty() && !editing_host.has_active_composition() => {},
             ImeEvent::Update(string, _) | ImeEvent::Commit(string) => {
-                if !editing_host.has_active_composition() &&
-                    editing_host.perform_editing_action(cx, EditingAction::StartComposition)
+                if !editing_host.has_active_composition()
+                    && editing_host.perform_editing_action(cx, EditingAction::StartComposition)
                 {
                     result |= InputEventResult::Consumed;
                 }
@@ -2024,8 +2263,8 @@ impl DocumentEventHandler {
                     result |= InputEventResult::Consumed;
                 }
                 // Perform EndComposition if the event marks the end of a composition sequence
-                if event.is_terminating() &&
-                    editing_host.perform_editing_action(cx, EditingAction::EndComposition)
+                if event.is_terminating()
+                    && editing_host.perform_editing_action(cx, EditingAction::EndComposition)
                 {
                     result |= InputEventResult::Consumed;
                 }
@@ -2037,13 +2276,11 @@ impl DocumentEventHandler {
                 }
             },
             ImeEvent::DeleteSurrounding { before, after } => {
-                let deleted_after = *after > 0 &&
-                    editing_host.perform_editing_action(
-                        cx,
-                        EditingAction::DeleteSurroundingAfter(*after),
-                    );
-                let deleted_before = *before > 0 &&
-                    editing_host.perform_editing_action(
+                let deleted_after = *after > 0
+                    && editing_host
+                        .perform_editing_action(cx, EditingAction::DeleteSurroundingAfter(*after));
+                let deleted_before = *before > 0
+                    && editing_host.perform_editing_action(
                         cx,
                         EditingAction::DeleteSurroundingBefore(*before),
                     );
@@ -2095,8 +2332,9 @@ impl DocumentEventHandler {
         let cancelable = EventCancelable::from(
             self.window
                 .upcast::<EventTarget>()
-                .has_non_passive_listener(&event_type) ||
-                node.inclusive_ancestors(ShadowIncluding::Yes)
+                .has_non_passive_listener(&event_type)
+                || node
+                    .inclusive_ancestors(ShadowIncluding::Yes)
                     .any(|target| {
                         target
                             .upcast::<EventTarget>()
@@ -2408,8 +2646,9 @@ impl DocumentEventHandler {
         if node
             .downcast::<Element>()
             .and_then(Element::as_maybe_activatable)
-            .is_none() ||
-            node.downcast::<HTMLInputElement>()
+            .is_none()
+            || node
+                .downcast::<HTMLInputElement>()
                 .is_some_and(|input| input.is_textual_or_password())
         {
             return;
@@ -2523,8 +2762,8 @@ impl DocumentEventHandler {
                     KeyboardScroll::Home => Vector2D::new(0.0, -current_scroll_offset.y),
                     KeyboardScroll::End => Vector2D::new(
                         0.0,
-                        -current_scroll_offset.y + scrolling_box.content_size(cx).height -
-                            scrolling_box.size(cx).height,
+                        -current_scroll_offset.y + scrolling_box.content_size(cx).height
+                            - scrolling_box.size(cx).height,
                     ),
                     KeyboardScroll::PageDown => {
                         Vector2D::new(0.0, scrolling_box.size(cx).height - 2.0 * LINE_HEIGHT)
@@ -2824,8 +3063,8 @@ impl DocumentEventHandler {
             .borrow()
             .get(&pointer_id)
             .map(|el| DomRoot::from_ref(&**el));
-        if let Some(capture_element) = capture_target &&
-            !capture_element.upcast::<Node>().is_connected()
+        if let Some(capture_element) = capture_target
+            && !capture_element.upcast::<Node>().is_connected()
         {
             // Fire lostpointercapture at the document, not the disconnected element.
             let document = self.window.Document();
@@ -3231,13 +3470,9 @@ impl DocumentEventHandler {
         let Some(url) = node
             .inclusive_ancestors_unrooted(no_gc, ShadowIncluding::Yes)
             .find_map(|node| {
-                if let Some(anchor) = node.downcast::<HTMLAnchorElement>() {
-                    return anchor.full_href_url_for_user_interface();
-                }
-                if let Some(area) = node.downcast::<HTMLAreaElement>() {
-                    return area.full_href_url_for_user_interface();
-                }
-                None
+                node.downcast::<Element>()
+                    .and_then(|element| element.as_maybe_hyperlink())
+                    .and_then(|hyperlink| hyperlink.full_href_url_for_user_interface())
             })
         else {
             return;
@@ -3314,9 +3549,9 @@ fn keyboard_event_fires_keypress_event(keyboard_event: &EmbedderKeyboardEvent) -
         keyboard_event.event.key,
         Key::Character(_) | Key::Named(NamedKey::Enter)
     );
-    keyboard_event.event.state == KeyState::Down &&
-        is_character_value_key &&
-        !keyboard_event.event.is_composing
+    keyboard_event.event.state == KeyState::Down
+        && is_character_value_key
+        && !keyboard_event.event.is_composing
 }
 
 pub(crate) fn character_to_code(character: char) -> Option<Code> {

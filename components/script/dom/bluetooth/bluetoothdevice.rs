@@ -43,7 +43,7 @@ struct AttributeInstanceMap {
     descriptor_map: DomRefCell<HashMap<String, Dom<BluetoothRemoteGATTDescriptor>>>,
 }
 
-// https://webbluetoothcg.github.io/web-bluetooth/#bluetoothdevice
+/// <https://webbluetoothcg.github.io/web-bluetooth/#bluetoothdevice>
 #[dom_struct]
 pub(crate) struct BluetoothDevice {
     eventtarget: EventTarget,
@@ -212,7 +212,7 @@ impl BluetoothDevice {
         self.global().as_window().bluetooth_thread()
     }
 
-    // https://webbluetoothcg.github.io/web-bluetooth/#clean-up-the-disconnected-device
+    /// <https://webbluetoothcg.github.io/web-bluetooth/#clean-up-the-disconnected-device>
     pub(crate) fn clean_up_disconnected_device(&self, cx: &mut JSContext) {
         // Step 1.
         self.get_gatt(cx).set_connected(false);
@@ -262,7 +262,7 @@ impl BluetoothDevice {
             .fire_bubbling_event(cx, atom!("gattserverdisconnected"));
     }
 
-    // https://webbluetoothcg.github.io/web-bluetooth/#garbage-collect-the-connection
+    /// <https://webbluetoothcg.github.io/web-bluetooth/#garbage-collect-the-connection>
     pub(crate) fn garbage_collect_the_connection(&self, cx: &mut JSContext) -> ErrorResult {
         // Step 1: TODO: Check if other systems using this device.
 
@@ -306,8 +306,8 @@ impl BluetoothDeviceMethods<crate::DomTypeHolder> for BluetoothDevice {
             .global()
             .as_window()
             .bluetooth_extra_permission_data()
-            .allowed_devices_contains_id(&self.id) &&
-            !self.is_represented_device_null()
+            .allowed_devices_contains_id(&self.id)
+            && !self.is_represented_device_null()
         {
             return Some(self.get_gatt(cx));
         }

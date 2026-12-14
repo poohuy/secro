@@ -48,9 +48,11 @@ use selectors::matching::ElementSelectorFlags;
 use selectors::parser::SelectorList;
 use selectors::sink::Push;
 use servo_arc::{Arc as ServoArc, ArcBorrow as ServoArcBorrow};
+use servo_url::ServoUrl;
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 use style::context::QuirksMode;
+use style::invalidation::element::element_wrapper::ElementSnapshot;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::longhands::{
     self, background_image, border_spacing, font_family, font_size,
@@ -61,6 +63,7 @@ use style::properties::{
 };
 use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
 use style::selector_parser::{RestyleDamage, SelectorImpl, SelectorParser, Snapshot};
+use style::servo::selector_parser::SnapshotFlags;
 use style::shared_lock::Locked;
 use style::str::string_as_ascii_lowercase;
 use style::stylesheets::layer_rule::LayerOrder;
@@ -116,11 +119,15 @@ use crate::dom::bindings::domname::{
     self, is_valid_attribute_local_name, namespace_from_domstring,
 };
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
-use crate::dom::bindings::inheritance::{Castable, ElementTypeId, HTMLElementTypeId, NodeTypeId};
+use crate::dom::bindings::inheritance::{
+    Castable, ElementTypeId, HTMLElementTypeId, NodeTypeId, SVGElementTypeId,
+    SVGGraphicsElementTypeId,
+};
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::weakref::WeakRef;
 use crate::dom::csp::{CspReporting, InlineCheckType, SourcePosition};
 use crate::dom::customelementregistry::{
     CallbackReaction, CustomElementDefinition, CustomElementReaction, CustomElementRegistry,
@@ -177,6 +184,7 @@ use crate::dom::html::interactive::htmldialogelement::HTMLDialogElement;
 use crate::dom::html::internals::elementinternals::ElementInternals;
 use crate::dom::intersectionobserver::{IntersectionObserver, IntersectionObserverRegistration};
 use crate::dom::iterators::ShadowIncluding;
+use crate::dom::links::htmlhyperlinkelementutils::HyperlinkElement;
 use crate::dom::mathmlelement::MathMLElement;
 use crate::dom::mutationobserver::{Mutation, MutationObserver};
 use crate::dom::namednodemap::NamedNodeMap;
@@ -191,6 +199,7 @@ use crate::dom::raredata::ElementRareData;
 use crate::dom::sanitizer::Sanitizer;
 use crate::dom::servoparser::ServoParser;
 use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
+use crate::dom::svg::svgaelement::SVGAElement;
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::text::Text;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
@@ -2103,11 +2112,9 @@ impl Element {
         // https://html.spec.whatwg.org/multipage/#enabling-and-disabling-form-controls:-the-disabled-attribute
         // > If an element is disabled, it is barred from constraint validation.
         if let Some(validatable) = self.as_maybe_validatable() {
-            validatable
-                .validity_state(cx)
-                .perform_validation_and_update(cx, ValidationFlags::all());
+            validatable.perform_validation_and_update(cx, ValidationFlags::all());
         } else if let Some(internals) = self.get_element_internals() {
-            internals.validity_state(cx).update_pseudo_classes(cx);
+            internals.update_pseudo_classes(cx);
         }
 
         // https://html.spec.whatwg.org/multipage/#custom-element-reactions
@@ -2236,7 +2243,7 @@ impl Element {
             value,
         };
         let attr_ref = AttrRef::Raw(&data);
-        self.will_mutate_attr(cx.no_gc(), attr_ref);
+        self.will_mutate_attr(cx, attr_ref);
         // Step 1: Append to attribute list (push clone, keep original on stack).
         self.attrs.push_raw(ContentAttributeData {
             identifier: data.identifier.clone(),
@@ -2298,7 +2305,7 @@ impl Element {
         // Clone to avoid double borrow
         let old_value = &attr.value().clone();
         // Step 2. Set attribute’s value to value.
-        self.will_mutate_attr(cx.no_gc(), AttrRef::Dom(attr));
+        self.will_mutate_attr(cx, AttrRef::Dom(attr));
         attr.swap_value(&mut value);
         // Step 3. Handle attribute changes for attribute with attribute’s element, oldValue, and value.
         //
@@ -2318,7 +2325,7 @@ impl Element {
         // Handled by callers of this function and asserted here.
         assert!(attr.upcast::<Node>().owner_doc() == self.node.owner_doc());
         // Step 1. Append attribute to element’s attribute list.
-        self.will_mutate_attr(cx.no_gc(), AttrRef::Dom(attr));
+        self.will_mutate_attr(cx, AttrRef::Dom(attr));
         self.attrs.push_dom(attr);
         // Step 4. Handle attribute changes for attribute with element, null, and attribute’s value.
         //
@@ -2493,7 +2500,6 @@ impl Element {
         if let Some(idx) = found_idx {
             let attr = self.attrs.ensure_dom(cx, idx, self);
             // Step 3. Change attribute to value.
-            self.will_mutate_attr(cx.no_gc(), AttrRef::Dom(&attr));
             self.change_attribute(cx, &attr, value);
         } else {
             // Step 2. If attribute is null, create an attribute whose namespace is namespace,
@@ -2550,7 +2556,7 @@ impl Element {
             let attr = self.attrs.ensure_dom(cx, idx, self);
 
             // Step 2. Remove attribute from element’s attribute list.
-            self.will_mutate_attr(cx.no_gc(), AttrRef::Dom(&attr));
+            self.will_mutate_attr(cx, AttrRef::Dom(&attr));
             self.attrs.remove(idx);
             // Step 3. Set attribute’s element to null.
             attr.set_owner(cx, None);
@@ -2580,10 +2586,10 @@ impl Element {
             .any(|attr| attr.local_name() == local_name && attr.namespace() == &ns!())
     }
 
-    pub(crate) fn will_mutate_attr(&self, no_gc: &NoGC, attr: AttrRef<'_>) {
+    pub(crate) fn will_mutate_attr(&self, cx: &mut JSContext, attr: AttrRef<'_>) {
         self.upcast::<Node>()
-            .owner_doc_unrooted(no_gc)
-            .element_attr_will_change(self, attr);
+            .owner_doc()
+            .element_attr_will_change(cx, self, attr);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
@@ -2702,7 +2708,7 @@ impl Element {
             // Skipped, as that points to self.
 
             // Step 2. Replace oldAttribute by newAttribute in element’s attribute list.
-            self.will_mutate_attr(cx.no_gc(), AttrRef::Dom(attr));
+            self.will_mutate_attr(cx, AttrRef::Dom(&old_attr));
             self.attrs
                 .set(position, AttributeEntry::Dom(Dom::from_ref(attr)));
             // Step 3. Set newAttribute’s element to element.
@@ -3167,7 +3173,7 @@ impl Element {
             .as_ref()?
             .explicitly_set_attr_elements
             .get(attr)
-            .map(|element| element.as_rooted())
+            .and_then(WeakRef::root)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#attr-associated-element>
@@ -3193,7 +3199,9 @@ impl Element {
                 .upcast::<Node>()
                 .inclusive_ancestors(ShadowIncluding::Yes)
                 .skip(1)
-                .any(|ancestor| ancestor.is_ancestor_of(explicitly_set_attr_element_node))
+                .any(|ancestor| {
+                    ancestor.is_ancestor_of(cx.no_gc(), explicitly_set_attr_element_node)
+                })
             {
                 return Some(explicitly_set_attr_element);
             }
@@ -3249,11 +3257,9 @@ impl Element {
         self.set_string_attribute(cx, attr, DOMString::new());
 
         // Step 3. Set this's explicitly set attr-element to a weak reference to the given value.
-        //
-        // FIXME: weak reference
         self.ensure_rare_data(cx.no_gc())
             .explicitly_set_attr_elements
-            .insert(attr.clone(), Dom::from_ref(value));
+            .insert(attr.clone(), WeakRef::new(value));
     }
 }
 
@@ -5679,9 +5685,48 @@ impl Element {
                 let element = self.downcast::<HTMLElement>().unwrap();
                 Some(element as &dyn Activatable)
             },
+            NodeTypeId::Element(ElementTypeId::SVGElement(
+                SVGElementTypeId::SVGGraphicsElement(SVGGraphicsElementTypeId::SVGAElement),
+            )) => {
+                let element = self.downcast::<SVGAElement>().unwrap();
+                Some(element as &dyn Activatable)
+            },
             _ => None,
         };
         element.filter(|elem| elem.is_instance_activatable())
+    }
+
+    /// Get the full URL of the `href` attribute of this hyperlink element, returning
+    /// `None` if the URL could not be parsed against the `Document`'s base URL.
+    pub(crate) fn full_href_url_for_user_interface(&self) -> Option<ServoUrl> {
+        debug_assert!(self.as_maybe_hyperlink().is_some());
+        let href = self.get_attribute_string_ref(&local_name!("href"))?;
+        self.owner_document()
+            .base_url()
+            .join(href.value().as_ref())
+            .ok()
+    }
+
+    pub(crate) fn as_maybe_hyperlink(&self) -> Option<&dyn HyperlinkElement> {
+        match self.upcast::<Node>().type_id() {
+            NodeTypeId::Element(ElementTypeId::HTMLElement(
+                HTMLElementTypeId::HTMLAnchorElement,
+            )) => {
+                let element = self.downcast::<HTMLAnchorElement>().unwrap();
+                Some(element as &dyn HyperlinkElement)
+            },
+            NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLAreaElement)) => {
+                let element = self.downcast::<HTMLAreaElement>().unwrap();
+                Some(element as &dyn HyperlinkElement)
+            },
+            NodeTypeId::Element(ElementTypeId::SVGElement(
+                SVGElementTypeId::SVGGraphicsElement(SVGGraphicsElementTypeId::SVGAElement),
+            )) => {
+                let element = self.downcast::<SVGAElement>().unwrap();
+                Some(element as &dyn HyperlinkElement)
+            },
+            _ => None,
+        }
     }
 
     pub(crate) fn as_stylesheet_owner(&self) -> Option<&dyn StylesheetOwner> {
@@ -5748,9 +5793,7 @@ impl Element {
     pub(crate) fn is_invalid(&self, cx: &mut JSContext, needs_update: bool) -> bool {
         if let Some(validatable) = self.as_maybe_validatable() {
             if needs_update {
-                validatable
-                    .validity_state(cx)
-                    .perform_validation_and_update(cx, ValidationFlags::all());
+                validatable.perform_validation_and_update(cx, ValidationFlags::all());
             }
             return validatable.is_instance_validatable(cx.no_gc())
                 && !validatable.satisfies_constraints();
@@ -6103,6 +6146,59 @@ impl Element {
     pub(crate) fn update_read_write_state_from_readonly_attribute(&self, no_gc: &NoGC) {
         let has_readonly_attribute = self.has_attribute(&local_name!("readonly"));
         self.set_read_write_state(no_gc, has_readonly_attribute);
+    }
+
+    #[inline]
+    pub(crate) fn attribute_influences_other_pseudo_class_state(&self, attr: AttrRef<'_>) -> bool {
+        match self.upcast::<Node>().type_id() {
+            NodeTypeId::Element(ElementTypeId::HTMLElement(
+                HTMLElementTypeId::HTMLTableElement,
+            )) => attr.local_name() == &local_name!("border"),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn add_other_pseudo_class_state_to_snapshot(
+        &self,
+        cx: &mut JSContext,
+        snapshot: &mut Snapshot,
+    ) {
+        if snapshot.has_other_pseudo_class_state() {
+            return;
+        }
+        snapshot
+            .flags
+            .insert(SnapshotFlags::HAS_OTHER_PSEUDO_CLASS_STATE);
+
+        let mut attr = None;
+        let mut attr_value = None;
+        if Self::is_table_border_nonzero(
+            self.upcast::<Node>().type_id(),
+            |namespace, local_name| {
+                attr = self.get_attribute_with_namespace(cx, namespace, local_name);
+                attr_value = attr.as_ref().map(|attr| attr.value());
+                attr_value.as_deref()
+            },
+        ) {
+            snapshot
+                .flags
+                .insert(SnapshotFlags::IS_TABLE_BORDER_NONZERO);
+        }
+    }
+
+    pub(crate) fn is_table_border_nonzero<'a>(
+        type_id: NodeTypeId,
+        get_attr: impl FnOnce(&Namespace, &LocalName) -> Option<&'a AttrValue>,
+    ) -> bool {
+        if type_id
+            != NodeTypeId::Element(ElementTypeId::HTMLElement(
+                HTMLElementTypeId::HTMLTableElement,
+            ))
+        {
+            return false;
+        }
+        let attr = get_attr(&ns!(), &local_name!("border"));
+        !matches!(attr, None | Some(AttrValue::UInt(_, 0)))
     }
 }
 

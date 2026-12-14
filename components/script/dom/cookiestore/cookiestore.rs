@@ -28,6 +28,7 @@ use time::OffsetDateTime;
 use crate::dom::bindings::codegen::Bindings::CookieStoreBinding::{
     CookieInit, CookieListItem, CookieStoreDeleteOptions, CookieStoreGetOptions, CookieStoreMethods,
 };
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
@@ -236,6 +237,13 @@ impl CookieStore {
     }
 }
 
+fn cookie_url(global: &GlobalScope) -> ServoUrl {
+    match global.downcast::<Window>() {
+        Some(window) => window.Document().cookie_url(),
+        None => global.creation_url(),
+    }
+}
+
 /// <https://cookiestore.spec.whatwg.org/#create-a-cookielistitem>
 fn cookie_to_list_item(cookie: Cookie) -> CookieListItem {
     // TODO: Investigate if we need to explicitly UTF-8 decode without BOM here or if thats
@@ -329,7 +337,9 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
         }
 
         // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        //
+        // In line with other browsers we inherit a seperate cookie URL.
+        let creation_url = cookie_url(&global);
 
         // 5. If options is empty, then return a promise rejected with a TypeError.
         // "is empty" is not strictly defined anywhere in the spec but the only value we require here is "url"
@@ -411,7 +421,9 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
         }
 
         // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        //
+        // In line with other browsers we inherit a seperate cookie URL.
+        let creation_url = cookie_url(&global);
 
         if !Self::valid_query_url(&global, &creation_url, options.url.as_ref()) {
             p.reject_error(
@@ -455,7 +467,9 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
         }
 
         // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        //
+        // In line with other browsers we inherit a seperate cookie URL.
+        let creation_url = cookie_url(&global);
 
         // 6.1 Let r be the result of running set a cookie with url, name, value, null, null, "/", "strict", false, and null.
         let properties = CookieInit {
@@ -504,7 +518,9 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
         }
 
         // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        //
+        // In line with other browsers we inherit a seperate cookie URL.
+        let creation_url = cookie_url(&global);
 
         // 6.1. Let r be the result of running set a cookie with url, options["name"], options["value"],
         // options["expires"], options["domain"], options["path"], options["sameSite"], options["partitioned"],
@@ -545,7 +561,9 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
         }
 
         // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        //
+        // In line with other browsers we inherit a seperate cookie URL.
+        let creation_url = cookie_url(&global);
 
         // 6.1. Let r be the result of running delete a cookie with url, name, null, "/", and true.
         let options = CookieStoreDeleteOptions {
@@ -590,7 +608,9 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
         }
 
         // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
+        //
+        // In line with other browsers we inherit a seperate cookie URL.
+        let creation_url = cookie_url(&global);
 
         // 6.1. Let r be the result of running delete a cookie with url, options["name"],
         // options["domain"], options["path"], and options["partitioned"].
@@ -621,8 +641,8 @@ impl CookieStore {
     ) -> bool {
         option.is_none_or(|value| {
             ServoUrl::parse_with_base(Some(&global.api_base_url()), value).is_ok_and(|parsed| {
-                parsed.is_equal_excluding_fragments(creation_url) &&
-                    parsed.origin() == creation_url.origin()
+                parsed.is_equal_excluding_fragments(creation_url)
+                    && parsed.origin() == creation_url.origin()
             })
         })
     }
@@ -641,8 +661,8 @@ impl CookieStore {
         let value = CookieStore::normalize(&properties.value);
 
         // 3. If name or value contain U+003B (;), any C0 control character except U+0009 TAB, or U+007F DELETE, then return failure.
-        if CookieStore::contains_control_characters(&name) ||
-            CookieStore::contains_control_characters(&value)
+        if CookieStore::contains_control_characters(&name)
+            || CookieStore::contains_control_characters(&value)
         {
             return None;
         }

@@ -39,7 +39,7 @@ use crate::dom::node::virtualmethods::{VirtualMethods, vtable_for};
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::nodelist::NodeList;
 use crate::dom::validation::{Validatable, is_barred_by_datalist_ancestor};
-use crate::dom::validitystate::{ValidationFlags, ValidityState};
+use crate::dom::validitystate::{ValidationFlags, ValidityState, ValidityStateData};
 
 #[derive(Clone, Copy, JSTraceable, MallocSizeOf, PartialEq)]
 pub(crate) enum ButtonType {
@@ -57,7 +57,7 @@ pub(crate) struct HTMLButtonElement {
     certificate_decision: Cell<Option<Uuid>>,
     form_owner: MutNullableDom<HTMLFormElement>,
     labels_node_list: MutNullableDom<NodeList>,
-    validity_state: MutNullableDom<ValidityState>,
+    validity_state: ValidityStateData,
 }
 
 impl HTMLButtonElement {
@@ -123,9 +123,10 @@ impl HTMLButtonElement {
             ButtonType::Auto => {
                 let element = self.upcast::<Element>();
 
-                !element.has_attribute(&local_name!("command")) &&
-                    !element.has_attribute(&local_name!("commandfor")) &&
-                    self.upcast::<Node>()
+                !element.has_attribute(&local_name!("command"))
+                    && !element.has_attribute(&local_name!("commandfor"))
+                    && self
+                        .upcast::<Node>()
                         .GetParentNode()
                         .is_none_or(|node| !node.is::<HTMLSelectElement>())
             },
@@ -319,7 +320,7 @@ impl HTMLButtonElementMethods<crate::DomTypeHolder> for HTMLButtonElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-cva-setcustomvalidity>
     fn SetCustomValidity(&self, cx: &mut JSContext, error: DOMString) {
-        self.validity_state(cx).set_custom_error_message(cx, error);
+        self.set_custom_error_message(cx, error);
     }
 }
 
@@ -370,8 +371,7 @@ impl HTMLButtonElement {
             ButtonType::Auto
         };
         self.button_type.set(value);
-        self.validity_state(cx)
-            .perform_validation_and_update(cx, ValidationFlags::all());
+        self.perform_validation_and_update(cx, ValidationFlags::all());
 
         if let Some(form) = self.form_owner_unrooted(cx.no_gc()) {
             form.invalidate_default_button(cx.no_gc());
@@ -497,8 +497,7 @@ impl VirtualMethods for HTMLButtonElement {
             ),
             local_name!("form") => {
                 self.form_attribute_mutated(cx, mutation);
-                self.validity_state(cx)
-                    .perform_validation_and_update(cx, ValidationFlags::empty());
+                self.perform_validation_and_update(cx, ValidationFlags::empty());
             },
             _ => {},
         }
@@ -528,25 +527,17 @@ impl Validatable for HTMLButtonElement {
         self.upcast()
     }
 
-    fn validity_state(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
-        self.validity_state
-            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
-    }
-
-    fn satisfies_constraints(&self) -> bool {
-        let Some(validity_state) = self.validity_state.get() else {
-            return true;
-        };
-        validity_state.invalid_flags().is_empty()
+    fn validity_data(&self) -> &ValidityStateData {
+        &self.validity_state
     }
 
     fn is_instance_validatable(&self, no_gc: &NoGC) -> bool {
         // https://html.spec.whatwg.org/multipage/#the-button-element%3Abarred-from-constraint-validation
         // https://html.spec.whatwg.org/multipage/#enabling-and-disabling-form-controls%3A-the-disabled-attribute%3Abarred-from-constraint-validation
         // https://html.spec.whatwg.org/multipage/#the-datalist-element%3Abarred-from-constraint-validation
-        self.is_submit_button() &&
-            !self.is_form_element_disabled() &&
-            !is_barred_by_datalist_ancestor(no_gc, self.upcast())
+        self.is_submit_button()
+            && !self.is_form_element_disabled()
+            && !is_barred_by_datalist_ancestor(no_gc, self.upcast())
     }
 }
 

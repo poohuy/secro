@@ -8,17 +8,33 @@ use std::time::Duration;
 use std::{fmt, vec};
 
 use image::codecs::{bmp, gif, ico, jpeg, png, webp};
-use image::error::ImageFormatHint;
 use image::metadata::LoopCount;
-use image::{
-    AnimationDecoder, DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageResult, Limits,
-};
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageResult, Limits};
 use log::debug;
 
+use crate::cur_decoder::RustIcoDecoder;
 use crate::{
     CorsStatus, ImageFrame, ImageMetadata, PixelFormat, RasterImage, Repeat,
     rgba8_premultiply_inplace,
 };
+
+/// Image formats supported by Servo
+#[derive(Debug)]
+pub enum ImageFormat {
+    Gif,
+    Jpeg,
+    Png,
+    WebP,
+    Bmp,
+    Ico,
+    Cur,
+}
+
+impl fmt::Display for ImageFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self)
+    }
+}
 
 enum GenericImageDecoder<'a> {
     Apng(Box<png::ApngDecoder<Cursor<&'a [u8]>>>),
@@ -28,6 +44,7 @@ enum GenericImageDecoder<'a> {
     Jpeg(Box<jpeg::JpegDecoder<Cursor<&'a [u8]>>>),
     Bmp(Box<bmp::BmpDecoder<Cursor<&'a [u8]>>>),
     Ico(Box<ico::IcoDecoder<Cursor<&'a [u8]>>>),
+    Cur(Box<RustIcoDecoder>),
 }
 
 impl<'a> std::fmt::Debug for GenericImageDecoder<'a> {
@@ -40,6 +57,7 @@ impl<'a> std::fmt::Debug for GenericImageDecoder<'a> {
             Self::Jpeg(_) => f.debug_tuple("Jpeg").finish(),
             Self::Bmp(_) => f.debug_tuple("Bmp").finish(),
             Self::Ico(_) => f.debug_tuple("Ico").finish(),
+            Self::Cur(_) => f.debug_tuple("Cur").finish(),
         }
     }
 }
@@ -58,6 +76,7 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Jpeg(d) => d.dimensions(),
             GenericImageDecoder::Bmp(d) => d.dimensions(),
             GenericImageDecoder::Ico(d) => d.dimensions(),
+            GenericImageDecoder::Cur(d) => d.dimensions(),
         }
     }
 
@@ -72,6 +91,7 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Jpeg(d) => d.color_type(),
             GenericImageDecoder::Bmp(d) => d.color_type(),
             GenericImageDecoder::Ico(d) => d.color_type(),
+            GenericImageDecoder::Cur(d) => d.color_type(),
         }
     }
 
@@ -89,6 +109,7 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Jpeg(d) => d.read_image(buf),
             GenericImageDecoder::Bmp(d) => d.read_image(buf),
             GenericImageDecoder::Ico(d) => d.read_image(buf),
+            GenericImageDecoder::Cur(d) => d.read_image(buf),
         }
     }
 
@@ -103,6 +124,7 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Jpeg(d) => d.read_image_boxed(buf),
             GenericImageDecoder::Bmp(d) => d.read_image_boxed(buf),
             GenericImageDecoder::Ico(d) => d.read_image_boxed(buf),
+            GenericImageDecoder::Cur(d) => d.read_image_boxed(buf),
         }
     }
 
@@ -117,6 +139,7 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Jpeg(d) => d.icc_profile(),
             GenericImageDecoder::Bmp(d) => d.icc_profile(),
             GenericImageDecoder::Ico(d) => d.icc_profile(),
+            GenericImageDecoder::Cur(d) => d.icc_profile(),
         }
     }
 
@@ -131,6 +154,7 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Jpeg(d) => d.exif_metadata(),
             GenericImageDecoder::Bmp(d) => d.exif_metadata(),
             GenericImageDecoder::Ico(d) => d.exif_metadata(),
+            GenericImageDecoder::Cur(d) => d.exif_metadata(),
         }
     }
 
@@ -145,6 +169,7 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Jpeg(d) => d.xmp_metadata(),
             GenericImageDecoder::Bmp(d) => d.xmp_metadata(),
             GenericImageDecoder::Ico(d) => d.xmp_metadata(),
+            GenericImageDecoder::Cur(d) => d.xmp_metadata(),
         }
     }
 
@@ -159,6 +184,7 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Jpeg(d) => d.iptc_metadata(),
             GenericImageDecoder::Bmp(d) => d.iptc_metadata(),
             GenericImageDecoder::Ico(d) => d.iptc_metadata(),
+            GenericImageDecoder::Cur(d) => d.iptc_metadata(),
         }
     }
 }
@@ -185,7 +211,7 @@ impl<'a> AnimationDecoder<'a> for GenericImageDecoder<'a> {
 }
 
 #[derive(Debug)]
-/// Servo Default Image decoder using image-rs for decoding.
+/// Servo Default Image decoder using image-rs and rust-ico for decoding.
 pub(crate) struct DefaultImageDecoder<'a> {
     decoder: GenericImageDecoder<'a>,
 }
@@ -215,6 +241,9 @@ fn checked_decoder<D: ImageDecoder>(mut decoder: D) -> ImageResult<D> {
 impl<'a> ServoImageDecoder<'a> for DefaultImageDecoder<'a> {
     fn make_decoder(format: ImageFormat, buffer: &'a [u8]) -> ImageResult<Self> {
         let reader = Cursor::new(buffer);
+        // TODO: We should allow for passing in optional limits, ie. size limits.
+        // Limits can be set for a particular image being decoded.
+        // For example, cursor icons have smaller size limit
         let decoder = match format {
             ImageFormat::Png => {
                 let limits = Limits::default();
@@ -241,10 +270,8 @@ impl<'a> ServoImageDecoder<'a> for DefaultImageDecoder<'a> {
             ImageFormat::Ico => {
                 GenericImageDecoder::Ico(Box::new(checked_decoder(ico::IcoDecoder::new(reader)?)?))
             },
-            _ => {
-                return Err(ImageError::Unsupported(
-                    ImageFormatHint::Exact(format).into(),
-                ));
+            ImageFormat::Cur => {
+                GenericImageDecoder::Cur(Box::new(checked_decoder(RustIcoDecoder::new(buffer)?)?))
             },
         };
         Ok(DefaultImageDecoder { decoder })
@@ -254,10 +281,11 @@ impl<'a> ServoImageDecoder<'a> for DefaultImageDecoder<'a> {
         match &self.decoder {
             GenericImageDecoder::Apng(_) | GenericImageDecoder::Gif(_) => true,
             GenericImageDecoder::Webp(decoder) => decoder.has_animation(),
-            GenericImageDecoder::Png(_) |
-            GenericImageDecoder::Jpeg(_) |
-            GenericImageDecoder::Bmp(_) |
-            GenericImageDecoder::Ico(_) => false,
+            GenericImageDecoder::Png(_)
+            | GenericImageDecoder::Jpeg(_)
+            | GenericImageDecoder::Bmp(_)
+            | GenericImageDecoder::Ico(_) => false,
+            GenericImageDecoder::Cur(_) => false,
         }
     }
 
@@ -351,11 +379,11 @@ fn collect_animation(
         let (width, height) = decoded.buffer().dimensions();
         // These codecs return complete, composited canvases. WebRender uses the
         // same descriptor dimensions for every frame in the shared buffer.
-        if width == 0 ||
-            height == 0 ||
-            decoded.left() != 0 ||
-            decoded.top() != 0 ||
-            canvas.is_some_and(|size| size != (width, height))
+        if width == 0
+            || height == 0
+            || decoded.left() != 0
+            || decoded.top() != 0
+            || canvas.is_some_and(|size| size != (width, height))
         {
             return None;
         }
@@ -404,15 +432,15 @@ mod tests {
         let pixels =
             DynamicImage::ImageRgba8(RgbaImage::from_pixel(16, 16, Rgba([32, 64, 96, 255])));
         for format in [
-            ImageFormat::Png,
-            ImageFormat::Jpeg,
-            ImageFormat::Gif,
-            ImageFormat::WebP,
-            ImageFormat::Bmp,
-            ImageFormat::Ico,
+            image::ImageFormat::Png,
+            image::ImageFormat::Jpeg,
+            image::ImageFormat::Gif,
+            image::ImageFormat::WebP,
+            image::ImageFormat::Bmp,
+            image::ImageFormat::Ico,
         ] {
             let mut encoded = Cursor::new(Vec::new());
-            if format == ImageFormat::Jpeg {
+            if format == image::ImageFormat::Jpeg {
                 DynamicImage::ImageRgb8(pixels.to_rgb8())
                     .write_to(&mut encoded, format)
                     .unwrap();
@@ -429,6 +457,26 @@ mod tests {
                 "{format:?}"
             );
         }
+    }
+
+    #[test]
+    fn cursor_directory_decodes_a_small_image_and_checks_its_budget() {
+        let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(2, 2, Rgba([7, 9, 13, 255])));
+        let mut encoded = Cursor::new(Vec::new());
+        image
+            .write_to(&mut encoded, image::ImageFormat::Ico)
+            .unwrap();
+        let mut bytes = encoded.into_inner();
+        bytes[2..4].copy_from_slice(&2u16.to_le_bytes());
+        bytes[10..14].fill(0);
+        let raster = crate::load_from_memory(&bytes, CorsStatus::Unsafe).unwrap();
+        assert_eq!((raster.metadata.width, raster.metadata.height), (2, 2));
+        assert_eq!(raster.first_frame().bytes, [7, 9, 13, 255].repeat(4));
+        bytes[4..6].copy_from_slice(&257u16.to_le_bytes());
+        assert!(RustIcoDecoder::new(&bytes).is_err());
+        bytes[4..6].copy_from_slice(&1u16.to_le_bytes());
+        bytes[14..18].copy_from_slice(&(4 * 1024 * 1024 + 1u32).to_le_bytes());
+        assert!(RustIcoDecoder::new(&bytes).is_err());
     }
 
     #[test]
@@ -465,7 +513,7 @@ mod tests {
 
     #[test]
     fn partial_or_mismatched_animation_is_discarded() {
-        let interrupted = ImageError::IoError(std::io::ErrorKind::UnexpectedEof.into());
+        let interrupted = image::ImageError::IoError(std::io::ErrorKind::UnexpectedEof.into());
         let offset = Frame::from_parts(
             frame(2, 1).into_buffer(),
             1,

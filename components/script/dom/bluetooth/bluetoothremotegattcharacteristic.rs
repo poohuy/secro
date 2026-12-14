@@ -33,11 +33,11 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::{Promise, RootedPromise};
 
-// Maximum length of an attribute value.
-// https://www.bluetooth.org/DocMan/handlers/DownloadDoc.ashx?doc_id=286439 (Vol. 3, page 2169)
+/// Maximum length of an attribute value.
+/// <https://www.bluetooth.org/DocMan/handlers/DownloadDoc.ashx?doc_id=286439> (Vol. 3, page 2169)
 pub(crate) const MAXIMUM_ATTRIBUTE_LENGTH: usize = 512;
 
-// https://webbluetoothcg.github.io/web-bluetooth/#bluetoothremotegattcharacteristic
+/// <https://webbluetoothcg.github.io/web-bluetooth/#bluetoothremotegattcharacteristic>
 #[dom_struct]
 pub(crate) struct BluetoothRemoteGATTCharacteristic {
     eventtarget: EventTarget,
@@ -219,9 +219,9 @@ impl BluetoothRemoteGATTCharacteristicMethods<crate::DomTypeHolder>
         // TODO: Step 7: Implement the `connection-checking-wrapper` algorithm for BluetoothRemoteGATTServer.
 
         // Step 7.1.
-        if !(self.Properties().Write() ||
-            self.Properties().WriteWithoutResponse() ||
-            self.Properties().AuthenticatedSignedWrites())
+        if !(self.Properties().Write()
+            || self.Properties().WriteWithoutResponse()
+            || self.Properties().AuthenticatedSignedWrites())
         {
             p.reject_error(cx, NotSupported(None));
             return p;

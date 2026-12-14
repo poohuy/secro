@@ -2,8 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-#![cfg_attr(crown, allow(crown::jscontext_first_arg))]
-
 use dom_struct::dom_struct;
 use euclid::default::{Size2D, Transform2D};
 use js::context::JSContext;
@@ -60,8 +58,8 @@ impl CanvasPattern {
         }
     }
     pub(crate) fn new(
-        global: &GlobalScope,
         cx: &mut JSContext,
+        global: &GlobalScope,
         surface_data: Snapshot,
         surface_size: Size2D<u32>,
         repeat: RepetitionStyle,
@@ -93,12 +91,12 @@ impl CanvasPatternMethods<crate::DomTypeHolder> for CanvasPattern {
         // Step 2. If one or more of matrix's m11 element, m12 element, m21
         // element, m22 element, m41 element, or m42 element are infinite or
         // NaN, then return.
-        if !matrix.m11.is_finite() ||
-            !matrix.m12.is_finite() ||
-            !matrix.m21.is_finite() ||
-            !matrix.m22.is_finite() ||
-            !matrix.m31.is_finite() ||
-            !matrix.m32.is_finite()
+        if !matrix.m11.is_finite()
+            || !matrix.m12.is_finite()
+            || !matrix.m21.is_finite()
+            || !matrix.m22.is_finite()
+            || !matrix.m31.is_finite()
+            || !matrix.m32.is_finite()
         {
             return Ok(());
         }

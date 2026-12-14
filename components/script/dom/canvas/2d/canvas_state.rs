@@ -2,8 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-#![cfg_attr(crown, allow(crown::jscontext_first_arg))]
-
 use std::cell::Cell;
 use std::fmt;
 use std::str::FromStr;
@@ -14,10 +12,7 @@ use cssparser::Parser;
 use cssparser::color::clamp_unit_f32;
 use euclid::default::{Point2D, Rect, Size2D, Transform2D};
 use euclid::{Vector2D, vec2};
-use fonts::{
-    FontBaseline, FontContext, FontGroup, FontIdentifier, FontMetrics, FontRef, ShapingFlags,
-    ShapingOptions,
-};
+use fonts::{FontContext, FontGroup, FontIdentifier, FontRef, ShapingFlags, ShapingOptions};
 use icu_locale_core::LanguageIdentifier;
 use js::context::{JSContext, NoGC};
 use net_traits::image_cache::{ImageCache, ImageResponse};
@@ -90,9 +85,6 @@ use crate::dom::node::{Node, NodeTraits};
 use crate::dom::offscreencanvas::OffscreenCanvas;
 use crate::dom::paintworkletglobalscope::PaintWorkletGlobalScope;
 use crate::dom::textmetrics::TextMetrics;
-
-const HANGING_BASELINE_DEFAULT: f64 = 0.8;
-const IDEOGRAPHIC_BASELINE_DEFAULT: f64 = 0.5;
 
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 #[derive(Clone, JSTraceable, MallocSizeOf)]
@@ -1394,16 +1386,16 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createlineargradient>
     pub(super) fn create_linear_gradient(
         &self,
-        global: &GlobalScope,
         cx: &mut JSContext,
+        global: &GlobalScope,
         x0: Finite<f64>,
         y0: Finite<f64>,
         x1: Finite<f64>,
         y1: Finite<f64>,
     ) -> DomRoot<CanvasGradient> {
         CanvasGradient::new(
-            global,
             cx,
+            global,
             CanvasGradientStyle::Linear(LinearGradientStyle::new(*x0, *y0, *x1, *y1, Vec::new())),
         )
     }
@@ -1412,8 +1404,8 @@ impl CanvasState {
     #[expect(clippy::too_many_arguments)]
     pub(super) fn create_radial_gradient(
         &self,
-        global: &GlobalScope,
         cx: &mut JSContext,
+        global: &GlobalScope,
         x0: Finite<f64>,
         y0: Finite<f64>,
         r0: Finite<f64>,
@@ -1428,8 +1420,8 @@ impl CanvasState {
         }
 
         Ok(CanvasGradient::new(
-            global,
             cx,
+            global,
             CanvasGradientStyle::Radial(RadialGradientStyle::new(
                 *x0,
                 *y0,
@@ -1445,8 +1437,8 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createpattern>
     pub(super) fn create_pattern(
         &self,
-        global: &GlobalScope,
         cx: &mut JSContext,
+        global: &GlobalScope,
         image: CanvasImageSource,
         mut repetition: DOMString,
     ) -> Fallible<Option<DomRoot<CanvasPattern>>> {
@@ -1520,8 +1512,8 @@ impl CanvasState {
         if let Ok(rep) = RepetitionStyle::from_str(&repetition.str()) {
             let size = snapshot.size();
             Ok(Some(CanvasPattern::new(
-                global,
                 cx,
+                global,
                 snapshot,
                 size.cast(),
                 rep,
@@ -1604,9 +1596,9 @@ impl CanvasState {
         max_width: Option<f64>,
     ) {
         // Step 1: If any of the arguments are infinite or NaN, then return.
-        if !x.is_finite() ||
-            !y.is_finite() ||
-            max_width.is_some_and(|max_width| !max_width.is_finite())
+        if !x.is_finite()
+            || !y.is_finite()
+            || max_width.is_some_and(|max_width| !max_width.is_finite())
         {
             return;
         }
@@ -1653,9 +1645,9 @@ impl CanvasState {
         max_width: Option<f64>,
     ) {
         // Step 1: If any of the arguments are infinite or NaN, then return.
-        if !x.is_finite() ||
-            !y.is_finite() ||
-            max_width.is_some_and(|max_width| !max_width.is_finite())
+        if !x.is_finite()
+            || !y.is_finite()
+            || max_width.is_some_and(|max_width| !max_width.is_finite())
         {
             return;
         }
@@ -1695,10 +1687,10 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#textmetrics>
     pub(super) fn measure_text(
         &self,
+        cx: &mut JSContext,
         global: &GlobalScope,
         canvas: Option<&HTMLCanvasElement>,
         text: DOMString,
-        cx: &mut JSContext,
     ) -> DomRoot<TextMetrics> {
         // > Step 1: If maxWidth was provided but is less than or equal to zero or equal to NaN, then return an empty array.0
         // Max width is not provided for `measureText()`.
@@ -1722,7 +1714,7 @@ impl CanvasState {
         let font_group = font_context.font_group(font_style);
         let Some(font) = font_group.first(font_context) else {
             warn!("Could not measure canvas text, because there was no first font.");
-            return TextMetrics::new(global, cx, 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.);
+            return TextMetrics::new(cx, global, 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.);
         };
         let ascent = font.horizontal_metrics().ascent.to_f64_px();
         let descent = font.horizontal_metrics().descent.to_f64_px();
@@ -1744,15 +1736,6 @@ impl CanvasState {
             .reduce(|a, b| a.union(&b))
             .unwrap_or_default();
 
-        let baseline = font.baseline().unwrap_or_else(|| FontBaseline {
-            hanging_baseline: (ascent * HANGING_BASELINE_DEFAULT) as f32,
-            ideographic_baseline: (-descent * IDEOGRAPHIC_BASELINE_DEFAULT) as f32,
-            alphabetic_baseline: 0.,
-        });
-        let ideographic_baseline = baseline.ideographic_baseline as f64;
-        let alphabetic_baseline = baseline.alphabetic_baseline as f64;
-        let hanging_baseline = baseline.hanging_baseline as f64;
-
         let state = self.state.borrow();
         let anchor_x = match state.text_align {
             CanvasTextAlign::End => total_advance,
@@ -1760,18 +1743,12 @@ impl CanvasState {
             CanvasTextAlign::Right => total_advance,
             _ => 0.,
         } as f64;
-        let anchor_y = match state.text_baseline {
-            CanvasTextBaseline::Top => ascent,
-            CanvasTextBaseline::Hanging => hanging_baseline,
-            CanvasTextBaseline::Ideographic => ideographic_baseline,
-            CanvasTextBaseline::Middle => (ascent - descent) / 2.,
-            CanvasTextBaseline::Alphabetic => alphabetic_baseline,
-            CanvasTextBaseline::Bottom => -descent,
-        };
 
+        let baselines = font.horizontal_baselines();
+        let anchor_y = anchor_from_baseline_and_font(state.text_baseline, &font);
         TextMetrics::new(
-            global,
             cx,
+            global,
             total_advance as f64,
             anchor_x - bounding_box.min_x(),
             bounding_box.max_x() - anchor_x,
@@ -1781,9 +1758,9 @@ impl CanvasState {
             descent + anchor_y,
             ascent - anchor_y,
             descent + anchor_y,
-            hanging_baseline - anchor_y,
-            alphabetic_baseline - anchor_y,
-            ideographic_baseline - anchor_y,
+            baselines.hanging.to_f64_px() - anchor_y,
+            baselines.alphabetic.to_f64_px() - anchor_y,
+            baselines.ideographic_under.to_f64_px() - anchor_y,
         )
     }
 
@@ -2195,14 +2172,14 @@ impl CanvasState {
         dw: f64,
         dh: f64,
     ) -> ErrorResult {
-        if !(sx.is_finite() &&
-            sy.is_finite() &&
-            sw.is_finite() &&
-            sh.is_finite() &&
-            dx.is_finite() &&
-            dy.is_finite() &&
-            dw.is_finite() &&
-            dh.is_finite())
+        if !(sx.is_finite()
+            && sy.is_finite()
+            && sw.is_finite()
+            && sh.is_finite()
+            && dx.is_finite()
+            && dy.is_finite()
+            && dw.is_finite()
+            && dh.is_finite())
         {
             return Ok(());
         }
@@ -2341,12 +2318,12 @@ impl CanvasState {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-transform>
     pub(super) fn transform(&self, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) {
-        if !(a.is_finite() &&
-            b.is_finite() &&
-            c.is_finite() &&
-            d.is_finite() &&
-            e.is_finite() &&
-            f.is_finite())
+        if !(a.is_finite()
+            && b.is_finite()
+            && c.is_finite()
+            && d.is_finite()
+            && e.is_finite()
+            && f.is_finite())
         {
             return;
         }
@@ -2358,8 +2335,8 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-gettransform>
     pub(super) fn get_transform(
         &self,
-        global: &GlobalScope,
         cx: &mut JSContext,
+        global: &GlobalScope,
     ) -> DomRoot<DOMMatrix> {
         let transform = self.state.safe_borrow_mut(cx.no_gc()).transform;
         DOMMatrix::new(cx, global, true, transform.to_3d())
@@ -2368,12 +2345,12 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-settransform>
     pub(super) fn set_transform(&self, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) {
         // Step 1. If any of the arguments are infinite or NaN, then return.
-        if !a.is_finite() ||
-            !b.is_finite() ||
-            !c.is_finite() ||
-            !d.is_finite() ||
-            !e.is_finite() ||
-            !f.is_finite()
+        if !a.is_finite()
+            || !b.is_finite()
+            || !c.is_finite()
+            || !d.is_finite()
+            || !e.is_finite()
+            || !f.is_finite()
         {
             return;
         }
@@ -2391,12 +2368,12 @@ impl CanvasState {
         // Step 2. If one or more of matrix's m11 element, m12 element, m21
         // element, m22 element, m41 element, or m42 element are infinite or
         // NaN, then return.
-        if !matrix.m11.is_finite() ||
-            !matrix.m12.is_finite() ||
-            !matrix.m21.is_finite() ||
-            !matrix.m22.is_finite() ||
-            !matrix.m31.is_finite() ||
-            !matrix.m32.is_finite()
+        if !matrix.m11.is_finite()
+            || !matrix.m12.is_finite()
+            || !matrix.m21.is_finite()
+            || !matrix.m22.is_finite()
+            || !matrix.m31.is_finite()
+            || !matrix.m32.is_finite()
         {
             return Ok(());
         }
@@ -2573,11 +2550,7 @@ impl CanvasState {
         }
 
         // > Step 7: Find the anchor point for the line of text.
-        let start = self.find_anchor_point_for_line_of_text(
-            origin,
-            first_font.horizontal_metrics(),
-            total_advance,
-        );
+        let start = self.find_anchor_point_for_line_of_text(origin, first_font, total_advance);
 
         // > Step 8: Let result be an array constructed by iterating over each glyph in the inline box
         // > from left to right (if any), adding to the array, for each glyph, the shape of the glyph
@@ -2635,8 +2608,8 @@ impl CanvasState {
                 next_char,
                 language_for_fallback,
             );
-            if !is_variation_selector(character) &&
-                !current_text_run.script_and_font_compatible(script, &font)
+            if !is_variation_selector(character)
+                && !current_text_run.script_and_font_compatible(script, &font)
             {
                 let previous_text_run = std::mem::replace(
                     &mut current_text_run,
@@ -2668,7 +2641,7 @@ impl CanvasState {
     fn find_anchor_point_for_line_of_text(
         &self,
         origin: Point2D<f64>,
-        metrics: &FontMetrics,
+        font: FontRef,
         width: f64,
     ) -> Point2D<f64> {
         let state = self.state.borrow();
@@ -2690,19 +2663,23 @@ impl CanvasState {
             CanvasTextAlign::Right => -width,
             _ => 0.,
         };
-
-        let ascent = metrics.ascent.to_f64_px();
-        let descent = metrics.descent.to_f64_px();
-        let anchor_y = match self.text_baseline() {
-            CanvasTextBaseline::Top => ascent,
-            CanvasTextBaseline::Hanging => ascent * HANGING_BASELINE_DEFAULT,
-            CanvasTextBaseline::Ideographic => -descent * IDEOGRAPHIC_BASELINE_DEFAULT,
-            CanvasTextBaseline::Middle => (ascent - descent) / 2.,
-            CanvasTextBaseline::Alphabetic => 0.,
-            CanvasTextBaseline::Bottom => -descent,
-        };
-
+        let anchor_y = anchor_from_baseline_and_font(self.text_baseline(), &font);
         origin + Vector2D::new(anchor_x, anchor_y)
+    }
+}
+
+fn anchor_from_baseline_and_font(baseline: CanvasTextBaseline, font: &FontRef) -> f64 {
+    let metrics = font.horizontal_metrics();
+    let ascent = metrics.ascent.to_f64_px();
+    let descent = metrics.descent.to_f64_px();
+    let baselines = font.horizontal_baselines();
+    match baseline {
+        CanvasTextBaseline::Top => ascent,
+        CanvasTextBaseline::Hanging => baselines.hanging.to_f64_px(),
+        CanvasTextBaseline::Ideographic => baselines.ideographic_under.to_f64_px(),
+        CanvasTextBaseline::Middle => (ascent - descent) / 2.,
+        CanvasTextBaseline::Alphabetic => baselines.alphabetic.to_f64_px(),
+        CanvasTextBaseline::Bottom => -descent,
     }
 }
 
@@ -2945,10 +2922,11 @@ fn adjust_canvas_size(size: Size2D<u64>) -> Size2D<u64> {
     // Max width/height to 65535 in CSS pixels.
     const MAX_CANVAS_SIZE: u64 = 65535;
 
-    if !size.is_empty() &&
-        size.greater_than(Size2D::new(MAX_CANVAS_SIZE, MAX_CANVAS_SIZE))
-            .none() &&
-        size.area() < MAX_CANVAS_AREA
+    if !size.is_empty()
+        && size
+            .greater_than(Size2D::new(MAX_CANVAS_SIZE, MAX_CANVAS_SIZE))
+            .none()
+        && size.area() < MAX_CANVAS_AREA
     {
         size
     } else {

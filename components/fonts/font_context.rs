@@ -53,7 +53,8 @@ use style::values::specified::font::VariantAlternates;
 use url::Url;
 use uuid::Uuid;
 use webrender_api::{
-    FontInstanceFlags, FontInstanceKey, FontInstancePlatformOptions, FontKey, FontVariation,
+    FontInstanceFlags, FontInstanceKey, FontInstanceOptions, FontInstancePlatformOptions, FontKey,
+    FontVariation,
 };
 
 use crate::font::{Font, FontFamilyDescriptor, FontGroup, FontRef, FontSearchScope};
@@ -72,7 +73,7 @@ pub(crate) struct FontParameters {
     pub(crate) font_key: FontKey,
     pub(crate) pt_size: Au,
     pub(crate) variations: Vec<FontVariation>,
-    pub(crate) flags: FontInstanceFlags,
+    pub(crate) font_instance_options: FontInstanceOptions,
     pub(crate) platform_options: FontInstancePlatformOptions,
 }
 
@@ -382,8 +383,8 @@ impl FontContext {
         // Use a shared system font cache, but only when this `FontTemplate` doesn't have a font-face
         // rule (isn't a `font-face: local()` font).
         let is_shareable_system_font =
-            matches!(&*font_template.identifier(), FontIdentifier::Local(..)) &&
-                font_template.borrow().font_face_rule.is_none();
+            matches!(&*font_template.identifier(), FontIdentifier::Local(..))
+                && font_template.borrow().font_face_rule.is_none();
         let system_font_cache = self.system_font_service_proxy.system_font_cache();
         if is_shareable_system_font && let Some(font) = system_font_cache.lock().get(&cache_key) {
             fonts.insert(cache_key, font.clone());
@@ -483,13 +484,14 @@ impl FontContext {
         &self,
         font: &Font,
         painter_id: PainterId,
+        extra_font_instance_flags: FontInstanceFlags,
     ) -> FontInstanceKey {
         let font_template_identifier = font.template.identifier();
         match &*font_template_identifier {
             FontIdentifier::Local(_) => self.system_font_service_proxy.get_system_font_instance(
                 font.template.identifier().to_owned(),
                 font.descriptor.pt_size,
-                font.webrender_font_instance_flags(),
+                font.webrender_font_instance_options(extra_font_instance_flags),
                 font.webrender_font_instance_platform_options(),
                 font.webrender_variations(),
                 painter_id,
@@ -498,7 +500,7 @@ impl FontContext {
                 .create_web_font_instance(
                     font.template.clone(),
                     font.descriptor.pt_size,
-                    font.webrender_font_instance_flags(),
+                    font.webrender_font_instance_options(extra_font_instance_flags),
                     font.webrender_font_instance_platform_options(),
                     font.webrender_variations(),
                     painter_id,
@@ -510,7 +512,7 @@ impl FontContext {
         &self,
         font_template: FontTemplateRef,
         pt_size: Au,
-        flags: FontInstanceFlags,
+        font_instance_options: FontInstanceOptions,
         platform_options: FontInstancePlatformOptions,
         variations: Vec<FontVariation>,
         painter_id: PainterId,
@@ -537,7 +539,7 @@ impl FontContext {
             font_key,
             pt_size,
             variations: variations.clone(),
-            flags,
+            font_instance_options,
             platform_options,
         };
         *self
@@ -552,7 +554,7 @@ impl FontContext {
                     font_instance_key,
                     font_key,
                     pt_size.to_f32_px(),
-                    flags,
+                    font_instance_options,
                     platform_options,
                     variations,
                 );
@@ -577,10 +579,10 @@ impl FontContext {
         if matches!(
             format_hint,
             FontFaceSourceFormat::Keyword(
-                FontFaceSourceFormatKeyword::Truetype |
-                    FontFaceSourceFormatKeyword::Opentype |
-                    FontFaceSourceFormatKeyword::Woff |
-                    FontFaceSourceFormatKeyword::Woff2
+                FontFaceSourceFormatKeyword::Truetype
+                    | FontFaceSourceFormatKeyword::Opentype
+                    | FontFaceSourceFormatKeyword::Woff
+                    | FontFaceSourceFormatKeyword::Woff2
             )
         ) {
             return true;
@@ -592,11 +594,11 @@ impl FontContext {
                 return true;
             }
 
-            return pref!(layout_css_font_variations_enabled) &&
-                (string == "truetype-variations" ||
-                    string == "opentype-variations" ||
-                    string == "woff-variations" ||
-                    string == "woff2-variations");
+            return pref!(layout_css_font_variations_enabled)
+                && (string == "truetype-variations"
+                    || string == "opentype-variations"
+                    || string == "woff-variations"
+                    || string == "woff2-variations");
         }
 
         false
@@ -764,8 +766,8 @@ impl WebFontDownloadState {
                     if self
                         .font_context
                         .number_of_loading_web_fonts
-                        .fetch_sub(1, Ordering::SeqCst) ==
-                        1
+                        .fetch_sub(1, Ordering::SeqCst)
+                        == 1
                     {
                         // This was the last loading font - we must inform the script thread that the load
                         // has finished because this an opportunity to resolve document.fonts.ready.
@@ -951,14 +953,14 @@ impl FontContextWebFontMethods for Arc<FontContext> {
 
         for subscriber in subscribers {
             // See if the font load was cancelled in the meantime
-            if let WebFontLoadInitiator::Stylesheet(stylesheet_initiator) = &subscriber.initiator &&
-                !self.is_font_active(&stylesheet_initiator.font_face_rule)
+            if let WebFontLoadInitiator::Stylesheet(stylesheet_initiator) = &subscriber.initiator
+                && !self.is_font_active(&stylesheet_initiator.font_face_rule)
             {
                 // This font load was cancelled.
                 if self
                     .number_of_loading_web_fonts
-                    .fetch_sub(1, Ordering::SeqCst) ==
-                    1
+                    .fetch_sub(1, Ordering::SeqCst)
+                    == 1
                 {
                     // This was the last loading font - we must inform the script thread that the load
                     // has finished because this an opportunity to resolve document.fonts.ready.
@@ -1096,7 +1098,7 @@ impl FontContext {
         data: &[u8],
         descriptors: CSSFontFaceDescriptors,
     ) -> Option<(LowercaseFontFamilyName, FontTemplate)> {
-        let mut bytes = fontsan::process(data)
+        let font_data = FontData::sanitized(data)
             .inspect_err(|error| {
                 debug!(
                     "Sanitiser rejected FontFace font: family={} with {error:?}",
@@ -1104,8 +1106,6 @@ impl FontContext {
                 );
             })
             .ok()?;
-        bytes.shrink_to_fit();
-        let font_data = FontData::from_vec(bytes);
 
         let identifier = FontIdentifier::ArrayBuffer(Uuid::new_v4());
         let skrifa_font = self.skrifa_font_cache().get(&identifier, || {
@@ -1138,8 +1138,8 @@ impl FontContext {
             // A script `FontFace` must load even if the same URL was already loaded for this
             // family, otherwise the load would fail with no sources left.
             .filter(|source| {
-                matches!(completion_handler, WebFontLoadInitiator::Script(_)) ||
-                    self.is_local_or_unknown_url_font(
+                matches!(completion_handler, WebFontLoadInitiator::Script(_))
+                    || self.is_local_or_unknown_url_font(
                         &css_font_face_descriptors.family_name,
                         source,
                     )
@@ -1501,8 +1501,8 @@ impl RemoteWebFontDownloader {
             font_data.len()
         );
 
-        let font_data = match fontsan::process(&font_data) {
-            Ok(bytes) => FontData::from_vec(bytes),
+        let font_data = match FontData::sanitized(&font_data) {
+            Ok(font_data) => font_data,
             Err(error) => {
                 debug!(
                     "Sanitiser rejected web font url={:?} with {error:?}",
@@ -1728,8 +1728,8 @@ impl KnownFontFaceRules {
                 // The same `@font-face` rule can appear more than once in the cascade when
                 // stylesheets share their parsed contents. If this rule was already handled
                 // earlier in this update, this copy changes nothing.
-                if known_font_faces_for_family[index_of_existing_entry_for_this_rule].generation ==
-                    self.generation
+                if known_font_faces_for_family[index_of_existing_entry_for_this_rule].generation
+                    == self.generation
                 {
                     continue;
                 }
@@ -1811,8 +1811,8 @@ fn font_face_rules_conflict(
     first_rule: &FontFaceRuleDescriptors,
     second_rule: &FontFaceRuleDescriptors,
 ) -> bool {
-    first_rule.font_width == second_rule.font_width &&
-        first_rule.font_style == second_rule.font_style &&
-        first_rule.font_weight == second_rule.font_weight &&
-        first_rule.unicode_range == second_rule.unicode_range
+    first_rule.font_width == second_rule.font_width
+        && first_rule.font_style == second_rule.font_style
+        && first_rule.font_weight == second_rule.font_weight
+        && first_rule.unicode_range == second_rule.unicode_range
 }

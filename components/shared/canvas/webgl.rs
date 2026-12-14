@@ -125,6 +125,8 @@ pub enum WebGLMsg {
         WebGLContextId,
         Size2D<u32>,
         GenericSender<Result<(), String>>,
+        /// Returns which size it was actually resized to.
+        GenericSender<Size2D<u32>>,
     ),
     /// Drops a WebGLContext.
     RemoveContext(WebGLContextId),
@@ -166,6 +168,8 @@ pub struct WebGLCreateContextResult {
     pub glsl_version: WebGLSLVersion,
     /// The GL API used by the context.
     pub api_type: GlType,
+    /// The size the context choose.
+    pub size: Size2D<u32>,
 }
 
 /// Defines the WebGL version
@@ -228,9 +232,14 @@ impl WebGLMsgSender {
         &self,
         size: Size2D<u32>,
         sender: GenericSender<Result<(), String>>,
+        size_returner: GenericSender<Size2D<u32>>,
     ) -> WebGLSendResult {
-        self.sender
-            .send(WebGLMsg::ResizeContext(self.ctx_id, size, sender))
+        self.sender.send(WebGLMsg::ResizeContext(
+            self.ctx_id,
+            size,
+            sender,
+            size_returner,
+        ))
     }
 
     #[inline]
@@ -995,9 +1004,9 @@ parameters! {
 impl TexParameter {
     pub fn required_webgl_version(self) -> WebGLVersion {
         match self {
-            Self::Float(TexParameterFloat::TextureMaxAnisotropyExt) |
-            Self::Int(TexParameterInt::TextureWrapS) |
-            Self::Int(TexParameterInt::TextureWrapT) => WebGLVersion::WebGL1,
+            Self::Float(TexParameterFloat::TextureMaxAnisotropyExt)
+            | Self::Int(TexParameterInt::TextureWrapS)
+            | Self::Int(TexParameterInt::TextureWrapT) => WebGLVersion::WebGL1,
             _ => WebGLVersion::WebGL2,
         }
     }
@@ -1170,11 +1179,11 @@ impl TexFormat {
         let gl_const = self.as_gl_constant();
         matches!(
             gl_const,
-            gl::COMPRESSED_RGB_S3TC_DXT1_EXT |
-                gl::COMPRESSED_RGBA_S3TC_DXT1_EXT |
-                gl::COMPRESSED_RGBA_S3TC_DXT3_EXT |
-                gl::COMPRESSED_RGBA_S3TC_DXT5_EXT |
-                gl_ext_constants::COMPRESSED_RGB_ETC1_WEBGL
+            gl::COMPRESSED_RGB_S3TC_DXT1_EXT
+                | gl::COMPRESSED_RGBA_S3TC_DXT1_EXT
+                | gl::COMPRESSED_RGBA_S3TC_DXT3_EXT
+                | gl::COMPRESSED_RGBA_S3TC_DXT5_EXT
+                | gl_ext_constants::COMPRESSED_RGB_ETC1_WEBGL
         )
     }
 
@@ -1182,15 +1191,15 @@ impl TexFormat {
     pub fn is_sized(&self) -> bool {
         !matches!(
             self,
-            TexFormat::DepthComponent |
-                TexFormat::DepthStencil |
-                TexFormat::Alpha |
-                TexFormat::Red |
-                TexFormat::RG |
-                TexFormat::RGB |
-                TexFormat::RGBA |
-                TexFormat::Luminance |
-                TexFormat::LuminanceAlpha
+            TexFormat::DepthComponent
+                | TexFormat::DepthStencil
+                | TexFormat::Alpha
+                | TexFormat::Red
+                | TexFormat::RG
+                | TexFormat::RGB
+                | TexFormat::RGBA
+                | TexFormat::Luminance
+                | TexFormat::LuminanceAlpha
         )
     }
 
@@ -1364,10 +1373,10 @@ impl TexFormat {
             TexFormat::DepthComponent32f => &[TexDataType::Float][..],
             TexFormat::Depth24Stencil8 => &[TexDataType::UnsignedInt248][..],
             TexFormat::Depth32fStencil8 => &[TexDataType::Float32UnsignedInt248Rev][..],
-            TexFormat::CompressedRgbS3tcDxt1 |
-            TexFormat::CompressedRgbaS3tcDxt1 |
-            TexFormat::CompressedRgbaS3tcDxt3 |
-            TexFormat::CompressedRgbaS3tcDxt5 => &[TexDataType::UnsignedByte][..],
+            TexFormat::CompressedRgbS3tcDxt1
+            | TexFormat::CompressedRgbaS3tcDxt1
+            | TexFormat::CompressedRgbaS3tcDxt3
+            | TexFormat::CompressedRgbaS3tcDxt5 => &[TexDataType::UnsignedByte][..],
             _ => &[][..],
         }
     }
@@ -1385,24 +1394,24 @@ impl TexFormat {
                 TexDataType::UnsignedShort4444,
                 TexDataType::UnsignedShort5551,
             ],
-            TexFormat::LuminanceAlpha |
-            TexFormat::Luminance |
-            TexFormat::Alpha |
-            TexFormat::R8 |
-            TexFormat::R8ui |
-            TexFormat::RG8 |
-            TexFormat::RG8ui |
-            TexFormat::RGB8 |
-            TexFormat::SRGB8 |
-            TexFormat::RGB8ui |
-            TexFormat::RGBA8 |
-            TexFormat::SRGB8Alpha8 |
-            TexFormat::RGBA8ui => &[TexDataType::UnsignedByte],
-            TexFormat::R16f |
-            TexFormat::RG16f |
-            TexFormat::RGB9E5 |
-            TexFormat::RGB16f |
-            TexFormat::RGBA16f => &[TexDataType::HalfFloat, TexDataType::Float],
+            TexFormat::LuminanceAlpha
+            | TexFormat::Luminance
+            | TexFormat::Alpha
+            | TexFormat::R8
+            | TexFormat::R8ui
+            | TexFormat::RG8
+            | TexFormat::RG8ui
+            | TexFormat::RGB8
+            | TexFormat::SRGB8
+            | TexFormat::RGB8ui
+            | TexFormat::RGBA8
+            | TexFormat::SRGB8Alpha8
+            | TexFormat::RGBA8ui => &[TexDataType::UnsignedByte],
+            TexFormat::R16f
+            | TexFormat::RG16f
+            | TexFormat::RGB9E5
+            | TexFormat::RGB16f
+            | TexFormat::RGBA16f => &[TexDataType::HalfFloat, TexDataType::Float],
             TexFormat::R32f | TexFormat::RG32f | TexFormat::RGB32f | TexFormat::RGBA32f => {
                 &[TexDataType::Float]
             },
@@ -1421,16 +1430,16 @@ impl TexFormat {
 
     pub fn required_webgl_version(self) -> WebGLVersion {
         match self {
-            TexFormat::DepthComponent |
-            TexFormat::Alpha |
-            TexFormat::RGB |
-            TexFormat::RGBA |
-            TexFormat::Luminance |
-            TexFormat::LuminanceAlpha |
-            TexFormat::CompressedRgbS3tcDxt1 |
-            TexFormat::CompressedRgbaS3tcDxt1 |
-            TexFormat::CompressedRgbaS3tcDxt3 |
-            TexFormat::CompressedRgbaS3tcDxt5 => WebGLVersion::WebGL1,
+            TexFormat::DepthComponent
+            | TexFormat::Alpha
+            | TexFormat::RGB
+            | TexFormat::RGBA
+            | TexFormat::Luminance
+            | TexFormat::LuminanceAlpha
+            | TexFormat::CompressedRgbS3tcDxt1
+            | TexFormat::CompressedRgbaS3tcDxt1
+            | TexFormat::CompressedRgbaS3tcDxt3
+            | TexFormat::CompressedRgbaS3tcDxt5 => WebGLVersion::WebGL1,
             _ => WebGLVersion::WebGL2,
         }
     }
@@ -1456,61 +1465,61 @@ impl TexFormat {
     pub fn component_type(self) -> Option<TexComponentType> {
         use TexComponentType::*;
         Some(match self {
-            TexFormat::R8 |
-            TexFormat::RG8 |
-            TexFormat::RGB8 |
-            TexFormat::SRGB8 |
-            TexFormat::RGB565 |
-            TexFormat::RGBA8 |
-            TexFormat::SRGB8Alpha8 |
-            TexFormat::RGB5A1 |
-            TexFormat::RGBA4 |
-            TexFormat::RGB10A2 => UnsignedNormalized,
-            TexFormat::R8SNorm |
-            TexFormat::RG8SNorm |
-            TexFormat::RGB8SNorm |
-            TexFormat::RGBA8SNorm => SignedNormalized,
-            TexFormat::R16f |
-            TexFormat::R32f |
-            TexFormat::RG16f |
-            TexFormat::RG32f |
-            TexFormat::R11fG11fB10f |
-            TexFormat::RGB9E5 |
-            TexFormat::RGB16f |
-            TexFormat::RGB32f |
-            TexFormat::RGBA16f |
-            TexFormat::RGBA32f |
-            TexFormat::Alpha16f |
-            TexFormat::Alpha32f |
-            TexFormat::Luminance16f |
-            TexFormat::Luminance32f |
-            TexFormat::LuminanceAlpha16f |
-            TexFormat::LuminanceAlpha32f => Float,
-            TexFormat::R8i |
-            TexFormat::R16i |
-            TexFormat::R32i |
-            TexFormat::RG8i |
-            TexFormat::RG16i |
-            TexFormat::RG32i |
-            TexFormat::RGB8i |
-            TexFormat::RGB16i |
-            TexFormat::RGB32i |
-            TexFormat::RGBA8i |
-            TexFormat::RGBA16i |
-            TexFormat::RGBA32i => SignedInt,
-            TexFormat::R8ui |
-            TexFormat::R16ui |
-            TexFormat::R32ui |
-            TexFormat::RG8ui |
-            TexFormat::RG16ui |
-            TexFormat::RG32ui |
-            TexFormat::RGB8ui |
-            TexFormat::RGB16ui |
-            TexFormat::RGB32ui |
-            TexFormat::RGBA8ui |
-            TexFormat::RGB10A2ui |
-            TexFormat::RGBA16ui |
-            TexFormat::RGBA32ui => UnsignedInt,
+            TexFormat::R8
+            | TexFormat::RG8
+            | TexFormat::RGB8
+            | TexFormat::SRGB8
+            | TexFormat::RGB565
+            | TexFormat::RGBA8
+            | TexFormat::SRGB8Alpha8
+            | TexFormat::RGB5A1
+            | TexFormat::RGBA4
+            | TexFormat::RGB10A2 => UnsignedNormalized,
+            TexFormat::R8SNorm
+            | TexFormat::RG8SNorm
+            | TexFormat::RGB8SNorm
+            | TexFormat::RGBA8SNorm => SignedNormalized,
+            TexFormat::R16f
+            | TexFormat::R32f
+            | TexFormat::RG16f
+            | TexFormat::RG32f
+            | TexFormat::R11fG11fB10f
+            | TexFormat::RGB9E5
+            | TexFormat::RGB16f
+            | TexFormat::RGB32f
+            | TexFormat::RGBA16f
+            | TexFormat::RGBA32f
+            | TexFormat::Alpha16f
+            | TexFormat::Alpha32f
+            | TexFormat::Luminance16f
+            | TexFormat::Luminance32f
+            | TexFormat::LuminanceAlpha16f
+            | TexFormat::LuminanceAlpha32f => Float,
+            TexFormat::R8i
+            | TexFormat::R16i
+            | TexFormat::R32i
+            | TexFormat::RG8i
+            | TexFormat::RG16i
+            | TexFormat::RG32i
+            | TexFormat::RGB8i
+            | TexFormat::RGB16i
+            | TexFormat::RGB32i
+            | TexFormat::RGBA8i
+            | TexFormat::RGBA16i
+            | TexFormat::RGBA32i => SignedInt,
+            TexFormat::R8ui
+            | TexFormat::R16ui
+            | TexFormat::R32ui
+            | TexFormat::RG8ui
+            | TexFormat::RG16ui
+            | TexFormat::RG32ui
+            | TexFormat::RGB8ui
+            | TexFormat::RGB16ui
+            | TexFormat::RGB32ui
+            | TexFormat::RGBA8ui
+            | TexFormat::RGB10A2ui
+            | TexFormat::RGBA16ui
+            | TexFormat::RGBA32ui => UnsignedInt,
             _ => return None,
         })
     }
@@ -1535,21 +1544,21 @@ impl TexFormat {
             },
             TexFormat::RG16f | TexFormat::RG16i | TexFormat::RG16ui => [16, 16, 0, 0],
             TexFormat::RG32f | TexFormat::RG32i | TexFormat::RG32ui => [32, 32, 0, 0],
-            TexFormat::RGB8 |
-            TexFormat::SRGB8 |
-            TexFormat::RGB8SNorm |
-            TexFormat::RGB8i |
-            TexFormat::RGB8ui => [8, 8, 8, 0],
+            TexFormat::RGB8
+            | TexFormat::SRGB8
+            | TexFormat::RGB8SNorm
+            | TexFormat::RGB8i
+            | TexFormat::RGB8ui => [8, 8, 8, 0],
             TexFormat::RGB565 => [5, 6, 5, 0],
             TexFormat::R11fG11fB10f => [11, 11, 10, 0],
             TexFormat::RGB9E5 => [9, 9, 9, 0],
             TexFormat::RGB16f | TexFormat::RGB16i | TexFormat::RGB16ui => [16, 16, 16, 0],
             TexFormat::RGB32f | TexFormat::RGB32i | TexFormat::RGB32ui => [32, 32, 32, 0],
-            TexFormat::RGBA8 |
-            TexFormat::SRGB8Alpha8 |
-            TexFormat::RGBA8SNorm |
-            TexFormat::RGBA8i |
-            TexFormat::RGBA8ui => [8, 8, 8, 8],
+            TexFormat::RGBA8
+            | TexFormat::SRGB8Alpha8
+            | TexFormat::RGBA8SNorm
+            | TexFormat::RGBA8i
+            | TexFormat::RGBA8ui => [8, 8, 8, 8],
             TexFormat::RGB5A1 => [5, 5, 5, 1],
             TexFormat::RGBA4 => [4, 4, 4, 4],
             TexFormat::RGB10A2 | TexFormat::RGB10A2ui => [10, 10, 10, 2],
@@ -1615,16 +1624,16 @@ impl TexDataType {
             TexDataType::Byte => SizedDataType::Int8,
             TexDataType::UnsignedByte => SizedDataType::Uint8,
             TexDataType::Short => SizedDataType::Int16,
-            TexDataType::UnsignedShort |
-            TexDataType::UnsignedShort4444 |
-            TexDataType::UnsignedShort5551 |
-            TexDataType::UnsignedShort565 => SizedDataType::Uint16,
+            TexDataType::UnsignedShort
+            | TexDataType::UnsignedShort4444
+            | TexDataType::UnsignedShort5551
+            | TexDataType::UnsignedShort565 => SizedDataType::Uint16,
             TexDataType::Int => SizedDataType::Int32,
-            TexDataType::UnsignedInt |
-            TexDataType::UnsignedInt10f11f11fRev |
-            TexDataType::UnsignedInt2101010Rev |
-            TexDataType::UnsignedInt5999Rev |
-            TexDataType::UnsignedInt248 => SizedDataType::Uint32,
+            TexDataType::UnsignedInt
+            | TexDataType::UnsignedInt10f11f11fRev
+            | TexDataType::UnsignedInt2101010Rev
+            | TexDataType::UnsignedInt5999Rev
+            | TexDataType::UnsignedInt248 => SizedDataType::Uint32,
             TexDataType::HalfFloat => SizedDataType::Uint16,
             TexDataType::Float | TexDataType::Float32UnsignedInt248Rev => SizedDataType::Float32,
         }
@@ -1635,16 +1644,16 @@ impl TexDataType {
         use self::*;
         match *self {
             TexDataType::Byte | TexDataType::UnsignedByte => 1,
-            TexDataType::Short |
-            TexDataType::UnsignedShort |
-            TexDataType::UnsignedShort4444 |
-            TexDataType::UnsignedShort5551 |
-            TexDataType::UnsignedShort565 => 2,
-            TexDataType::Int |
-            TexDataType::UnsignedInt |
-            TexDataType::UnsignedInt10f11f11fRev |
-            TexDataType::UnsignedInt2101010Rev |
-            TexDataType::UnsignedInt5999Rev => 4,
+            TexDataType::Short
+            | TexDataType::UnsignedShort
+            | TexDataType::UnsignedShort4444
+            | TexDataType::UnsignedShort5551
+            | TexDataType::UnsignedShort565 => 2,
+            TexDataType::Int
+            | TexDataType::UnsignedInt
+            | TexDataType::UnsignedInt10f11f11fRev
+            | TexDataType::UnsignedInt2101010Rev
+            | TexDataType::UnsignedInt5999Rev => 4,
             TexDataType::UnsignedInt248 => 4,
             TexDataType::Float => 4,
             TexDataType::HalfFloat => 2,
@@ -1677,12 +1686,12 @@ impl TexDataType {
 
     pub fn required_webgl_version(self) -> WebGLVersion {
         match self {
-            TexDataType::UnsignedByte |
-            TexDataType::UnsignedShort4444 |
-            TexDataType::UnsignedShort5551 |
-            TexDataType::UnsignedShort565 |
-            TexDataType::Float |
-            TexDataType::HalfFloat => WebGLVersion::WebGL1,
+            TexDataType::UnsignedByte
+            | TexDataType::UnsignedShort4444
+            | TexDataType::UnsignedShort5551
+            | TexDataType::UnsignedShort565
+            | TexDataType::Float
+            | TexDataType::HalfFloat => WebGLVersion::WebGL1,
             _ => WebGLVersion::WebGL2,
         }
     }

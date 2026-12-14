@@ -8,7 +8,8 @@ interfaces. The host application supplies the window and handles user permission
 prompts.
 
 The source is derived from Servo revision
-`b26e81f4f32e7cd643887098132c3dfa87e592fb`. Fork changes include partitioning
+`b26e81f4f32e7cd643887098132c3dfa87e592fb` and incorporates selected engine updates
+through `70d181a98ecbac4f3b3e7f31f6d60b4e877b489c`. Fork changes include partitioning
 of cookies and the HTTP cache by top-level site, isolation of private-profile
 storage, and permission checks for connections to local network addresses.
 Give each application its own profile and cache directories when embedding.

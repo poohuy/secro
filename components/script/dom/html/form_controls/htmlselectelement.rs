@@ -11,7 +11,7 @@ use std::iter;
 use dom_struct::dom_struct;
 use embedder_traits::{EmbedderControlRequest, MouseButton, SelectElementRequest};
 use embedder_traits::{SelectElementOption, SelectElementOptionOrOptgroup};
-use html5ever::{local_name, LocalName, Prefix};
+use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use script_bindings::cell::{DomRefCell, Ref};
@@ -59,7 +59,7 @@ use crate::dom::shadowroot::ua_shadowroot::{CreateUAShadowRootForSelf, UAShadowR
 use crate::dom::text::Text;
 use crate::dom::types::{FocusEvent, HTMLDataListElement, MouseEvent};
 use crate::dom::validation::{is_barred_by_datalist_ancestor, Validatable};
-use crate::dom::validitystate::{ValidationFlags, ValidityState};
+use crate::dom::validitystate::{ValidationFlags, ValidityState, ValidityStateData};
 use crate::dom::node::virtualmethods::VirtualMethods;
 
 const DEFAULT_SELECT_SIZE: u32 = 0;
@@ -131,7 +131,7 @@ pub(crate) struct HTMLSelectElement {
     labels_node_list: MutNullableDom<NodeList>,
     /// <https://html.spec.whatwg.org/multipage/#user-validity>
     user_validity: Cell<bool>,
-    validity_state: MutNullableDom<ValidityState>,
+    validity_state: ValidityStateData,
     shadow_tree: DomRefCell<Option<ShadowTree>>,
 }
 
@@ -291,8 +291,8 @@ impl HTMLSelectElement {
             self.list_of_options(no_gc)
                 .next()
                 .filter(|node| {
-                    node.Value().is_empty() &&
-                        !has_ancestor_optgroup_between_self_and_select(no_gc, node.upcast())
+                    node.Value().is_empty()
+                        && !has_ancestor_optgroup_between_self_and_select(no_gc, node.upcast())
                 })
                 .map(|node| node.as_rooted())
         } else {
@@ -301,8 +301,7 @@ impl HTMLSelectElement {
     }
 
     fn update_related_validity_states(&self, cx: &mut JSContext) {
-        self.validity_state(cx)
-            .perform_validation_and_update(cx, ValidationFlags::VALUE_MISSING);
+        self.perform_validation_and_update(cx, ValidationFlags::VALUE_MISSING);
         self.update_user_valid_state(cx.no_gc());
     }
 
@@ -386,9 +385,9 @@ impl HTMLSelectElement {
 
         // Step 6. If lastSelectedOption is null, firstEnabledOption is not null, and select's
         // display size is 1:
-        if last_selected.is_none() &&
-            let Some(first_enabled) = first_enabled &&
-            self.display_size() == 1
+        if last_selected.is_none()
+            && let Some(first_enabled) = first_enabled
+            && self.display_size() == 1
         {
             // Step 6.1. Set firstEnabledOption's selectedness to true.
             first_enabled.set_selectedness(no_gc, true);
@@ -592,8 +591,8 @@ impl HTMLSelectElement {
 
             if let Some(first_selected) = first_selected {
                 first_selected.set_selectedness(cx.no_gc(), true);
-            } else if self.display_size() == 1 &&
-                let Some(first_enabled) = first_enabled
+            } else if self.display_size() == 1
+                && let Some(first_enabled) = first_enabled
             {
                 first_enabled.set_selectedness(cx.no_gc(), true);
             }
@@ -936,7 +935,7 @@ impl HTMLSelectElementMethods<crate::DomTypeHolder> for HTMLSelectElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-cva-setcustomvalidity>
     fn SetCustomValidity(&self, cx: &mut JSContext, error: DOMString) {
-        self.validity_state(cx).set_custom_error_message(cx, error);
+        self.set_custom_error_message(cx, error);
     }
 }
 
@@ -1024,8 +1023,8 @@ impl VirtualMethods for HTMLSelectElement {
 
     fn handle_event(&self, cx: &mut js::context::JSContext, event: &Event) {
         self.super_type().unwrap().handle_event(cx, event);
-        if let Some(event) = event.downcast::<FocusEvent>() &&
-            *event.upcast::<Event>().type_() != *"blur"
+        if let Some(event) = event.downcast::<FocusEvent>()
+            && *event.upcast::<Event>().type_() != *"blur"
         {
             self.owner_document()
                 .embedder_controls()
@@ -1033,13 +1032,13 @@ impl VirtualMethods for HTMLSelectElement {
         }
 
         // https://html.spec.whatwg.org/multipage/#select-open-picker
-        if event.IsTrusted() &&
-            !self
+        if event.IsTrusted()
+            && !self
                 .upcast::<HTMLElement>()
-                .is_form_element_disabled(cx.no_gc()) &&
-            let Some(mouse_event) = event.downcast::<MouseEvent>() &&
-            mouse_event.button() == MouseButton::Primary &&
-            *event.type_() == *"mousedown"
+                .is_form_element_disabled(cx.no_gc())
+            && let Some(mouse_event) = event.downcast::<MouseEvent>()
+            && mouse_event.button() == MouseButton::Primary
+            && *event.type_() == *"mousedown"
         {
             self.show_menu(cx);
         }
@@ -1069,16 +1068,8 @@ impl Validatable for HTMLSelectElement {
         self.upcast()
     }
 
-    fn validity_state(&self, cx: &mut JSContext) -> DomRoot<ValidityState> {
-        self.validity_state
-            .or_init(|| ValidityState::new(cx, &self.owner_window(), self.upcast()))
-    }
-
-    fn satisfies_constraints(&self) -> bool {
-        let Some(validity_state) = self.validity_state.get() else {
-            return true;
-        };
-        validity_state.invalid_flags().is_empty()
+    fn validity_data(&self) -> &ValidityStateData {
+        &self.validity_state
     }
 
     fn is_instance_validatable(&self, no_gc: &NoGC) -> bool {
@@ -1099,8 +1090,8 @@ impl Validatable for HTMLSelectElement {
         if validate_flags.contains(ValidationFlags::VALUE_MISSING) && self.Required() {
             let placeholder = self.get_placeholder_label_option(cx.no_gc());
             let is_value_missing = !self.list_of_options(cx.no_gc()).any(|e| {
-                e.Selected() &&
-                    placeholder
+                e.Selected()
+                    && placeholder
                         .as_ref()
                         .map(|placeholder| **placeholder != **e)
                         .unwrap_or(true)
@@ -1119,10 +1110,10 @@ fn skip_descendants_for_list_of_options(no_gc: &NoGC, node: &Node) -> bool {
     //   - node is an hr element;
     //   - node is an option element;
     //   - node is a datalist element;
-    if node.is::<HTMLSelectElement>() ||
-        node.is::<HTMLHRElement>() ||
-        node.is::<HTMLOptionElement>() ||
-        node.is::<HTMLDataListElement>()
+    if node.is::<HTMLSelectElement>()
+        || node.is::<HTMLHRElement>()
+        || node.is::<HTMLOptionElement>()
+        || node.is::<HTMLDataListElement>()
     {
         return true;
     }
@@ -1132,8 +1123,8 @@ fn skip_descendants_for_list_of_options(no_gc: &NoGC, node: &Node) -> bool {
     //
     // We shouldn't recurse into them because of the check above and `select` here is the
     // originating select element of this call.
-    if node.is::<HTMLOptGroupElement>() &&
-        has_ancestor_optgroup_between_self_and_select(no_gc, node)
+    if node.is::<HTMLOptGroupElement>()
+        && has_ancestor_optgroup_between_self_and_select(no_gc, node)
     {
         return true;
     }

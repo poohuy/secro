@@ -47,8 +47,8 @@ pub(crate) fn outdent(cx: &mut JSContext, context_object: &Document, node: &Node
     }
 
     // Step 3. If node is an indentation element:
-    if let Some(node_as_element) = node.downcast::<Element>() &&
-        node_as_element.is_indentation_element()
+    if let Some(node_as_element) = node.downcast::<Element>()
+        && node_as_element.is_indentation_element()
     {
         // Step 3.1. Unset the dir attribute of node, if any.
         node_as_element.remove_attribute_by_name(cx, &local_name!("dir"));
@@ -85,13 +85,13 @@ pub(crate) fn outdent(cx: &mut JSContext, context_object: &Document, node: &Node
     // Step 6. While current ancestor is an editable Element that is neither a simple indentation
     //         element nor an ol nor a ul, append current ancestor to ancestor list and then set
     //         current ancestor to its parent.
-    while let Some(ancestor) = current_ancestor.clone() &&
-        ancestor.is_editable(cx) &&
-        ancestor
+    while let Some(ancestor) = current_ancestor.clone()
+        && ancestor.is_editable(cx)
+        && ancestor
             .downcast::<Element>()
-            .is_some_and(|element| !element.is_simple_indentation_element()) &&
-        !ancestor.is::<HTMLOListElement>() &&
-        !ancestor.is::<HTMLUListElement>()
+            .is_some_and(|element| !element.is_simple_indentation_element())
+        && !ancestor.is::<HTMLOListElement>()
+        && !ancestor.is::<HTMLUListElement>()
     {
         current_ancestor = ancestor.GetParentNode();
         ancestor_list.push(ancestor);
@@ -99,8 +99,8 @@ pub(crate) fn outdent(cx: &mut JSContext, context_object: &Document, node: &Node
 
     // Step 7. If current ancestor is not an editable simple indentation element:
     if !current_ancestor.as_ref().is_some_and(|ancestor| {
-        ancestor.is_editable(cx) &&
-            ancestor
+        ancestor.is_editable(cx)
+            && ancestor
                 .downcast::<Element>()
                 .is_some_and(|element| element.is_simple_indentation_element())
     }) {
@@ -113,13 +113,13 @@ pub(crate) fn outdent(cx: &mut JSContext, context_object: &Document, node: &Node
         // Step 7.3. While current ancestor is an editable Element that is neither an indentation
         //           element nor an ol nor a ul, append current ancestor to ancestor list and then
         //           set current ancestor to its parent.
-        while let Some(ancestor) = current_ancestor.clone() &&
-            ancestor.is_editable(cx) &&
-            ancestor
+        while let Some(ancestor) = current_ancestor.clone()
+            && ancestor.is_editable(cx)
+            && ancestor
                 .downcast::<Element>()
-                .is_some_and(|element| !element.is_indentation_element()) &&
-            !ancestor.is::<HTMLOListElement>() &&
-            !ancestor.is::<HTMLUListElement>()
+                .is_some_and(|element| !element.is_indentation_element())
+            && !ancestor.is::<HTMLOListElement>()
+            && !ancestor.is::<HTMLUListElement>()
         {
             current_ancestor = ancestor.GetParentNode();
             ancestor_list.push(ancestor);
@@ -127,11 +127,11 @@ pub(crate) fn outdent(cx: &mut JSContext, context_object: &Document, node: &Node
     }
 
     // Step 8. If node is an ol or ul and current ancestor is not an editable indentation element:
-    if let Some(node_as_element) = node.downcast::<Element>() &&
-        (node.is::<HTMLOListElement>() || node.is::<HTMLUListElement>()) &&
-        !current_ancestor.as_ref().is_some_and(|ancestor| {
-            ancestor.is_editable(cx) &&
-                ancestor
+    if let Some(node_as_element) = node.downcast::<Element>()
+        && (node.is::<HTMLOListElement>() || node.is::<HTMLUListElement>())
+        && !current_ancestor.as_ref().is_some_and(|ancestor| {
+            ancestor.is_editable(cx)
+                && ancestor
                     .downcast::<Element>()
                     .is_some_and(|element| element.is_indentation_element())
         })
@@ -145,8 +145,8 @@ pub(crate) fn outdent(cx: &mut JSContext, context_object: &Document, node: &Node
         let children = node.children();
 
         // Step 8.3. If node has attributes, and its parent is not an ol or ul, set the tag name of node to "div".
-        if !node_as_element.attrs().borrow().is_empty() &&
-            !node.GetParentElement().is_some_and(|parent| {
+        if !node_as_element.attrs().borrow().is_empty()
+            && !node.GetParentElement().is_some_and(|parent| {
                 parent.is::<HTMLOListElement>() || parent.is::<HTMLUListElement>()
             })
         {
@@ -175,8 +175,8 @@ pub(crate) fn outdent(cx: &mut JSContext, context_object: &Document, node: &Node
 
     // Step 9. If current ancestor is not an editable indentation element, abort these steps.
     if !current_ancestor.as_ref().is_some_and(|ancestor| {
-        ancestor.is_editable(cx) &&
-            ancestor
+        ancestor.is_editable(cx)
+            && ancestor
                 .downcast::<Element>()
                 .is_some_and(|element| element.is_indentation_element())
     }) {
@@ -209,10 +209,10 @@ pub(crate) fn outdent(cx: &mut JSContext, context_object: &Document, node: &Node
 
         // Step 12.4. If target is an inline node that is not a br, and its nextSibling is a br,
         //            remove target's nextSibling from its parent.
-        if target.is_inline_node(cx) &&
-            !target.is::<HTMLBRElement>() &&
-            let Some(next_br_sibling) = target.GetNextSibling() &&
-            next_br_sibling.is::<HTMLBRElement>()
+        if target.is_inline_node(cx)
+            && !target.is::<HTMLBRElement>()
+            && let Some(next_br_sibling) = target.GetNextSibling()
+            && next_br_sibling.is::<HTMLBRElement>()
         {
             next_br_sibling.remove_self(cx);
         }
@@ -288,15 +288,15 @@ pub(crate) fn execute_outdent_command(
         type DomRootNode = DomRoot<Node>;
         if !node_list
             .last()
-            .is_some_and(|last: &DomRootNode| last.is_ancestor_of(&node)) &&
-            node.is_editable(cx) &&
-            (!node
+            .is_some_and(|last: &DomRootNode| last.is_ancestor_of(cx.no_gc(), &node))
+            && node.is_editable(cx)
+            && (!node
                 .traverse_preorder(ShadowIncluding::No)
-                .any(|node| node.is_editable(cx)) ||
-                node.is::<HTMLOListElement>() ||
-                node.is::<HTMLUListElement>() ||
-                (node.is::<HTMLLIElement>() &&
-                    node.GetParentElement().is_some_and(|parent| {
+                .any(|node| node.is_editable(cx))
+                || node.is::<HTMLOListElement>()
+                || node.is::<HTMLUListElement>()
+                || (node.is::<HTMLLIElement>()
+                    && node.GetParentElement().is_some_and(|parent| {
                         parent.is::<HTMLOListElement>() || parent.is::<HTMLUListElement>()
                     })))
         {
@@ -311,8 +311,8 @@ pub(crate) fn execute_outdent_command(
         //           ol or ul, outdent it and remove it from node list.
         // Note: This loop is combined with the outer one here so as to not require modifying the
         //       node list.
-        if (first_node.is::<HTMLOListElement>() || first_node.is::<HTMLUListElement>()) ||
-            !first_node.GetParentElement().is_some_and(|parent| {
+        if (first_node.is::<HTMLOListElement>() || first_node.is::<HTMLUListElement>())
+            || !first_node.GetParentElement().is_some_and(|parent| {
                 parent.is::<HTMLOListElement>() || parent.is::<HTMLUListElement>()
             })
         {
@@ -339,9 +339,9 @@ pub(crate) fn execute_outdent_command(
                 .last()
                 .expect("Must always have last element here.")
                 .GetNextSibling()
-                .is_some_and(|next_sibling| next_sibling == **node) &&
-                !node.is::<HTMLOListElement>() &&
-                !node.is::<HTMLUListElement>()
+                .is_some_and(|next_sibling| next_sibling == **node)
+                && !node.is::<HTMLOListElement>()
+                && !node.is::<HTMLUListElement>()
         }) {
             sublist.push(node.as_traced());
         }

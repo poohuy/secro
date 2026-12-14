@@ -30,13 +30,13 @@ use http::{HeaderMap, Method, StatusCode};
 use log::warn;
 use malloc_size_of::malloc_size_of_is_0;
 use malloc_size_of_derive::MallocSizeOf;
-use pixels::SharedRasterImage;
+use pixels::{Multiply, SharedRasterImage, transform_inplace};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use servo_base::Epoch;
 use servo_base::generic_channel::{
     GenericCallback, GenericSender, GenericSharedMemory, SendResult,
 };
-use servo_base::id::{PipelineId, WebViewId};
+use servo_base::id::{CursorId, PipelineId, WebViewId};
 use servo_geometry::{DeviceIndependentIntRect, DeviceIndependentIntSize};
 use servo_url::ServoUrl;
 use strum::{EnumMessage, IntoStaticStr};
@@ -191,11 +191,21 @@ pub enum ShutdownState {
     FinishedShuttingDown,
 }
 
-/// A cursor for the window. This is different from a CSS cursor (see
-/// `CursorKind`) in that it has no `Auto` value.
+/// Metadata for custom cursor images
+/// <https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/cursor>
+#[derive(Clone, Debug, Deserialize, PartialEq, MallocSizeOf, Serialize)]
+pub struct CursorMetadata {
+    /// URL used to retrieve the image.
+    pub url: Url,
+    /// x and y coordinates indicating the cursor hotspot; the precise position within the cursor
+    /// that is being pointed to. The numbers are in units of image pixels. They are relative to the
+    /// top left corner of the image, which corresponds to (0, 0).
+    pub hotspot: (u32, u32),
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
-pub enum Cursor {
+pub enum NamedCursor {
     None,
     #[default]
     Default,
@@ -232,6 +242,47 @@ pub enum Cursor {
     AllScroll,
     ZoomIn,
     ZoomOut,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub enum Cursor {
+    Named(NamedCursor),
+    Image(CursorId),
+}
+
+pub const MAX_CURSOR_IMAGES: usize = 64;
+pub const MAX_CURSOR_DIMENSION: u32 = 128;
+pub const MAX_CURSOR_URL_BYTES: usize = 64 * 1024;
+
+#[derive(Deserialize, Serialize)]
+pub enum CursorUpdate {
+    Register(CursorId, Image, CursorMetadata),
+    Set(Cursor),
+    Clear,
+}
+
+impl CursorUpdate {
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Register(_, image, metadata) => {
+                image.width <= MAX_CURSOR_DIMENSION
+                    && image.height <= MAX_CURSOR_DIMENSION
+                    && image
+                        .has_valid_frame((MAX_CURSOR_DIMENSION * MAX_CURSOR_DIMENSION * 4) as usize)
+                    && matches!(image.format, PixelFormat::BGRA8 | PixelFormat::RGBA8)
+                    && metadata.hotspot.0 < image.width
+                    && metadata.hotspot.1 < image.height
+                    && metadata.url.as_str().len() <= MAX_CURSOR_URL_BYTES
+            },
+            Self::Set(_) | Self::Clear => true,
+        }
+    }
+}
+
+impl Default for Cursor {
+    fn default() -> Self {
+        Cursor::Named(NamedCursor::default())
+    }
 }
 
 /// A way for Servo to request that the embedder wake up the main event loop.
@@ -441,7 +492,10 @@ impl Image {
 
     /// Check the frame and backing allocation before retaining a page icon in browser history.
     pub fn valid_for_favicon(&self) -> bool {
-        const MAX_BYTES: usize = 16 * 1024 * 1024;
+        self.has_valid_frame(16 * 1024 * 1024)
+    }
+
+    fn has_valid_frame(&self, max_bytes: usize) -> bool {
         let channels = match self.format {
             PixelFormat::K8 => 1,
             PixelFormat::KA8 => 2,
@@ -453,11 +507,23 @@ impl Image {
             .and_then(|n| n.checked_mul(channels));
         self.width > 0
             && self.height > 0
-            && self.data.len() <= MAX_BYTES
+            && self.data.len() <= max_bytes
             && self
                 .data
                 .get(self.range.clone())
                 .is_some_and(|frame| Some(frame.len()) == bytes)
+    }
+
+    /// Unmultiply a copy of the bytes belonging to the first image frame.
+    pub fn unmultiply_data(&self) -> Vec<u8> {
+        let mut image_data = self.data().to_vec();
+        transform_inplace(
+            image_data.as_mut_slice(),
+            Multiply::UnMultiply,
+            false,
+            false,
+        );
+        image_data
     }
 }
 
@@ -577,8 +643,6 @@ pub enum EmbedderMsg {
     ),
     /// Wether or not to unload a document
     AllowUnload(WebViewId, GenericSender<AllowOrDeny>),
-    /// Changes the cursor.
-    SetCursor(WebViewId, Cursor),
     /// Get the device independent window rectangle.
     GetWindowRect(WebViewId, GenericSender<DeviceIndependentIntRect>),
     /// Get the device independent screen size and available size.

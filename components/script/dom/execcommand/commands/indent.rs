@@ -39,8 +39,8 @@ pub(crate) fn indent(
         .clone();
 
     // Step 3. If first node's parent is an ol or ul:
-    if let Some(parent) = first_node.GetParentElement() &&
-        (parent.is::<HTMLOListElement>() || parent.is::<HTMLUListElement>())
+    if let Some(parent) = first_node.GetParentElement()
+        && (parent.is::<HTMLOListElement>() || parent.is::<HTMLUListElement>())
     {
         // Step 3.1. Let tag be the local name of the parent of first node.
         let tag = parent.local_name();
@@ -131,41 +131,41 @@ pub(crate) fn execute_indent_command(
     //         append node to node list.
     let mut contained_nodes = new_range.contained_nodes_rooted();
     while let Some(node) = contained_nodes.next(cx.no_gc()) {
-        if node.is_editable(cx) &&
-            (is_allowed_child(
+        if node.is_editable(cx)
+            && (is_allowed_child(
                 NodeOrString::Node(UnrootedDom::from_ref(&*node, cx.no_gc())),
                 NodeOrString::String("div".to_owned()),
             ) || is_allowed_child(
                 NodeOrString::Node(UnrootedDom::from_ref(&*node, cx.no_gc())),
                 NodeOrString::String("ol".to_owned()),
-            )) &&
-            node_list
+            ))
+            && node_list
                 .last()
-                .is_none_or(|last| !last.is_ancestor_of(&node))
+                .is_none_or(|last| !last.is_ancestor_of(cx.no_gc(), &node))
         {
             node_list.push(node);
         }
     }
 
     // Step 6. If the first visible member of node list is an li whose parent is an ol or ul:
-    if let Some(first_visible_member) = node_list.iter().find(|node| node.is_visible(cx)) &&
-        first_visible_member.is::<HTMLLIElement>() &&
-        let Some(parent) = first_visible_member.GetParentNode() &&
-        (parent.is::<HTMLOListElement>() || parent.is::<HTMLUListElement>())
+    if let Some(first_visible_member) = node_list.iter().find(|node| node.is_visible(cx))
+        && first_visible_member.is::<HTMLLIElement>()
+        && let Some(parent) = first_visible_member.GetParentNode()
+        && (parent.is::<HTMLOListElement>() || parent.is::<HTMLUListElement>())
     {
         // Step 6.1. Let sibling be node list's first visible member's previousSibling.
         let mut sibling = first_visible_member.GetPreviousSibling();
 
         // Step 6.2. While sibling is invisible, set sibling to its previousSibling.
-        while let Some(ref some_sibling) = sibling &&
-            some_sibling.is_invisible(cx)
+        while let Some(ref some_sibling) = sibling
+            && some_sibling.is_invisible(cx)
         {
             sibling = some_sibling.GetPreviousSibling();
         }
 
         // Step 6.3. If sibling is an li, normalize sublists of sibling.
-        if let Some(sibling) = sibling &&
-            sibling.is::<HTMLLIElement>()
+        if let Some(sibling) = sibling
+            && sibling.is::<HTMLLIElement>()
         {
             sibling.normalize_sublists(cx);
         }

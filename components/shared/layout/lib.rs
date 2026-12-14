@@ -34,7 +34,9 @@ use app_units::Au;
 use background_hang_monitor_api::BackgroundHangMonitorRegister;
 use bitflags::bitflags;
 pub use container_timing_record::ContainerTimingRecord;
-use embedder_traits::{Cursor, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails};
+use embedder_traits::{
+    NamedCursor, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails,
+};
 use euclid::{Point2D, Rect};
 use fonts::{FontContext, WebFontDocumentContext, WebFontSetDifference};
 pub use largest_contentful_paint_candidate::LCPCandidate;
@@ -62,6 +64,7 @@ use script_traits::{InitialScriptState, Painter, ScriptThreadMessage};
 use serde::{Deserialize, Serialize};
 use servo_arc::Arc as ServoArc;
 use servo_base::Epoch;
+use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::GenericSender;
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 use servo_base::text::{RangeAny, Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
@@ -84,6 +87,7 @@ use style::stylist::Stylist;
 #[cfg(debug_assertions)]
 use style::thread_state::{self, ThreadState};
 use style::values::computed::Overflow;
+use style::values::computed::ui::CursorImage;
 use style_traits::CSSPixel;
 use uuid::Uuid;
 use webrender_api::units::{DeviceIntSize, LayoutPoint, LayoutVector2D};
@@ -232,6 +236,7 @@ pub struct MediaFrame {
     pub image_key: webrender_api::ImageKey,
     pub width: i32,
     pub height: i32,
+    pub load_time: Option<CrossProcessInstant>,
 }
 
 pub struct MediaMetadata {
@@ -920,8 +925,9 @@ impl ImageAnimationState {
             return false;
         }
         let time_interval_since_last_update = now - self.frame_start_time;
-        let mut remain_time_interval = time_interval_since_last_update -
-            self.image
+        let mut remain_time_interval = time_interval_since_last_update
+            - self
+                .image
                 .frames
                 .get(self.active_frame)
                 .unwrap()
@@ -1000,9 +1006,11 @@ pub struct HitTestResultItem {
     /// The [`Point2D`] of the original query point relative to the
     /// node fragment rectangle.
     pub point_in_target: Point2D<f32, CSSPixel>,
-    /// The [`Cursor`] that's defined on the item that is hit by this
-    /// hit test result.
-    pub cursor: Cursor,
+    /// The [`NamedCursor`] defined on the item that is hit by this hit test result.
+    pub named_cursor: NamedCursor,
+    /// All custom cursor images defined on the item that is hit by this hit test result. These
+    /// include a hotspot and a URL.
+    pub custom_cursors: Vec<CursorImage>,
 }
 
 #[derive(Debug, Default, MallocSizeOf)]

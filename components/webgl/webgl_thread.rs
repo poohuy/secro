@@ -124,18 +124,18 @@ pub struct GLState {
 impl GLState {
     // Are we faking having no alpha / depth / stencil?
     fn fake_no_alpha(&self) -> bool {
-        self.drawing_to_default_framebuffer &
-            !self.requested_flags.contains(ContextAttributeFlags::ALPHA)
+        self.drawing_to_default_framebuffer
+            & !self.requested_flags.contains(ContextAttributeFlags::ALPHA)
     }
 
     fn fake_no_depth(&self) -> bool {
-        self.drawing_to_default_framebuffer &
-            !self.requested_flags.contains(ContextAttributeFlags::DEPTH)
+        self.drawing_to_default_framebuffer
+            & !self.requested_flags.contains(ContextAttributeFlags::DEPTH)
     }
 
     fn fake_no_stencil(&self) -> bool {
-        self.drawing_to_default_framebuffer &
-            !self
+        self.drawing_to_default_framebuffer
+            & !self
                 .requested_flags
                 .contains(ContextAttributeFlags::STENCIL)
     }
@@ -371,7 +371,7 @@ impl WebGLThread {
                 let result = self.create_webgl_context(painter_id, version, size, attributes);
 
                 result_sender
-                    .send(result.map(|(id, limits)| {
+                    .send(result.map(|(id, limits, size)| {
                         let data = self
                             .make_current_if_needed(id)
                             .expect("WebGLContext not found");
@@ -390,6 +390,7 @@ impl WebGLThread {
                             limits,
                             glsl_version,
                             api_type,
+                            size,
                         }
                     }))
                     .unwrap();
@@ -397,8 +398,8 @@ impl WebGLThread {
             WebGLMsg::SetImageKey(ctx_id, image_key) => {
                 self.handle_set_image_key(ctx_id, image_key);
             },
-            WebGLMsg::ResizeContext(ctx_id, size, sender) => {
-                let _ = sender.send(self.resize_webgl_context(ctx_id, size));
+            WebGLMsg::ResizeContext(ctx_id, size, sender, size_returner) => {
+                let _ = sender.send(self.resize_webgl_context(ctx_id, size, size_returner));
             },
             WebGLMsg::RemoveContext(ctx_id) => {
                 self.remove_webgl_context(ctx_id);
@@ -545,7 +546,7 @@ impl WebGLThread {
         webgl_version: WebGLVersion,
         requested_size: Size2D<u32>,
         attributes: GLContextAttributes,
-    ) -> Result<(WebGLContextId, webgl::GLLimits), String> {
+    ) -> Result<(WebGLContextId, webgl::GLLimits, Size2D<u32>), String> {
         debug!(
             "WebGLThread::create_webgl_context({:?}, {:?}, {:?})",
             webgl_version, requested_size, attributes
@@ -575,10 +576,10 @@ impl WebGLThread {
         // WebGL requires all contexts to be able to create framebuffers with
         // alpha, depth and stencil. So we always create a context with them,
         // and fake not having them if requested.
-        let flags = requested_flags |
-            ContextAttributeFlags::ALPHA |
-            ContextAttributeFlags::DEPTH |
-            ContextAttributeFlags::STENCIL;
+        let flags = requested_flags
+            | ContextAttributeFlags::ALPHA
+            | ContextAttributeFlags::DEPTH
+            | ContextAttributeFlags::STENCIL;
         let context_attributes = &ContextAttributes {
             version: webgl_version.to_surfman_version(api_type),
             flags,
@@ -720,7 +721,7 @@ impl WebGLThread {
             },
         );
 
-        Ok((context_id, limits))
+        Ok((context_id, limits, size))
     }
 
     /// Resizes a WebGLContext
@@ -728,6 +729,7 @@ impl WebGLThread {
         &mut self,
         context_id: WebGLContextId,
         requested_size: Size2D<u32>,
+        size_returner: GenericSender<Size2D<u32>>,
     ) -> Result<(), String> {
         self.make_current_if_needed(context_id);
 
@@ -737,6 +739,8 @@ impl WebGLThread {
 
         let size = clamp_viewport(&data.gl, requested_size);
         debug_assert_eq!(unsafe { data.gl.get_error() }, gl::NO_ERROR);
+
+        let _ = size_returner.send(size);
 
         // Check to see if any of the current framebuffer bindings are the surface we're about to
         // throw out. If so, we'll have to reset them after destroying the surface.
@@ -953,8 +957,8 @@ impl WebGLThread {
     ) -> Option<&GLContextData> {
         let data = self.contexts.get(&context_id);
 
-        if let Some(data) = data &&
-            Some(context_id) != self.bound_context_id
+        if let Some(data) = data
+            && Some(context_id) != self.bound_context_id
         {
             data.device.make_context_current(&data.ctx).unwrap();
             self.bound_context_id = Some(context_id);
@@ -969,8 +973,8 @@ impl WebGLThread {
         context_id: WebGLContextId,
     ) -> Option<&mut GLContextData> {
         let data = self.contexts.get_mut(&context_id);
-        if let Some(ref data) = data &&
-            Some(context_id) != self.bound_context_id
+        if let Some(ref data) = data
+            && Some(context_id) != self.bound_context_id
         {
             data.device.make_context_current(&data.ctx).unwrap();
             self.bound_context_id = Some(context_id);
@@ -3209,10 +3213,10 @@ fn image_to_tex_image_data(
     }
 
     match (format, data_type) {
-        (TexFormat::RGBA, TexDataType::UnsignedByte) |
-        (TexFormat::RGBAInteger, TexDataType::UnsignedByte) => pixels,
-        (TexFormat::RGB, TexDataType::UnsignedByte) |
-        (TexFormat::RGBInteger, TexDataType::UnsignedByte) => {
+        (TexFormat::RGBA, TexDataType::UnsignedByte)
+        | (TexFormat::RGBAInteger, TexDataType::UnsignedByte) => pixels,
+        (TexFormat::RGB, TexDataType::UnsignedByte)
+        | (TexFormat::RGBInteger, TexDataType::UnsignedByte) => {
             for i in 0..pixel_count {
                 let rgb = {
                     let rgb = &pixels[i * 4..i * 4 + 3];
@@ -3231,9 +3235,9 @@ fn image_to_tex_image_data(
             pixels.truncate(pixel_count);
             pixels
         },
-        (TexFormat::Luminance, TexDataType::UnsignedByte) |
-        (TexFormat::Red, TexDataType::UnsignedByte) |
-        (TexFormat::RedInteger, TexDataType::UnsignedByte) => {
+        (TexFormat::Luminance, TexDataType::UnsignedByte)
+        | (TexFormat::Red, TexDataType::UnsignedByte)
+        | (TexFormat::RedInteger, TexDataType::UnsignedByte) => {
             for i in 0..pixel_count {
                 let p = pixels[i * 4];
                 pixels[i] = p;
@@ -3253,8 +3257,8 @@ fn image_to_tex_image_data(
             pixels.truncate(pixel_count * 2);
             pixels
         },
-        (TexFormat::RG, TexDataType::UnsignedByte) |
-        (TexFormat::RGInteger, TexDataType::UnsignedByte) => {
+        (TexFormat::RG, TexDataType::UnsignedByte)
+        | (TexFormat::RGInteger, TexDataType::UnsignedByte) => {
             for i in 0..pixel_count {
                 let (r, g) = {
                     let rgba = &pixels[i * 4..i * 4 + 4];
@@ -3270,10 +3274,10 @@ fn image_to_tex_image_data(
             for i in 0..pixel_count {
                 let p = {
                     let rgba = &pixels[i * 4..i * 4 + 4];
-                    ((rgba[0] as u16 & 0xf0) << 8) |
-                        ((rgba[1] as u16 & 0xf0) << 4) |
-                        (rgba[2] as u16 & 0xf0) |
-                        ((rgba[3] as u16 & 0xf0) >> 4)
+                    ((rgba[0] as u16 & 0xf0) << 8)
+                        | ((rgba[1] as u16 & 0xf0) << 4)
+                        | (rgba[2] as u16 & 0xf0)
+                        | ((rgba[3] as u16 & 0xf0) >> 4)
                 };
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
@@ -3284,10 +3288,10 @@ fn image_to_tex_image_data(
             for i in 0..pixel_count {
                 let p = {
                     let rgba = &pixels[i * 4..i * 4 + 4];
-                    ((rgba[0] as u16 & 0xf8) << 8) |
-                        ((rgba[1] as u16 & 0xf8) << 3) |
-                        ((rgba[2] as u16 & 0xf8) >> 2) |
-                        ((rgba[3] as u16) >> 7)
+                    ((rgba[0] as u16 & 0xf8) << 8)
+                        | ((rgba[1] as u16 & 0xf8) << 3)
+                        | ((rgba[2] as u16 & 0xf8) >> 2)
+                        | ((rgba[3] as u16) >> 7)
                 };
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
@@ -3298,9 +3302,9 @@ fn image_to_tex_image_data(
             for i in 0..pixel_count {
                 let p = {
                     let rgb = &pixels[i * 4..i * 4 + 3];
-                    ((rgb[0] as u16 & 0xf8) << 8) |
-                        ((rgb[1] as u16 & 0xfc) << 3) |
-                        ((rgb[2] as u16 & 0xf8) >> 3)
+                    ((rgb[0] as u16 & 0xf8) << 8)
+                        | ((rgb[1] as u16 & 0xfc) << 3)
+                        | ((rgb[2] as u16 & 0xf8) >> 3)
                 };
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
@@ -3422,8 +3426,8 @@ fn image_to_tex_image_data(
             pixels.truncate(pixel_count * 2);
             pixels
         },
-        (TexFormat::Luminance, TexDataType::HalfFloat) |
-        (TexFormat::Red, TexDataType::HalfFloat) => {
+        (TexFormat::Luminance, TexDataType::HalfFloat)
+        | (TexFormat::Red, TexDataType::HalfFloat) => {
             for i in 0..pixel_count {
                 let p = f16::from_f32(unorm8_to_float(pixels[i * 4])).to_bits();
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
@@ -3489,10 +3493,10 @@ fn premultiply_inplace(format: TexFormat, data_type: TexDataType, pixels: &mut [
                 let a = extend_to_8_bits(pix & 0x0f);
                 NativeEndian::write_u16(
                     rgba,
-                    (((pixels::multiply_u8_color(r, a) & 0xf0) as u16) << 8) |
-                        (((pixels::multiply_u8_color(g, a) & 0xf0) as u16) << 4) |
-                        ((pixels::multiply_u8_color(b, a) & 0xf0) as u16) |
-                        ((a & 0x0f) as u16),
+                    (((pixels::multiply_u8_color(r, a) & 0xf0) as u16) << 8)
+                        | (((pixels::multiply_u8_color(g, a) & 0xf0) as u16) << 4)
+                        | ((pixels::multiply_u8_color(b, a) & 0xf0) as u16)
+                        | ((a & 0x0f) as u16),
                 );
             }
         },
@@ -3678,9 +3682,9 @@ fn read_pixels_bytes_per_pixel(format: u32, pixel_type: u32) -> usize {
     };
     match pixel_type {
         gl::UNSIGNED_SHORT_4_4_4_4 | gl::UNSIGNED_SHORT_5_5_5_1 | gl::UNSIGNED_SHORT_5_6_5 => 2,
-        gl::UNSIGNED_INT_2_10_10_10_REV |
-        gl::UNSIGNED_INT_10F_11F_11F_REV |
-        gl::UNSIGNED_INT_5_9_9_9_REV => 4,
+        gl::UNSIGNED_INT_2_10_10_10_REV
+        | gl::UNSIGNED_INT_10F_11F_11F_REV
+        | gl::UNSIGNED_INT_5_9_9_9_REV => 4,
         _ => components * bytes_per_type(pixel_type),
     }
 }

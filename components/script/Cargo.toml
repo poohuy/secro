@@ -168,7 +168,7 @@ xml5ever = { workspace = true }
 xpath = { workspace = true }
 
 [dev-dependencies]
-fonts = { workspace = true, features = ["harfrust"] }
+fonts = { workspace = true }
 
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 mozangle = { workspace = true, optional = true }

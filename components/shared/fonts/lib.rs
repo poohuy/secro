@@ -17,6 +17,7 @@ use std::sync::atomic::AtomicUsize;
 pub use font_descriptor::*;
 pub use font_identifier::*;
 pub use font_template::*;
+use fontsan::TableAction;
 use malloc_size_of_derive::MallocSizeOf;
 pub use memmap2::Mmap;
 use read_fonts::{FontRef, ReadError};
@@ -34,7 +35,6 @@ pub struct SkrifaFont {
     font: skrifa::Font,
     /// A cache of [`harfrust::ShapePlan`]s to avoid having to continually rebuild them.
     #[ignore_malloc_size_of = "Conditional compilation makes this a bit annoying."]
-    #[cfg(feature = "harfrust")]
     shape_plans: parking_lot::RwLock<Vec<Arc<harfrust::ShapePlan>>>,
 }
 
@@ -43,7 +43,6 @@ impl SkrifaFont {
         Some(
             Self {
                 font: skrifa::Font::new(source, index)?,
-                #[cfg(feature = "harfrust")]
                 shape_plans: Default::default(),
             }
             .into(),
@@ -52,7 +51,6 @@ impl SkrifaFont {
 
     /// Return a cached `ShapePlan` for the given `ShapePlanKey` or create the `ShapePlan`
     /// and add it to the cache, returning it.
-    #[cfg(feature = "harfrust")]
     pub fn shape_plan(
         &self,
         key: harfrust::ShapePlanKey,
@@ -81,7 +79,6 @@ impl From<skrifa::Font> for SkrifaFont {
     fn from(font: skrifa::Font) -> Self {
         Self {
             font,
-            #[cfg(feature = "harfrust")]
             shape_plans: Default::default(),
         }
     }
@@ -154,6 +151,19 @@ impl FontData {
     /// This is in single process mode more efficient because we do not have to copy the vector.
     pub fn from_vec(bytes: Vec<u8>) -> Self {
         Self::SharedMemory(Arc::new(GenericSharedMemory::from_vec(bytes)))
+    }
+
+    /// Create a new [`FontData`] with the given byte slice, first trying to sanitize
+    /// it with `fontsan`.
+    pub fn sanitized(bytes: &[u8]) -> Result<Self, fontsan::Error> {
+        let mut bytes = fontsan::process(bytes, &|tag| match &tag.to_be_bytes() {
+            // We always want to preserve the BASE table and it's only read by Skrifa, so it is
+            // safe to pass it through unsanitized like other browsers do.
+            b"BASE" => TableAction::Passthru,
+            _ => TableAction::Default,
+        })?;
+        bytes.shrink_to_fit();
+        Ok(Self::from_vec(bytes))
     }
 }
 

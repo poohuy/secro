@@ -101,6 +101,7 @@ impl BlockLevelCreator {
         display_inside: DisplayInside,
         contents: Contents,
         propagated_data: PropagatedBoxTreeData,
+        parent_box_style: &ComputedValues,
     ) -> Self {
         match contents {
             Contents::NonReplaced(contents) => match display_inside {
@@ -110,7 +111,8 @@ impl BlockLevelCreator {
                     // already checked that the former is not the case.
                     // TODO(#39932): empty flags are wrong when propagating `overflow` to the viewport.
                     if !info.style.establishes_block_formatting_context(
-                        FragmentFlags::empty()
+                        FragmentFlags::empty(),
+                        parent_box_style,
                     ) =>
                 {
                     Self::SameFormattingContextBlock(
@@ -216,8 +218,8 @@ impl BlockContainer {
     ) -> BlockContainer {
         let mut builder = BlockContainerBuilder::new(context, info, propagated_data);
 
-        if is_list_item &&
-            let Some((marker_info, marker_contents)) = crate::lists::make_marker(context, info)
+        if is_list_item
+            && let Some((marker_info, marker_contents)) = crate::lists::make_marker(context, info)
         {
             match marker_info.style.get_list_style_position() {
                 ListStylePosition::Inside => {
@@ -573,8 +575,8 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
             inline_builder.push_soft_wrap_opportunity();
         }
 
-        if is_list_item &&
-            let Some((marker_info, marker_contents)) =
+        if is_list_item
+            && let Some((marker_info, marker_contents)) =
                 crate::lists::make_marker(self.context, info)
         {
             // Ignore `list-style-position` here:
@@ -606,6 +608,7 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
             display_inside,
             contents,
             propagated_data,
+            &self.info.style,
         );
         let job = BlockLevelJob {
             info: info.clone(),
@@ -685,8 +688,8 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
         contents: Contents,
         box_slot: BoxSlot<'dom>,
     ) {
-        if let Some(builder) = self.inline_formatting_context_builder.as_mut() &&
-            !builder.is_empty
+        if let Some(builder) = self.inline_formatting_context_builder.as_mut()
+            && !builder.is_empty
         {
             let constructor = || {
                 ArcRefCell::new(FloatBox::construct(

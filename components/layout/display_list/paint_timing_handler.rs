@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use app_units::Au;
-use euclid::Rect;
+use euclid::{Rect, Size2D};
 use layout_api::{ContainerTimingRecord, LCPCandidate};
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::display_list::PaintTimingReport;
@@ -18,7 +18,7 @@ use servo_geometry::FastLayoutTransform;
 use servo_url::ServoUrl;
 use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
-use webrender_api::units::{LayoutRect, LayoutSize};
+use webrender_api::units::{LayoutPixel, LayoutRect, LayoutSize};
 
 use super::painted_region::PaintedRegion;
 use crate::fragment_tree::{BaseFragment, FragmentFlags, Tag};
@@ -162,7 +162,7 @@ pub(crate) struct PaintTimingHandler {
     /// Counter for generating unique LCP candidate UUIDs.
     lcp_next_uuid: u64,
     /// Largest visual size reported for the lifetime of this document.
-    largest_lcp_area: f32,
+    largest_lcp_area: usize,
     /// New candidate to hand to script after this display list is built.
     pending_lcp_candidate: Option<LCPCandidate>,
     /// The set of image nodes that have been reported as LCP candidates.
@@ -195,7 +195,7 @@ impl PaintTimingHandler {
             is_document_contentful: false,
             previously_reported_paints: PaintTimingReport::default(),
             lcp_next_uuid: 0,
-            largest_lcp_area: 0.0,
+            largest_lcp_area: 0,
             pending_lcp_candidate: None,
             viewport_rect: LayoutRect::from_size(viewport_size),
             reported_image_nodes: HashSet::new(),
@@ -207,6 +207,13 @@ impl PaintTimingHandler {
             container_timing_pending: FxHashMap::default(),
             dirty_containers: FxHashSet::default(),
         }
+    }
+
+    /// Returns a next id for a new largest-contentful-paint candidate.
+    fn next_lcp_candidate_id(&mut self) -> LCPCandidateID {
+        let id = LCPCandidateID(self.lcp_next_uuid);
+        self.lcp_next_uuid += 1;
+        id
     }
 
     /// Marks the current display list as containing a paintable item.
@@ -302,13 +309,17 @@ impl PaintTimingHandler {
         &self,
         intersection_rect: LayoutRect,
         candidate_type: LCPCandidateType<'_>,
-    ) -> Option<f32> {
+    ) -> Option<(usize, Size2D<u32, LayoutPixel>)> {
         // Step 1. Let width be intersectionRect's width, rounded up to the
         // nearest integer.
+        let mut width = intersection_rect.width().ceil();
+
         // Step 2. Let height be intersectionRect's height, rounded up to the
         // nearest integer.
+        let mut height = intersection_rect.height().ceil();
+
         // Step 3. Let size be width * height.
-        let mut size = intersection_rect.area();
+        let mut size = width * height;
 
         // Step 4. Let root be document's browsing context's top-level browsing
         // context's active document.
@@ -355,10 +366,14 @@ impl PaintTimingHandler {
 
             // Step 8.6: Set width to intersectingClientContentRect's width,
             // rounded up to the nearest integer.
+            width = intersecting_client_content_rect.width().ceil();
+
             // Step 8.7: Set height to intersectingClientContentRect's height,
             // rounded up to the nearest integer.
+            height = intersecting_client_content_rect.height().ceil();
+
             // Step 8.8: Set size to width * height.
-            size = intersecting_client_content_rect.area();
+            size = width * height;
 
             // Step 8.9: Let naturalArea be imageRequest's natural width * imageRequest's natural height.
             if let (Some(natural_width), Some(natural_height)) =
@@ -387,7 +402,7 @@ impl PaintTimingHandler {
 
         // Step 9: Return an effective visual size result with size set to size,
         // width set to width, and height set to height.
-        Some(size)
+        Some((size as usize, Size2D::new(width as u32, height as u32)))
     }
 
     /// <https://www.w3.org/TR/largest-contentful-paint/#compute-a-new-largest-contentful-paint-candidate>
@@ -437,24 +452,23 @@ impl PaintTimingHandler {
                 self.effective_visual_size(intersection_rect, LCPCandidateType::Image(&record));
 
             // Step 4.5. If result is null, continue.
-            let Some(result) = result else {
+            let Some((size, dimensions)) = result else {
                 continue;
             };
             // Step 4.6. If result's size is less than or equal to
             // largestSize, continue.
-            if result <= largest_size {
+            if size <= largest_size {
                 continue;
             }
 
             // Step 4.7. Set largestSize to result’s size.
-            largest_size = result;
+            largest_size = size;
 
             // Step 4.8. Set newCandidate to be a new largest contentful paint candidate ...
-            let uuid = self.lcp_next_uuid;
-            self.lcp_next_uuid += 1;
             new_candidate = Some(LCPCandidate::new(
-                LCPCandidateID(uuid),
-                result as usize,
+                self.next_lcp_candidate_id(),
+                size,
+                dimensions,
                 record.url,
                 record.tag.map(|tag| tag.node),
                 record.load_time,
@@ -495,24 +509,23 @@ impl PaintTimingHandler {
             let result = self.effective_visual_size(intersection_rect, LCPCandidateType::Text);
 
             // Step 5.5. If result is null, continue.
-            let Some(result) = result else {
+            let Some((size, dimensions)) = result else {
                 continue;
             };
             // Step 5.6. If result's size is less than or equal to
             // largestSize, continue.
-            if result <= largest_size {
+            if size <= largest_size {
                 continue;
             }
 
             // Step 5.7. Set largestSize to result’s size.
-            largest_size = result;
+            largest_size = size;
 
             // Step 5.8. Set newCandidate to be a new largest contentful paint candidate ...
-            let uuid = self.lcp_next_uuid;
-            self.lcp_next_uuid += 1;
             new_candidate = Some(LCPCandidate::new(
-                LCPCandidateID(uuid),
-                result as usize,
+                self.next_lcp_candidate_id(),
+                size,
+                dimensions,
                 None,
                 Some(record.tag.node),
                 None,

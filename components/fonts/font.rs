@@ -15,11 +15,12 @@ use euclid::default::Rect;
 use euclid::num::Zero;
 use font_types::{BigEndian, F48Dot16, NameId};
 use fonts_traits::tag::{CBDT, COLR, ITAL, SBIX, SLNT, WDTH, WGHT};
-use fonts_traits::{FontDescriptor, SkrifaFont};
+use fonts_traits::{FontDescriptor, FontFaceRuleInfo, FontTemplateDescriptor, SkrifaFont};
 use hashlink::LruCache;
 use icu_locale_core::subtags::Language;
 use icu_properties::props::{EnumeratedProperty, GeneralCategory};
 use log::debug;
+use malloc_size_of::MallocConditionalSizeOf;
 use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::RwLock;
 use read_fonts::TableProvider;
@@ -27,10 +28,10 @@ use read_fonts::collections::int_set::Domain;
 use read_fonts::types::Tag;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use servo_arc::Arc as ServoArc;
 use servo_base::id::PainterId;
 use servo_base::text::{UnicodeBlock, UnicodeBlockMethod};
 use skrifa::font::Variation;
-use skrifa::font::attribute::Weight;
 use smallvec::SmallVec;
 use style::Atom;
 use style::computed_values::font_optical_sizing::T as FontOpticalSizing;
@@ -41,12 +42,13 @@ use style::values::computed::font::{
     FamilyName, FontFamilyNameSyntax, GenericFontFamily, SingleFontFamily,
 };
 use style::values::computed::{
-    FontFeatureSettings, FontStyle, FontSynthesis, FontVariantEastAsian, FontVariantLigatures,
-    FontVariantNumeric, FontWeight,
+    FontFeatureSettings, FontStyle, FontSynthesis, FontSynthesisStyle, FontVariantEastAsian,
+    FontVariantLigatures, FontVariantNumeric, FontWeight,
 };
 use unicode_script::Script;
 use webrender_api::{
-    FontInstanceFlags, FontInstanceKey, FontInstancePlatformOptions, FontVariation,
+    FontInstanceFlags, FontInstanceKey, FontInstanceOptions, FontInstancePlatformOptions,
+    FontVariation, SyntheticItalics,
 };
 
 use crate::font_context::SkrifaFontCache;
@@ -73,7 +75,7 @@ const MAXIMUM_SHAPE_CACHE_ENTRIES: usize = 4096;
 
 /// The orientation of a requested [`FontMetrics`]: either horizontal or vertical.
 #[derive(Clone, Copy, PartialEq)]
-pub enum FontMetricsType {
+pub enum TypographicMode {
     Horizontal,
     Vertical,
 }
@@ -193,9 +195,9 @@ impl FontMetrics {
     /// Whether or not the block metrics of the two `FontMetrics` instances differ in a way
     /// that requires the resulting block size of a containing inline box to change.
     pub fn block_metrics_meaningfully_differ(&self, other: &Self) -> bool {
-        self.ascent != other.ascent ||
-            self.descent != other.descent ||
-            self.line_height != other.line_height
+        self.ascent != other.ascent
+            || self.descent != other.descent
+            || self.line_height != other.line_height
     }
 }
 
@@ -227,18 +229,34 @@ impl malloc_size_of::MallocSizeOf for CachedShapeData {
             .iter()
             .map(|(key, value)| key.size_of(ops) + (*value).size_of(ops))
             .sum::<usize>();
-        self.glyph_advances.size_of(ops) +
-            self.glyph_bounds.size_of(ops) +
-            self.glyph_indices.size_of(ops) +
-            shaped_text_size
+        self.glyph_advances.size_of(ops)
+            + self.glyph_bounds.size_of(ops)
+            + self.glyph_indices.size_of(ops)
+            + shaped_text_size
     }
 }
 
 pub struct Font {
     pub(crate) handle: PlatformFont,
     pub(crate) template: FontTemplateRef,
+
+    /// The horizontal [`FontMetrics`] of this [`Font`], calculated lazily and cached.
     horizontal_metrics: OnceLock<Arc<FontMetrics>>,
+
+    /// The horizontal [`BaselineSet`] of this [`Font`], calculated lazily and cached. All values
+    /// are measured from the alphabetic baseline (which is always zero for horizontal metrics).
+    /// Positive values move toward the top of the line and negative values move toward the bottom
+    /// of the line.
+    horizontal_baselines: OnceLock<Arc<BaselineSet>>,
+
+    /// The vertical [`FontMetrics`] of this [`Font`], calculated lazily and cached.
     vertical_metrics: OnceLock<Arc<FontMetrics>>,
+
+    /// The vertical [`BaselineSet`] of this [`Font`], calculated lazily and cached.
+    /// All values are measured from the glyph origin, with positive values moving toward the
+    /// top of the line and negative values moving toward the bottom of the line.
+    vertical_baselines: OnceLock<Arc<BaselineSet>>,
+
     pub descriptor: FontDescriptor,
 
     /// The data for this font. And the index of the font within the data (in case it's a TTC)
@@ -258,7 +276,11 @@ pub struct Font {
 
     shaper: OnceLock<Shaper>,
     cached_shape_data: RwLock<CachedShapeData>,
-    font_instance_key: RwLock<FxHashMap<PainterId, FontInstanceKey>>,
+
+    /// A map of [`FontInstanceKey`]s keyed by [`PainterId`] and extra [`FontInstanceFlags`] added
+    /// by layout. Layout may need to add extra flags when it needs to rotate fonts for vertical
+    /// writing modes.
+    font_instance_key: RwLock<FxHashMap<(PainterId, FontInstanceFlags), FontInstanceKey>>,
 
     /// If this is a synthesized small caps font, then this font reference is for
     /// the version of the font used to replace lowercase ASCII letters. It's up
@@ -275,6 +297,9 @@ pub struct Font {
     /// This is the name as it is declared in the `name` table, *not* the name provided by the system
     /// font service.
     family_name: OnceLock<Result<Atom, NoUsableFamilyName>>,
+
+    /// Whether or not synthetic oblique is applied to this font.
+    synthetic_oblique: bool,
 }
 
 /// An error indicating that the `name` table contained no usable family names.
@@ -296,21 +321,14 @@ impl malloc_size_of::MallocSizeOf for Font {
     fn size_of(&self, ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
         // TODO: Collect memory usage for platform fonts and for shapers.
         // This skips the template, because they are already stored in the template cache.
-
-        let metrics_size = self
-            .horizontal_metrics
-            .get()
-            .map_or(0, |metrics| metrics.size_of(ops));
-
-        let vertical_metrics_size = self
-            .vertical_metrics
-            .get()
-            .map_or(0, |metrics| metrics.size_of(ops));
-        metrics_size +
-            vertical_metrics_size +
-            self.descriptor.size_of(ops) +
-            self.cached_shape_data.read().size_of(ops) +
-            self.font_instance_key
+        self.horizontal_metrics.conditional_size_of(ops)
+            + self.horizontal_baselines.conditional_size_of(ops)
+            + self.vertical_metrics.conditional_size_of(ops)
+            + self.vertical_baselines.conditional_size_of(ops)
+            + self.descriptor.size_of(ops)
+            + self.cached_shape_data.read().size_of(ops)
+            + self
+                .font_instance_key
                 .read()
                 .values()
                 .map(|key| key.size_of(ops))
@@ -342,9 +360,6 @@ impl Font {
             .then(|| VariationAxes::from_skrifa_font(&skrifa_font))
             .unwrap_or_else(VariationAxes::empty);
 
-        // Either apply variations or font synthesis, but not both. Variable fonts do not
-        // count as font synthesis and their use is not affected by the font-synthesis
-        // property. See <https://www.w3.org/TR/css-fonts-4/#font-synthesis-intro>.
         let mut original_skrifa_font = None;
         let mut variations = Vec::new();
         if variation_axes.contains(VariationAxes::IS_VARIABLE) {
@@ -360,22 +375,34 @@ impl Font {
                         .into(),
                 );
             }
-        } else {
-            let template_descriptor = template.descriptor();
-            let apply_synthetic_bold = descriptor.weight >= FontWeight::BOLD_THRESHOLD &&
-                matches!(descriptor.synthesis_weight, FontSynthesis::Auto) &&
-                template_descriptor.weight.1 < FontWeight::BOLD_THRESHOLD &&
-                skrifa_font.default_attributes().weight < Weight::SEMI_BOLD;
-            if apply_synthetic_bold {
-                handle = handle.copy_with_synthetic_bold()?;
-            }
         }
+
+        let template_descriptor = template.descriptor();
+        let font_face_rule = template.font_face_rule();
+        if Font::should_apply_synthetic_bold(
+            &descriptor,
+            &template_descriptor,
+            font_face_rule.as_deref(),
+            &variation_axes,
+        ) {
+            handle = handle.copy_with_synthetic_bold()?;
+        }
+        let synthetic_oblique = Font::should_apply_synthetic_oblique(
+            &descriptor,
+            &template_descriptor,
+            font_face_rule.as_deref(),
+            &variation_axes,
+        );
+        drop(template_descriptor);
+        drop(font_face_rule);
 
         Ok(Font {
             handle,
             template,
             horizontal_metrics: OnceLock::new(),
+            horizontal_baselines: OnceLock::new(),
             vertical_metrics: OnceLock::new(),
+            vertical_baselines: OnceLock::new(),
             descriptor,
             data_and_index,
             variations,
@@ -387,7 +414,94 @@ impl Font {
             synthesized_small_caps,
             has_color_bitmap_or_colr_table: OnceLock::new(),
             family_name: Default::default(),
+            synthetic_oblique,
         })
+    }
+
+    fn should_apply_synthetic_bold(
+        descriptor: &FontDescriptor,
+        template_descriptor: &FontTemplateDescriptor,
+        font_face_rule: Option<&ServoArc<FontFaceRuleInfo>>,
+        variation_axes: &VariationAxes,
+    ) -> bool {
+        // We must be requesting a bold font.
+        if descriptor.weight < FontWeight::BOLD_THRESHOLD {
+            return false;
+        }
+        // If font synthesis for the weight is disabled by the descriptor, never synthesize.
+        if !matches!(descriptor.synthesis_weight, FontSynthesis::Auto) {
+            return false;
+        }
+        // Only apply synthetic bold if the font does not claim to be bold.
+        if template_descriptor.weight.1 >= FontWeight::BOLD_THRESHOLD {
+            return false;
+        }
+
+        // From <https://www.w3.org/TR/css-fonts-4/#font-prop-desc>:
+        // > User agents that implement synthetic bolding and obliquing must only apply synthetic
+        // > styling in cases where the font descriptors imply this is needed, rather than based on
+        // > the style attributes implied by the font data. However, variation values applied to fonts
+        // > defined with '@font-face' will be clamped to both the values specified in these
+        // > descriptors, or implied by the application of variation parameters (such as manipulation
+        // > of the wght axis to satisfy the requested font-weight), as well as the values supported
+        // > by the font file itself.
+        //
+        // If the original font face rule declared a font-weight and the resolved font weight was
+        // variable or there is an variation axis that controls weight, we consider this font to
+        // have variable weight and synthetic bold should not be applied.
+        let weight_is_variable = match font_face_rule
+            .and_then(|font_face_rule| font_face_rule.descriptors.font_weight.as_ref())
+        {
+            Some(_) => template_descriptor.weight.0 != template_descriptor.weight.1,
+            None => variation_axes.contains(VariationAxes::WGHT),
+        };
+        !weight_is_variable
+    }
+
+    fn should_apply_synthetic_oblique(
+        descriptor: &FontDescriptor,
+        template_descriptor: &FontTemplateDescriptor,
+        font_face_rule: Option<&ServoArc<FontFaceRuleInfo>>,
+        variation_axes: &VariationAxes,
+    ) -> bool {
+        // We must be requesting an italic or oblique font.
+        if descriptor.style == FontStyle::NORMAL {
+            return false;
+        }
+        // If font synthesis for the style is disabled by the descriptor, never synthesize.
+        if descriptor.synthesis_style == FontSynthesisStyle::None {
+            return false;
+        }
+        if descriptor.synthesis_style == FontSynthesisStyle::ObliqueOnly
+            && descriptor.style == FontStyle::ITALIC
+        {
+            return false;
+        }
+        // Only apply synthetic oblique if the font does not claim to be italic or oblique.
+        if template_descriptor.style.0 != FontStyle::NORMAL
+            || template_descriptor.style.1 != FontStyle::NORMAL
+        {
+            return false;
+        }
+        // From <https://www.w3.org/TR/css-fonts-4/#font-prop-desc>:
+        // > User agents that implement synthetic bolding and obliquing must only apply synthetic
+        // > styling in cases where the font descriptors imply this is needed, rather than based on
+        // > the style attributes implied by the font data. However, variation values applied to fonts
+        // > defined with '@font-face' will be clamped to both the values specified in these
+        // > descriptors, or implied by the application of variation parameters (such as manipulation
+        // > of the wght axis to satisfy the requested font-weight), as well as the values supported
+        // > by the font file itself.
+        //
+        // If the original font face rule declared a font-style and the resolved font style was
+        // variable or there is an variation axis that controls style, we consider this font to
+        // have variable style and synthetic oblique should not be applied.
+        let style_is_variable = match font_face_rule
+            .and_then(|font_face_rule| font_face_rule.descriptors.font_style.as_ref())
+        {
+            Some(_) => template_descriptor.style.0 != template_descriptor.style.1,
+            None => variation_axes.intersects(VariationAxes::SLNT | VariationAxes::ITAL),
+        };
+        !style_is_variable
     }
 
     /// A unique identifier for the font, allowing comparison.
@@ -396,10 +510,10 @@ impl Font {
     }
 
     /// Return either the horizontal or vertical metrics for this font.
-    pub fn metrics(&self, metrics_type: FontMetricsType) -> &Arc<FontMetrics> {
-        match metrics_type {
-            FontMetricsType::Horizontal => self.horizontal_metrics(),
-            FontMetricsType::Vertical => self.vertical_metrics(),
+    pub fn metrics(&self, typographic_mode: TypographicMode) -> &Arc<FontMetrics> {
+        match typographic_mode {
+            TypographicMode::Horizontal => self.horizontal_metrics(),
+            TypographicMode::Vertical => self.vertical_metrics(),
         }
     }
 
@@ -505,8 +619,8 @@ impl Font {
                 .map(|thickness| Au::from_f64_px(thickness.max(1.0)))
                 .unwrap_or(underline_size);
             // The strikeout for vertical text will be centered on the central baseline
-            // and this is the offset from that position.
-            let strikeout_offset = strikeout_size.scale_by(-0.5);
+            // and this is the top of the stroke centered on that position.
+            let strikeout_offset = strikeout_size.scale_by(0.5);
 
             // Only get the metrics for these glyph advances when the font has a usable `vhea`
             // table. Otherwise, the layout code will fall back to find the first font that
@@ -546,13 +660,143 @@ impl Font {
         })
     }
 
+    /// Return either the horizontal or vertical [`BaselineSet`] of this font depending on
+    /// `typographic_mode`.
+    ///
+    /// From <https://drafts.csswg.org/css-inline-3/#baseline-tables>:
+    /// > For an individual glyph, the baseline set derives from the font’s baseline table. For an
+    /// > inline box, it derives from its first available font regardless of whether the box actually
+    /// > contains any glyphs from that font. If the requisite metrics are missing from a font, the UA
+    /// > must synthesize them, see A.2: Synthesizing Baselines (and Other Font Metrics) for Text.
+    pub fn baselines(&self, typographic_mode: TypographicMode) -> &Arc<BaselineSet> {
+        match typographic_mode {
+            TypographicMode::Horizontal => self.horizontal_baselines(),
+            TypographicMode::Vertical => self.vertical_baselines(),
+        }
+    }
+
+    /// The horizontal [`BaselineSet`] of this [`Font`]. All values are measured from the
+    /// alphabetic baseline (which is always zero for horizontal metrics). Positive values move
+    /// toward the top of the line and negative values move toward the bottom of the line.
+    pub fn horizontal_baselines(&self) -> &Arc<BaselineSet> {
+        self.horizontal_baselines.get_or_init(|| {
+            let metrics = self.horizontal_metrics();
+            let table_baselines =
+                FontTableBaselines::horizontal(&self.skrifa_font, self.descriptor.pt_size);
+
+            // From <https://drafts.csswg.org/css-inline-3/#baseline-synthesis-fonts>:
+            // > Some fonts might not contain the metrics information necessary to align text properly as
+            // > described in this module. User agents may use the following strategies in the absence of
+            // > a required metric:
+            //
+            // > **Use related metrics**
+            // > Certain metrics are typically related, and this relationship can be used to at least
+            // > heuristically derive the missing metric. If the font format itself does not define any
+            // > specific calculations, the following rules may be used:
+            //
+            // (rule 1 is applied below)
+            //
+            // > 2. The ideographic-over and ideographic-under baselines are typically 1em apart, so if
+            // > only one of the ideographic-over/ideographic-under/central baselines are provided, this
+            // > relation can be used to calculate the other two.
+            // > 3. In CJK fonts the ascent and descent typically match the ideographic-over and
+            // > ideographic-under baselines, so can be used as a fallback when both are missing.
+            let ideographic_under = table_baselines.ideographic_under.unwrap_or_else(|| {
+                match table_baselines.ideographic_over {
+                    Some(ideographic_over) => ideographic_over - metrics.em_size,
+                    None => -metrics.descent,
+                }
+            });
+            let ideographic_over = table_baselines.ideographic_over.unwrap_or_else(|| {
+                match table_baselines.ideographic_under {
+                    Some(ideographic_under) => ideographic_under + metrics.em_size,
+                    None => metrics.ascent,
+                }
+            });
+
+            // > 1. The central baseline is defined to be halfway between the ideographic-over and
+            // > ideographic-under baselines, so any two of these determines the third.
+            let central = (ideographic_over + ideographic_under).scale_by(0.5);
+
+            // The fallback here matches what Blink does.
+            let hanging = table_baselines
+                .hanging
+                .unwrap_or_else(|| metrics.ascent.scale_by(0.8));
+
+            // TODO: This is the fallback value for HarfBuzz, but a better value would probably be to
+            // measure the centerpoint of the minus sign glyph.
+            let mathematical = table_baselines
+                .mathematical
+                .unwrap_or_else(|| metrics.x_height.scale_by(0.5));
+
+            Arc::new(BaselineSet {
+                // Both Chromium and WebKit use 0 as the alphabetic baseline (with some edge
+                // cases). In order to ensure interoperability, we use the same value here for now.
+                alphabetic: Au::zero(),
+                x_middle: metrics.x_height.scale_by(0.5),
+                ideographic_under,
+                ideographic_over,
+                central,
+                hanging,
+                mathematical,
+            })
+        })
+    }
+
+    /// The vertical [`BaselineSet`] for this font. These baselines are measured from the glyph
+    /// origin, with positive values moving toward the top of the line and negative values moving
+    /// toward the bottom.
+    ///
+    /// This does not attempt to read font tables, as some fonts have faulty vertical baseline
+    /// values. See <https://bugzilla.mozilla.org/show_bug.cgi?id=2029869>.
+    pub fn vertical_baselines(&self) -> &Arc<BaselineSet> {
+        self.vertical_baselines.get_or_init(|| {
+            let horizontal_metrics = self.horizontal_metrics();
+            let horizontal_baselines = self.horizontal_baselines();
+            let vertical_metrics = self.vertical_metrics();
+            let synthesize = |value: Au| {
+                synthesize_vertical_metric_from_horizontal(
+                    value.to_f64_px(),
+                    horizontal_metrics,
+                    vertical_metrics.ascent.to_f64_px(),
+                )
+                .map_or_else(Au::zero, Au::from_f64_px)
+            };
+            Arc::new(BaselineSet {
+                alphabetic: synthesize(horizontal_baselines.alphabetic),
+                x_middle: synthesize(horizontal_baselines.x_middle),
+                ideographic_under: synthesize(horizontal_baselines.ideographic_under),
+                ideographic_over: synthesize(horizontal_baselines.ideographic_over),
+                central: synthesize(horizontal_baselines.central),
+                hanging: synthesize(horizontal_baselines.hanging),
+                mathematical: synthesize(horizontal_baselines.mathematical),
+            })
+        })
+    }
+
     /// Return a reference to the [`SkrifaFont`] for this [`Font`].
     pub(crate) fn skrifa_font(&self) -> &Arc<SkrifaFont> {
         &self.skrifa_font
     }
 
-    pub(crate) fn webrender_font_instance_flags(&self) -> FontInstanceFlags {
-        self.handle.webrender_font_instance_flags()
+    pub fn webrender_font_instance_options(
+        &self,
+        extra_font_instance_flags: FontInstanceFlags,
+    ) -> FontInstanceOptions {
+        let angle = if self.descriptor.style == FontStyle::ITALIC {
+            FontStyle::DEFAULT_OBLIQUE_DEGREES as f32
+        } else {
+            self.descriptor.style.oblique_degrees()
+        };
+        FontInstanceOptions {
+            flags: self.handle.webrender_font_instance_flags() | extra_font_instance_flags,
+            synthetic_italics: if self.synthetic_oblique {
+                SyntheticItalics::from_degrees(angle)
+            } else {
+                SyntheticItalics::disabled()
+            },
+            ..Default::default()
+        }
     }
 
     pub(crate) fn webrender_font_instance_platform_options(&self) -> FontInstancePlatformOptions {
@@ -561,21 +805,29 @@ impl Font {
 
     pub(crate) fn has_color_bitmap_or_colr_table(&self) -> bool {
         *self.has_color_bitmap_or_colr_table.get_or_init(|| {
-            self.table_for_tag(SBIX).is_some() ||
-                self.table_for_tag(CBDT).is_some() ||
-                self.table_for_tag(COLR).is_some()
+            self.table_for_tag(SBIX).is_some()
+                || self.table_for_tag(CBDT).is_some()
+                || self.table_for_tag(COLR).is_some()
         })
     }
 
-    pub fn key(&self, painter_id: PainterId, font_context: &FontContext) -> FontInstanceKey {
-        if let Some(key) = self.font_instance_key.read().get(&painter_id) {
+    pub fn key(
+        &self,
+        painter_id: PainterId,
+        font_context: &FontContext,
+        extra_font_instance_flags: FontInstanceFlags,
+    ) -> FontInstanceKey {
+        let map_key = (painter_id, extra_font_instance_flags);
+        if let Some(key) = self.font_instance_key.read().get(&map_key) {
             return *key;
         }
         *self
             .font_instance_key
             .write()
-            .entry(painter_id)
-            .or_insert_with(|| font_context.create_font_instance_key(self, painter_id))
+            .entry(map_key)
+            .or_insert_with(|| {
+                font_context.create_font_instance_key(self, painter_id, extra_font_instance_flags)
+            })
     }
 
     /// Return the data for this `Font`. Note that this is currently highly inefficient for system
@@ -606,9 +858,8 @@ impl Font {
             .collect()
     }
 
-    #[cfg(feature = "harfbuzz")]
-    pub(crate) fn variations(&self) -> &[Variation] {
-        &self.variations
+    pub fn synthetic_oblique(&self) -> bool {
+        self.synthetic_oblique
     }
 }
 
@@ -627,8 +878,8 @@ fn synthesize_vertical_metric_from_horizontal(
         return None;
     }
     Some(
-        (value + horizontal_descent) / horizontal_ascent_descent * (vertical_half_extent * 2.0) -
-            vertical_half_extent,
+        (value + horizontal_descent) / horizontal_ascent_descent * (vertical_half_extent * 2.0)
+            - vertical_half_extent,
     )
 }
 
@@ -639,8 +890,10 @@ bitflags! {
         const DISABLE_KERNING_SHAPING_FLAG = 1 << 3;
         /// Text direction is right-to-left.
         const RTL_FLAG = 1 << 4;
+        /// Shape this run top-to-bottom with upright orientation.
+        const TOP_TO_BOTTOM = 1 << 5;
         /// Set if word-break is set to keep-all.
-        const KEEP_ALL_FLAG = 1 << 5;
+        const KEEP_ALL_FLAG = 1 << 6;
     }
 }
 
@@ -773,11 +1026,11 @@ impl Font {
             font_variant_caps::T::Normal => codepoint,
             // The other values are behind `layout.css.font-variant-caps.all-values.enabled`
             // which Servo does not enable, so they are never parsed.
-            font_variant_caps::T::AllSmallCaps |
-            font_variant_caps::T::PetiteCaps |
-            font_variant_caps::T::AllPetiteCaps |
-            font_variant_caps::T::Unicase |
-            font_variant_caps::T::TitlingCaps => unreachable!(),
+            font_variant_caps::T::AllSmallCaps
+            | font_variant_caps::T::PetiteCaps
+            | font_variant_caps::T::AllPetiteCaps
+            | font_variant_caps::T::Unicase
+            | font_variant_caps::T::TitlingCaps => unreachable!(),
         };
         let glyph_index = self.handle.glyph_index(codepoint);
 
@@ -819,71 +1072,6 @@ impl Font {
         let mut cache = self.cached_shape_data.write();
         cache.glyph_bounds.insert(glyph_id, bounds);
         bounds
-    }
-
-    /// Get the [`FontBaseline`] for this font.
-    pub fn baseline(&self) -> Option<FontBaseline> {
-        // Load the horizontal axis of the BASE table
-        let base_table = self.skrifa_font().tables().base().ok()?;
-        let horiz_axis = base_table.horiz_axis()?.ok()?;
-
-        // Get the index of each baseline tag in the tag list
-        let tag_list = horiz_axis.base_tag_list()?.ok()?;
-        let baseline_tags = tag_list.baseline_tags();
-        let romn_tag_idx = baseline_tags
-            .binary_search(&BigEndian::from(Tag::new(b"romn")))
-            .ok();
-        let hang_tag_idx = baseline_tags
-            .binary_search(&BigEndian::from(Tag::new(b"hang")))
-            .ok();
-        let ideo_tag_idx = baseline_tags
-            .binary_search(&BigEndian::from(Tag::new(b"ideo")))
-            .ok();
-
-        // Bail early if none of the baseline tags exist in the tag list
-        if romn_tag_idx.is_none() && hang_tag_idx.is_none() && ideo_tag_idx.is_none() {
-            return None;
-        }
-
-        // Find the DFLT (default) script record
-        let script_list = horiz_axis.base_script_list().ok()?;
-        let script_records = script_list.base_script_records();
-        let default_script_record_idx = script_records
-            .binary_search_by_key(&Tag::from_be_bytes(*b"DFLT"), |record| {
-                record.base_script_tag()
-            })
-            .ok()?;
-        let default_script_record = &script_records[default_script_record_idx];
-
-        // Lookup the baseline coordinates DFLT script record
-        let base_script = default_script_record
-            .base_script(script_list.offset_data())
-            .ok()?;
-        let base_script_values = base_script.base_values()?.ok()?;
-        let base_coords = base_script_values.base_coords();
-
-        // Search for the baseline corresponding to a given baseline index. BASE table
-        // coordinates are whole numbers in font design units, so they need to be scaled
-        // to the font size in pixels.
-        let units_per_em = self.skrifa_font().units_per_em();
-
-        // Avoid division by 0 on broken fonts.
-        if units_per_em == 0 {
-            return None;
-        }
-        let scale = self.descriptor.pt_size.to_f64_px() / units_per_em as f64;
-        let get_coord = |idx: usize| {
-            base_coords
-                .get(idx)
-                .ok()
-                .map(|coord| (coord.coordinate() as f64 * scale) as f32)
-        };
-
-        Some(FontBaseline {
-            ideographic_baseline: ideo_tag_idx.and_then(get_coord).unwrap_or(0.0),
-            alphabetic_baseline: romn_tag_idx.and_then(get_coord).unwrap_or(0.0),
-            hanging_baseline: hang_tag_idx.and_then(get_coord).unwrap_or(0.0),
-        })
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1011,8 +1199,8 @@ impl FontGroup {
 
         let options = FallbackFontSelectionOptions::new(codepoint, next_codepoint, language);
 
-        let should_look_for_small_caps = self.descriptor.variant == font_variant_caps::T::SmallCaps &&
-            options.character.is_ascii_lowercase();
+        let should_look_for_small_caps = self.descriptor.variant == font_variant_caps::T::SmallCaps
+            && options.character.is_ascii_lowercase();
         let font_or_synthesized_small_caps = |font: FontRef| {
             if should_look_for_small_caps && font.synthesized_small_caps.is_some() {
                 return font.synthesized_small_caps.clone();
@@ -1046,9 +1234,9 @@ impl FontGroup {
         }
 
         let fallback_key = FallbackKey::new(&options);
-        if let Some(fallback) = self.fallbacks.read().get(&fallback_key) &&
-            char_in_template(fallback.template.clone()) &&
-            font_has_glyph_and_presentation(fallback)
+        if let Some(fallback) = self.fallbacks.read().get(&fallback_key)
+            && char_in_template(fallback.template.clone())
+            && font_has_glyph_and_presentation(fallback)
         {
             return font_or_synthesized_small_caps(fallback.clone());
         }
@@ -1069,9 +1257,9 @@ impl FontGroup {
         let first_font = self.first(font_context);
         if let Some(fallback_template) = first_font
             .as_ref()
-            .and_then(|font| font.find_fallback_using_system_font_api(&options)) &&
-            let Some(fallback_font) = font_context.font(fallback_template, &self.descriptor) &&
-            font_has_glyph_and_presentation(&fallback_font)
+            .and_then(|font| font.find_fallback_using_system_font_api(&options))
+            && let Some(fallback_font) = font_context.font(fallback_template, &self.descriptor)
+            && font_has_glyph_and_presentation(&fallback_font)
         {
             let fallback_font = font_or_synthesized_small_caps(fallback_font);
             if let Some(fallback_font) = fallback_font.clone() {
@@ -1286,11 +1474,26 @@ impl FontFamilyDescriptor {
     }
 }
 
-#[derive(Debug, PartialEq)]
-pub struct FontBaseline {
-    pub ideographic_baseline: f32,
-    pub alphabetic_baseline: f32,
-    pub hanging_baseline: f32,
+/// The baseline values of a [`Font`] or fallback values calculated according to the guidelines of
+/// the CSS specification.
+#[derive(Debug, Default, MallocSizeOf, PartialEq)]
+pub struct BaselineSet {
+    pub alphabetic: Au,
+    pub x_middle: Au,
+    pub ideographic_under: Au,
+    pub ideographic_over: Au,
+    pub central: Au,
+    pub hanging: Au,
+    pub mathematical: Au,
+}
+
+impl BaselineSet {
+    /// Create an empty [`BaselineSet`] mainly to be used in situations where
+    /// no font can be found.
+    pub fn empty() -> Arc<Self> {
+        static EMPTY: OnceLock<Arc<BaselineSet>> = OnceLock::new();
+        EMPTY.get_or_init(Default::default).clone()
+    }
 }
 
 /// Given a mapping array `mapping` and a value, map that value onto
@@ -1452,9 +1655,9 @@ fn compute_variations(
 
         // When both a `ital` and a `slnt` axis are available then we prefer `ital` for
         // `font-style: italic` and `slnt` for `font-style: oblique`.
-        let use_ital_axis = (variation_axes.contains(VariationAxes::ITAL) &&
-            clamped_font_style == FontStyle::ITALIC) ||
-            !variation_axes.contains(VariationAxes::SLNT);
+        let use_ital_axis = (variation_axes.contains(VariationAxes::ITAL)
+            && clamped_font_style == FontStyle::ITALIC)
+            || !variation_axes.contains(VariationAxes::SLNT);
         if use_ital_axis {
             add_variation(Variation {
                 tag: ITAL,
@@ -1500,15 +1703,20 @@ bitflags! {
         /// Whether the font has any variation axes at all.
         const IS_VARIABLE = 1;
 
-        /// Whether the font as a `ital` axis.
+        /// Whether the font has a `ital` axis.
         ///
         /// Never set without `IS_VARIABLE`.
         const ITAL = 1 << 1;
 
-        /// Whether the font as a `slnt` axis.
+        /// Whether the font has a `slnt` axis.
         ///
         /// Never set without `IS_VARIABLE`.
         const SLNT = 1 << 2;
+
+        /// Whether the font has a `wght` axis.
+        ///
+        /// Never set without `IS_VARIABLE`
+        const WGHT = 1 << 3;
     }
 }
 
@@ -1523,10 +1731,84 @@ impl VariationAxes {
             match axis.tag() {
                 ITAL => result |= VariationAxes::ITAL,
                 SLNT => result |= VariationAxes::SLNT,
+                WGHT => result |= VariationAxes::WGHT,
                 _ => {},
             }
         }
 
         result
+    }
+}
+
+/// A helper struct that allows pulling baseline values from Skrifa font tables when they exist.
+#[derive(Default)]
+struct FontTableBaselines {
+    ideographic_under: Option<Au>,
+    ideographic_over: Option<Au>,
+    hanging: Option<Au>,
+    mathematical: Option<Au>,
+}
+
+impl FontTableBaselines {
+    fn horizontal(font: &SkrifaFont, pt_size: Au) -> Self {
+        Self::horizontal_inner(font, pt_size).unwrap_or_default()
+    }
+
+    fn horizontal_inner(font: &SkrifaFont, pt_size: Au) -> Option<Self> {
+        let base = font.tables().base().ok()?;
+        let horiz_axis = base.horiz_axis()?.ok()?;
+
+        // Get the index of each baseline tag in the tag list
+        let tag_list = horiz_axis.base_tag_list()?.ok()?;
+        let baseline_tags = tag_list.baseline_tags();
+
+        let tag_index = |name| {
+            baseline_tags
+                .binary_search(&BigEndian::from(Tag::new(name)))
+                .ok()
+        };
+        let hang_tag_index = tag_index(b"hang");
+        let ideo_tag_index = tag_index(b"ideo");
+        let idtp_tag_index = tag_index(b"idtp");
+        let math_tag_index = tag_index(b"math");
+
+        // Find the DFLT (default) script record
+        let script_list = horiz_axis.base_script_list().ok()?;
+        let script_records = script_list.base_script_records();
+        let default_script_record_idx = script_records
+            .binary_search_by_key(&Tag::from_be_bytes(*b"DFLT"), |record| {
+                record.base_script_tag()
+            })
+            .ok()?;
+
+        let default_script_record = &script_records[default_script_record_idx];
+
+        // Lookup the baseline coordinates DFLT script record
+        let base_script = default_script_record
+            .base_script(script_list.offset_data())
+            .ok()?;
+        let base_script_values = base_script.base_values()?.ok()?;
+        let base_coords = base_script_values.base_coords();
+
+        // Search for the baseline corresponding to a given baseline index. BASE table
+        // coordinates are whole numbers in font design units, so they need to be scaled
+        // to the font size in pixels.
+        let units_per_em = font.units_per_em();
+        debug_assert!(units_per_em > 0, "Should be clamped by Skrifa");
+        let scale = pt_size.to_f64_px() / units_per_em as f64;
+        let coordinate = |index: usize| {
+            base_coords
+                .get(index)
+                .ok()
+                .map(|coord| coord.coordinate() as f64 * scale)
+                .map(Au::from_f64_px)
+        };
+
+        Some(Self {
+            ideographic_under: ideo_tag_index.and_then(coordinate),
+            ideographic_over: idtp_tag_index.and_then(coordinate),
+            hanging: hang_tag_index.and_then(coordinate),
+            mathematical: math_tag_index.and_then(coordinate),
+        })
     }
 }

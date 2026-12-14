@@ -619,8 +619,19 @@ async fn reopening_discards_old_disk_keys_and_preserves_current_variants() {
     ).unwrap();
     drop(db);
     let reopened = DiskCache::new(path.clone()).unwrap();
+    let other_site = self::request("https://example.test/variant", "https://another.example");
+    assert!(
+        reopened
+            .get(&CacheKey::new(&other_site), |_| ())
+            .await
+            .is_none()
+    );
     let restored = reopened.get(&key, |entry| entry).await.unwrap();
     let restored = restored.read().await;
+    assert_eq!(
+        *restored[0].body.lock(),
+        ResponseBody::Done(b"variant".to_vec())
+    );
     assert!(restored[0].vary_header_matches(&request.headers));
     request.headers.remove(&field);
     request

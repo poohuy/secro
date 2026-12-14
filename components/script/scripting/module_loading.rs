@@ -122,7 +122,7 @@ unsafe extern "C" fn on_load_requested_modules_resolved(
     // If this throws an exception, catch it, and set moduleScript's error to rethrow to that exception.
     if !link {
         let exception = RethrowError::from_pending_exception(cx);
-        module_script.set_rethrow_error(exception.handle());
+        module_script.set_rethrow_error(cx.no_gc(), exception.handle());
     }
 
     // Step 6.2. Run onComplete given moduleScript.
@@ -156,7 +156,7 @@ unsafe extern "C" fn on_load_requested_modules_rejected(
     // Step 7.1. If state.[[ErrorToRethrow]] is not null, set moduleScript's error to rethrow to
     // state.[[ErrorToRethrow]] and run onComplete given moduleScript.
     if !error.is_undefined() {
-        module_script.set_rethrow_error(error);
+        module_script.set_rethrow_error(cx.no_gc(), error);
         on_complete(cx, Some(module_script));
     } else {
         // Step 7.2. Otherwise, run onComplete given null.
@@ -388,9 +388,9 @@ pub(crate) fn host_load_imported_module(
     let load_state = load_state_from_handle_value(host_defined);
 
     // Step 2. These globals can only import dependencies of a static module graph.
-    if load_state.is_none() &&
-        (global_scope.is::<WorkletGlobalScope>() ||
-            global_scope.is::<ServiceWorkerGlobalScope>())
+    if load_state.is_none()
+        && (global_scope.is::<WorkletGlobalScope>()
+            || global_scope.is::<ServiceWorkerGlobalScope>())
     {
         throw_type_error(cx, c"Dynamic import is unavailable in this global scope");
         unsafe { FinishLoadingImportedModuleFailedWithPendingException(cx, payload) };

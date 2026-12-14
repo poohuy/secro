@@ -70,8 +70,17 @@ pub struct DOMClass {
 
     /// The `Globals` flag for this global interface, if any.
     pub global: Globals,
+
+    /// Creates a type-erased weak reference to an instance of this interface,
+    /// or `None` if the interface is not weak referenceable.
+    ///
+    /// The pointer must point to a live instance of this interface, which
+    /// is owned by an `Rc` of this interface (see `downgrade_erased`).
+    pub downgrade_weak: Option<DowngradeWeakFn>,
 }
 unsafe impl Sync for DOMClass {}
+
+pub type DowngradeWeakFn = unsafe fn(*const c_void) -> std::rc::Weak<dyn std::any::Any>;
 
 /// The JSClass used for DOM object reflectors.
 #[derive(Copy)]
@@ -572,8 +581,8 @@ unsafe fn generic_call<D: DomTypes, const EXCEPTION_TO_REJECTION: bool>(
     if needs_security_check_on_interface_match {
         let mut realm = js::realm::CurrentRealm::assert(cx);
         // [cross_origin_operation == false]
-        if is_cross_origin_object::<D>(&mut realm, obj.handle()) &&
-            !is_platform_object_same_origin(&realm, obj.handle())
+        if is_cross_origin_object::<D>(&mut realm, obj.handle())
+            && !is_platform_object_same_origin(&realm, obj.handle())
         {
             // [this_class_cross_origin == true && this_same_origin == false]
             // Throw a `SecurityError` `DOMException`.

@@ -5,7 +5,9 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use embedder_traits::{InputEventId, PaintHitTestResult, Scroll, TouchEventType, TouchId};
+use embedder_traits::{
+    InputEventId, PaintHitTestResult, Scroll, TouchEventType, TouchId, TouchPointerType,
+};
 use euclid::{Point2D, Scale, Vector2D};
 use log::{debug, error, warn};
 use paint_api::display_list::{ScrollType, TouchAction};
@@ -77,6 +79,17 @@ pub enum TouchMoveAllowed {
 pub(crate) enum TouchIdMoveTracking {
     Track,
     Remove,
+}
+
+/// How a `touchmove` should be forwarded to script once the paint side has
+/// computed the scroll action it triggers.
+pub(crate) enum MoveDispatch {
+    /// The move belongs to no touch point of this WebView.
+    Drop,
+    /// Within the slop: forward for the `pointermove` only.
+    WithinSlop,
+    /// Forward as a normal `touchmove`.
+    Dispatch,
 }
 
 /// The axis of a pan gesture. Once panning begins, the gesture is locked to the
@@ -367,6 +380,42 @@ impl TouchHandler {
             .is_none_or(|sequence| sequence.prevent_move == TouchMoveAllowed::Allowed)
     }
 
+    /// How a `touchmove` that produced no scroll action should be forwarded.
+    ///
+    /// <https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/input/touch_event_manager.cc;l=371-374;drc=97cb7e40cf404998cc6a7b0e05ca7a0c84663926>
+    /// Blink withholds touchmove events within its touch slop
+    /// until the gesture is known to be a single-finger scroll.
+    /// This prevents sub-threshold jitter that may be used in script.
+    pub(crate) fn move_dispatch(
+        &self,
+        sequence_id: TouchSequenceId,
+        pointer_type: TouchPointerType,
+    ) -> MoveDispatch {
+        // The sequence has been deleted (up/cancel handled, or fling ended).
+        // Possible due to cross-WebView move.
+        let Some(sequence) = self.touch_sequence_map.get(&sequence_id) else {
+            return MoveDispatch::Drop;
+        };
+        // 1. Initial simulated dummy sequence.
+        // 2. Already all points up, but sequence has not yet been deleted.
+        // 3. fling / PendingFling / PendingClick
+        // Possible due to cross-WebView move.
+        if sequence.touch_count() == 0 {
+            return MoveDispatch::Drop;
+        }
+        // The slop only applies to the undecided phase of a single-finger touch gesture.
+        // `prevent_click` is set when a second touch point appears or the pan begins,
+        // and never cleared.
+        if pointer_type != TouchPointerType::Touch
+            || sequence.touch_count() > 1
+            || sequence.prevent_click
+            || sequence.prevent_move == TouchMoveAllowed::Prevented
+        {
+            return MoveDispatch::Dispatch;
+        }
+        MoveDispatch::WithinSlop
+    }
+
     pub(crate) fn take_pending_touch_move_actions(
         &mut self,
         sequence_id: TouchSequenceId,
@@ -385,9 +434,9 @@ impl TouchHandler {
 
     // try to remove touch sequence, if touch sequence end and not has pending action.
     pub(crate) fn try_remove_touch_sequence(&mut self, sequence_id: TouchSequenceId) {
-        if let Some(sequence) = self.touch_sequence_map.get(&sequence_id) &&
-            sequence.pending_touch_move_actions.is_empty() &&
-            sequence.state == Finished
+        if let Some(sequence) = self.touch_sequence_map.get(&sequence_id)
+            && sequence.pending_touch_move_actions.is_empty()
+            && sequence.state == Finished
         {
             self.touch_sequence_map.remove(&sequence_id);
         }
@@ -429,8 +478,9 @@ impl TouchHandler {
         // if the current sequence ID does not exist in the map, then it was already handled
         if !self
             .touch_sequence_map
-            .contains_key(&self.current_sequence_id) ||
-            self.get_touch_sequence(self.current_sequence_id)
+            .contains_key(&self.current_sequence_id)
+            || self
+                .get_touch_sequence(self.current_sequence_id)
                 .is_finished()
         {
             self.current_sequence_id.next();
@@ -567,8 +617,8 @@ impl TouchHandler {
                             }))
                         },
                     }
-                } else if delta.x.abs() > TOUCH_PAN_MIN_SCREEN_PX * scale ||
-                    delta.y.abs() > TOUCH_PAN_MIN_SCREEN_PX * scale
+                } else if delta.x.abs() >= TOUCH_PAN_MIN_SCREEN_PX * scale
+                    || delta.y.abs() >= TOUCH_PAN_MIN_SCREEN_PX * scale
                 {
                     let _span = profile_traits::info_span!(
                         "TouchHandler::ScrollBegin",
@@ -617,9 +667,9 @@ impl TouchHandler {
                 }
             },
             2 => {
-                if touch_sequence.state == Pinching ||
-                    delta.x.abs() > TOUCH_PAN_MIN_SCREEN_PX * scale ||
-                    delta.y.abs() > TOUCH_PAN_MIN_SCREEN_PX * scale
+                if touch_sequence.state == Pinching
+                    || delta.x.abs() > TOUCH_PAN_MIN_SCREEN_PX * scale
+                    || delta.y.abs() > TOUCH_PAN_MIN_SCREEN_PX * scale
                 {
                     touch_sequence.state = Pinching;
                     let (d0, _) = touch_sequence.pinch_distance_and_center();
@@ -642,8 +692,8 @@ impl TouchHandler {
             },
         };
         // If the first move has not been processed yet, buffer the action.
-        if let Some(action) = action &&
-            touch_sequence.prevent_move == TouchMoveAllowed::Pending
+        if let Some(action) = action
+            && touch_sequence.prevent_move == TouchMoveAllowed::Pending
         {
             touch_sequence.add_pending_touch_move_action(action);
         }
@@ -784,8 +834,8 @@ impl TouchHandler {
         value: PaintHitTestResult,
         device_pixels_per_page: Scale<f32, CSSPixel, DevicePixel>,
     ) {
-        if let Some(sequence) = self.touch_sequence_map.get_mut(&self.current_sequence_id) &&
-            sequence.hit_test_result_cache.is_none()
+        if let Some(sequence) = self.touch_sequence_map.get_mut(&self.current_sequence_id)
+            && sequence.hit_test_result_cache.is_none()
         {
             sequence.hit_test_result_cache = Some(HitTestResultCache {
                 value,

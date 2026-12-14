@@ -3356,7 +3356,17 @@ where
                         };
                         let token = net_traits::request::NetworkDocumentToken::issue();
                         let page_metadata_token = net_traits::request::PageMetadataToken::issue();
-                        pipeline.page_metadata_token = Some(page_metadata_token);
+                        if let Some(previous) =
+                            pipeline.page_metadata_token.replace(page_metadata_token)
+                        {
+                            self.constellation_to_embedder_proxy.send(
+                                ConstellationToEmbedderMsg::UpdateCursor(
+                                    webview_id,
+                                    previous,
+                                    embedder_traits::CursorUpdate::Clear,
+                                ),
+                            );
+                        }
                         let old_title = pipeline.title.take();
                         let old_icon = pipeline.favicon.take();
                         if self.webviews.get(&webview_id).is_some_and(|view| {
@@ -3941,6 +3951,23 @@ where
                     pipeline.title = title;
                 }
             },
+            ScriptToConstellationMessage::UpdateCursor(token, update) => {
+                if let Some(pipeline) = self.pipelines.get(&source_pipeline_id)
+                    && pipeline.page_metadata_token == Some(token)
+                    && !pipeline.is_closing()
+                    && (matches!(update, embedder_traits::CursorUpdate::Clear)
+                        || self.get_activity(source_pipeline_id) == DocumentActivity::FullyActive)
+                    && update.is_valid()
+                {
+                    self.constellation_to_embedder_proxy.send(
+                        ConstellationToEmbedderMsg::UpdateCursor(
+                            pipeline.webview_id,
+                            token,
+                            update,
+                        ),
+                    );
+                }
+            },
             ScriptToConstellationMessage::FaviconChanged(token, icon) => {
                 if let Some(pipeline) = self.pipelines.get_mut(&source_pipeline_id)
                     && pipeline.page_metadata_token == Some(token)
@@ -4426,12 +4453,19 @@ where
         let creator = creator
             .filter(|id| Some(*id) == load.creator_pipeline_id)
             .and_then(same_mode)
+            .filter(|p| !p.is_closing());
+        let creator_origin = creator
             .and_then(|p| p.service_worker_document.partition.as_ref())
             .map(|partition| &partition.origin);
         let ancestors = parent
             .and_then(same_mode)
             .and_then(|p| p.service_worker_document.child_ancestry());
-        ServiceWorkerDocument::new(load, creator, ancestors, is_private)
+        let mut document = ServiceWorkerDocument::new(load, creator_origin, ancestors, is_private);
+        if load.url.matches_about_blank() || load.url.matches_about_srcdoc() {
+            document.inherited_cookie_url =
+                creator.and_then(|parent| parent.cookie_creation_url.clone());
+        }
+        document
     }
 
     /// Reconstitute only this document's storage partition. No IPC endpoint or origin claim
@@ -8612,6 +8646,14 @@ where
 
         self.message_ports.close_document(pipeline_id);
         self.broadcast_channels.close_document(pipeline_id);
+        if let Some(owner) = pipeline.page_metadata_token.take() {
+            self.constellation_to_embedder_proxy
+                .send(ConstellationToEmbedderMsg::UpdateCursor(
+                    webview_id,
+                    owner,
+                    embedder_traits::CursorUpdate::Clear,
+                ));
+        }
         if let Some(token) = pipeline.network_document_token.take() {
             if let Some(manager) = pipeline.controller_manager.take() {
                 let _ = manager.send(ServiceWorkerMsg::ReleaseClient(token));

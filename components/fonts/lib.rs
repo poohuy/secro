@@ -17,8 +17,8 @@ mod system_font_service_proxy;
 
 // These items are not meant to be part of the public API but are used for integration tests
 pub use font::{
-    Font, FontBaseline, FontFamilyDescriptor, FontGroup, FontMetrics, FontMetricsType, FontRef,
-    FontSearchScope, LAST_RESORT_GLYPH_ADVANCE, PlatformFontMethods, ShapingFlags, ShapingOptions,
+    BaselineSet, Font, FontFamilyDescriptor, FontGroup, FontMetrics, FontRef, FontSearchScope,
+    LAST_RESORT_GLYPH_ADVANCE, PlatformFontMethods, ShapingFlags, ShapingOptions, TypographicMode,
 };
 pub use font_context::{
     CspViolationHandler, FinishedWebFontLoad, FontContext, FontContextWebFontMethods,
@@ -76,10 +76,10 @@ impl FallbackFontSelectionOptions {
             // of the emoji presentation selectors above).
             _ if matches!(
                 character.emoji_status(),
-                EmojiStatus::EmojiPresentation |
-                    EmojiStatus::EmojiPresentationAndModifierBase |
-                    EmojiStatus::EmojiPresentationAndEmojiComponent |
-                    EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
+                EmojiStatus::EmojiPresentation
+                    | EmojiStatus::EmojiPresentationAndModifierBase
+                    | EmojiStatus::EmojiPresentationAndEmojiComponent
+                    | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
             ) =>
             {
                 EmojiPresentationPreference::Emoji
@@ -95,12 +95,10 @@ impl FallbackFontSelectionOptions {
     }
 }
 
-#[cfg(any(feature = "harfbuzz", feature = "harfrust"))]
 pub(crate) fn float_to_fixed(before: usize, f: f64) -> i32 {
     ((1i32 << before) as f64 * f) as i32
 }
 
-#[cfg(any(feature = "harfbuzz", feature = "harfrust"))]
 pub(crate) fn fixed_to_float(before: usize, f: i32) -> f64 {
     f as f64 * 1.0f64 / ((1i32 << before) as f64)
 }

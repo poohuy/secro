@@ -7,7 +7,7 @@
 
 #![expect(dead_code)]
 
-use std::cell::{Cell, LazyCell, RefCell};
+use std::cell::{Cell, LazyCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io::{Write, stdout};
@@ -55,6 +55,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use profile_traits::mem::{Report, ReportKind};
 use profile_traits::path;
 use profile_traits::time::ProfilerCategory;
+use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::DomObject;
 use script_bindings::script_runtime::{mark_runtime_dead, runtime_is_alive, temp_cx};
 use script_bindings::settings_stack::run_a_script;
@@ -382,8 +383,8 @@ unsafe extern "C" fn content_security_policy_allows(
         let mut realm = CurrentRealm::assert(cx);
         let global = GlobalScope::from_current_realm(&mut realm);
         // If we don't have any CSP checks to run, short-circuit all logic here
-        allowed = global.call_on_csp_list(|csp_list| csp_list.is_none()) ||
-            match runtime_code {
+        allowed = global.call_on_csp_list(|csp_list| csp_list.is_none())
+            || match runtime_code {
                 RuntimeCode::JS => {
                     let parameter_strings = unsafe { Handle::from_raw(parameter_strings) };
                     let parameter_strings_length = parameter_strings.len();
@@ -940,7 +941,7 @@ struct GlobalSizeData {
 pub(crate) struct PerGlobalInterfaceSizes(HashMap<usize, GlobalSizeData>);
 
 thread_local!(
-    static DOM_OBJECT_SIZES: LazyCell<RefCell<PerGlobalInterfaceSizes>> = const {
+    static DOM_OBJECT_SIZES: LazyCell<DomRefCell<PerGlobalInterfaceSizes>> = const {
         LazyCell::new(Default::default)
     }
 );
@@ -1088,7 +1089,7 @@ unsafe fn set_gc_zeal_options(cx: *mut RawJSContext) {
 #[cfg(not(feature = "debugmozjs"))]
 unsafe fn set_gc_zeal_options(_: *mut RawJSContext) {}
 
-thread_local!(static ALREADY_COMPUTED_OBJECTS: LazyCell<RefCell<HashSet<*const JSObject>>> = const {
+thread_local!(static ALREADY_COMPUTED_OBJECTS: LazyCell<DomRefCell<HashSet<*const JSObject>>> = const {
     LazyCell::new(Default::default)
 });
 
@@ -1153,7 +1154,7 @@ pub(crate) fn get_reports(
 ) -> Vec<Report> {
     MALLOC_SIZE_OF_OPS.with(|ops_tls| ops_tls.set(ops));
     ALREADY_COMPUTED_OBJECTS.with(|objects| {
-        *objects.borrow_mut() = already_computed_objects;
+        *objects.safe_borrow_mut(cx) = already_computed_objects;
     });
 
     let stats = unsafe {
@@ -1165,7 +1166,7 @@ pub(crate) fn get_reports(
     };
     MALLOC_SIZE_OF_OPS.with(|ops| ops.set(ptr::null_mut()));
     ALREADY_COMPUTED_OBJECTS.with(|objects| {
-        let mut objects = objects.borrow_mut();
+        let mut objects = objects.safe_borrow_mut(cx);
         objects.clear();
         objects.shrink_to_fit();
     });
@@ -1178,7 +1179,7 @@ pub(crate) fn get_reports(
     };
 
     DOM_OBJECT_SIZES.with(|sizes| {
-        let mut sizes = sizes.borrow_mut();
+        let mut sizes = sizes.safe_borrow_mut(cx);
         let mut known_globals = HashMap::new();
         for global_size_data in sizes.0.values() {
             let url = global_size_data.url.as_str();

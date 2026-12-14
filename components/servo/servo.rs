@@ -609,11 +609,6 @@ impl ServoInner {
                     }
                 }
             },
-            EmbedderMsg::SetCursor(webview_id, cursor) => {
-                if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview.set_cursor(cursor);
-                }
-            },
             EmbedderMsg::NotifyLoadStatusChanged(webview_id, load_status) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.set_load_status(load_status);
@@ -1080,6 +1075,11 @@ impl ServoInner {
             ConstellationToEmbedderMsg::PageTitleChanged(webview_id, title) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.set_page_title(title);
+                }
+            },
+            ConstellationToEmbedderMsg::UpdateCursor(webview_id, owner, update) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.update_cursor(owner, update);
                 }
             },
             ConstellationToEmbedderMsg::FaviconChanged(webview_id, image) => {

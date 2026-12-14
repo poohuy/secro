@@ -213,11 +213,11 @@ impl DocumentFocusHandler {
         // > If the element supports keyboard input (such as an input element,
         // > or any other element that would triggers a virtual keyboard
         // > to be shown on focus if a physical keyboard were not present), indicate focus.
-        element.is::<HTMLTextAreaElement>() ||
-            element
+        element.is::<HTMLTextAreaElement>()
+            || element
                 .downcast::<HTMLInputElement>()
-                .is_some_and(|input| input.is_textual_or_password()) ||
-            element
+                .is_some_and(|input| input.is_textual_or_password())
+            || element
                 .downcast::<HTMLElement>()
                 .is_some_and(|html_element| html_element.is_editing_host())
     }
@@ -295,9 +295,9 @@ impl DocumentFocusHandler {
 
             // We should never show a focus ring on an iframe, since focus is handled separately
             // inside of that iframe
-            if !newly_focused_element.is::<HTMLIFrameElement>() &&
-                (self.last_user_interaction_was_keyboard.get() ||
-                    Self::focused_element_supports_keyboard_input(newly_focused_element))
+            if !newly_focused_element.is::<HTMLIFrameElement>()
+                && (self.last_user_interaction_was_keyboard.get()
+                    || Self::focused_element_supports_keyboard_input(newly_focused_element))
             {
                 newly_focused_element.set_focusring_state(no_gc, true);
             }
@@ -370,9 +370,9 @@ impl DocumentFocusHandler {
                 else {
                     return false;
                 };
-                (documents_with_focus.contains(&content_document) ||
-                    !content_document.focus_handler().has_focus()) &&
-                    no_other_document_has_focus(&content_document, documents_with_focus)
+                (documents_with_focus.contains(&content_document)
+                    || !content_document.focus_handler().has_focus())
+                    && no_other_document_has_focus(&content_document, documents_with_focus)
             })
         }
 
@@ -391,8 +391,8 @@ impl DocumentFocusHandler {
             };
             let parent = container.owner_document();
             let parent_focus_handler = parent.focus_handler();
-            if !parent_focus_handler.has_focus() ||
-                !matches!(
+            if !parent_focus_handler.has_focus()
+                || !matches!(
                     &*parent_focus_handler.focused_area(),
                     FocusableArea::IFrameViewport { iframe_element, .. }
                         if iframe_element.upcast::<Element>() == container
@@ -563,11 +563,11 @@ impl DocumentFocusHandler {
             // changed the element's value or its list of selected files while the control was
             // focused without committing that change (such that it is different to what it was
             // when the control was first focused), then:
-            if let Some(element) = entry.element() &&
-                let Some(input) = element.downcast::<HTMLInputElement>() &&
-                input.does_change_event_apply() &&
-                !input.has_defined_activation_behavior() &&
-                input.changed_by_user_while_focused()
+            if let Some(element) = entry.element()
+                && let Some(input) = element.downcast::<HTMLInputElement>()
+                && input.does_change_event_apply()
+                && !input.has_defined_activation_behavior()
+                && input.changed_by_user_while_focused()
             {
                 // Step 2.1.1: Set entry's user validity to true.
                 input.set_user_validity(cx.no_gc(), true);
@@ -594,8 +594,8 @@ impl DocumentFocusHandler {
             // because of the popping we do at the start of these steps.
             let related_blur_target = match new_focus_chain.last() {
                 Some(FocusableArea::Node { node, .. })
-                    if index == last_old_focus_chain_entry &&
-                        matches!(entry, FocusableArea::Node { .. }) =>
+                    if index == last_old_focus_chain_entry
+                        && matches!(entry, FocusableArea::Node { .. }) =>
                 {
                     Some(node.upcast())
                 },
@@ -626,8 +626,8 @@ impl DocumentFocusHandler {
             // Step 3: Apply any relevant platform-specific conventions for focusing new focus
             // target. (For example, some platforms select the contents of a text control when that
             // control is focused.)
-            if &*self.focused_area() != new_focus_target &&
-                let Some(html_element) = new_focus_target
+            if &*self.focused_area() != new_focus_target
+                && let Some(html_element) = new_focus_target
                     .element()
                     .and_then(|element| element.downcast::<HTMLElement>())
             {
@@ -677,8 +677,8 @@ impl DocumentFocusHandler {
             // because of the popping we do at the start of these steps.
             let related_focus_target = match old_focus_chain.last() {
                 Some(FocusableArea::Node { node, .. })
-                    if index == last_new_focus_chain_entry &&
-                        matches!(entry, FocusableArea::Node { .. }) =>
+                    if index == last_new_focus_chain_entry
+                        && matches!(entry, FocusableArea::Node { .. }) =>
                 {
                     Some(node.upcast())
                 },
@@ -808,9 +808,10 @@ impl DocumentFocusHandler {
         // > starting point, then let starting point be the sequential focus navigation starting point
         // > instead.
         if let Some(sequential_focus_navigation_starting_point) =
-            self.sequential_focus_navigation_starting_point() &&
-            starting_point.as_ref().is_none_or(|starting_point| {
-                starting_point.is_ancestor_of(&sequential_focus_navigation_starting_point)
+            self.sequential_focus_navigation_starting_point()
+            && starting_point.as_ref().is_none_or(|starting_point| {
+                starting_point
+                    .is_ancestor_of(cx.no_gc(), &sequential_focus_navigation_starting_point)
             })
         {
             starting_point = Some(sequential_focus_navigation_starting_point);
@@ -1172,9 +1173,9 @@ impl SequentialFocusNavigationSearch {
             mechanism => *mechanism,
         };
 
-        if self.direction == SequentialFocusDirection::Backward &&
-            let Some(containing_element) = containing_node.downcast::<Element>() &&
-            containing_element.is_sequentially_focusable(cx)
+        if self.direction == SequentialFocusDirection::Backward
+            && let Some(containing_element) = containing_node.downcast::<Element>()
+            && containing_element.is_sequentially_focusable(cx)
         {
             return Some(DomRoot::from_ref(containing_element));
         }
@@ -1236,8 +1237,8 @@ impl SequentialFocusNavigationSearch {
         // If the search has ascended into a containing scope, never try to search back down
         // into the scope that originated this part of the search. Otherwise the search would
         // cycle endlessly.
-        if Some(node) == self.starting_point.as_deref() &&
-            self.search_context == SequentialFocusNavigationSearchContext::Containing
+        if Some(node) == self.starting_point.as_deref()
+            && self.search_context == SequentialFocusNavigationSearchContext::Containing
         {
             return Continue::Yes;
         }
@@ -1413,8 +1414,8 @@ impl SequentialFocusNavigationSearch {
                 // If the candidate element has a lesser tab index than the current winner,
                 // then it becomes the winner.
                 let should_select =
-                    compare_tab_indices(candidate_element_tab_index, winning_tab_index) ==
-                        Ordering::Less;
+                    compare_tab_indices(candidate_element_tab_index, winning_tab_index)
+                        == Ordering::Less;
 
                 (should_select, Continue::Yes)
             },
@@ -1436,8 +1437,8 @@ impl SequentialFocusNavigationSearch {
                 // then it becomes the new winner. This means that when the tab indices are
                 // equal, we give preference to the last one in DOM order.
                 let should_select =
-                    compare_tab_indices(candidate_element_tab_index, winning_tab_index) !=
-                        Ordering::Less;
+                    compare_tab_indices(candidate_element_tab_index, winning_tab_index)
+                        != Ordering::Less;
                 (should_select, Continue::Yes)
             },
         }

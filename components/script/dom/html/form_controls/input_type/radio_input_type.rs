@@ -175,8 +175,7 @@ impl SpecificInputType for RadioInputType {
             form_owner.as_deref(),
             &root,
         ) {
-            r.validity_state(cx)
-                .perform_validation_and_update(cx, ValidationFlags::all());
+            r.perform_validation_and_update(cx, ValidationFlags::all());
         }
     }
 
@@ -258,8 +257,7 @@ pub(crate) fn perform_radio_group_validation(
         .GetRootNode(&GetRootNodeOptions::empty());
     let form = elem.form_owner();
     for r in radio_group_iter(elem, group, form.as_deref(), &root) {
-        r.validity_state(cx)
-            .perform_validation_and_update(cx, ValidationFlags::all());
+        r.perform_validation_and_update(cx, ValidationFlags::all());
     }
 }
 
@@ -287,8 +285,8 @@ where
     root.traverse_preorder_unrooted(no_gc, ShadowIncluding::No)
         .filter_map(UnrootedDom::downcast::<HTMLInputElement>)
         .filter(move |current_element| {
-            **current_element == Dom::from_ref(elem) ||
-                in_same_group(current_element, form, group, Some(root))
+            **current_element == Dom::from_ref(elem)
+                || in_same_group(current_element, form, group, Some(root))
         })
 }
 
@@ -325,9 +323,9 @@ pub(crate) fn in_same_group(
         return false;
     }
 
-    if !matches!(*other.input_type(), InputType::Radio(_)) ||
-        other.form_owner().as_deref() != owner ||
-        other.radio_group_name().as_ref() != group
+    if !matches!(*other.input_type(), InputType::Radio(_))
+        || other.form_owner().as_deref() != owner
+        || other.radio_group_name().as_ref() != group
     {
         return false;
     }

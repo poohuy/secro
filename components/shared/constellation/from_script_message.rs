@@ -1138,6 +1138,11 @@ pub enum ScriptToConstellationMessage {
         net_traits::request::PageMetadataToken,
         Option<embedder_traits::Image>,
     ),
+    /// A cursor operation for the sending document.
+    UpdateCursor(
+        net_traits::request::PageMetadataToken,
+        embedder_traits::CursorUpdate,
+    ),
     /// Notify the constellation that the size of some `<iframe>`s has changed.
     IFrameSizes(Vec<IFrameSizeMsg>),
     /// Request results from the memory reporter.

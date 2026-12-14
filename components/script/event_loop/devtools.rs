@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{Ref, RefMut};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::str;
@@ -17,9 +17,10 @@ use devtools_traits::{
     StyleSheetInfo, TimelineMarker, TimelineMarkerType,
 };
 use html5ever::local_name;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use markup5ever::{LocalName, ns};
 use rustc_hash::FxHashMap;
+use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::CSSRuleBinding::CSSRuleMethods;
 use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
 use script_bindings::root::Dom;
@@ -73,7 +74,7 @@ pub(crate) struct PerPipelineState {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 #[derive(JSTraceable, Default)]
 pub(crate) struct DevtoolsState {
-    per_pipeline_state: RefCell<FxHashMap<NoTrace<PipelineId>, PerPipelineState>>,
+    per_pipeline_state: DomRefCell<FxHashMap<NoTrace<PipelineId>, PerPipelineState>>,
 }
 
 impl PerPipelineState {
@@ -108,8 +109,12 @@ impl DevtoolsState {
         .ok()
     }
 
-    fn mut_pipeline_state_for(&self, pipeline: PipelineId) -> Option<RefMut<'_, PerPipelineState>> {
-        RefMut::filter_map(self.per_pipeline_state.borrow_mut(), |state| {
+    fn mut_pipeline_state_for<'a>(
+        &'a self,
+        pipeline: PipelineId,
+        no_gc: &'a NoGC,
+    ) -> Option<RefMut<'a, PerPipelineState>> {
+        RefMut::filter_map(self.per_pipeline_state.safe_borrow_mut(no_gc), |state| {
             state.get_mut(&NoTrace(pipeline))
         })
         .ok()
@@ -254,7 +259,7 @@ pub(crate) fn handle_get_root_node(
         .map(DomRoot::upcast::<Node>)
         .inspect(|node| {
             state
-                .mut_pipeline_state_for(pipeline)
+                .mut_pipeline_state_for(pipeline, cx.no_gc())
                 .unwrap()
                 .register_node(node)
         })
@@ -274,7 +279,7 @@ pub(crate) fn handle_get_document_element(
         .and_then(|document| document.GetDocumentElement())
         .inspect(|element| {
             state
-                .mut_pipeline_state_for(pipeline)
+                .mut_pipeline_state_for(pipeline, cx.no_gc())
                 .unwrap()
                 .register_node(element.upcast())
         })
@@ -355,11 +360,9 @@ pub(crate) fn handle_get_children(
         return;
     };
     let is_whitespace = |node: &NodeInfo| {
-        node.node_type == NodeConstants::TEXT_NODE &&
-            node.node_value.as_ref().is_none_or(|v| v.trim().is_empty())
+        node.node_type == NodeConstants::TEXT_NODE
+            && node.node_value.as_ref().is_none_or(|v| v.trim().is_empty())
     };
-    let mut pipeline_state = state.mut_pipeline_state_for(pipeline).unwrap();
-
     let inline: Vec<_> = parent
         .children()
         .map(|child| {
@@ -368,18 +371,19 @@ pub(crate) fn handle_get_children(
                 return false;
             };
             let computed_style = window.GetComputedStyle(cx, elem, None);
-            let display = computed_style.Display(cx.no_gc());
+            let display = computed_style.Display(cx);
             display == "inline"
         })
         .collect();
 
     let mut children = vec![];
-    if let Some(shadow_root) = parent.downcast::<Element>().and_then(Element::shadow_root) &&
-        (!shadow_root.is_user_agent_widget() ||
-            pref!(inspector_show_servo_internal_shadow_roots))
+    let mut nodes_to_register: Vec<DomRoot<Node>> = vec![];
+    if let Some(shadow_root) = parent.downcast::<Element>().and_then(Element::shadow_root)
+        && (!shadow_root.is_user_agent_widget()
+            || pref!(inspector_show_servo_internal_shadow_roots))
     {
         children.push(shadow_root.upcast::<Node>().summarize(cx));
-        pipeline_state.register_node(shadow_root.upcast::<Node>());
+        nodes_to_register.push(DomRoot::upcast(shadow_root));
     }
     let children_iter = parent.children().enumerate().filter_map(|(i, child)| {
         // Filter whitespace only text nodes that are not inline level
@@ -392,11 +396,16 @@ pub(crate) fn handle_get_children(
         if is_whitespace(&info) && !is_inline_level {
             return None;
         }
-        pipeline_state.register_node(&child);
+        nodes_to_register.push(child);
 
         Some(info)
     });
     children.extend(children_iter);
+
+    let mut pipeline_state = state.mut_pipeline_state_for(pipeline, cx.no_gc()).unwrap();
+    for node in &nodes_to_register {
+        pipeline_state.register_node(node);
+    }
 
     reply.send(Some(children)).unwrap();
 }
@@ -665,7 +674,7 @@ pub(crate) fn handle_get_computed_style(
         .map(|i| {
             let name = computed_style.Item(cx.no_gc(), i);
             NodeStyle {
-                value: String::from(computed_style.GetPropertyValue(cx.no_gc(), name.clone())),
+                value: String::from(computed_style.GetPropertyValue(cx, name.clone())),
                 priority: String::from(computed_style.GetPropertyPriority(name.clone())),
                 name: String::from(name),
             }
@@ -698,22 +707,22 @@ pub(crate) fn handle_get_layout(
     let window = node.owner_window();
     let computed_style = window.GetComputedStyle(cx, element, None);
     let computed_layout = ComputedNodeLayout {
-        display: computed_style.Display(cx.no_gc()).into(),
-        position: computed_style.Position(cx.no_gc()).into(),
-        z_index: computed_style.ZIndex(cx.no_gc()).into(),
-        box_sizing: computed_style.BoxSizing(cx.no_gc()).into(),
-        margin_top: computed_style.MarginTop(cx.no_gc()).into(),
-        margin_right: computed_style.MarginRight(cx.no_gc()).into(),
-        margin_bottom: computed_style.MarginBottom(cx.no_gc()).into(),
-        margin_left: computed_style.MarginLeft(cx.no_gc()).into(),
-        border_top_width: computed_style.BorderTopWidth(cx.no_gc()).into(),
-        border_right_width: computed_style.BorderRightWidth(cx.no_gc()).into(),
-        border_bottom_width: computed_style.BorderBottomWidth(cx.no_gc()).into(),
-        border_left_width: computed_style.BorderLeftWidth(cx.no_gc()).into(),
-        padding_top: computed_style.PaddingTop(cx.no_gc()).into(),
-        padding_right: computed_style.PaddingRight(cx.no_gc()).into(),
-        padding_bottom: computed_style.PaddingBottom(cx.no_gc()).into(),
-        padding_left: computed_style.PaddingLeft(cx.no_gc()).into(),
+        display: computed_style.Display(cx).into(),
+        position: computed_style.Position(cx).into(),
+        z_index: computed_style.ZIndex(cx).into(),
+        box_sizing: computed_style.BoxSizing(cx).into(),
+        margin_top: computed_style.MarginTop(cx).into(),
+        margin_right: computed_style.MarginRight(cx).into(),
+        margin_bottom: computed_style.MarginBottom(cx).into(),
+        margin_left: computed_style.MarginLeft(cx).into(),
+        border_top_width: computed_style.BorderTopWidth(cx).into(),
+        border_right_width: computed_style.BorderRightWidth(cx).into(),
+        border_bottom_width: computed_style.BorderBottomWidth(cx).into(),
+        border_left_width: computed_style.BorderLeftWidth(cx).into(),
+        padding_top: computed_style.PaddingTop(cx).into(),
+        padding_right: computed_style.PaddingRight(cx).into(),
+        padding_bottom: computed_style.PaddingBottom(cx).into(),
+        padding_left: computed_style.PaddingLeft(cx).into(),
         width,
         height,
     };
@@ -752,8 +761,8 @@ pub(crate) fn handle_get_xpath(
                 let Some(sibling) = sibling.downcast::<Element>() else {
                     return false;
                 };
-                sibling.namespace() == element.namespace() &&
-                    sibling.local_name() == element.local_name()
+                sibling.namespace() == element.namespace()
+                    && sibling.local_name() == element.local_name()
             };
 
             let matching_elements_before = ancestor

@@ -383,9 +383,9 @@ impl LineItemLayout<'_, '_> {
         };
 
         let parent_offset = LogicalVec2 {
-            inline: self.current_state.inline_advance +
-                self.current_state.parent_offset.inline +
-                leading_pbm,
+            inline: self.current_state.inline_advance
+                + self.current_state.parent_offset.inline
+                + leading_pbm,
             block: block_start_offset,
         };
 
@@ -540,8 +540,8 @@ impl LineItemLayout<'_, '_> {
                 self.line_metrics.block_size - line_height + half_leading
             },
             _ => {
-                self.line_metrics.baseline_block_offset + inline_box_state.base.baseline_offset -
-                    space_above_baseline
+                self.line_metrics.baseline_block_offset + inline_box_state.base.baseline_offset
+                    - space_above_baseline
             },
         }
     }
@@ -571,18 +571,18 @@ impl LineItemLayout<'_, '_> {
         // The block start of the TextRun is often zero (meaning it has the same font metrics as the
         // inline box's strut), but for children of the inline formatting context root or for
         // fallback fonts that use baseline relative alignment, it might be different.
-        let metrics_type = text_item
+        let typographic_mode = text_item
             .text_fragment_run_data
             .inline_styles
             .style
             .borrow()
-            .font_metrics_type();
-        let font_metrics = text_item.info.font_info.font.metrics(metrics_type);
+            .typographic_mode();
+        let font_metrics = text_item.info.font_info.font.metrics(typographic_mode);
         let start_corner = LogicalVec2 {
             inline: self.current_state.inline_advance,
-            block: self.current_state.baseline_offset -
-                font_metrics.ascent -
-                self.current_state.parent_offset.block,
+            block: self.current_state.baseline_offset
+                - font_metrics.ascent
+                - self.current_state.parent_offset.block,
         };
         let content_rect = LogicalRect {
             start_corner,
@@ -596,6 +596,7 @@ impl LineItemLayout<'_, '_> {
         let font_key = font.key(
             self.layout.layout_context.painter_id,
             &self.layout.layout_context.font_context,
+            text_item.info.orientation.webrender_font_instance_flags(),
         );
 
         self.current_state.inline_advance += inline_advance;
@@ -607,10 +608,12 @@ impl LineItemLayout<'_, '_> {
                     run_data: text_item.text_fragment_run_data,
                     font,
                     font_key,
+                    orientation: text_item.info.orientation,
                     shaped_text_slice: text_item.shaped_text_slice,
                     justification_adjustment: self.justification_adjustment,
                     character_range_in_dom_node: text_item.character_range_in_dom_node,
                     is_empty_for_text_cursor: text_item.is_empty_for_text_cursor,
+                    synthetic_oblique: text_item.info.font_info.font.synthetic_oblique(),
                 })),
                 content_rect,
             ));
@@ -632,10 +635,10 @@ impl LineItemLayout<'_, '_> {
             );
 
             let mut atomic_offset = LogicalVec2 {
-                inline: self.current_state.inline_advance +
-                    padding_border_margin_sides.inline_start,
-                block: block_start - self.current_state.parent_offset.block +
-                    padding_border_margin_sides.block_start,
+                inline: self.current_state.inline_advance
+                    + padding_border_margin_sides.inline_start,
+                block: block_start - self.current_state.parent_offset.block
+                    + padding_border_margin_sides.block_start,
             };
 
             let style = atomic_fragment.style();
@@ -686,8 +689,8 @@ impl LineItemLayout<'_, '_> {
         // absolutely positioned element. If it's `inline` it would be placed inline
         // at the top of the line, but if it's block it would be placed in a new
         // block position after the linebox established by this line.
-        let block_position = self.layout.placement_state.current_margin.solve() -
-            self.current_state.parent_offset.block;
+        let block_position = self.layout.placement_state.current_margin.solve()
+            - self.current_state.parent_offset.block;
         let initial_start_corner =
             if style.get_box().original_display.outside() == DisplayOutside::Inline {
                 // Top of the line at the current inline position.
@@ -747,8 +750,8 @@ impl LineItemLayout<'_, '_> {
         let offset = LogicalVec2 {
             inline: Au::zero(),
             block: -self.line_metrics.block_offset,
-        } - self.current_state.parent_offset -
-            self.cumulative_relative_offset;
+        } - self.current_state.parent_offset
+            - self.cumulative_relative_offset;
         float.fragment.logical_rect.start_corner += offset;
 
         self.current_state
@@ -856,8 +859,8 @@ impl TextRunLineItem {
     }
 
     fn trim_whitespace_at_start(&mut self, whitespace_trimmed: &mut Au) -> bool {
-        if let Some(shaped_text_slice) = &self.shaped_text_slice &&
-            shaped_text_slice.all_removable()
+        if let Some(shaped_text_slice) = &self.shaped_text_slice
+            && shaped_text_slice.all_removable()
         {
             *whitespace_trimmed += shaped_text_slice.total_advance();
             self.shaped_text_slice = None;

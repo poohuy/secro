@@ -75,4 +75,4 @@ nix = { workspace = true, features = ["process"], optional = true }
 
 [dev-dependencies]
 servo-default-resources = { workspace = true }
-fonts = { workspace = true, features = ["harfrust"] }
+fonts = { workspace = true }

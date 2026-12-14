@@ -12,6 +12,11 @@ use servo_url::ServoUrl;
 
 /// Messages sent from the `Constellation` to the embedder.
 pub enum ConstellationToEmbedderMsg {
+    UpdateCursor(
+        WebViewId,
+        net_traits::request::PageMetadataToken,
+        embedder_traits::CursorUpdate,
+    ),
     PageTitleChanged(WebViewId, Option<String>),
     FaviconChanged(WebViewId, Option<embedder_traits::Image>),
     /// Informs the embedder that the constellation has completed shutdown.

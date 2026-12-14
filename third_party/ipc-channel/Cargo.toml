@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.86.0"
 name = "ipc-channel"
-version = "0.23.1"
+version = "0.23.2"
 authors = ["The Servo Project Developers"]
 build = false
 autolib = false
@@ -99,7 +99,7 @@ version = "1.0"
 version = "2.0.12"
 
 [dependencies.uuid]
-version = "<1.27.0"
+version = "1"
 features = ["v4"]
 
 [dev-dependencies.criterion]

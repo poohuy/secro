@@ -727,9 +727,7 @@ impl PipeTo {
         // TODO.
 
         // Otherwise, perform ! ReadableStreamDefaultReaderRelease(reader).
-        self.reader
-            .release(cx)
-            .expect("Releasing the reader should not fail");
+        self.reader.release(cx);
 
         // If signal is not undefined, remove abortAlgorithm from signal.
         // Note: since `self.shutdown` is true at this point,
@@ -835,8 +833,8 @@ impl PartialEq for ReaderType {
     fn eq(&self, other: &Self) -> bool {
         matches!(
             (self, other),
-            (ReaderType::BYOB(_), ReaderType::BYOB(_)) |
-                (ReaderType::Default(_), ReaderType::Default(_))
+            (ReaderType::BYOB(_), ReaderType::BYOB(_))
+                | (ReaderType::Default(_), ReaderType::Default(_))
         )
     }
 }
