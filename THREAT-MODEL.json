@@ -1,0 +1,1175 @@
+{
+  "schema_version": 1,
+  "model_version": "2.1.0",
+  "baseline_version": "v1",
+  "baseline_tag": "threat-model-baseline-v1",
+  "baseline_date": "2026-12-14",
+  "updated_at": "2026-12-14",
+  "base_commit": "10922812c5",
+  "reviewed_ref": "HEAD 10922812c5 + рабочее дерево (40 изменённых tracked-файлов)",
+  "source_document": "THREAT-MODEL.md (legacy), SECURITY-AUDIT.md (legacy)",
+  "status_definitions": {
+    "open": "Угроза актуальна, защита отсутствует или неполная.",
+    "mitigated": "Защита реализована; status_commit/status_history содержат коммит исправления.",
+    "accepted": "Остаточный риск осознанно принят; условия принятия зафиксированы в assumption.",
+    "retired": "Угроза снята или стала неприменимой.",
+    "out_of_scope": "Вне области модели угроз."
+  },
+  "scope": {
+    "in_scope": [
+      "Выполнение недоверенного веб-контента (HTML, JS, CSS, изображения, медиа, шрифты, Wasm, WebGL, WebGPU, WebXR, WebRTC) и WebCrypto-операций.",
+      "Сетевой стек и его взаимодействие с локальной сетью и файловой системой.",
+      "Изоляция публичного и приватного профилей, партиционирование хранилищ.",
+      "Границы процессов и IPC, DevTools и C API (servo-capi).",
+      "Взаимодействие с эмбеддером и операционной системой."
+    ],
+    "out_of_scope": [
+      "Компрометация ядра и операционной системы, физический доступ.",
+      "Вредоносный код самого эмбеддера: эмбеддер считается доверенным, но может быть сконфигурирован небезопасно.",
+      "Внутренности внешних зависимостей (SpiderMonkey, Stylo, WebRender, SQLite, GStreamer, resvg, системные TLS/шрифтовые/графические библиотеки, крейты WebCrypto): они считаются доверенными компонентами с известной поверхностью атаки.",
+      "Криптографическая стойкость алгоритмов WebCrypto и атаки по сторонним каналам (Spectre и т.п.)."
+    ]
+  },
+  "assets": [
+    "AUTH: cookie (HttpOnly/Secure/Partitioned), Authorization, URL с credentials, ключи WebCrypto, пароли форм.",
+    "HISTORY: URL, заголовки, DNS-запросы, Origin/Referer, HTTP-кэш, HSTS, история сессии, Performance-метрики.",
+    "STORAGE: localStorage/sessionStorage, IndexedDB, CacheStorage, регистрации Service Worker, client storage.",
+    "PRIVATE_PROFILE: перечисленные выше данные в private-сессии.",
+    "LOCAL_FILES: выбранные пользователем файлы, FileScope, содержимое профиля, временные файлы.",
+    "LOCAL_NETWORK: сервисы 127.0.0.1/LAN, роутеры/IoT, интерфейсы/подсети, адреса пиров.",
+    "PERMISSIONS_DEVICES: камера/микрофон, геолокация, буфер обмена, уведомления, Bluetooth, gamepad, WebXR, файловые диалоги, локальная сеть.",
+    "ENGINE_INTEGRITY: адресное пространство процесса, sandbox-изоляция, целостность TLS-доверия, правильность UI разрешений, целостность релиза.",
+    "AVAILABILITY: CPU/память/диск/FD/сокеты процесса хоста и ОС."
+  ],
+  "actors": [
+    {
+      "id": "A1",
+      "capability": "Вредоносный сайт, реклама или iframe: произвольный HTML/JS/CSS/медиа в рамках веб-платформы; навигация, subresources, workers, Service Worker, WebCrypto, WebRTC (если включён), prompt-spoofing.",
+      "goals": "Кража cookies и данных, разведка LAN/identity, обход SOP/CORS/CSP, удержание разрешений, трекинг."
+    },
+    {
+      "id": "A2",
+      "capability": "Скомпрометированный content-процесс: произвольные ScriptToConstellationMessage/CoreResourceMsg, чтение/запись памяти контент-процесса, доступ к токенам документов.",
+      "goals": "Выход из sandbox, доступ к сети/файлам/чужим документам, DoS."
+    },
+    {
+      "id": "A3",
+      "capability": "Сетевой атакующий: MITM, подмена DNS/HTTP-ответа, вредоносный прокси, подделка TLS-сертификата.",
+      "goals": "Утечка или подмена трафика, обход TLS и локальных разрешений."
+    },
+    {
+      "id": "A4",
+      "capability": "Вредоносный локальный сервис: открытые порты на loopback/LAN, DNS-ответы, локальные имена; попытки подключения к DevTools.",
+      "goals": "Получение данных о пользователе/браузере, инъекции, DoS."
+    },
+    {
+      "id": "A5",
+      "capability": "Локальный злоумышленник с другим UID: общие temp-каталоги, подмена файлов/симлинков, чтение оставшихся файлов, порча локальных БД.",
+      "goals": "Чтение профиля/private-сессии, порча БД/кэша, symlink-атаки."
+    },
+    {
+      "id": "A6",
+      "capability": "Вредоносный контент-файл: изображение/SVG/видео/аудио/шрифт/HTML-фича, эксплуатирующая парсер, декодер или шрифтовой рендер.",
+      "goals": "RCE в content-процессе (переход к A2), OOM, зависание."
+    },
+    {
+      "id": "A7",
+      "capability": "Некорректно настроенный эмбеддер: включает ignore_certificate_errors, отключает sandbox/multiprocess, открывает DevTools наружу, делит каталоги профиля, делает auto-allow в delegate, регистрирует чувствительные custom-схемы с is_fetchable=false.",
+      "goals": "Случайное ослабление гарантий безопасности."
+    },
+    {
+      "id": "A8",
+      "capability": "Supply-chain: компрометация crates, вендоренных webrender/surfman/ipc-channel/crossfont, системных библиотек и плагинов GStreamer.",
+      "goals": "Внедрение кода, утечка данных."
+    }
+  ],
+  "assumptions": [
+    "Эмбеддер доверенный и безопасно использует API: не включает ignore_certificate_errors в продакшене, проверяет и подтверждает запросы разрешений, не регистрирует небезопасные custom-протоколы и WebResourceRequested-перехватчики, хранит профиль в приватном каталоге.",
+    "Каждому приложению и профилю выделены отдельные storage/cache directories; права недоступны другим пользователям ОС; каталоги file:// scope не содержат symlink-ловушек.",
+    "Для защиты от A2/A6 multiprocess и sandbox включены по умолчанию (кроме iOS); sandbox=true без multiprocess=true и недоступный backend отклоняются fail-closed. macOS использует Seatbelt, Linux — Landlock ABI v3+ и seccomp (ядро 6.2+), Android — seccomp и песочницу приложения плюс Landlock при наличии; Windows, FreeBSD и неподдерживаемые платформы требуют внешней изоляции.",
+    "TLS опирается на системное или встроенное хранилище корневых сертификатов и корректные системные часы; прокси считается доверенным для проксируемого трафика, но LNA требует согласия для proxy-DNS.",
+    "ОС и драйверы не скомпрометированы; внешние библиотеки (SpiderMonkey, Stylo, WebRender, SQLite, GStreamer, resvg, декодеры, крейты WebCrypto, системные шрифтовые/графические библиотеки) считаются доверенными; их внутренние уязвимости не моделируются, кроме эффекта RCE в content-процессе (A2).",
+    "Пользователь видит и понимает нативные диалоги разрешений; UI эмбеддера не подделывается вредоносным контентом.",
+    "Целостность сборки: все файлы, подключаемые модулями, отслеживаются git и проходят ревью; релизные проверки и тесты зелёные. Внутренние отчёты (SECURITY-AUDIT.md, THREAT-MODEL.md) сейчас ignored и не версионируются, поэтому эту модель нужно вести в отслеживаемом JSON-файле."
+  ],
+  "embedder_requirements": [
+    "Не отключать дефолтные multiprocess/sandbox, кроме iOS и платформ без backend (Windows/FreeBSD/ядра без Landlock ABI v3+); там нужна внешняя песочница или низкие привилегии процесса хоста.",
+    "Выделять отдельные storage_directory и cache_directory на приложение/профиль; ограничивать права каталогов (0700 на Unix); не размещать профиль в общих или мировых для записи каталогах; не допускать symlink-ловушек в file:// scope.",
+    "Не включать ignore_certificate_errors в продакшене; не подменять корневые сертификаты без необходимости.",
+    "Оставлять devtools_server_enabled=false; при включении слушать только loopback, реализовать подтверждение подключений и не публиковать токен.",
+    "Реализовать ServoDelegate/WebViewDelegate::request_permission: показывать requesting_origin() и local_network_message()/local_network_target, по умолчанию отказывать, не делать auto-allow по webview без проверки origin; обрабатывать RequestDevtoolsConnection.",
+    "Не включать dom_webrtc_enabled/dom_webrtc_network_enabled без собственной сетевой политики и фильтрации ICE; по умолчанию RTCPeerConnection отклоняется, GStreamer webrtcbin доступен только под opt-in feature webrtc-network.",
+    "Для кастомных ProtocolHandler не помечать чувствительные данные как доступные без is_fetchable; считать is_fetchable=false лишь defense-in-depth.",
+    "Реализовать WebResourceRequested и файловые диалоги безопасно: не подменять ответы произвольным контентом, проверять origin/URL, не возвращать пути вне выбранного каталога.",
+    "Считать каталог профиля и private-сессию конфиденциальными (шифрование диска ОС, очистка при завершении/аварии, отдельный пользователь ОС при необходимости); помнить, что private SQLite-хранилища лежат на диске до Drop/sweep.",
+    "Проверять C API-входы (null/UTF-8/индексы/типы/callbacks); не использовать builder после передачи в servo_builder_build и не освобождать его повторно; движок может паниковать при нарушении контракта там, где catch_unwind_or не обёрнут вход.",
+    "Обновлять вендоренные зависимости и системные библиотеки; отслеживать CVE SpiderMonkey/GStreamer/шрифтов/изображений.",
+    "Для каждого релиза запускать cargo check --locked -p servo -p servo-capi, cargo test --locked -p servo-system-resolver -p servo-storage -p vedro, cargo test -p servo-sandbox, cargo test --locked -p servo-net -- --test-threads=1 и (при наличии cargo-c) tests/capi; проверять git status и ревьюить diff.",
+    "Не полагаться на prefs dom_permissions_enabled, dom_fontface_enabled, dom_offscreen_canvas_enabled, dom_gamepad_enabled и dom_webxr_enabled как на выключатели API: в коде они не проверяются; для отключения используйте compile-time features и/или отдельную политику.",
+    "Если требуется anti-fingerprinting, эмбеддер должен сам ограничивать canvas/fonts/navigator/hardware/WebXR/WebGPU и историю (T-24–T-31, T-33); встроенной защиты нет."
+  ],
+  "limitations": [
+    "Внутренняя память и корректность SpiderMonkey, Stylo, WebRender, gaol, surfman, ipc-channel, crossfont, resvg, SQLite, GStreamer, системных TLS/шрифтовых/GPU-библиотек и крейтов WebCrypto не аудировались.",
+    "Криптографическая стойкость алгоритмов WebCrypto проверялась только выборочно (zeroize/ct_eq/RNG и worker-пул).",
+    "Атаки по сторонним каналам (Spectre и т.п.), аппаратные атаки, компрометация ОС/ядра и вредоносный эмбеддер вне модели.",
+    "Полный построчный аудит components/script и script_bindings не проводился; проверялись security-критичные и изменённые пути.",
+    "Динамическое тестирование (фаззинг, WPT, пентест) не проводилось; выводы основаны на статическом анализе и ограниченном запуске тестов."
+  ],
+  "residual_risks": [
+    "Windows, FreeBSD и ядра без Landlock ABI v3+ не имеют sandbox-backend и требуют внешней изоляции; Android без Landlock полагается на песочницу приложения; AF_UNIX abstract sockets доступны локальным сервисам.",
+    "Живые private SQLite-хранилища остаются на диске до Drop/sweep; шифрование профиля движком не реализовано.",
+    "Полноценная сетевая политика ICE/STUN/DTLS для WebRTC не реализована; сетевой WebRTC остаётся выключенным по умолчанию.",
+    "Нет общих CPU/памяти-лимитов на JS/layout/медиа; WebCrypto CPU/script-thread fallback и HOST_FILE остаются DoS-векторами (T-19, T-18).",
+    "Permissions-Policy реализована частично и имеет незакрытые gaps делегирования (T-20).",
+    "Часть C API документации расходится с кодом (panics на невалидный UTF-8), а catch_unwind обёрнут не на каждом extern C входе; нарушение ownership-контрактов остаётся UB.",
+    "Внешние компоненты и вендоренные зависимости не входят в статический аудит и требуют отдельного обновления/фаззинга.",
+    "Рабочее дерево на момент ревизии содержит незакоммиченные изменения; перед релизом необходим ревью и коммит.",
+    "Встроенная anti-fingerprinting защита отсутствует; открытые подугрозы T-24–T-27, T-29–T-31 и T-33 покрывают canvas/OffscreenCanvas, WebGL/WebGPU, шрифты, navigator/locale/timezone/screen/hardwareConcurrency, Permissions API/Policy, WebXR/gamepad, window.name/историю и сетевое состояние.",
+    "window.name не очищается при cross-origin навигации (T-31); Referer по умолчанию strict-origin-when-cross-origin, :visited-стили отключены.",
+    "Часть prefs dom_permissions_enabled, dom_fontface_enabled, dom_offscreen_canvas_enabled, dom_gamepad_enabled и dom_webxr_enabled не проверяются в коде; соответствующие API доступны при compile-time feature независимо от этих prefs (T-24, T-26, T-29, T-30)."
+  ],
+  "threats": [
+    {
+      "threat_id": "T-01",
+      "asset": "Cookies, HTTP-кэш, CORS/preflight-кэш и TLS/соединительные пулы изолированных сайтов; приватность пользователя.",
+      "boundary": "Веб-контент/iframe → Network/Storage (граница site/partition).",
+      "attacker_capability": "Вредоносный сайт, реклама или iframe читает cookies, кэш и CORS-состояние другого сайта или вкладки, в том числе через cross-site subresources, fetch, WebSocket, CookieStore и sendBeacon.",
+      "attack_path": "Третья сторона пытается читать или записывать непратиционированные cookies и использовать общий HTTP-кэш, CORS-кэш или соединения между сайтами/вкладками.",
+      "mitigation": "CookieAccess::partition_only блокирует непратиционированные third-party cookies в кросс-сайтовых не-top-level контекстах; CHIPS/Partitioned и SameSite-политика; CacheKey/CachePartition/disk_key; PoolKey site/credentials/strict_tls/route; CORS-кэш по Site+origin+redirect-taint; снятие Authorization/Cookie при cross-origin redirect; network-токены и лимиты keepalive/beacon.",
+      "test_ref": [
+        "components/net/cookie_storage.rs::third_party_access_never_reads_or_stores_unpartitioned_cookies",
+        "components/net/cookie_storage.rs::partitioned_cookie_identity_quota_and_profile_roundtrip",
+        "components/servo/tests/frame_history_and_storage.rs::partitioned_dom_cookies_follow_the_top_level_site_and_cross_site_ancestors",
+        "components/servo/tests/frame_history_and_storage.rs::script_cookies_observe_cross_site_ancestors_including_a_b_a",
+        "components/net/tests/resource_thread.rs::tls_response_and_request_use_only_the_workers_current_cookie_partition"
+      ],
+      "status": "mitigated",
+      "status_commit": "33c2ca2c94",
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Обычные first-party и same-site cookies по-прежнему разделяются в пределах registrable domain по RFC 6265bis; непратиционированные third-party cookies запрещены. DNS/hosts-конфигурация считается доверенной, а приложение не делит профиль между разными владельцами.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "64807338eb",
+          "date": "2026-12-14",
+          "note": "Исходная модель: обычные cookies и часть контекстов не были полностью закрыты."
+        },
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "Добавлены partition_only, CHIPS, партиционирование кэша/пулов/CORS и исправления keepalive/beacon."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-02",
+      "asset": "Данные приватного профиля: cookies, HSTS, HTTP-кэш, WebStorage, IndexedDB, CacheStorage, Service Worker и состояние сессии.",
+      "boundary": "Content/Network → Private/Public storage и граница профиля.",
+      "attacker_capability": "Сайт или локальный атакующий пытается прочитать данные private-сессии из публичного профиля, другого сайта или с диска после аварии.",
+      "attack_path": "Утечка private cookies/HSTS/кэша в публичное состояние, сохранение private cookies на диск или доступ к оставшимся private SQLite-файлам после завершения/падения процесса.",
+      "mitigation": "Два независимых HttpState для public и private; приватный HTTP-кэш только в памяти; delete_and_persist_cookies не пишет private cookies; ClearPrivateSession при переходах 0→1 и 1→0 с барьером для нового private WebView; PrivateSession 0700/UID/lease и sweep_stale_private_sessions при старте/создании сессии; HSTS читается bounded и с O_NOFOLLOW.",
+      "test_ref": [
+        "components/net/tests/resource_thread.rs::clear_private_session_discards_only_private_network_state",
+        "components/storage/data_directory.rs::sweep_stale_private_sessions_reclaims_crashed_without_creating_session",
+        "components/storage/data_directory.rs::next_session_reclaims_crashed_data_and_preserves_live_and_unrelated_files",
+        "components/servo/tests/frame_history_and_storage.rs::partitioned_client_storage_survives_restart_and_isolates_private_views"
+      ],
+      "status": "mitigated",
+      "status_commit": "33c2ca2c94",
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Живые private SQLite-файлы остаются на диске до Drop/sweep и не шифруются на уровне движка; защита в покое обеспечивается правами каталогов и шифрованием диска ОС. SiteDataManager/NetworkManager намеренно объединяют public и private данные только для доверенного эмбеддера.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "64807338eb",
+          "date": "2026-12-14",
+          "note": "Исходная модель: private cookies/HSTS/кэш и очистка сессий требовали усиления."
+        },
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "Разделены HttpState, добавлены sweep, ClearPrivateSession и барьер сброса private-сети; остаточный риск на диске принят."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-03",
+      "asset": "Локальная сеть и localhost, метаданные интерфейсов/подсетей, локальные сервисы и адреса пиров.",
+      "boundary": "Content/Network → граница локальной сети, LAN и localhost.",
+      "attacker_capability": "Вредоносный сайт или скомпрометированный content-процесс пытается подключиться к 127.0.0.1, LAN, link-local, CGNAT, IPv6 ULA/link-local, NAT64 или использовать DNS rebinding и cert-retry для обхода согласия.",
+      "attack_path": "SSRF/DNS rebinding/редирект на локальный адрес; подмена адреса после проверки; повторный запрос через certificate-retry или proxy-DNS с другим origin/peer.",
+      "mitigation": "LNA prepare на каждом хопе: non_public и проверка подсетей интерфейсов (fail-closed при ошибке if_addrs), pinning NetworkRoute Direct/Tunnel и запрет смены маршрута; согласие с таймаутом и привязкой к документу/токену/origin/pipeline/private; focus-bound prompt и отзыв при потере фокуса/скрытии; лимиты DNS/локальной работы; protected-ответы NoStore; строгий permits_local_retry и атрибуция cert-retry проверенному origin инициатора; сетевой WebRTC по умолчанию fail-closed.",
+      "test_ref": [
+        "components/net/local_network.rs::classifies_local_addresses_and_interface_prefixes",
+        "components/net/local_network.rs::one_view_cannot_exhaust_dns_and_cancelled_waiters_release_the_queue",
+        "components/net/tests/http_loader.rs::local_network_permission_precedes_tcp_and_applies_to_the_exact_destination",
+        "components/net/tests/http_loader.rs::local_network_redirect_checks_the_new_listener_before_connecting",
+        "components/constellation/local_network.rs::only_the_document_that_received_the_token_can_claim_its_origin",
+        "components/constellation/local_network.rs::certificate_retry_requires_the_original_first_hop_and_all_approved_peers",
+        "components/servo/tests/webrtc.rs::webrtc_peer_connection_requires_explicit_network_policy"
+      ],
+      "status": "mitigated",
+      "status_commit": "33c2ca2c94",
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Прокси считается доверенным для проксируемого трафика, но proxy-DNS всё равно требует LNA-согласия. Полная сетевая политика ICE/STUN/DTLS для WebRTC не реализована, поэтому dom_webrtc_network_enabled остаётся выключенным; включение требует отдельной работы.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "64807338eb",
+          "date": "2026-12-14",
+          "note": "Исходная модель: неполный non_public, атрибуция cert-retry и WebRTC-обход."
+        },
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "Закрыты SEC-04/06/12: WebRTC fail-closed, исправлена атрибуция retry, расширены non-public диапазоны и pinning."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-04",
+      "asset": "Границы процессов и IPC; файловая система, чужие документы и сетевое состояние.",
+      "boundary": "Недоверенный content-процесс → Browser/Network/FileManager IPC.",
+      "attacker_capability": "Скомпрометированный content-процесс отправляет произвольные CoreResourceMsg/ScriptToConstellationMessage и пытается читать файлы, чужие документы, обходить методы/заголовки/CORS или злоупотреблять keepalive.",
+      "attack_path": "Crafted IPC-сообщение с mode=Navigate на custom scheme, подмена url_list/response_tainting, запрещённые method/header, keepalive без токена/pipeline, чтение файла вне FileScope или blob claim.",
+      "mitigation": "prepare_content_message очищает url_list/навигационные поля, выставляет response_tainting=Basic и require_network_client, проверяет claim URL, forbidden methods/headers, NoCors-заголовки, preflight eligibility и keepalive-атрибуцию; Navigate из content разрешён только для about:; authorize_network_request проверяет document/worker токены; FileScope/FileManager O_NOFOLLOW и проверка claim; LocalTransfer bounded; IPC-буфер очищается; sandbox по умолчанию изолирует content-процесс.",
+      "test_ref": [
+        "components/net/resource_thread.rs::content_fetch_keeps_author_headers_and_leaves_cookie_selection_to_the_network",
+        "components/net/resource_thread.rs::content_request_modes_enforce_method_cache_body_and_header_limits",
+        "components/net/resource_thread.rs::content_keepalive_requires_pipeline_and_token_presence",
+        "components/net/tests/resource_thread.rs::ordinary_content_fetch_requires_a_live_client_before_contacting_the_server",
+        "components/servo/tests/worker_registration.rs::cross_origin_beacons_preflight_only_non_safelisted_content_types"
+      ],
+      "status": "mitigated",
+      "status_commit": "33c2ca2c94",
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Проверяется только известный набор CoreResourceMsg и полей Request; новые сетевые команды должны оставаться browser-only до ревью content-путей. Sandbox считается активной внешней границей для RCE в content-процессе.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "64807338eb",
+          "date": "2026-12-14",
+          "note": "Исходная модель: SEC-05/14/15 и выборочное покрытие IPC."
+        },
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "Блокирован Navigate для custom scheme, усилены sanitizer, FileScope и IPC-буфер."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-05",
+      "asset": "Привилегии камеры/микрофона, геолокации, уведомлений, буфера обмена, wake lock, persistent storage, Bluetooth, gamepad и UI разрешений.",
+      "boundary": "Content/iframe → Embedder permission prompt и граница делегирования Permissions-Policy.",
+      "attacker_capability": "Вредоносный сайт или iframe запрашивает привилегии без ведома пользователя или родителя; worker/iframe обходит делегирование политики; prompt приходит из фонового или нефокусированного контекста.",
+      "attack_path": "iframe без allow запрашивает policy-controlled feature; prompt без проверенного origin; запрос выполняется после потери фокуса/скрытия; legacy EmbedderMsg::PromptPermission/RequestPermission без атрибуции; StorageManager.persist() или fullscreen обходят новый policy-container.",
+      "mitigation": "Default deny и document-bound prompt через constellation с проверенным foreground-origin, reserve_document_permission и отменой foreground-операций; legacy PromptPermission/RequestPermission всегда получают Deny; hard-deny и secure-context проверки; PermissionsPolicy из заголовка/iframe allow/intersection и проверки Document; constellation проверяет capture, notifications, geolocation и screen-wake-lock. Остаточные gaps вынесены в T-20.",
+      "test_ref": [
+        "components/shared/net/policy_container.rs::response_headers_narrow_features_and_deny_malformed_headers",
+        "components/shared/net/policy_container.rs::iframe_allow_intersects_parent_policy_and_defaults_to_self",
+        "components/shared/net/policy_container.rs::wildcard_intersections_keep_the_narrower_allowlist",
+        "components/shared/net/lib.rs::capture_permissions_follow_the_committed_response",
+        "components/servo/tests/notifications.rs::disabled_notifications_cannot_prompt_through_permissions_api"
+      ],
+      "status": "open",
+      "status_commit": null,
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Эмбеддер по умолчанию отказывает, показывает запрошенный origin и не делает auto-allow по webview. До закрытия T-20 защита iframe/worker зависит от проверок constellation и не является полной Permissions-Policy по спецификации.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "64807338eb",
+          "date": "2026-12-14",
+          "note": "Исходная модель: SEC-02/03/12 открыты."
+        },
+        {
+          "status": "open",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "SEC-03 исправлен, добавлена базовая Permissions-Policy и document-bound prompts; SEC-02 остаётся частично открытым."
+        },
+        {
+          "status": "open",
+          "commit": "working-tree",
+          "date": "2026-12-14",
+          "note": "Убраны legacy permission prompt paths, исправлен intersection политики; остаточные gaps отслеживаются в T-20."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-06",
+      "asset": "Целостность TLS-сессий и конфиденциальность сетевого трафика.",
+      "boundary": "Движок → сеть и граница доверия TLS/сертификатов.",
+      "attacker_capability": "MITM, подмена DNS/HTTP-ответа, вредоносный прокси или поддельный сертификат.",
+      "attack_path": "Подмена TLS-сертификата или ответа; попытка использовать ignore_certificate_errors/исключение сертификата для постоянного MITM; обучение HSTS по ошибочному ответу; повторное использование исключения на другой host/pipeline.",
+      "mitigation": "rustls и rustls-platform-verifier/webpki-roots с проверкой подписей TLS 1.2/1.3; CertificateVerificationOverrideVerifier только по host+leaf-cert, одноразовый токен, привязка к pipeline/режиму, TTL 600 c и лимит pending; strict_tls для HSTS отключает override и ignore-errors; HSTS учится только по успешным ответам; effective_ignore_certificate_errors игнорирует запрос в сборках без debug_assertions.",
+      "test_ref": [
+        "components/net/connector.rs::decision_is_single_use_and_bound_to_pipeline_host_certificate_and_mode",
+        "components/net/tests/fetch.rs::hsts_upgrade_rejects_the_previously_approved_certificate",
+        "components/net/tests/fetch.rs::hsts_response_over_a_certificate_exception_does_not_update_policy",
+        "components/net/tests/fetch.rs::test_fetch_self_signed"
+      ],
+      "status": "mitigated",
+      "status_commit": "33c2ca2c94",
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Корневые сертификаты и системные часы корректны; certificate pinning отсутствует по дизайну; debug/checked-release сборки с debug_assertions могут использовать тестовый ignore_certificate_errors, но продакшен-сборка без debug_assertions его игнорирует.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "64807338eb",
+          "date": "2026-12-14",
+          "note": "Исходная модель: SEC-06/13 и строгость TLS-override."
+        },
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "Строгий verifier, привязка исключений, запрет ignore-errors в release и HSTS-обучение только по успешным ответам."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-07",
+      "asset": "Локальные файлы, выбранные пользователем, FileScope, blob URL и содержимое профиля.",
+      "boundary": "Content → file:// / File API / blob protocol.",
+      "attacker_capability": "Вредоносная страница или локальный контент читает/подменяет файлы вне выданного каталога через file://, File API, blob URL или symlink.",
+      "attack_path": "Выход через symlink внутри FileScope/выбранного каталога, подмена файла между выбором и чтением, path traversal, неправильный blob claim или directory listing из content-контекста.",
+      "mitigation": "FileScope хранит cap_std::Dir и root, отклоняет symlink-root и относительные компоненты кроме Component::Normal; открытие файлов с O_NONBLOCK|O_NOFOLLOW; cap-std удерживает разрешение путей внутри capability-дерева; FileMetaData::open проверяет O_NOFOLLOW, размер/время/dev+ino или same_file; blob URL защищены claim-токенами и origin/partition; directory listing разрешён только для browser-навигации; content-навигация на file запрещена.",
+      "test_ref": [
+        "components/net/protocols/file.rs::local_links_stay_in_the_selected_directory",
+        "components/net/filemanager_thread.rs::directory_selection_remains_bound_to_its_root",
+        "components/net/filemanager_thread.rs::changed_file_is_rejected_before_read",
+        "components/net/filemanager_thread.rs::nested_blob_slices_bound_memory_and_disk_reads",
+        "components/shared/base/lib.rs::bounded_profile_reads_do_not_follow_symlinks"
+      ],
+      "status": "mitigated",
+      "status_commit": "33c2ca2c94",
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Выбранный FileScope выдан доверенным UI и находится в контролируемом каталоге; ОС и файловая система не содержат ошибок разрешения symlink; права каталога профиля ограничены.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "64807338eb",
+          "date": "2026-12-14",
+          "note": "Исходная модель: SEC-14 symlink в FileScope и открытие без O_NOFOLLOW."
+        },
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "Добавлены O_NOFOLLOW, проверка symlink-root, защита FileMetaData и тесты symlink."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-08",
+      "asset": "Профиль, БД, кэш, DevTools listener и локальные IPC-ресурсы.",
+      "boundary": "Локальный атакующий или сервис → DevTools / профиль / временные каталоги.",
+      "attacker_capability": "Локальный процесс с другим UID или сетевик пытается подключиться к DevTools, подменить файлы/симлинки в профиле или прочитать оставшиеся БД/кэш.",
+      "attack_path": "Перебор/угадывание DevTools-токена, подключение к 0.0.0.0 listener, symlink-подмена cookie/HSTS/SQLite/lease, чтение private-файлов после аварии, подмена JSON-профиля.",
+      "mitigation": "DevTools: 128-битный токен, ct_eq, подтверждение эмбеддера, default-deny, лимиты 32/4/4 и 30 c, loopback по умолчанию, выключен по умолчанию; SQLite_open_NOFOLLOW и canonicalize_parent_join для WebStorage/SW/IndexedDB/vedro/lease; bounded JSON с O_NOFOLLOW|O_NONBLOCK для cookie/HSTS/localStorage; 0700 private root; атомарная запись JSON; LNA для localhost/LAN; sweep stale private sessions.",
+      "test_ref": [
+        "components/devtools/lib.rs::server_exit_releases_port_clients_and_pending_approval",
+        "components/devtools/lib.rs::token_client_can_connect_while_another_client_waits_for_approval",
+        "components/devtools/lib.rs::expired_devtools_decision_cannot_authorize_the_next_connection",
+        "components/shared/base/lib.rs::bounded_profile_files_use_the_same_limit_for_read_and_write",
+        "components/shared/base/lib.rs::bounded_profile_reads_do_not_follow_symlinks",
+        "components/storage/data_directory.rs::next_session_reclaims_crashed_data_and_preserves_live_and_unrelated_files"
+      ],
+      "status": "mitigated",
+      "status_commit": "33c2ca2c94",
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Права постоянного профиля зависят от эмбеддера и umask; профиль не шифруется; private-сессия защищена правами ОС и шифрованием диска. DevTools включается только явно и не публикует токен.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "64807338eb",
+          "date": "2026-12-14",
+          "note": "Исходная модель: SEC-09/10/11/15 в локальном профиле и IPC."
+        },
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "Добавлены NOFOLLOW/bounded HSTS, sweep private-сессий и очистка IPC-буфера; отсутствие шифрования профиля принято."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-09",
+      "asset": "Целостность процесса движка/хоста, содержимое профиля и доступность.",
+      "boundary": "Недоверенный декодер изображений/медиа/шрифтов/документов → content-процесс и хост.",
+      "attacker_capability": "Вредоносный контент-файл эксплуатирует парсер, декодер, SVG/шрифтовой рендер или WebCrypto-крейт и вызывает RCE, OOM или зависание.",
+      "attack_path": "Память декодера повреждается на файле; при отсутствии sandbox это даёт доступ к хосту; при default sandbox RCE остаётся в content-процессе и может пытаться атаковать IPC/сеть.",
+      "mitigation": "По умолчанию multiprocess+sandbox включены (кроме iOS), активация sandbox фатальна при ошибке; декодеры работают в content-процессе; pixels/image_cache ограничивают размеры, SVG-рендер в catch_unwind; WebCrypto worker имеет bounded очередь/потоки и catch_unwind; внутренние уязвимости декодеров не устраняются движком.",
+      "test_ref": [
+        "components/sandbox/tests/sandbox_policy.rs::sandbox_enforces_policy",
+        "components/servo/tests/multiprocess.rs::test_seatbelt_webview",
+        "components/script_webcrypto/worker.rs::job_runs_on_a_worker",
+        "components/script_webcrypto/worker.rs::rejected_job_is_returned_to_caller"
+      ],
+      "status": "open",
+      "status_commit": null,
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Внутренности SpiderMonkey, Stylo, WebRender, GStreamer, resvg, декодеров и крейтов WebCrypto не аудированы и считаются доверенными компонентами. Sandbox ограничивает последствия RCE content-процессом, но не устраняет уязвимости декодеров; OOM и зависание возможны. На iOS multiprocess/sandbox выключены по умолчанию, а на платформах без sandbox-backend требуется внешняя изоляция. Остаточный риск уязвимостей декодеров не принят: статус open до отдельного решения и аудита.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "64807338eb",
+          "date": "2026-12-14",
+          "note": "Исходная модель: sandbox не был включён по умолчанию."
+        },
+        {
+          "status": "accepted",
+          "commit": "10922812c5",
+          "date": "2026-12-14",
+          "note": "Sandbox и multiprocess включены по умолчанию; остаточный риск уязвимостей декодеров принят."
+        },
+        {
+          "status": "open",
+          "commit": "working-tree",
+          "date": "2026-12-14",
+          "note": "Статус изменён с accepted на open: остаточный риск декодеров не принят; sandbox снижает последствия, но уязвимости декодеров, DoS и iOS/платформы без sandbox-backend остаются."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-10",
+      "asset": "Граница C API: память и владение handle'ами, буферы, IPC-очереди и корректность процесса хоста.",
+      "boundary": "C API и локальные IPC-вызовы → память и контракт процесса-хоста.",
+      "attacker_capability": "Некорректный C-вызов с NULL, невалидным UTF-8, неверным индексом/типом или нарушением владения handle'ом; content-процесс с crafted IPC; попытка удержать большой IPC-буфер.",
+      "attack_path": "Паника/UB на extern C, double-free/use-after-free builder после build, утечка builder, необработанный null visitor, выход за границы массива, переполнение или удержание IPC-буфера.",
+      "mitigation": "В ffi/capi убраны явные unwrap/expect/panic/assert, добавлены null/UTF-8 проверки и возвраты ошибок/значений по умолчанию; servo_js_value_object_visit проверяет null visitor и не-объект, object key использует nth; servo_builder_build потребляет builder через Box::from_raw и возвращает NULL при ошибке валидации; catch_unwind_or оборачивает build/webview_build; servo_run_content_process завершает процесс с кодом 1 при ошибке; IPC-буфер очищается и сбрасывается выше 64 KiB; content-санитайзеры и LocalTransfer ограничивают IPC.",
+      "test_ref": [
+        "tests/capi/c/test_api.c::test_builder_build_rejects_sandbox_without_multiprocess",
+        "tests/capi/c/test_javascript.c::test_webview_evaluate_javascript",
+        "components/net/resource_thread.rs::content_keepalive_requires_pipeline_and_token_presence",
+        "third_party/ipc-channel/src/ipc.rs::small_and_large_sends_do_not_retain_payload_buffers"
+      ],
+      "status": "mitigated",
+      "status_commit": "33c2ca2c94",
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Эмбеддер соблюдает ownership-контракты: не использует handle после free/build и не освобождает builder повторно; нарушение контракта остаётся UB. catch_unwind обёрнут не на каждом extern C входе, поэтому внутренняя паника в необёрнутом вызове всё ещё может завершить процесс; часть C API документации исторически обещает panic на невалидный UTF-8, хотя код теперь возвращает ошибку.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "64807338eb",
+          "date": "2026-12-14",
+          "note": "Исходная модель: SEC-07/08/15 и паники на границе C API."
+        },
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "Убраны явные паники/утечки, добавлены null/UTF-8 проверки и очистка IPC-буфера."
+        },
+        {
+          "status": "mitigated",
+          "commit": "working-tree",
+          "date": "2026-12-14",
+          "note": "Уточнены invalid-UTF-8 документы, fail-closed content-process entry и ownership комментарии; catch_unwind остаётся не на всех входах."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-11",
+      "asset": "Доступность CPU, памяти, диска, файловых дескрипторов и сокетов процесса хоста и ОС.",
+      "boundary": "Веб-контент и IPC → ресурсные лимиты хоста.",
+      "attacker_capability": "Сайт или скомпрометированный content-процесс создаёт множество запросов/сообщений/задач/таймеров, большие тела, тяжёлые вычисления WebCrypto или подсовывает огромный/специальный локальный файл.",
+      "attack_path": "Исчерпание квот хранилища/сети/портов, зависание CPU/памяти на JS/layout/CSS/медиа/WebCrypto, блокировка script-thread тяжёлой WebCrypto-задачей при переполненной очереди, неограниченное чтение HOST_FILE или ожидание estimate-job при завершении.",
+      "mitigation": "Cookie 150/host и 16 MiB профиль; HTTP-кэш с accounting и eviction; Service Worker квоты 256 записей/64 MB на partition/256 MB на профиль с миграцией totals и busy_timeout; MessagePort 1024/16384/512 MB/64 MiB; LocalTransfer 4096; keepalive 64 KiB/64 запроса; DNS-семафоры/таймауты; редиректы ≤20; bounded JSON; WebCrypto worker queue 64 и 32 MiB byte budget; timer tombstones ограничены; HSTS 16 MiB. Остаточные проблемы CPU/WebCrypto/HOST_FILE/client_storage не закрыты.",
+      "test_ref": [
+        "components/net/cookie_storage.rs::partitioned_cookie_identity_quota_and_profile_roundtrip",
+        "components/net/tests/disk_cache_db.rs::disk_cache_prunes_oldest_entries_using_actual_blob_size",
+        "components/shared/base/lib.rs::bounded_profile_files_use_the_same_limit_for_read_and_write",
+        "components/script_webcrypto/worker.rs::job_over_byte_budget_is_rejected",
+        "components/storage/client_storage.rs::exit_wait_tracks_active_estimate_jobs",
+        "components/net/fetch/fetch_params.rs::empty_beacons_and_fetch_requests_share_the_request_limit"
+      ],
+      "status": "open",
+      "status_commit": null,
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Общих квот CPU/памяти на JS/layout/CSS/медиа нет; эмбеддер может ограничить процесс внешне. HOST_FILE/host_file считается доверенным и указывает на ограниченный обычный файл; профилирующие опции и локальные файлы доверены.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "64807338eb",
+          "date": "2026-12-14",
+          "note": "Исходная модель: HSTS без границы, IPC high-water, IndexedDB unwrap, нет CPU-лимитов."
+        },
+        {
+          "status": "open",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "Закрыты HSTS/IndexedDB/IPC-утечки и добавлены квоты; общие CPU-лимиты и новые WebCrypto/HOST_FILE риски остаются."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-12",
+      "asset": "Идентификаторы и метаданные пользователя: сетевые адреса, состояние сети, fingerprinting-поверхность, история.",
+      "boundary": "Веб-контент → сеть и наблюдаемость идентификаторов.",
+      "attacker_capability": "Сайт/iframe собирает идентификаторы, локальные IP, состояние кэшей/соединений, host-candidates WebRTC или fingerprinting-признаки (canvas/fonts/timezone).",
+      "attack_path": "Трекинг через третьи стороны, утечка локальных адресов и состояния, использование WebRTC host-candidates/STUN, различия Permissions-Policy/API для fingerprinting.",
+      "mitigation": "Партиционирование cookies/кэша/соединений/CORS; private-профиль; LNA для local/private адресов; блокировка непратиционированных third-party cookies; сетевой WebRTC по умолчанию fail-closed; частичная Permissions-Policy. Встроенной защиты от fingerprinting нет.",
+      "test_ref": [
+        "components/net/cookie_storage.rs::third_party_access_never_reads_or_stores_unpartitioned_cookies",
+        "components/net/connector.rs::reuses_connections_only_in_the_same_partition_and_credentials_mode",
+        "components/servo/tests/webrtc.rs::webrtc_peer_connection_requires_explicit_network_policy",
+        "components/net/tests/http_loader.rs::top_level_get_redirect_selects_the_destination_cookie"
+      ],
+      "status": "out_of_scope",
+      "status_commit": null,
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Зонтичная категория разделена на подугрозы T-21–T-33, каждая проаудирована отдельно. Сама T-12 переведена в out_of_scope; исторические поля и записи сохранены. Ранее отсутствие anti-fingerprinting считалось принятым, теперь конкретные проявления отслеживаются в T-24–T-27, T-29–T-31 и T-33; сетевой WebRTC остаётся выключенным до отдельной политики ICE/STUN/DTLS (T-23).",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "64807338eb",
+          "date": "2026-12-14",
+          "note": "Исходная модель: SEC-04/12 и отсутствие anti-fingerprinting."
+        },
+        {
+          "status": "accepted",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "WebRTC fail-closed, non-public диапазоны и cookie-партиционирование усилены; fingerprinting-поверхность принята."
+        },
+        {
+          "status": "out_of_scope",
+          "commit": "working-tree",
+          "date": "2026-12-14",
+          "note": "T-12 разделена на T-21–T-33 с индивидуальным аудитом; обобщённая зонтичная угроза выведена из области как out_of_scope."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-13",
+      "asset": "Правильность native UI разрешений и привязка решения к проверенному origin/документу.",
+      "boundary": "Веб-контент → native permission UI эмбеддера.",
+      "attacker_capability": "Вредоносный сайт/iframe пытается подменить origin в prompt, получить разрешение из фонового WebView или использовать доверие пользователя к UI.",
+      "attack_path": "Prompt без проверенного origin или focus-привязки; показ цели LNA вместо инициатора; автоподтверждение в embedder-delegate; фоновый/скрытый запрос; permission-state poisoning после отказа.",
+      "mitigation": "PromptDocumentPermission с проверенным origin, reserve_document_permission, focus/hidden-проверкой и отменой при потере фокуса/скрытии; legacy PromptPermission/RequestPermission всегда Deny; notification_prompt_origin проверяет цепочку предков; LNA PromptLocalNetwork содержит проверенный origin/цель и local_network_message; file picker привязан к control id/token; geolocation/wakelock document-bound.",
+      "test_ref": [
+        "components/servo/tests/notifications.rs::notification_grants_do_not_cross_views_and_revocation_stops_delivery",
+        "components/servo/tests/notifications.rs::disabled_notifications_cannot_prompt_through_permissions_api",
+        "components/constellation/local_network.rs::only_the_document_that_received_the_token_can_claim_its_origin",
+        "components/net/tests/http_loader.rs::local_network_permission_precedes_tcp_and_applies_to_the_exact_destination"
+      ],
+      "status": "mitigated",
+      "status_commit": "33c2ca2c94",
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Эмбеддер показывает requesting_origin/requested_feature/local_network_message честно, по умолчанию отказывает и не подделывает native UI. Остаточные gaps делегирования Permissions-Policy отслеживаются в T-05/T-20.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "64807338eb",
+          "date": "2026-12-14",
+          "note": "Исходная модель: SEC-02/03/06/14 и атрибуция prompt."
+        },
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "Исправлены origin/focus-привязка, LNA-атрибуция и symlink-выдача; policy gaps отслеживаются отдельно."
+        },
+        {
+          "status": "mitigated",
+          "commit": "working-tree",
+          "date": "2026-12-14",
+          "note": "Legacy permission messages переведены в fail-closed Deny."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-14",
+      "asset": "Адресное пространство процесса-хоста, сеть, файловая система и sandbox-граница content-процесса.",
+      "boundary": "Content-процесс → граница OS sandbox.",
+      "attacker_capability": "Скомпрометированный content-процесс с RCE пытается выйти из sandbox, открыть сеть/файлы, выполнить процесс, использовать ptrace/сигналы или обойти IPC-контроль.",
+      "attack_path": "Активация sandbox не выполнена или backend недоступен; shellcode открывает файлы/сокеты/процессы; побег из Seatbelt/Landlock/seccomp; использование AF_UNIX abstract namespace или непроверенного окружения content-процесса.",
+      "mitigation": "multiprocess и sandbox включены по умолчанию (кроме iOS); fail-closed проверка opts/feature/backend; macOS Seatbelt deny-by-default с read-only whitelist; Linux Landlock ABI v3+ (kernel 6.2+) и seccomp-bpf с запретом exec/fork/ptrace/mount/bpf/io_uring/сигналов/сетевых сокетов; Android seccomp + app sandbox + Landlock при наличии; окружение content-процесса очищается; активация sandbox до script::init, ошибка фатальна; Windows/FreeBSD и неподдерживаемые платформы fail-closed; filesystem_isolation_supported даёт предупреждение.",
+      "test_ref": [
+        "components/sandbox/tests/sandbox_policy.rs::sandbox_enforces_policy",
+        "components/servo/tests/multiprocess.rs::test_seatbelt_webview",
+        "components/config/opts.rs::defaults_request_process_isolation",
+        "components/servo/servo.rs::sandbox_without_multiprocess_is_rejected",
+        "components/servo/servo.rs::try_build_rejects_sandbox_without_multiprocess"
+      ],
+      "status": "mitigated",
+      "status_commit": "10922812c5",
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Production-эмбеддер использует платформу с рабочим backend или предоставляет внешнюю изоляцию; sandbox activation никогда не игнорируется; profile не включает allow_network; платформенные Seatbelt/Landlock/seccomp не переаудированы независимо. На Android без Landlock файловая изоляция зависит от песочницы приложения; AF_UNIX abstract sockets остаются достижимыми для локальных сервисов.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "64807338eb",
+          "date": "2026-12-14",
+          "note": "Исходная модель: sandbox/multiprocess выключены по умолчанию."
+        },
+        {
+          "status": "open",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "Добавлен крейт components/sandbox, но дефолты ещё не были включены."
+        },
+        {
+          "status": "mitigated",
+          "commit": "10922812c5",
+          "date": "2026-12-14",
+          "note": "Дефолты multiprocess/sandbox включены, добавлены fail-closed проверки и C API content-process entry point."
+        },
+        {
+          "status": "mitigated",
+          "commit": "working-tree",
+          "date": "2026-12-14",
+          "note": "Добавлены pidfd_open/process_madvise в seccomp, unsupported-arch stub и предупреждение об отсутствии filesystem isolation."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-15",
+      "asset": "Файлы вне выданного FileScope или выбранного пользователем каталога.",
+      "boundary": "Content → граница каталога FileScope / file://.",
+      "attacker_capability": "Локальный контент или страница использует symlink внутри выданного каталога, чтобы прочитать файл вне FileScope.",
+      "attack_path": "Ссылка внутри каталога указывает на файл/каталог вне разрешённого root; относительный путь проходит проверку Component::Normal, но открытие следует symlink.",
+      "mitigation": "FileScope::selected отклоняет symlink-root; относительные пути допускают только Component::Normal; открытие файлов с O_NOFOLLOW; cap-std capability не позволяет разрешению пути выйти из root; directory listing недоступен content-запросам; content-навигация на file запрещена.",
+      "test_ref": [
+        "components/net/protocols/file.rs::local_links_stay_in_the_selected_directory",
+        "components/net/filemanager_thread.rs::directory_selection_remains_bound_to_its_root"
+      ],
+      "status": "mitigated",
+      "status_commit": "33c2ca2c94",
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Файловая система и ОС корректно реализуют path resolution и O_NOFOLLOW; выданный FileScope выделен доверенным UI; локальный атакующий не может изменить сам код движка или обойти права ОС.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "64807338eb",
+          "date": "2026-12-14",
+          "note": "Исходная модель: SEC-14 symlink внутри FileScope."
+        },
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "Добавлены O_NOFOLLOW и symlink-root check, тест local_links_stay_in_the_selected_directory."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-16",
+      "asset": "Память процесса и конфиденциальность сериализованных IPC-сообщений.",
+      "boundary": "Процесс → thread-local буфер сериализации IPC.",
+      "attacker_capability": "Content-процесс отправляет крупные IPC-сообщения, чтобы удержать high-water память или прочитать байты последнего сообщения в потоке.",
+      "attack_path": "Потоковый Vec в ipc-channel сохраняет capacity/содержимое после отправки крупного MessagePort-сообщения или реентерабельного send.",
+      "mitigation": "OUTGOING_BYTES очищается и зануляется после send; capacity выше 64 KiB сбрасывается; реентерабельный send использует отдельный fallback; bounded очереди MessagePort; тест на большие/малые сообщения.",
+      "test_ref": [
+        "third_party/ipc-channel/src/ipc.rs::small_and_large_sends_do_not_retain_payload_buffers"
+      ],
+      "status": "mitigated",
+      "status_commit": "33c2ca2c94",
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Другие копии IPC-сообщений и память контент-процесса не являются утечкой через границу доверия; sandbox и ОС не дают чужим процессам читать память; лимиты MessagePort остаются включены.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "64807338eb",
+          "date": "2026-12-14",
+          "note": "Исходная модель: SEC-15, буфер удерживает пиковый объём и байты сообщения."
+        },
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "Буфер зануляется, очищается и сбрасывается выше 64 KiB; добавлен тест."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-17",
+      "asset": "Целостность релиза/сборки и воспроизводимость из git; процесс ревью security-документов.",
+      "boundary": "Процесс сборки/релиза → git, CI и ревью.",
+      "attacker_capability": "Случайная потеря файла, неотслеживаемый исходник или падение проверки маскируют регрессию; устаревшие внутренние отчёты создают ложное чувство защищённости.",
+      "attack_path": "Сборка из HEAD ломается или собирается из другого дерева; тест падает, но релизный чек не замечает; threat model остаётся ignored и расходится с кодом.",
+      "mitigation": "components/script_webcrypto/worker.rs отслеживается git (33c2ca2c94); disk_cache_db test helper инициализирует accounting; README содержит команды проверок; модель переведена в JSON с model_version и status_history; перед релизом проверяются git status и diff.",
+      "test_ref": [
+        "components/net/tests/disk_cache_db.rs::disk_cache_prunes_oldest_entries_using_actual_blob_size",
+        "components/config/opts.rs::defaults_request_process_isolation",
+        "components/servo/servo.rs::sandbox_without_multiprocess_is_rejected"
+      ],
+      "status": "mitigated",
+      "status_commit": "33c2ca2c94",
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Релиз собирается из чистого проверенного коммита, а не из грязного рабочего дерева. SECURITY-AUDIT.md и THREAT-MODEL.md остаются ignored по решению проекта; JSON-модель должна ревьюиться и коммититься как отслеживаемый файл, иначе дрейф модели повторится.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "64807338eb",
+          "date": "2026-12-14",
+          "note": "Исходная модель: SEC-16/17, worker.rs не отслеживался, тест disk_cache падал."
+        },
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "worker.rs добавлен в git, disk_cache_db инициализирует accounting, тесты проходят."
+        },
+        {
+          "status": "mitigated",
+          "commit": "working-tree",
+          "date": "2026-12-14",
+          "note": "Модель переведена в JSON с версионированием; рабочее дерево всё ещё содержит незакоммиченные изменения."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-18",
+      "asset": "Сетевая конфигурация и маршрутизация процесса сети; доступность сетевого процесса и хоста.",
+      "boundary": "Доверенная конфигурация эмбеддера/окружения (opts.host_file, HOST_FILE) → разрешение адресов и сетевые соединения.",
+      "attacker_capability": "Некорректный эмбеддер или локальный атакующий, контролирующий путь HOST_FILE/host_file или содержимое файла, подменяет hosts-запись либо подсовывает symlink/FIFO/огромный файл.",
+      "attack_path": "HOST_FILE имеет приоритет над opts.host_file; create_host_table открывает файл через File::open (следует symlink) и читает его неограниченным read_to_string; ленивая инициализация OnceLock может блокировать поток; подмена host меняет destination до LNA-классификации, хотя LNA проверяет уже новый IP, а HTTPS проверяет сертификат исходного authority.",
+      "mitigation": "LNA применяет проверку к переписанному IP и требует согласия для non-public; HTTPS проверяет сертификат исходного host; при этом bounded/no-follow чтение HOST_FILE, проверка типа файла и явное ограничение доверия к env override отсутствуют.",
+      "test_ref": [
+        "components/net/hosts.rs::hosts_override_preserves_address_family_port_and_request_path",
+        "components/net/connector.rs::direct_socket_uses_the_ipv6_address_from_the_hosts_file"
+      ],
+      "status": "open",
+      "status_commit": null,
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "HOST_FILE/host_file задаётся доверенным эмбеддером и указывает на приватный обычный файл; окружение процесса не контролируется атакующим; HOST_FILE не должен разрешать обход LNA, который остаётся обязательным для localhost/LAN.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "10922812c5",
+          "date": "2026-12-14",
+          "note": "Выявлено при ревизии модели: unbounded read/symlink/lazy init и приоритет env HOST_FILE не описаны в старой модели."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-19",
+      "asset": "Доступность CPU, памяти и script-thread процесса хоста и контента.",
+      "boundary": "Веб-контент → пул WebCrypto worker-потоков и очередь crypto task source.",
+      "attacker_capability": "Сайт, iframe или worker запускает множество параллельных WebCrypto-операций с большими входами/итерациями (PBKDF2, Argon2, RSA, EC и т.п.) и большими буферами.",
+      "attack_path": "Очередь 64 задач и 32 MiB byte budget учитывают только заявленный вес, но не CPU-стоимость; несколько call-site передают weight 0 или длину выхода; running jobs не входят в queued_bytes; при переполнении задача выполняется синхронно на script-thread; пул 1–4 потока общий на процесс; clamp веса не ограничивает реальный размер удерживаемого job буфера.",
+      "mitigation": "MAX_QUEUED_JOBS=64, MAX_QUEUED_JOB_BYTES=32 MiB, clamped_weight, возврат job при отказе, catch_unwind в job, bounded число потоков; при переполнении fallback на crypto task source, а не блокирующий worker.",
+      "test_ref": [
+        "components/script_webcrypto/worker.rs::job_runs_on_a_worker",
+        "components/script_webcrypto/worker.rs::rejected_job_is_returned_to_caller",
+        "components/script_webcrypto/worker.rs::job_over_byte_budget_is_rejected"
+      ],
+      "status": "open",
+      "status_commit": null,
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "WebCrypto не является границей против DoS; внешние лимиты CPU/памяти должен обеспечить эмбеддер/ОС. Принято, что тяжёлые криптооперации могут временно блокировать script-thread, пока не появится CPU-бюджет или отказ без fallback.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "10922812c5",
+          "date": "2026-12-14",
+          "note": "Выявлено при ревизии модели: byte budget и fallback не устраняют CPU/script-thread DoS."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-20",
+      "asset": "Изоляция iframe и привилегии, делегированные через Permissions-Policy.",
+      "boundary": "Родительский документ/iframe allow policy → дочерний документ и worker.",
+      "attacker_capability": "Встроенный cross-origin или third-party iframe либо worker запрашивает policy-controlled feature, не получив делегирования от родителя.",
+      "attack_path": "PermissionsPolicy реализована частично: список из 16 фич жёстко задан, отсутствующая фича в политике трактуется как разрешённая; директивы default нет; script-проверка в permissions.rs выполняется только для Window; workers пропускают проверку policy; pipeline_allows_feature возвращает true при отсутствии load_data.policy_container; StorageManager.persist() не проверяет persistent-storage; fullscreen всё ещё использует allowfullscreen/FIXME; clipboard/speaker/device-info/background-sync/bluetooth/persistent-storage не подключены единообразно.",
+      "mitigation": "Частично: PolicyContainer и PermissionsPolicy парсят заголовок, iframe allow, intersection и наследование; Document::allowed_to_use_policy_feature и allowed_to_use_feature проверяют часть фич; constellation проверяет capture, notifications, geolocation, screen-wake-lock; embedder по умолчанию отказывает. Пробелы требуют закрытия до status mitigated.",
+      "test_ref": [
+        "components/shared/net/policy_container.rs::response_headers_narrow_features_and_deny_malformed_headers",
+        "components/shared/net/policy_container.rs::iframe_allow_intersects_parent_policy_and_defaults_to_self",
+        "components/shared/net/policy_container.rs::wildcard_intersections_keep_the_narrower_allowlist",
+        "components/shared/net/policy_container.rs::ipv6_origins_match_and_do_not_panic",
+        "components/shared/net/lib.rs::capture_permissions_follow_the_committed_response"
+      ],
+      "status": "open",
+      "status_commit": null,
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Эмбеддер по умолчанию отказывает и проверяет requesting_origin; отсутствие feature в политике считается разрешённым до реализации default; prompt для затронутых фич проходит только через документ-привязанный flow, но iframe-делегирование и некоторые API остаются неполными.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "10922812c5",
+          "date": "2026-12-14",
+          "note": "Выявлено при ревизии модели; в рабочем дереве исправлен intersection/IPv6 и убраны legacy prompts, но перечисленные gaps остаются."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-21",
+      "asset": "Идентификаторы и состояние сайта: cookies, HTTP-кэш, CORS-кэш, пулы соединений.",
+      "boundary": "Третьесторонний iframe/скрипт → сетевой стек и хранилища процесса сети.",
+      "attacker_capability": "Третья сторона встраивает ресурсы и фреймы на разных top-level сайтах и пытается читать/устанавливать общие cookies, использовать общий HTTP-кэш, соединения или CORS-кэш как идентификатор.",
+      "attack_path": "Cross-site third-party iframe обращается к непратиционированным cookies, кэшу, пулам соединений или CORS-preflight-кэшу и связывает визиты между сайтами.",
+      "mitigation": "CookieAccess::partition_only блокирует непратиционированные third-party cookies; CHIPS/Partitioned и SameSite; CacheKey/CachePartition/disk_key; PoolKey site/credentials/strict_tls/route; CORS-кэш по Site+origin+redirect-taint; два HttpState для public/private; снятие Authorization/Cookie при cross-origin redirect; network-токены и лимиты keepalive.",
+      "test_ref": [
+        "components/net/cookie_storage.rs::third_party_access_never_reads_or_stores_unpartitioned_cookies",
+        "components/servo/tests/frame_history_and_storage.rs::partitioned_dom_cookies_follow_the_top_level_site_and_cross_site_ancestors",
+        "components/net/tests/resource_thread.rs::tls_response_and_request_use_only_the_workers_current_cookie_partition",
+        "components/net/tests/resource_thread.rs::clear_private_session_discards_only_private_network_state"
+      ],
+      "status": "mitigated",
+      "status_commit": "33c2ca2c94",
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Top-level site и partition корректно определяются constellation; same-site iframe разделяет partition, cross-site изолирован; эмбеддер не отключает partitioning и не смешивает публичный и приватный профили.",
+      "status_history": [
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "Партиционирование cookies/кэша/соединений/CORS и private-профиль реализованы в sec work."
+        },
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "Выделено из T-12 и проаудировано отдельно: партиционирование cookies/кэша/соединений/CORS и private-профиль уже реализованы."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-22",
+      "asset": "Локальные адреса и топология: 127.0.0.1/LAN/private IP, интерфейсы, локальные сервисы.",
+      "boundary": "Веб-контент → сетевой стек → локальная сеть.",
+      "attacker_capability": "Сайт или iframe сканирует loopback/LAN/private-диапазоны, использует DNS rebinding, редиректы, proxy-DNS или certificate-retry.",
+      "attack_path": "Запрос на localhost/LAN или подмена DNS/редирект/повтор через proxy-DNS; попытка обойти проверку адреса после первого хопа или сменить маршрут.",
+      "mitigation": "LNA prepare на каждом хопе: non_public и проверка подсетей интерфейсов (fail-closed при ошибке if_addrs); pinning NetworkRoute Direct/Tunnel и запрет смены маршрута; согласие с таймаутом и привязкой к документу/токену/origin/pipeline/private; focus-bound prompt и отзыв при потере фокуса/скрытии; лимиты DNS/локальной работы; защита proxy-DNS и cert-retry; protected-ответы NoStore.",
+      "test_ref": [
+        "components/net/local_network.rs::classifies_local_addresses_and_interface_prefixes",
+        "components/net/tests/http_loader.rs::local_network_permission_precedes_tcp_and_applies_to_the_exact_destination",
+        "components/net/tests/http_loader.rs::local_network_redirect_checks_the_new_listener_before_connecting",
+        "components/constellation/local_network.rs::certificate_retry_requires_the_original_first_hop_and_all_approved_peers"
+      ],
+      "status": "mitigated",
+      "status_commit": "33c2ca2c94",
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Эмбеддер показывает local_network_message и не делает auto-allow; LNA применяется ко всем non-public адресам; прокси считается доверенным для проксируемого трафика, но proxy-DNS требует согласия.",
+      "status_history": [
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "LNA, проверка интерфейсов, pinning маршрута и cert-retry исправлены в sec work."
+        },
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "Выделено из T-12 и проаудировано отдельно: утечка локальных адресов через web-запросы закрыта LNA/pinning."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-23",
+      "asset": "Локальные IP/сетевые кандидаты, медиа-соединения и состояние сети.",
+      "boundary": "Веб-контент → WebRTC/ICE/STUN/DTLS → сетевой стек.",
+      "attacker_capability": "Сайт создаёт RTCPeerConnection с STUN и собирает host-candidates/локальные адреса, пытаясь обойти LNA, proxy и TLS-политику.",
+      "attack_path": "ICE gathering через GStreamer webrtcbin отправляет host candidates и STUN-запросы напрямую, раскрывая local IP и сетевую достижимость.",
+      "mitigation": "dom_webrtc_network_enabled=false по умолчанию; конструктор RTCPeerConnection возвращает NotSupportedError без явного opt-in; GStreamer feature webrtc-network выбирается отдельно; при выключенном opt-in контроллер не создаётся. При включении сетевой путь ICE/STUN/DTLS пока не проходит LNA/proxy/TLS.",
+      "test_ref": [
+        "components/servo/tests/webrtc.rs::webrtc_peer_connection_requires_explicit_network_policy"
+      ],
+      "status": "mitigated",
+      "status_commit": "33c2ca2c94",
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Эмбеддер не включает dom_webrtc_network_enabled без собственной политики ICE/STUN/DTLS и фильтрации LNA; при включённом opt-in риск утечки local candidates возвращается.",
+      "status_history": [
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "RTCPeerConnection construction fail-closed без явного network policy; GStreamer webrtc-network opt-in."
+        },
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "Выделено из T-12 и проаудировано отдельно: сетевой WebRTC fail-closed по умолчанию."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-24",
+      "asset": "Fingerprinting-поверхность устройства: пиксельный вывод 2D-графики, текста и ImageBitmap.",
+      "boundary": "Веб-контент → Canvas 2D/OffscreenCanvas/ImageBitmap → читаемые пиксели.",
+      "attacker_capability": "Скрипт рисует фиксированные сцены и текст, читает getImageData/toDataURL/toBlob/ImageBitmap и получает стабильный отпечаток рендеринга, шрифтов и платформы.",
+      "attack_path": "Отрисовка одинаковых примитивов и текста с последующим извлечением пикселей; различия anti-aliasing, vello_cpu, шрифтов, text shaping и платформы дают идентификатор; OffscreenCanvas предоставляет ту же поверхность вне видимой страницы.",
+      "mitigation": "Есть только origin-clean проверка: tainted canvas с cross-origin изображениями нельзя прочитать через toDataURL/toBlob (SecurityError), что защищает данные, но не от fingerprinting. Рандомизации, шума и ограничений на чтение same-origin canvas нет; dom_offscreen_canvas_enabled и dom_canvas_text_enabled в коде не проверяются (OffscreenCanvas и текст доступны независимо от prefs); тестов anti-fingerprinting нет.",
+      "test_ref": [],
+      "status": "open",
+      "status_commit": null,
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Пиксели same-origin canvas считаются стабильным отпечатком; встроенная anti-fingerprinting защита отсутствует и должна добавляться эмбеддером или отдельной политикой.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "working-tree",
+          "date": "2026-12-14",
+          "note": "Выделено из T-12 и проаудировано отдельно: обнаружен открытый canvas/OffscreenCanvas fingerprinting; prefs не применяются."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-25",
+      "asset": "GPU/графическая поверхность: renderer/vendor, лимиты, расширения и шейдерный вывод.",
+      "boundary": "Веб-контент → WebGL/WebGPU → GPU и читаемые буферы.",
+      "attacker_capability": "Сайт извлекает GPU-идентификаторы, параметры/лимиты/расширения и рендерит шейдеры для получения стабильного GPU-отпечатка.",
+      "attack_path": "WebGL getParameter/расширения и рендер в framebuffer с readPixels; WebGPU adapter.info/limits/features и shader output; WebXR-опрос устройств вынесен в T-30.",
+      "mitigation": "gpu_renderer_diagnostics_enabled=false блокирует UNMASKED_VENDOR_WEBGL/UNMASKED_RENDERER_WEBGL и скрывает vendor/device/name в WebGPU (тесты); dom_webgl2_enabled=false и dom_webgpu_enabled=false по умолчанию; compile-time features webgl/webgpu не входят в default features `servo` crate. Однако при включённом webgl WebGL1 остаётся с параметрами/расширениями и пиксельным выводом; при включённом WebGPU остаются limits/features/subgroup/is_fallback_adapter; WebGL2 включается pref.",
+      "test_ref": [
+        "components/webgl/webgl_thread.rs::native_gpu_strings_require_explicit_diagnostics",
+        "components/webgpu/lib.rs::adapter_identity_is_filtered_before_the_script_reply"
+      ],
+      "status": "open",
+      "status_commit": null,
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Дефолтная сборка без webgl/webgpu и выключенные diagnostic prefs снижают риск; если эмбеддер включает webgl/webgpu или default_web_features, остаточная GPU-fingerprinting поверхность сохраняется.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "working-tree",
+          "date": "2026-12-14",
+          "note": "Выделено из T-12 и проаудировано отдельно: идентификаторы GPU фильтруются, но рендер/параметры WebGL1 и WebGPU остаются открытыми при включённых features."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-26",
+      "asset": "Установленные шрифты, font fallback и метрики текста.",
+      "boundary": "Веб-контент → CSS/layout/fonts → измеряемые размеры и пиксели.",
+      "attacker_capability": "Сайт перебирает font-family, измеряет ширину/высоту текста через DOM или canvas measureText, рисует текст в canvas и использует FontFace API для определения набора и версий шрифтов.",
+      "attack_path": "CSS font-family с fallback и измерение метрик/скриншотов; canvas measureText; FontFace/шрифтовые загрузки; различия fallback-шрифтов, fontconfig и системных шрифтовых библиотек.",
+      "mitigation": "dom_fontface_enabled=false в коде не проверяется (pref мёртвый, FontFace доступен); CSS @font-face и системные шрифты не изолированы; canvas measureText и text rendering доступны; рандомизации, нормализации метрик или шума нет; тестов anti-fingerprinting нет.",
+      "test_ref": [],
+      "status": "open",
+      "status_commit": null,
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Системные шрифты, fontconfig и шрифтовые библиотеки считаются доверенными; anti-fingerprinting не реализован, поэтому поверхность остаётся открытой.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "working-tree",
+          "date": "2026-12-14",
+          "note": "Выделено из T-12 и проаудировано отдельно: font fingerprinting открыт, dom_fontface_enabled не является выключателем."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-27",
+      "asset": "Системные и браузерные атрибуты: User-Agent/platform, language/locale, timezone, screen/viewport/devicePixelRatio, hardwareConcurrency и feature detection.",
+      "boundary": "Веб-контент → DOM/Navigator/JS environment.",
+      "attacker_capability": "Скрипт собирает navigator.userAgent/platform/language/languages, Intl/Date timezone, screen/devicePixelRatio, hardwareConcurrency и проверяет наличие API/опций для построения отпечатка.",
+      "attack_path": "Комбинирование стандартных API даёт высокую энтропию: hardwareConcurrency возвращает num_cpus::get() (в том числе в workers), User-Agent по умолчанию зависит от платформы, язык и таймзона берутся из системной локали/SpiderMonkey, screen/viewport/DPR и набор доступных фич зависят от окружения и сборки.",
+      "mitigation": "Частично: user_agent настраивается эмбеддером, intl_locale_override существует; WebGPU/WebGL2/WebRTC выключены по умолчанию, webgl/webgpu/webxr/gamepad не входят в default features `servo` crate. Но нормализации/рандомизации navigator, locale, timezone, screen и hardwareConcurrency нет; dom_gamepad_enabled/dom_webxr_enabled не проверяются; тестов anti-fingerprinting нет.",
+      "test_ref": [],
+      "status": "open",
+      "status_commit": null,
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Эмбеддер может задать user_agent и intl_locale_override, но не может отключить/нормализовать большинство navigator-атрибутов без отдельной реализации; окружение считается раскрывающим платформу.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "working-tree",
+          "date": "2026-12-14",
+          "note": "Выделено из T-12 и проаудировано отдельно: navigator/timezone/screen/hardwareConcurrency fingerprinting открыт; выявлены мёртвые prefs gamepad/webxr."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-28",
+      "asset": "Список и метаданные медиаустройств: камера/микрофон, deviceId, label и количество устройств.",
+      "boundary": "Веб-контент → MediaDevices → устройства захвата.",
+      "attacker_capability": "Сайт вызывает enumerateDevices/getUserMedia и пытается получить labels, deviceId и количество устройств для идентификации пользователя или окружения.",
+      "attack_path": "enumerateDevices без разрешения мог бы перечислить устройства и метки; getUserMedia запрашивает доступ; стабильные deviceId/labels могли бы связывать сайты и документы.",
+      "mitigation": "enumerateDevices требует secure context, top-level, fully active и focus (current_document) и возвращает только устройства для уже активных источников (permitted), то есть после getUserMedia; deviceId — salted SHA-256 от случайного per-document id_salt, label раскрывается только после активного захвата; getUserMedia идёт через constellation RequestMediaCapture с проверкой policy camera/microphone, capture_policy, document-bound prompt и отменой; захват останавливается при suspend/close.",
+      "test_ref": [
+        "components/script/dom/media/mediadevices.rs::device_id_changes_with_document_and_input_kind",
+        "components/shared/net/lib.rs::capture_permissions_follow_the_committed_response"
+      ],
+      "status": "mitigated",
+      "status_commit": "1d9e77e9c3",
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Пользователь/эмбеддер не делают auto-allow для capture; labels и количество устройств после явного разрешения считаются ожидаемым раскрытием; media backend возвращает реальные устройства только при наличии media-стека.",
+      "status_history": [
+        {
+          "status": "mitigated",
+          "commit": "1d9e77e9c3",
+          "date": "2026-12-14",
+          "note": "Scoped device id, permission-gated enumeration и top-level/focus проверки присутствуют в initial."
+        },
+        {
+          "status": "mitigated",
+          "commit": "1d9e77e9c3",
+          "date": "2026-12-14",
+          "note": "Выделено из T-12 и проаудировано отдельно: enumeration привязан к документу и разрешению, deviceId scoped случайной солью."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-29",
+      "asset": "Наблюдаемость политики разрешений и доступности policy-controlled features через Permissions API, iframe allow и feature detection.",
+      "boundary": "Веб-контент/iframe/worker → Permissions API и Permissions-Policy.",
+      "attacker_capability": "Страница, iframe или worker запрашивает navigator.permissions.query() и проверяет доступность/состояние фич, чтобы определить политику родителя, конфигурацию сборки и отличить окружения.",
+      "attack_path": "Различия policy container, iframe allow и workers приводят к разным PermissionState (Denied vs Prompt/Granted) или SecurityError; отсутствие policy_container трактуется как allow, неизвестные фичи разрешены, workers пропускают document policy, а dom_permissions_enabled в коде не проверяется (Permissions API доступен всегда).",
+      "mitigation": "Частично: PermissionsPolicy парсит Permissions-Policy и iframe allow, выполняет intersection, malformed → deny_all (тесты); Document::allowed_to_use_policy_feature проверяет browsing context и fully active; constellation проверяет camera/microphone/geolocation/notifications/screen-wake-lock; embedder prompts document-bound. Gaps: только 16 фич, нет директивы default, неизвестная фича разрешена, workers пропускают policy, pipeline_allows_feature возвращает true при отсутствии policy_container, dom_permissions_enabled не применяется; требуется закрытие T-20.",
+      "test_ref": [
+        "components/shared/net/policy_container.rs::response_headers_narrow_features_and_deny_malformed_headers",
+        "components/shared/net/policy_container.rs::iframe_allow_intersects_parent_policy_and_defaults_to_self",
+        "components/shared/net/lib.rs::capture_permissions_follow_the_committed_response",
+        "components/servo/tests/notifications.rs::disabled_notifications_cannot_prompt_through_permissions_api"
+      ],
+      "status": "open",
+      "status_commit": null,
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "До закрытия T-20 политика трактуется неоднородно и остаётся наблюдаемой из iframe/worker; dom_permissions_enabled нельзя считать рабочим выключателем API.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "working-tree",
+          "date": "2026-12-14",
+          "note": "Выделено из T-12 и проаудировано отдельно: Permissions API/Policy observability открыта; подтверждены gaps T-20 и мёртвый pref dom_permissions_enabled."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-30",
+      "asset": "Доступность и характеристики XR/игровых устройств, сенсоров и ввода.",
+      "boundary": "Веб-контент → WebXR/Gamepad API → устройства пользователя.",
+      "attacker_capability": "Сайт проверяет navigator.xr.isSessionSupported, запрашивает XR-сессию или вызывает navigator.getGamepads для получения сведений о подключённом оборудовании.",
+      "attack_path": "Navigator.xr экспонируется при сборке с feature webxr; isSessionSupported опрашивает реестр устройств без пользовательского жеста; RequestSession для immersive требует user interaction только без unsafe-pref. GetGamepads при feature gamepad проверяет policy gamepad и has_gamepad_gesture, после чего раскрывает name/index; dom_gamepad_enabled и dom_webxr_enabled в коде не проверяются, а dom_webxr_sessionavailable=false лишь подавляет событие sessionavailable.",
+      "mitigation": "Частично: features webxr/gamepad не входят в default features `servo` crate и требуют явной сборки; immersive XR-сессия требует user interaction; gamepad требует user gesture и policy gamepad. Но при включённых фичах API доступен, а prefs dom_webxr_enabled/dom_gamepad_enabled не отключают его; тестов на fingerprinting/device enumeration нет.",
+      "test_ref": [],
+      "status": "open",
+      "status_commit": null,
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Эмбеддер не включает webxr/gamepad features, если не готов к раскрытию оборудования и сенсоров; при включении фич существующие prefs не защищают.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "working-tree",
+          "date": "2026-12-14",
+          "note": "Выделено из T-12 и проаудировано отдельно: WebXR/Gamepad device surface открыт при включённых compile-time features; prefs не работают."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-31",
+      "asset": "История навигации и метаданные переходов: window.name, Referer/document.referrer, history.length и посещённые ссылки.",
+      "boundary": "Веб-контент → навигация/история → сетевые запросы и DOM.",
+      "attacker_capability": "Сайт читает window.name, document.referrer, history.length и стили :visited, чтобы связать переходы и посещения между сайтами.",
+      "attack_path": "window.name хранится в WindowProxy и не очищается при cross-site навигации; Referer по умолчанию strict-origin-when-cross-origin, но сайт может задать unsafe-url; history.length возвращает длину совместной истории; :visited мог бы раскрывать посещения через стили.",
+      "mitigation": "ReferrerPolicy по умолчанию strict-origin-when-cross-origin; determine_requests_referrer обрезает path/query для cross-origin и ограничивает длину 4096; policy container применяет referrer policy. :visited-стили отключены (visited_styles_enabled=false, NonTSPseudoClass::Visited => false), поэтому computed styles не раскрывают посещения; history.length — стандартное значение совместной истории. window.name не очищается при cross-origin навигации — открытый gap.",
+      "test_ref": [
+        "components/net/tests/http_loader.rs::test_determine_requests_referrer_shorter_than_4k",
+        "components/net/tests/http_loader.rs::test_determine_requests_referrer_longer_than_4k"
+      ],
+      "status": "open",
+      "status_commit": null,
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Referrer-Policy по умолчанию считается корректной, visited-стили остаются отключены, а эмбеддер не включает небезопасные referrer-политики; очистка window.name на cross-site переходах не реализована.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "working-tree",
+          "date": "2026-12-14",
+          "note": "Выделено из T-12 и проаудировано отдельно: referrer и :visited закрыты, window.name остаётся открытым вектором cross-site linkability."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-32",
+      "asset": "Тайминги навигации/ресурсов, performance.now, paint/container/LCP-метрики.",
+      "boundary": "Веб-контент → Performance API/таймеры → наблюдаемые временные характеристики.",
+      "attacker_capability": "Скрипт измеряет высокоточные времена, загружает cross-origin ресурсы и использует Resource Timing/redirect timing для fingerprinting или тайминговых side-channel.",
+      "attack_path": "performance.now и DOMHighResTimeStamp без квантования, Resource Timing без TAO, paint/container timing и таймеры дают избыточную точность и детализацию загрузки.",
+      "mitigation": "Все DOMHighResTimeStamp и performance.now квантуются до 100 мкс (тест); TAO check при ошибке помечает timing allow failed и очищает restricted attributes (тест); container_timing_enabled=false и largest_contentful_paint_enabled=false; таймеры/события ограничены. Атаки по сторонним каналам (CPU/Spectre) вне scope.",
+      "test_ref": [
+        "components/script/dom/performance/performance.rs::exposed_timestamps_have_one_hundred_microsecond_resolution",
+        "components/shared/net/tests/lib.rs::tao_failure_clears_all_restricted_resource_timing_attributes"
+      ],
+      "status": "mitigated",
+      "status_commit": "33c2ca2c94",
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "100 мкс квантование считается достаточным для снижения таймерного fingerprinting; TAO-политика соблюдается; атаки по сторонним каналам и аппаратным таймингам вне области модели.",
+      "status_history": [
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "100 мкс квантование DOMHighResTimeStamp и TAO-очистка restricted attributes реализованы в sec work."
+        },
+        {
+          "status": "mitigated",
+          "commit": "33c2ca2c94",
+          "date": "2026-12-14",
+          "note": "Выделено из T-12 и проаудировано отдельно: performance/Resource Timing защищены квантованием и TAO."
+        }
+      ]
+    },
+    {
+      "threat_id": "T-33",
+      "asset": "Состояние сети и закэшированность ресурсов: online/offline, сетевые условия и наличие кэша.",
+      "boundary": "Веб-контент → navigator.onLine/сетевые запросы и HTTP-кэш.",
+      "attacker_capability": "Сайт наблюдает navigator.onLine и события online/offline, а также время ответов и наличие кэша, чтобы получить сведения о сетевом состоянии и окружении.",
+      "attack_path": "navigator.onLine возвращает ScriptThread::online (boolean от эмбеддера); NetworkInformation/navigator.connection не реализован; HTTP-кэш и пулы соединений партиционированы (T-21); тайминги квантованы (T-32). onLine остаётся слабым, но не нормализованным сигналом состояния сети.",
+      "mitigation": "Частично: NetworkInformation API отсутствует; onLine — только boolean, обновляется событиями эмбеддера; HTTP-кэш/соединения партиционированы, private-кэш только в памяти; тайминги квантованы до 100 мкс. Явной нормализации/ограничения onLine нет; состояние сети считается стандартным поведением платформы.",
+      "test_ref": [
+        "components/net/connector.rs::reuses_connections_only_in_the_same_partition_and_credentials_mode",
+        "components/script/dom/performance/performance.rs::exposed_timestamps_have_one_hundred_microsecond_resolution"
+      ],
+      "status": "open",
+      "status_commit": null,
+      "first_seen": "2026-12-14",
+      "last_reviewed": "2026-12-14",
+      "assumption": "Сетевое состояние не является стабильным идентификатором и частично ограничено партиционированием/квантованием, но navigator.onLine остаётся наблюдаемым без явной защиты; NetworkInformation намеренно не реализован.",
+      "status_history": [
+        {
+          "status": "open",
+          "commit": "working-tree",
+          "date": "2026-12-14",
+          "note": "Выделено из T-12 и проаудировано отдельно: onLine — ограниченный, но не нормализованный сетевой сигнал; rich NetworkInformation API отсутствует."
+        }
+      ]
+    }
+  ]
+}
