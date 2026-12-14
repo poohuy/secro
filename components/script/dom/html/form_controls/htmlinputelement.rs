@@ -172,11 +172,10 @@ impl HTMLInputElement {
         prefix: Option<Prefix>,
         document: &Document,
     ) -> HTMLInputElement {
-        let embedder_sender = document
+        let sender = document
             .window()
             .as_global_scope()
-            .script_to_embedder_chan()
-            .clone();
+            .script_to_constellation_chan();
         HTMLInputElement {
             htmlelement: HTMLElement::new_inherited_with_state(
                 ElementState::ENABLED | ElementState::READWRITE | ElementState::OPTIONAL_,
@@ -196,10 +195,7 @@ impl HTMLInputElement {
             text_input: AtomicRefCell::new(TextInput::new(
                 Lines::Single,
                 DOMString::new(),
-                EmbedderClipboardProvider {
-                    embedder_sender,
-                    webview_id: document.webview_id(),
-                },
+                EmbedderClipboardProvider { sender },
             )),
             value_dirty: Cell::new(false),
             internal_value: Default::default(),
@@ -1856,9 +1852,11 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
     /// Select the files based on filepaths passed in, enabled by
     /// `dom_testing_html_input_element_select_files_enabled`, used for test purpose.
     fn SelectFiles(&self, cx: &mut JSContext, paths: Vec<DOMString>) {
-        self.input_type()
-            .as_specific()
-            .select_files(cx, self, Some(paths));
+        self.input_type().as_specific().select_files(
+            cx,
+            self,
+            Some((paths, embedder_traits::FileSelectionSource::TestingApi)),
+        );
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-stepup>
@@ -2299,6 +2297,7 @@ impl HTMLInputElement {
         &self,
         cx: &mut JSContext,
         test_paths: Vec<DOMString>,
+        file_selection: Option<embedder_traits::FileSelectionToken>,
         response_sender: GenericSender<Result<bool, ErrorStatus>>,
     ) {
         let mut stored_sender = self.pending_webdriver_response.borrow_mut();
@@ -2309,9 +2308,14 @@ impl HTMLInputElement {
             expected_file_count: test_paths.len(),
         }));
 
-        self.input_type()
-            .as_specific()
-            .select_files(cx, self, Some(test_paths));
+        self.input_type().as_specific().select_files(
+            cx,
+            self,
+            Some((
+                test_paths,
+                embedder_traits::FileSelectionSource::WebDriver(file_selection),
+            )),
+        );
     }
 
     pub(crate) fn take_pending_webdriver_response(&self) -> Option<Box<PendingWebDriverResponse>> {
@@ -2515,22 +2519,6 @@ impl HTMLInputElement {
                 .embedder_controls()
                 .hide_embedder_control_for_element(self.upcast());
         } else if *event_type == *"focus" {
-            let input_type = &*self.input_type();
-            let Ok(mut input_method_type) = input_type.try_into() else {
-                return;
-            };
-
-            if input_method_type == InputMethodType::Text {
-                input_method_type = match &*self.upcast::<HTMLElement>().InputMode().str() {
-                    "email" => InputMethodType::Email,
-                    "tel" => InputMethodType::Tel,
-                    "url" => InputMethodType::Url,
-                    "numeric" | "decimal" => InputMethodType::Number,
-                    "search" => InputMethodType::Search,
-                    _ => input_method_type,
-                };
-            }
-
             // If there is a Document selection collapse it. This isn't really specified
             // and there are quite a few open specification issues about the interaction
             // of input and Document selection:
@@ -2541,20 +2529,44 @@ impl HTMLInputElement {
                 let _ = selection.Collapse(cx, None, 0);
             }
 
-            document.embedder_controls().show_embedder_control(
+            self.show_input_method(cx);
+        }
+    }
+
+    fn show_input_method(&self, cx: &mut JSContext) {
+        let input_type = &*self.input_type();
+        let Ok(mut input_method_type) = input_type.try_into() else {
+            return;
+        };
+
+        if input_method_type == InputMethodType::Text {
+            input_method_type = match &*self.upcast::<HTMLElement>().InputMode().str() {
+                "email" => InputMethodType::Email,
+                "tel" => InputMethodType::Tel,
+                "url" => InputMethodType::Url,
+                "numeric" | "decimal" => InputMethodType::Number,
+                "search" => InputMethodType::Search,
+                _ => input_method_type,
+            };
+        }
+
+        let (text, insertion_point) = input_method_type
+            .editing_context(|| (String::from(self.Value()), self.GetSelectionEnd()));
+        self.owner_document()
+            .embedder_controls()
+            .show_embedder_control(
                 cx,
                 ControlElement::Ime(Dom::from_ref(self.upcast())),
                 EmbedderControlRequest::InputMethod(InputMethodRequest {
                     input_method_type,
-                    text: String::from(self.Value()),
-                    insertion_point: self.GetSelectionEnd(),
+                    text,
+                    insertion_point,
                     multiline: false,
                     // We follow chromium's heuristic to show the virtual keyboard only if user had interacted before.
                     allow_virtual_keyboard: self.owner_window().has_sticky_activation(),
                 }),
                 None,
             );
-        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-fe-disabled>
@@ -2631,6 +2643,7 @@ impl VirtualMethods for HTMLInputElement {
             local_name!("type") => {
                 let element = self.upcast::<Element>();
 
+                let was_password = self.is_password_field();
                 match mutation {
                     AttributeMutation::Set(previous_value) => {
                         // https://html.spec.whatwg.org/multipage/#input-type-change
@@ -2740,6 +2753,18 @@ impl VirtualMethods for HTMLInputElement {
                 self.update_indeterminate_state(cx.no_gc());
                 self.update_default_state_indirectly(cx.no_gc());
                 element.set_focusring_state(cx.no_gc(), element.focus_state());
+                if was_password != self.is_password_field() {
+                    self.upcast::<Node>().add_pending_accessibility_damage(
+                        cx.no_gc(),
+                        layout_api::AccessibilityDamage::Node,
+                    );
+                    if element.focus_state() {
+                        self.owner_document()
+                            .embedder_controls()
+                            .hide_embedder_control_for_element(element);
+                        self.show_input_method(cx);
+                    }
+                }
                 self.update_required_and_optional_state(cx.no_gc());
                 self.maybe_queue_compositionend_event_for_interrupted_composition();
             },

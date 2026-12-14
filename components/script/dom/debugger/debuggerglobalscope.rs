@@ -27,7 +27,6 @@ use servo_base::generic_channel::{GenericCallback, GenericSender, channel};
 use servo_base::id::{Index, PipelineId, PipelineNamespaceId, WorkerId};
 use servo_constellation_traits::ScriptToConstellationSender;
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
-use storage_traits::StorageThreads;
 
 use crate::dom::bindings::callback::ExceptionHandling;
 use crate::dom::bindings::codegen::Bindings::DebuggerGetEnvironmentEventBinding::EnvironmentInfo;
@@ -106,7 +105,6 @@ impl DebuggerGlobalScope {
         script_to_constellation_sender: ScriptToConstellationSender,
         script_to_embedder_chan: ScriptToEmbedderChan,
         resource_threads: ResourceThreads,
-        storage_threads: StorageThreads,
         #[cfg(feature = "webgpu")] gpu_id_hub: std::sync::Arc<IdentityHub>,
         cx: &mut JSContext,
     ) -> DomRoot<Self> {
@@ -118,7 +116,6 @@ impl DebuggerGlobalScope {
                 script_to_constellation_sender,
                 script_to_embedder_chan,
                 resource_threads,
-                storage_threads,
                 ServoUrl::parse_with_base(None, "about:internal/debugger")
                     .expect("Guaranteed by argument"),
                 None,
@@ -170,7 +167,6 @@ impl DebuggerGlobalScope {
         script_to_constellation_sender: &ScriptToConstellationSender,
         script_to_embedder_chan: &ScriptToEmbedderChan,
         resource_threads: &ResourceThreads,
-        storage_threads: &StorageThreads,
         #[cfg(feature = "webgpu")] gpu_id_hub: &std::sync::Arc<IdentityHub>,
     ) -> Option<DomRoot<Self>> {
         if let Some(devtools_to_script_sender) = devtools_to_script_sender {
@@ -183,7 +179,6 @@ impl DebuggerGlobalScope {
                 script_to_constellation_sender.clone(),
                 script_to_embedder_chan.clone(),
                 resource_threads.clone(),
-                storage_threads.clone(),
                 #[cfg(feature = "webgpu")]
                 gpu_id_hub.clone(),
                 cx,

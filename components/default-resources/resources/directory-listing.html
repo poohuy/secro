@@ -40,10 +40,6 @@
                 content: "📁 ";
             }
 
-            .parent_link {
-                display: none;
-            }
-
             .entry.directory > .name:before {
                 content: "📁 ";
             }
@@ -57,20 +53,19 @@
             }
         </style>
         <script>
-            function setData(directoryName, parentLink, rows) {
+            function setData(directoryName, parentLink, rows, previousPage, nextPage) {
                 document.title += " " + directoryName;
-                document.querySelector("h1").innerHTML += " " + directoryName;
+                document.querySelector("h1").append(" " + directoryName);
 
-                if (parentLink != "") {
-                    document.querySelector(".parent_link > a").href = parentLink;
-                    document.querySelector(".parent_link").style.display = "initial";
+                if (parentLink) {
+                    const parent = document.querySelector(".parent_link");
+                    parent.querySelector("a").href = parentLink;
+                    parent.hidden = false;
                 }
-
-                rows.sort((rowA, rowB) => rowA[1].localeCompare(rowB[1]));
 
                 let listing = document.querySelector(".listing");
                 let rowTemplate = document.getElementById("rowTemplate");
-                for (row of rows) {
+                for (const row of rows) {
                     let rowElement = rowTemplate.content.cloneNode(true);
                     rowElement.querySelector(".entry").classList.add(row[0]);
                     rowElement.querySelector(".name > .link").innerText = row[1];
@@ -79,12 +74,24 @@
                     rowElement.querySelector(".last-modified").innerText = row[4];
                     listing.appendChild(rowElement);
                 }
+                if (previousPage || nextPage) {
+                    const navigation = document.createElement("nav");
+                    navigation.setAttribute("aria-label", "Directory pages");
+                    for (const [label, href] of [["Previous page", previousPage], ["Next page", nextPage]]) {
+                        if (!href) continue;
+                        const link = document.createElement("a");
+                        link.href = href;
+                        link.textContent = label;
+                        navigation.append(link, " ");
+                    }
+                    listing.after(navigation);
+                }
             }
         </script>
     </head>
     <body>
         <h1>Index of</h1>
-        <div class="parent_link"><a href="">Up to parent directory</a></div>
+        <div class="parent_link" hidden><a>Up to parent directory</a></div>
         <div class="listing">
             <div class="header">
                 <span class="name">Name</span>

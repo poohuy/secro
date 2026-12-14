@@ -255,16 +255,18 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
 
         #[cfg(feature = "webgl")]
         let webgl_chan = global.webgl_chan();
-        let init = prepare_workerscope_init(
+        let mut init = prepare_workerscope_init(
             global,
             global.is_secure_context(),
             global.origin().immutable().clone(),
+            global.network_partition_key(),
             #[cfg(feature = "devtools")]
             devtools_sender,
             Some(worker_id),
             #[cfg(feature = "webgl")]
             webgl_chan,
         );
+        init.network_document_token = global.network_document_token();
         let animation_frame_provider_supported = global
             .downcast::<DedicatedWorkerGlobalScope>()
             .map(|worker| worker.animation_frame_provider_supported_flag())

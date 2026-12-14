@@ -5,7 +5,7 @@
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
-use std::{cmp, fmt, vec};
+use std::{fmt, vec};
 
 use image::codecs::{bmp, gif, ico, jpeg, png, webp};
 use image::error::ImageFormatHint;
@@ -201,29 +201,46 @@ pub(crate) trait ServoImageDecoder<'a>: Sized + std::fmt::Debug {
     fn animated_decoder(self) -> impl AnimationDecoder<'a>;
 }
 
+fn checked_decoder<D: ImageDecoder>(mut decoder: D) -> ImageResult<D> {
+    let limits = Limits::default();
+    let (width, height) = decoder.dimensions();
+    let rgba_bytes = (u64::from(width) * u64::from(height)).saturating_mul(4);
+    limits
+        .clone()
+        .reserve(rgba_bytes.max(decoder.total_bytes()))?;
+    decoder.set_limits(limits)?;
+    Ok(decoder)
+}
+
 impl<'a> ServoImageDecoder<'a> for DefaultImageDecoder<'a> {
     fn make_decoder(format: ImageFormat, buffer: &'a [u8]) -> ImageResult<Self> {
         let reader = Cursor::new(buffer);
         let decoder = match format {
             ImageFormat::Png => {
                 let limits = Limits::default();
-                let png_decoder = png::PngDecoder::with_limits(reader, limits)?;
-                if png_decoder.is_apng().unwrap_or_default() {
+                let png_decoder = checked_decoder(png::PngDecoder::with_limits(reader, limits)?)?;
+                if png_decoder.is_apng()? {
                     let decoder = png_decoder.apng()?;
                     GenericImageDecoder::Apng(Box::new(decoder))
                 } else {
                     GenericImageDecoder::Png(Box::new(png_decoder))
                 }
             },
-            ImageFormat::Gif => GenericImageDecoder::Gif(Box::new(gif::GifDecoder::new(reader)?)),
-            ImageFormat::WebP => {
-                GenericImageDecoder::Webp(Box::new(webp::WebPDecoder::new(reader)?))
+            ImageFormat::Gif => {
+                GenericImageDecoder::Gif(Box::new(checked_decoder(gif::GifDecoder::new(reader)?)?))
             },
-            ImageFormat::Jpeg => {
-                GenericImageDecoder::Jpeg(Box::new(jpeg::JpegDecoder::new(reader)?))
+            ImageFormat::WebP => GenericImageDecoder::Webp(Box::new(checked_decoder(
+                webp::WebPDecoder::new(reader)?,
+            )?)),
+            ImageFormat::Jpeg => GenericImageDecoder::Jpeg(Box::new(checked_decoder(
+                jpeg::JpegDecoder::new(reader)?,
+            )?)),
+            ImageFormat::Bmp => {
+                GenericImageDecoder::Bmp(Box::new(checked_decoder(bmp::BmpDecoder::new(reader)?)?))
             },
-            ImageFormat::Bmp => GenericImageDecoder::Bmp(Box::new(bmp::BmpDecoder::new(reader)?)),
-            ImageFormat::Ico => GenericImageDecoder::Ico(Box::new(ico::IcoDecoder::new(reader)?)),
+            ImageFormat::Ico => {
+                GenericImageDecoder::Ico(Box::new(checked_decoder(ico::IcoDecoder::new(reader)?)?))
+            },
             _ => {
                 return Err(ImageError::Unsupported(
                     ImageFormatHint::Exact(format).into(),
@@ -306,68 +323,59 @@ pub(crate) fn decode_animated_image<'a, T>(
 where
     T: AnimationDecoder<'a>,
 {
-    let mut width = 0;
-    let mut height = 0;
-
-    // This uses `map_while`, because the first non-decodable frame seems to
-    // send the frame iterator into an infinite loop. See
-    // <https://github.com/image-rs/image/issues/2442>.
-    let mut frame_data = vec![];
-    let mut total_number_of_bytes = 0;
-    let mut is_opaque = true;
     let loop_count = match animated_image_decoder.loop_count() {
         LoopCount::Finite(repeat_time) => Repeat::Finite(repeat_time),
         LoopCount::Infinite => Repeat::Infinite,
     };
-    let frames: Vec<ImageFrame> = animated_image_decoder
-        .into_frames()
-        .map_while(|decoded_frame| {
-            let mut animated_frame = match decoded_frame {
-                Ok(decoded_frame) => decoded_frame,
-                Err(error) => {
-                    debug!("decode Animated frame error: {error}");
-                    return None;
-                },
-            };
+    collect_animation(
+        cors_status,
+        loop_count,
+        animated_image_decoder.into_frames(),
+        Limits::default(),
+    )
+}
 
-            // Store pre-multiplied data as that prevents having to do conversions of the data at later
-            // times. This does cause an issue with some canvas APIs. See:
-            // https://github.com/servo/servo/issues/40257
-            is_opaque = rgba8_premultiply_inplace(animated_frame.buffer_mut()) && is_opaque;
-
-            let frame_start = total_number_of_bytes;
-            total_number_of_bytes += animated_frame.buffer().len();
-
-            // The image size should be at least as large as the largest frame.
-            let frame_width = animated_frame.buffer().width();
-            let frame_height = animated_frame.buffer().height();
-            width = cmp::max(width, frame_width);
-            height = cmp::max(height, frame_height);
-
-            let frame = ImageFrame {
-                byte_range: frame_start..total_number_of_bytes,
-                delay: Some(Duration::from(animated_frame.delay())),
-                width: frame_width,
-                height: frame_height,
-            };
-
-            frame_data.push(animated_frame);
-
-            Some(frame)
-        })
-        .collect();
-
-    if frames.is_empty() {
-        debug!("Animated Image decoding error");
-        return None;
+fn collect_animation(
+    cors_status: CorsStatus,
+    loop_count: Repeat,
+    decoded_frames: impl Iterator<Item = ImageResult<image::Frame>>,
+    mut limits: Limits,
+) -> Option<RasterImage> {
+    let mut bytes = Vec::new();
+    let mut frames = Vec::new();
+    let mut canvas = None;
+    let mut is_opaque = true;
+    for result in decoded_frames {
+        // Stop polling the codec on its first error and discard the incomplete image.
+        let mut decoded = result.ok()?;
+        let (width, height) = decoded.buffer().dimensions();
+        // These codecs return complete, composited canvases. WebRender uses the
+        // same descriptor dimensions for every frame in the shared buffer.
+        if width == 0 ||
+            height == 0 ||
+            decoded.left() != 0 ||
+            decoded.top() != 0 ||
+            canvas.is_some_and(|size| size != (width, height))
+        {
+            return None;
+        }
+        canvas = Some((width, height));
+        let length = decoded.buffer().len();
+        limits.reserve_usize(length).ok()?;
+        limits.reserve_usize(size_of::<ImageFrame>()).ok()?;
+        bytes.try_reserve(length).ok()?;
+        frames.try_reserve(1).ok()?;
+        let start = bytes.len();
+        is_opaque = rgba8_premultiply_inplace(decoded.buffer_mut()) && is_opaque;
+        bytes.extend_from_slice(decoded.buffer());
+        frames.push(ImageFrame {
+            byte_range: start..bytes.len(),
+            delay: Some(Duration::from(decoded.delay())),
+            width,
+            height,
+        });
     }
-
-    // Coalesce the frame data into one single shared memory region.
-    let mut bytes = Vec::with_capacity(total_number_of_bytes);
-    for frame in frame_data {
-        bytes.extend_from_slice(frame.buffer());
-    }
-
+    let (width, height) = canvas?;
     Some(RasterImage {
         metadata: ImageMetadata { width, height },
         cors_status,
@@ -379,4 +387,101 @@ where
         is_opaque,
         loop_count: Some(loop_count),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use image::{Frame, Rgba, RgbaImage};
+
+    use super::*;
+
+    fn frame(width: u32, value: u8) -> Frame {
+        Frame::new(RgbaImage::from_pixel(width, 1, Rgba([value, 0, 0, 255])))
+    }
+
+    #[test]
+    fn built_in_raster_formats_decode_small_images_and_reject_incomplete_headers() {
+        let pixels =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(16, 16, Rgba([32, 64, 96, 255])));
+        for format in [
+            ImageFormat::Png,
+            ImageFormat::Jpeg,
+            ImageFormat::Gif,
+            ImageFormat::WebP,
+            ImageFormat::Bmp,
+            ImageFormat::Ico,
+        ] {
+            let mut encoded = Cursor::new(Vec::new());
+            if format == ImageFormat::Jpeg {
+                DynamicImage::ImageRgb8(pixels.to_rgb8())
+                    .write_to(&mut encoded, format)
+                    .unwrap();
+            } else {
+                pixels.write_to(&mut encoded, format).unwrap();
+            }
+            let encoded = encoded.into_inner();
+            let image = crate::load_from_memory(&encoded, CorsStatus::Unsafe)
+                .unwrap_or_else(|| panic!("decode {format:?}"));
+            assert_eq!((image.metadata.width, image.metadata.height), (16, 16));
+            assert_eq!(image.bytes.len(), 16 * 16 * 4);
+            assert!(
+                crate::load_from_memory(&encoded[..6], CorsStatus::Unsafe).is_none(),
+                "{format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gif_decoding_preserves_both_composited_frames_and_offsets() {
+        let mut data = Vec::new();
+        {
+            let mut gif = gif::GifEncoder::new(&mut data);
+            gif.encode_frames([frame(2, 255), frame(2, 0)]).unwrap();
+        }
+        let image = crate::load_from_memory(&data, CorsStatus::Unsafe).unwrap();
+        assert_eq!((image.metadata.width, image.metadata.height), (2, 1));
+        assert_eq!(image.frames.len(), 2);
+        assert_eq!(image.frames[0].byte_range, 0..8);
+        assert_eq!(image.frames[1].byte_range, 8..16);
+        assert_eq!(&image.bytes[..4], &[255, 0, 0, 255]);
+        assert_eq!(&image.bytes[8..12], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn animation_budget_accounts_for_all_pixels_and_frame_records() {
+        let total = 2 * (8 + size_of::<ImageFrame>()) as u64;
+        for (budget, expected) in [(total, true), (total - 1, false)] {
+            let mut limits = Limits::default();
+            limits.max_alloc = Some(budget);
+            let result = collect_animation(
+                CorsStatus::Unsafe,
+                Repeat::Infinite,
+                [Ok(frame(2, 1)), Ok(frame(2, 2))].into_iter(),
+                limits,
+            );
+            assert_eq!(result.is_some(), expected);
+        }
+    }
+
+    #[test]
+    fn partial_or_mismatched_animation_is_discarded() {
+        let interrupted = ImageError::IoError(std::io::ErrorKind::UnexpectedEof.into());
+        let offset = Frame::from_parts(
+            frame(2, 1).into_buffer(),
+            1,
+            0,
+            image::Delay::from_numer_denom_ms(10, 1),
+        );
+        for next in [Err(interrupted), Ok(frame(3, 2)), Ok(offset)] {
+            assert!(
+                collect_animation(
+                    CorsStatus::Unsafe,
+                    Repeat::Infinite,
+                    [Ok(frame(2, 1)), next].into_iter(),
+                    Limits::default(),
+                )
+                .is_none()
+            );
+        }
+    }
 }

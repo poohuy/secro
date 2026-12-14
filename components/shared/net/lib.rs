@@ -6,7 +6,7 @@
 
 use std::collections::hash_map::Entry;
 use std::fmt::{self, Debug, Display};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
 
 use bytes::Bytes;
@@ -16,7 +16,6 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use headers::{ContentType, HeaderMapExt, ReferrerPolicy as ReferrerPolicyHeader};
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use hyper_serde::Serde;
-use hyper_util::client::legacy::Error as HyperError;
 use malloc_size_of::malloc_size_of_is_0;
 use malloc_size_of_derive::MallocSizeOf;
 use mime::Mime;
@@ -24,18 +23,15 @@ use parking_lot::RwLock;
 use pixels::CorsStatus;
 use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
 use profile_traits::mem::ReportsChan;
-use rand::{Rng, rng};
 use request::RequestId;
 use rustc_hash::FxHashMap;
 use rustls::{CipherSuite, NamedGroup, ProtocolVersion};
-use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
-use serde_with::{FromInto, serde_as};
 use servo_base::generic_channel::{
     self, CallbackSetter, GenericCallback, GenericOneshotSender, GenericSend, GenericSender,
     SendResult,
 };
-use servo_base::id::{CookieStoreId, HistoryStateId, PipelineId};
+use servo_base::id::{PipelineId, ServiceWorkerRegistrationId};
 use servo_url::{ImmutableOrigin, ServoUrl};
 use uuid::Uuid;
 
@@ -50,7 +46,7 @@ use crate::filemanager_thread::FileManagerThreadMsg;
 use crate::http_status::HttpStatus;
 use crate::mime_classifier::{ApacheBugFlag, MimeClassifier};
 use crate::request::{Request, RequestBuilder};
-use crate::response::{Response, ResponseInit};
+use crate::response::Response;
 
 pub mod blob_url_store;
 pub mod fetch;
@@ -64,6 +60,7 @@ pub mod quality;
 pub mod request;
 pub(crate) mod resource_fetch_timing;
 pub mod response;
+pub mod service_worker;
 pub use resource_fetch_timing::{
     ConnectionTimingInfo, RedirectEndValue, RedirectStartValue, ResourceAttribute,
     ResourceFetchTiming, ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType,
@@ -276,19 +273,53 @@ pub enum FetchResponseMsg {
 }
 
 impl FetchResponseMsg {
+    /// Wait for the next response or for the synchronous caller to shut down.
+    pub fn recv_or_cancel<T>(
+        responses: &generic_channel::RoutedReceiver<Self>,
+        shutdown: &Receiver<T>,
+        network: &CoreResourceThread,
+        request_id: RequestId,
+    ) -> Result<Self, NetworkError> {
+        crossbeam_channel::select_biased! {
+            recv(shutdown) -> _ => {
+                let _ = network.send(CoreResourceMsg::Cancel(vec![request_id]));
+                Err(NetworkError::LoadCancelled)
+            },
+            recv(responses) -> response => {
+                response.ok().and_then(Result::ok).ok_or(NetworkError::ConnectionFailure)
+            },
+        }
+    }
+
     pub fn request_id(&self) -> RequestId {
         match self {
-            FetchResponseMsg::ProcessRequestBody(id) |
-            FetchResponseMsg::ProcessResponse(id, ..) |
-            FetchResponseMsg::ProcessResponseChunk(id, ..) |
-            FetchResponseMsg::ProcessResponseEOF(id, ..) |
-            FetchResponseMsg::ProcessCspViolations(id, ..) |
-            FetchResponseMsg::ProcessContentLength(id, _) => *id,
+            FetchResponseMsg::ProcessRequestBody(id)
+            | FetchResponseMsg::ProcessResponse(id, ..)
+            | FetchResponseMsg::ProcessResponseChunk(id, ..)
+            | FetchResponseMsg::ProcessResponseEOF(id, ..)
+            | FetchResponseMsg::ProcessCspViolations(id, ..)
+            | FetchResponseMsg::ProcessContentLength(id, _) => *id,
         }
     }
 }
 
+/// Resolves once the browser has assigned a recipient for a navigation response.
+pub type NavigationBinding<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
+
 pub trait FetchTaskTarget {
+    fn bind_navigation(
+        &mut self,
+        _request: &Request,
+        _response: &Response,
+    ) -> Option<NavigationBinding<'_>> {
+        None
+    }
+
+    fn navigation_observer(&self) -> Option<&NavigationObserver> {
+        None
+    }
+
     /// <https://fetch.spec.whatwg.org/#process-request-body>
     ///
     /// Fired when a chunk of the request body is transmitted
@@ -394,12 +425,457 @@ impl FetchMetadata {
     }
 }
 
+/// Browser-owned destination for the response and frame policy inputs for this navigation.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct NavigationObserver {
+    pub sender: GenericSender<NavigationResponse>,
+    pub handoff: Option<NavigationHandoff>,
+    pub ancestors: Vec<servo_url::ImmutableOrigin>,
+    pub target_sandbox_flags: csp::sandboxing_directive::SandboxingFlagSet,
+}
+
+impl NavigationObserver {
+    /// HTML navigation rejects an enforced opener policy on a sandboxed top-level response.
+    pub fn blocks_sandboxed_opener_policy(&self, request: &Request, response: &Response) -> bool {
+        if request
+            .client
+            .as_ref()
+            .is_some_and(|client| client.is_nested_browsing_context)
+        {
+            return false;
+        }
+        let url = request.current_url();
+        let headers = &response.actual_response().headers;
+        if !headers.contains_key("cross-origin-opener-policy")
+            || OpenerPolicy::from_headers(Some(headers), &url) == OpenerPolicy::UnsafeNone
+        {
+            return false;
+        }
+        !self.target_sandbox_flags.is_empty()
+            || !policy_container::response_sandboxing_flags(
+                policy_container::parse_csp_list_from_metadata(Some(headers)).as_ref(),
+            )
+            .is_empty()
+    }
+}
+
+/// Only the browser holds the selector. Framing reports can precede final response headers.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct NavigationHandoff {
+    pub select: GenericCallback<NavigationReady>,
+    #[serde(skip)]
+    early_violations: Vec<csp::Violation>,
+}
+
+impl NavigationHandoff {
+    pub fn new(select: GenericCallback<NavigationReady>) -> Self {
+        Self {
+            select,
+            early_violations: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct NavigationReady {
+    pub opener_policy: NavigationOpenerPolicy,
+    pub url: ServoUrl,
+    pub isolate: bool,
+    pub bind: GenericCallback<GenericCallback<FetchResponseMsg>>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct NavigationOpenerPolicy {
+    pub redirects: Vec<(ImmutableOrigin, OpenerPolicy)>,
+    pub final_policy: OpenerPolicy,
+}
+
+impl NavigationOpenerPolicy {
+    pub fn requires_switch<'a>(
+        &'a self,
+        mut policy: OpenerPolicy,
+        mut origin: Option<&'a ImmutableOrigin>,
+        destination: Option<&ImmutableOrigin>,
+        initial_blank: bool,
+    ) -> bool {
+        for (next_origin, next_policy) in &self.redirects {
+            if policy.requires_switch(*next_policy, origin == Some(next_origin), initial_blank) {
+                return true;
+            }
+            policy = *next_policy;
+            origin = Some(next_origin);
+        }
+        policy.requires_switch(
+            self.final_policy,
+            origin.is_some() && origin == destination,
+            initial_blank,
+        )
+    }
+}
+
+/// Enforced opener policy obtained from the trusted navigation response.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub enum OpenerPolicy {
+    #[default]
+    UnsafeNone,
+    SameOrigin,
+    SameOriginPlusCoep,
+    SameOriginAllowPopups,
+    NoopenerAllowPopups,
+}
+
+impl OpenerPolicy {
+    pub fn from_headers(headers: Option<&HeaderMap>, url: &ServoUrl) -> Self {
+        if !url.is_potentially_trustworthy() {
+            return Self::UnsafeNone;
+        }
+        let token = |field: &'static str| {
+            let mut values = headers?.get_all(field).iter();
+            let value = values.next()?;
+            if values.next().is_some() {
+                return None;
+            }
+            match sfv::Parser::new(value.as_bytes())
+                .parse::<sfv::Item>()
+                .ok()?
+                .bare_item
+            {
+                sfv::BareItem::Token(token) => Some(token),
+                _ => None,
+            }
+        };
+        match token("cross-origin-opener-policy")
+            .as_ref()
+            .map(|value| value.as_str())
+        {
+            Some("same-origin") => {
+                match token("cross-origin-embedder-policy")
+                    .as_ref()
+                    .map(|value| value.as_str())
+                {
+                    Some("require-corp" | "credentialless") => Self::SameOriginPlusCoep,
+                    _ => Self::SameOrigin,
+                }
+            },
+            Some("same-origin-allow-popups") => Self::SameOriginAllowPopups,
+            Some("noopener-allow-popups") => Self::NoopenerAllowPopups,
+            _ => Self::UnsafeNone,
+        }
+    }
+
+    /// HTML's check if COOP values require a browsing context group switch.
+    pub fn requires_switch(self, next: Self, same_origin: bool, initial_blank: bool) -> bool {
+        if initial_blank {
+            if next == Self::NoopenerAllowPopups {
+                return true;
+            }
+            if matches!(
+                self,
+                Self::SameOriginAllowPopups | Self::NoopenerAllowPopups
+            ) && next == Self::UnsafeNone
+            {
+                return false;
+            }
+        }
+        self != next || (self != Self::UnsafeNone && !same_origin)
+    }
+}
+
+#[test]
+fn enforced_opener_policy_header_and_group_matching() {
+    use OpenerPolicy::*;
+    let https = ServoUrl::parse("https://example.org").unwrap();
+    let http = ServoUrl::parse("http://example.org").unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "cross-origin-opener-policy-report-only",
+        "same-origin".parse().unwrap(),
+    );
+    assert_eq!(
+        OpenerPolicy::from_headers(Some(&headers), &https),
+        UnsafeNone
+    );
+    for (field, expected) in [
+        ("same-origin; report-to=reports", SameOrigin),
+        ("same-origin-allow-popups", SameOriginAllowPopups),
+        ("noopener-allow-popups", NoopenerAllowPopups),
+        ("unknown", UnsafeNone),
+        ("\"same-origin\"", UnsafeNone),
+        ("same-origin, unsafe-none", UnsafeNone),
+    ] {
+        headers.insert("cross-origin-opener-policy", field.parse().unwrap());
+        assert_eq!(OpenerPolicy::from_headers(Some(&headers), &https), expected);
+    }
+    headers.insert("cross-origin-opener-policy", "same-origin".parse().unwrap());
+    headers.insert(
+        "cross-origin-embedder-policy",
+        "require-corp".parse().unwrap(),
+    );
+    assert_eq!(
+        OpenerPolicy::from_headers(Some(&headers), &https),
+        SameOriginPlusCoep
+    );
+    assert_eq!(
+        OpenerPolicy::from_headers(Some(&headers), &http),
+        UnsafeNone
+    );
+    headers.append("cross-origin-opener-policy", "same-origin".parse().unwrap());
+    assert_eq!(
+        OpenerPolicy::from_headers(Some(&headers), &https),
+        UnsafeNone
+    );
+    assert!(!UnsafeNone.requires_switch(UnsafeNone, false, false));
+    assert!(!SameOrigin.requires_switch(SameOrigin, true, false));
+    assert!(SameOrigin.requires_switch(SameOrigin, false, false));
+    assert!(SameOrigin.requires_switch(SameOriginPlusCoep, true, false));
+    assert!(!SameOriginAllowPopups.requires_switch(UnsafeNone, false, true));
+    assert!(SameOriginAllowPopups.requires_switch(UnsafeNone, false, false));
+    assert!(NoopenerAllowPopups.requires_switch(NoopenerAllowPopups, true, true));
+}
+
+/// Camera and microphone policy for the top-level response that committed.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct CapturePolicy {
+    pub camera: bool,
+    pub microphone: bool,
+}
+
+impl CapturePolicy {
+    fn from_headers(headers: Option<&HeaderMap>, url: &ServoUrl) -> Self {
+        let mut policy = Self {
+            camera: true,
+            microphone: true,
+        };
+        let Some(headers) = headers else {
+            return policy;
+        };
+        for field in headers.get_all("permissions-policy") {
+            let Ok(dictionary) = sfv::Parser::new(field.as_bytes()).parse::<sfv::Dictionary>()
+            else {
+                return Self::default();
+            };
+            let allows = |key: &str| match dictionary.get(key) {
+                None => true,
+                Some(sfv::ListEntry::Item(item)) => capture_policy_item(&item.bare_item, url),
+                Some(sfv::ListEntry::InnerList(list)) => list
+                    .items
+                    .iter()
+                    .any(|item| capture_policy_item(&item.bare_item, url)),
+            };
+            policy.camera &= allows("camera");
+            policy.microphone &= allows("microphone");
+        }
+        policy
+    }
+
+    pub fn allows(self, inputs: embedder_traits::CaptureInputs) -> bool {
+        match inputs {
+            embedder_traits::CaptureInputs::Audio => self.microphone,
+            embedder_traits::CaptureInputs::Video => self.camera,
+            embedder_traits::CaptureInputs::AudioVideo => self.camera && self.microphone,
+        }
+    }
+}
+
+fn capture_policy_item(item: &sfv::BareItem, url: &ServoUrl) -> bool {
+    match item {
+        sfv::BareItem::Token(token) => matches!(token.as_str(), "self" | "*"),
+        sfv::BareItem::String(value) => {
+            let Ok(allowed) = url::Url::parse(value.as_str()) else {
+                return false;
+            };
+            if allowed.path() != "/"
+                || allowed.query().is_some()
+                || allowed.fragment().is_some()
+                || !allowed.username().is_empty()
+                || allowed.password().is_some()
+                || allowed.scheme() != url.scheme()
+                || allowed.port_or_known_default() != url.as_url().port_or_known_default()
+            {
+                return false;
+            }
+            if let Some(suffix) = allowed.host_str().and_then(|host| host.strip_prefix("*.")) {
+                url.as_url()
+                    .domain()
+                    .and_then(|host| host.strip_suffix(suffix))
+                    .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1)
+            } else {
+                allowed.origin() == url.as_url().origin()
+            }
+        },
+        _ => false,
+    }
+}
+
+#[test]
+fn capture_permissions_follow_the_committed_response() {
+    use embedder_traits::CaptureInputs;
+    let origin = ServoUrl::parse("https://room.example.test/page").unwrap();
+    for (value, camera, microphone) in [
+        ("camera=(), microphone=(self)", false, true),
+        ("camera=*, microphone=()", true, false),
+        (
+            r#"camera=("https://room.example.test"), microphone=("https://other.example.test")"#,
+            true,
+            false,
+        ),
+        (
+            r#"camera=("https://*.example.test"), microphone=("http://room.example.test")"#,
+            true,
+            false,
+        ),
+        ("geolocation=()", true, true),
+        ("camera=( ", false, false),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert("permissions-policy", value.parse().unwrap());
+        let policy = CapturePolicy::from_headers(Some(&headers), &origin);
+        assert_eq!(policy.allows(CaptureInputs::Video), camera);
+        assert_eq!(policy.allows(CaptureInputs::Audio), microphone);
+        assert_eq!(
+            policy.allows(CaptureInputs::AudioVideo),
+            camera && microphone
+        );
+    }
+}
+
+/// Final response observed on the browser-initiated navigation fetch.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct NavigationResponse {
+    pub cross_site_for_cookies: bool,
+    #[serde(default)]
+    pub redirected: bool,
+    pub url: ServoUrl,
+    pub origin_sandboxed: bool,
+    #[serde(default)]
+    pub capture_policy: CapturePolicy,
+}
+
+impl NavigationResponse {
+    pub fn from_metadata(request: &Request, metadata: &FetchMetadata) -> Option<Self> {
+        let meta = metadata.metadata();
+        if request.mode != request::RequestMode::Navigate
+            || request.current_url() != meta.final_url
+            || (!matches!(meta.final_url.scheme(), "http" | "https")
+                && (request.url() != meta.final_url || !meta.status.is_success()))
+            || !meta.status.in_range(200..=599)
+            || meta.status.in_range(204..=205)
+            || matches!(
+                metadata,
+                FetchMetadata::Filtered {
+                    filtered: FilteredMetadata::Opaque | FilteredMetadata::OpaqueRedirect(_),
+                    ..
+                }
+            )
+        {
+            return None;
+        }
+        let flags = policy_container::response_sandboxing_flags(
+            policy_container::parse_csp_list_from_metadata(meta.headers.as_deref()).as_ref(),
+        );
+        Some(Self {
+            url: meta.final_url.clone(),
+            cross_site_for_cookies: request.crosses_cookie_site(request.navigation_cookie_site.as_ref()),
+            redirected: request.url_list.len() > 1 || meta.redirected,
+            capture_policy: CapturePolicy::from_headers(meta.headers.as_deref(), &meta.final_url),
+            origin_sandboxed: flags.contains(csp::sandboxing_directive::SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG),
+        })
+    }
+}
+
 pub struct ChannelFetchTaskTarget {
     pub sender: GenericCallback<FetchResponseMsg>,
+    pub navigation_result: Option<NavigationObserver>,
     pub expect_backpressure: bool,
 }
 
 impl FetchTaskTarget for ChannelFetchTaskTarget {
+    fn navigation_observer(&self) -> Option<&NavigationObserver> {
+        self.navigation_result.as_ref()
+    }
+
+    fn bind_navigation(
+        &mut self,
+        request: &Request,
+        response: &Response,
+    ) -> Option<NavigationBinding<'_>> {
+        let handoff = self.navigation_result.as_mut()?.handoff.take()?;
+        let id = request.id;
+        // Route all HTTP statuses, including non-document responses, by the final URL.
+        // A synthetic or inconsistent response never shares a site's existing event loop.
+        let (url, isolate) = response.metadata().as_ref().map_or_else(
+            |_| (request.current_url(), true),
+            |metadata| {
+                let meta = metadata.metadata();
+                let flags = policy_container::response_sandboxing_flags(
+                    policy_container::parse_csp_list_from_metadata(meta.headers.as_deref()).as_ref(),
+                );
+                let isolate = matches!(
+                    metadata,
+                    FetchMetadata::Filtered {
+                        filtered: FilteredMetadata::Opaque | FilteredMetadata::OpaqueRedirect(_),
+                        ..
+                    }
+                ) || meta.final_url != request.current_url()
+                    || !(matches!(meta.final_url.scheme(), "http" | "https")
+                        || (meta.final_url.scheme() == "blob" && request.url_list.len() == 1
+                            && meta.status.is_success() && request.current_url_with_blob_claim().token()
+                                .is_some_and(|claim| claim.origin.is_tuple() && claim.origin == meta.final_url.origin())))
+                    || flags.contains(csp::sandboxing_directive::SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG);
+                (meta.final_url.clone(), isolate)
+            },
+        );
+        let opener_policy = response
+            .metadata()
+            .ok()
+            .and_then(|metadata| {
+                let meta = metadata.metadata();
+                (meta.status.in_range(200..=599)
+                    && !meta.status.in_range(204..=205)
+                    && meta.final_url == request.current_url())
+                .then(|| OpenerPolicy::from_headers(meta.headers.as_deref(), &meta.final_url))
+            })
+            .unwrap_or_default();
+        let opener_policy = NavigationOpenerPolicy {
+            redirects: request.opener_redirects.clone(),
+            final_policy: opener_policy,
+        };
+        Some(Box::pin(async move {
+            let (reply, receiver) = tokio::sync::oneshot::channel();
+            let mut reply = Some(reply);
+            let Ok(bind) = GenericCallback::new(move |destination| {
+                if let Some(reply) = reply.take() {
+                    let _ = reply.send(destination);
+                }
+            }) else {
+                return false;
+            };
+            if handoff
+                .select
+                .send(NavigationReady {
+                    opener_policy,
+                    url,
+                    isolate,
+                    bind,
+                })
+                .is_err()
+            {
+                return false;
+            }
+            let Ok(Ok(sender)) = receiver.await else {
+                return false;
+            };
+            self.sender = sender;
+            if !handoff.early_violations.is_empty() {
+                let _ = self.sender.send(FetchResponseMsg::ProcessCspViolations(
+                    id,
+                    handoff.early_violations,
+                ));
+            }
+            true
+        }))
+    }
+
     fn process_request_body(&mut self, request: &Request) {
         let _ = self
             .sender
@@ -407,10 +883,17 @@ impl FetchTaskTarget for ChannelFetchTaskTarget {
     }
 
     fn process_response(&mut self, request: &Request, response: &Response) {
-        let _ = self.sender.send(FetchResponseMsg::ProcessResponse(
-            request.id,
-            response.metadata(),
-        ));
+        let metadata = response.metadata();
+        // Publish the independent observation before the renderer can commit the document.
+        if let Some(observer) = self.navigation_result.take()
+            && let Ok(metadata) = &metadata
+            && let Some(result) = NavigationResponse::from_metadata(request, metadata)
+        {
+            let _ = observer.sender.send(result);
+        }
+        let _ = self
+            .sender
+            .send(FetchResponseMsg::ProcessResponse(request.id, metadata));
     }
 
     fn process_response_chunk(&mut self, request: &Request, chunk: bytes::Bytes) {
@@ -431,6 +914,14 @@ impl FetchTaskTarget for ChannelFetchTaskTarget {
     }
 
     fn process_csp_violations(&mut self, request: &Request, violations: Vec<csp::Violation>) {
+        if let Some(handoff) = self
+            .navigation_result
+            .as_mut()
+            .and_then(|observer| observer.handoff.as_mut())
+        {
+            handoff.early_violations.extend(violations);
+            return;
+        }
         let _ = self.sender.send(FetchResponseMsg::ProcessCspViolations(
             request.id, violations,
         ));
@@ -473,9 +964,25 @@ impl Display for TlsSecurityState {
     }
 }
 
-#[serde_as]
+mod tls_code {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<T: Clone + Into<u16>, S: Serializer>(
+        value: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u16(value.clone().into())
+    }
+
+    pub(super) fn deserialize<'de, T: From<u16>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        u16::deserialize(deserializer).map(T::from)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
-pub struct ServoProtocolVersion(#[serde_as(as = "FromInto<u16>")] pub ProtocolVersion);
+pub struct ServoProtocolVersion(#[serde(with = "tls_code")] pub ProtocolVersion);
 
 impl malloc_size_of::MallocSizeOf for ServoProtocolVersion {
     fn size_of(&self, _: &mut malloc_size_of::MallocSizeOfOps) -> usize {
@@ -501,9 +1008,8 @@ impl std::fmt::Debug for ServoProtocolVersion {
     }
 }
 
-#[serde_as]
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
-pub struct ServoCipherSuite(#[serde_as(as = "FromInto<u16>")] pub CipherSuite);
+pub struct ServoCipherSuite(#[serde(with = "tls_code")] pub CipherSuite);
 
 impl malloc_size_of::MallocSizeOf for ServoCipherSuite {
     fn size_of(&self, _: &mut malloc_size_of::MallocSizeOfOps) -> usize {
@@ -517,9 +1023,8 @@ impl std::fmt::Debug for ServoCipherSuite {
     }
 }
 
-#[serde_as]
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
-pub struct ServoNamedGroup(#[serde_as(as = "FromInto<u16>")] pub NamedGroup);
+pub struct ServoNamedGroup(#[serde(with = "tls_code")] pub NamedGroup);
 
 impl malloc_size_of::MallocSizeOf for ServoNamedGroup {
     fn size_of(&self, _: &mut malloc_size_of::MallocSizeOfOps) -> usize {
@@ -614,11 +1119,83 @@ pub type CoreResourceThread = GenericSender<CoreResourceMsg>;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ResourceThreads {
     pub core_thread: CoreResourceThread,
+    #[serde(default)]
+    pub worker_token: Option<request::NetworkWorkerToken>,
+}
+
+/// The network thread assigns privileges to the receiving port. Only the content
+/// endpoint may be passed to documents and workers.
+#[derive(Clone)]
+pub struct BrowserResourceThreads {
+    pub browser: ResourceThreads,
+    pub content: ResourceThreads,
+}
+
+/// The browser could not confirm that its HTTP cache was cleared.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum CacheClearError {
+    ResourceThreadUnavailable,
+    DiskCache,
+}
+
+impl Display for CacheClearError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::ResourceThreadUnavailable => "network resource thread unavailable",
+            Self::DiskCache => "could not clear the HTTP disk cache",
+        })
+    }
+}
+
+impl std::error::Error for CacheClearError {}
+
+/// A site-data operation could not be confirmed.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum SiteDataError {
+    Unavailable,
+    TimedOut,
+    Storage,
+}
+
+/// Maximum time to wait for a site-data backend to acknowledge an operation.
+pub const SITE_DATA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl Display for SiteDataError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Unavailable => "site-data component unavailable",
+            Self::TimedOut => "site-data operation timed out",
+            Self::Storage => "could not access profile storage",
+        })
+    }
+}
+
+impl std::error::Error for SiteDataError {}
+
+impl From<generic_channel::TryReceiveError> for SiteDataError {
+    fn from(error: generic_channel::TryReceiveError) -> Self {
+        match error {
+            generic_channel::TryReceiveError::Empty => Self::TimedOut,
+            generic_channel::TryReceiveError::ReceiveError(_) => Self::Unavailable,
+        }
+    }
+}
+
+impl From<std::sync::mpsc::RecvTimeoutError> for SiteDataError {
+    fn from(error: std::sync::mpsc::RecvTimeoutError) -> Self {
+        match error {
+            std::sync::mpsc::RecvTimeoutError::Timeout => Self::TimedOut,
+            std::sync::mpsc::RecvTimeoutError::Disconnected => Self::Unavailable,
+        }
+    }
 }
 
 impl ResourceThreads {
     pub fn new(core_thread: CoreResourceThread) -> ResourceThreads {
-        ResourceThreads { core_thread }
+        ResourceThreads {
+            core_thread,
+            worker_token: None,
+        }
     }
 
     pub fn cache_entries(&self) -> Vec<CacheEntryDescriptor> {
@@ -629,62 +1206,66 @@ impl ResourceThreads {
         receiver.recv().unwrap()
     }
 
-    pub fn clear_cache(&self) {
-        // NOTE: Messages used in these methods are currently handled
-        // synchronously on the backend without consulting other threads, so
-        // waiting for the response here cannot deadlock. If the backend
-        // handling ever becomes asynchronous or involves sending messages
-        // back to the originating thread, this code will need to be revisited
-        // to avoid potential deadlocks.
-        let (sender, receiver) = generic_channel::channel().unwrap();
-        let _ = self
-            .core_thread
-            .send(CoreResourceMsg::ClearCache(Some(sender)));
-        let _ = receiver.recv();
+    pub fn clear_cache(&self) -> Result<(), CacheClearError> {
+        // The resource thread handles this synchronously, without sending requests
+        // back to the thread waiting on the result.
+        let (sender, receiver) =
+            generic_channel::channel().ok_or(CacheClearError::ResourceThreadUnavailable)?;
+        self.core_thread
+            .send(CoreResourceMsg::ClearCache(Some(sender)))
+            .map_err(|_| CacheClearError::ResourceThreadUnavailable)?;
+        receiver
+            .recv()
+            .map_err(|_| CacheClearError::ResourceThreadUnavailable)?
     }
 
     pub fn cookies(&self) -> Vec<SiteDescriptor> {
-        let (sender, receiver) = generic_channel::channel().unwrap();
-        let _ = self.core_thread.send(CoreResourceMsg::ListCookies(sender));
-        receiver.recv().unwrap()
+        self.try_cookies().unwrap_or_else(|error| {
+            log::warn!("Could not list cookies: {error}");
+            Vec::new()
+        })
     }
 
-    pub fn clear_cookies_for_sites(&self, sites: &[&str]) {
+    pub fn try_cookies(&self) -> Result<Vec<SiteDescriptor>, SiteDataError> {
+        self.cookie_reply(CoreResourceMsg::ListCookies)?
+    }
+
+    pub fn clear_cookies_for_sites(&self, sites: &[&str]) -> Result<(), SiteDataError> {
         let sites = sites.iter().map(|site| site.to_string()).collect();
-        let (sender, receiver) = generic_channel::channel().unwrap();
-        let _ = self
-            .core_thread
-            .send(CoreResourceMsg::DeleteCookiesForSites(sites, sender));
-        let _ = receiver.recv();
+        self.cookie_reply(|reply| CoreResourceMsg::DeleteCookiesForSites(sites, reply))?
     }
 
-    pub fn clear_cookies(&self) {
-        let (sender, receiver) = generic_channel::channel().unwrap();
-        let _ = self
-            .core_thread
-            .send(CoreResourceMsg::DeleteCookies(None, Some(sender)));
-        let _ = receiver.recv();
+    pub fn clear_cookies(&self) -> Result<(), SiteDataError> {
+        self.cookie_reply(|reply| CoreResourceMsg::DeleteCookies(None, Some(reply)))?
+    }
+
+    fn cookie_reply<T: Serialize + for<'de> Deserialize<'de>>(
+        &self,
+        message: impl FnOnce(GenericSender<T>) -> CoreResourceMsg,
+    ) -> Result<T, SiteDataError> {
+        let (sender, receiver) = generic_channel::channel().ok_or(SiteDataError::Unavailable)?;
+        self.core_thread
+            .send(message(sender))
+            .map_err(|_| SiteDataError::Unavailable)?;
+        receiver
+            .try_recv_timeout(SITE_DATA_TIMEOUT)
+            .map_err(Into::into)
     }
 
     pub fn cookies_for_url(&self, url: ServoUrl, source: CookieSource) -> Vec<Cookie<'static>> {
-        let (sender, receiver) = generic_channel::channel().unwrap();
-        let _ = self
-            .core_thread
-            .send(CoreResourceMsg::GetCookiesForUrl(url, sender, source));
-        receiver
-            .recv()
-            .unwrap()
-            .into_iter()
-            .map(|cookie| cookie.into_inner())
-            .collect()
+        match self.cookie_reply(|reply| CoreResourceMsg::GetCookiesForUrl(url, reply, source)) {
+            Ok(cookies) => cookies.into_iter().map(Serde::into_inner).collect(),
+            Err(error) => {
+                log::warn!("Could not read cookies: {error}");
+                Vec::new()
+            },
+        }
     }
 
     pub fn clear_session_cookies(&self) {
-        let (sender, receiver) = generic_channel::channel().unwrap();
-        let _ = self
-            .core_thread
-            .send(CoreResourceMsg::DeleteSessionCookies(sender));
-        let _ = receiver.recv();
+        if let Err(error) = self.cookie_reply(CoreResourceMsg::DeleteSessionCookies) {
+            log::warn!("Could not confirm session-cookie removal: {error}");
+        }
     }
 
     pub fn set_cookie_for_url(&self, url: ServoUrl, cookie: Cookie<'static>, source: CookieSource) {
@@ -702,14 +1283,11 @@ impl ResourceThreads {
         cookie: Cookie<'static>,
         source: CookieSource,
     ) {
-        let (sender, receiver) = generic_channel::channel().unwrap();
-        let _ = self.core_thread.send(CoreResourceMsg::SetCookieForUrl(
-            url,
-            Serde(cookie),
-            source,
-            Some(sender),
-        ));
-        let _ = receiver.recv();
+        if let Err(error) = self.cookie_reply(|reply| {
+            CoreResourceMsg::SetCookieForUrl(url, Serde(cookie), source, Some(reply))
+        }) {
+            log::warn!("Could not confirm cookie update: {error}");
+        }
     }
 
     pub fn cookies_for_url_async(
@@ -717,10 +1295,10 @@ impl ResourceThreads {
         id: CookieOperationId,
         url: ServoUrl,
         source: CookieSource,
-    ) {
-        let _ = self
-            .core_thread
-            .send(CoreResourceMsg::EmbedderGetCookiesForUrl(id, url, source));
+    ) -> Result<(), SiteDataError> {
+        self.core_thread
+            .send(CoreResourceMsg::EmbedderGetCookiesForUrl(id, url, source))
+            .map_err(|_| SiteDataError::Unavailable)
     }
 
     pub fn set_cookie_for_url_async(
@@ -729,27 +1307,27 @@ impl ResourceThreads {
         url: ServoUrl,
         cookie: Cookie<'static>,
         source: CookieSource,
-    ) {
-        let _ = self
-            .core_thread
+    ) -> Result<(), SiteDataError> {
+        self.core_thread
             .send(CoreResourceMsg::EmbedderSetCookieForUrl(
                 id,
                 url,
                 Serde(cookie),
                 source,
-            ));
+            ))
+            .map_err(|_| SiteDataError::Unavailable)
     }
 
-    pub fn clear_cookies_async(&self, id: CookieOperationId) {
-        let _ = self
-            .core_thread
-            .send(CoreResourceMsg::EmbedderClearCookies(id));
+    pub fn clear_cookies_async(&self, id: CookieOperationId) -> Result<(), SiteDataError> {
+        self.core_thread
+            .send(CoreResourceMsg::EmbedderClearCookies(id))
+            .map_err(|_| SiteDataError::Unavailable)
     }
 
-    pub fn clear_session_cookies_async(&self, id: CookieOperationId) {
-        let _ = self
-            .core_thread
-            .send(CoreResourceMsg::EmbedderClearSessionCookies(id));
+    pub fn clear_session_cookies_async(&self, id: CookieOperationId) -> Result<(), SiteDataError> {
+        self.core_thread
+            .send(CoreResourceMsg::EmbedderClearSessionCookies(id))
+            .map_err(|_| SiteDataError::Unavailable)
     }
 
     pub fn store_cache_to_disk(&self, sender: GenericSender<()>) {
@@ -804,7 +1382,10 @@ pub enum WebSocketNetworkEvent {
 #[derive(Debug, Deserialize, Serialize)]
 /// IPC channels to communicate with the script thread about network or DOM events.
 pub enum FetchChannels {
-    ResponseMsg(GenericCallback<FetchResponseMsg>),
+    ResponseMsg(
+        GenericCallback<FetchResponseMsg>,
+        Option<NavigationObserver>,
+    ),
     WebSocket {
         event_sender: ProfileGenericCallback<WebSocketNetworkEvent>,
         action_receiver: CallbackSetter<WebSocketDomAction>,
@@ -814,20 +1395,134 @@ pub enum FetchChannels {
     Prefetch,
 }
 
+/// The top-level schemeful site and cross-site ancestor bit of a CHIPS cookie.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct CookiePartitionKey {
+    pub top_level_site: pub_domains::Site,
+    pub cross_site: bool,
+}
+
+impl CookiePartitionKey {
+    pub fn new(top_level_site: &pub_domains::Site, cross_site: bool) -> Option<Self> {
+        matches!(top_level_site, pub_domains::Site::Tuple { scheme, .. } if matches!(scheme.as_str(), "http" | "https"))
+            .then(|| Self { top_level_site: top_level_site.clone(), cross_site })
+    }
+}
+
+/// Authority for the asynchronous Cookie Store. Only the browser may register
+/// these URLs. Script operations carry the returned capability instead of a URL.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct CookieStoreContext {
+    pub top_level_site: pub_domains::Site,
+    pub creation_url: ServoUrl,
+    pub change_url: ServoUrl,
+    pub document: Option<request::NetworkDocumentToken>,
+    pub cross_site: bool,
+}
+
+/// Identifies one registration in the storage partition selected by the browser.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct CookieRegistrationKey {
+    pub scope: ServoUrl,
+    pub top_level_site: pub_domains::Site,
+    pub cross_site: bool,
+    pub registration: ServiceWorkerRegistrationId,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub struct CookieSubscription {
+    pub name: Option<String>,
+    pub url: ServoUrl,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub enum CookieSubscriptionOperation {
+    Get,
+    Subscribe(Vec<CookieSubscription>),
+    Unsubscribe(Vec<CookieSubscription>),
+}
+
+pub type CookieSubscriptionReply = GenericCallback<Result<Vec<CookieSubscription>, ()>>;
+
+#[derive(Clone, Copy, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct CookieStoreToken(Uuid);
+
+impl CookieStoreToken {
+    pub fn issue() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl std::fmt::Debug for CookieStoreToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CookieStoreToken")
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub enum CookieStoreOperation {
+    Get(Option<String>),
+    GetAll(Option<String>),
+    Set(Serde<Cookie<'static>>),
+}
+
+impl std::fmt::Debug for CookieStoreOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Get(_) => "Get",
+            Self::GetAll(_) => "GetAll",
+            Self::Set(_) => "Set",
+        })
+    }
+}
+
+/// DOM cookie operations carry no caller-selected URL, source privilege or profile.
+#[derive(Deserialize, Serialize)]
+pub enum DocumentCookieRequest {
+    Get(GenericSender<Option<String>>),
+    Set(String, GenericSender<()>),
+}
+
+impl std::fmt::Debug for DocumentCookieRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Get(_) => f.write_str("Get"),
+            Self::Set(..) => f.write_str("Set"),
+        }
+    }
+}
+
+/// Network-observed destination of a failed top-level TLS handshake.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CertificateNavigationRetry {
+    pub followed_redirect: bool,
+    pub url: ServoUrl,
+    pub local_peers: Vec<std::net::SocketAddr>,
+}
+
+impl CertificateNavigationRetry {
+    pub fn permits_local_retry(&self, access: &request::LocalNetworkAccess) -> bool {
+        access.first_hop
+            && !access.proxy_dns
+            && !self.local_peers.is_empty()
+            && access.destination == self.url.origin()
+            && access.peers == self.local_peers
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub enum CoreResourceMsg {
-    Fetch(RequestBuilder, FetchChannels),
+    Fetch(Box<RequestBuilder>, FetchChannels),
     Cancel(Vec<RequestId>),
+    ApproveCertificate(
+        PipelineId,
+        Uuid,
+        GenericCallback<Option<CertificateNavigationRetry>>,
+    ),
     /// Set the minimum number of bytes to be sent before response reading is suspended.
     /// This has no effect outside HTTP or if backpressure was never requested to begin with.
     /// See [`crate::request::BackpressureMode`] for more details.
     SetResponseBackpressure(RequestId, u64),
-    /// Initiate a fetch in response to processing a redirection
-    FetchRedirect(
-        RequestBuilder,
-        ResponseInit,
-        GenericCallback<FetchResponseMsg>,
-    ),
     /// Store a cookie for a given originating URL.
     /// If a sender is provided, the caller will block until the cookie is stored.
     SetCookieForUrl(
@@ -836,14 +1531,13 @@ pub enum CoreResourceMsg {
         CookieSource,
         Option<GenericSender<()>>,
     ),
-    /// Store a set of cookies for a given originating URL
-    SetCookiesForUrl(ServoUrl, Vec<Serde<Cookie<'static>>>, CookieSource),
-    SetCookieForUrlAsync(
-        CookieStoreId,
-        ServoUrl,
-        Serde<Cookie<'static>>,
-        CookieSource,
-    ),
+    CookieStore(CookieStoreToken, CookieStoreOperation),
+    /// Script cookie access with the URL and ancestor context supplied by the browser.
+    DocumentCookies {
+        url: ServoUrl,
+        partition: Option<CookiePartitionKey>,
+        request: DocumentCookieRequest,
+    },
     /// Retrieve the stored cookies as a header string for a given URL.
     GetCookieStringForUrl(ServoUrl, GenericSender<Option<String>>, CookieSource),
     /// Retrieve the stored cookies as a vector for the given URL.
@@ -868,36 +1562,60 @@ pub enum CoreResourceMsg {
     EmbedderClearCookies(CookieOperationId),
     /// Clear session cookies on behalf of the embedder. The response is sent via NetToEmbedderMsg.
     EmbedderClearSessionCookies(CookieOperationId),
-    GetCookieDataForUrlAsync(CookieStoreId, ServoUrl, Option<String>),
-    GetAllCookieDataForUrlAsync(CookieStoreId, ServoUrl, Option<String>),
-    DeleteCookiesForSites(Vec<String>, GenericSender<()>),
+    DeleteCookiesForSites(Vec<String>, GenericSender<Result<(), SiteDataError>>),
     /// This currently is used by unit tests and WebDriver only.
     /// When url is `None`, this clears cookies across all origins.
-    DeleteCookies(Option<ServoUrl>, Option<GenericSender<()>>),
+    DeleteCookies(
+        Option<ServoUrl>,
+        Option<GenericSender<Result<(), SiteDataError>>>,
+    ),
     /// Delete all session cookies (cookies without an expiry or max-age).
     DeleteSessionCookies(GenericSender<()>),
-    DeleteCookie(ServoUrl, String),
-    NewCookieListener(
-        CookieStoreId,
-        GenericCallback<CookieAsyncResponse>,
+    /// Browser-selected active document and profile for a WebDriver cookie operation.
+    WebDriverCookies(
         ServoUrl,
+        Option<CookiePartitionKey>,
+        embedder_traits::WebDriverCookieCommand,
     ),
-    RemoveCookieListener(CookieStoreId),
-    ListCookies(GenericSender<Vec<SiteDescriptor>>),
-    /// Get a history state by a given history state id
-    GetHistoryState(HistoryStateId, GenericSender<Option<Vec<u8>>>),
-    /// Set a history state for a given history state id
-    SetHistoryState(HistoryStateId, Vec<u8>),
-    /// Removes history states for the given ids
-    RemoveHistoryStates(Vec<HistoryStateId>),
+    NewCookieListener(
+        CookieStoreContext,
+        GenericCallback<CookieAsyncResponse>,
+        GenericSender<CookieStoreToken>,
+    ),
+    RemoveCookieListener(CookieStoreToken),
+    WorkerCookieSubscriptions(
+        CookieRegistrationKey,
+        CookieSubscriptionOperation,
+        CookieSubscriptionReply,
+        GenericCallback<Vec<CookieChange>>,
+    ),
+    ForgetWorkerCookieSubscriptions(CookieRegistrationKey),
+    SetNetworkDocumentContext(
+        request::NetworkDocumentToken,
+        Option<request::NetworkDocumentContext>,
+        Option<(
+            request::PageMetadataToken,
+            GenericSender<Option<request::DocumentGrant>>,
+        )>,
+    ),
+    SetDocumentWorker(
+        request::NetworkDocumentToken,
+        Option<GenericCallback<service_worker::WorkerFetch>>,
+    ),
+    RevokeDocumentResources(request::NetworkDocumentToken),
+    SetNetworkWorkerContext(
+        request::NetworkWorkerToken,
+        Option<request::NetworkClientContext>,
+        Option<GenericSender<()>>,
+    ),
+    ListCookies(GenericSender<Result<Vec<SiteDescriptor>, SiteDataError>>),
     /// Gets a list of origin descriptors derived from entries in the cache
     GetCacheEntries(GenericSender<Vec<CacheEntryDescriptor>>),
     /// Clear the network cache.
-    ClearCache(Option<GenericSender<()>>),
-    /// Send the service worker network mediator for an origin to CoreResourceThread
-    NetworkMediator(GenericSender<CustomResponseMediator>, ImmutableOrigin),
+    ClearCache(Option<GenericSender<Result<(), CacheClearError>>>),
     /// Message forwarded to file manager's handler
     ToFileManager(FileManagerThreadMsg),
+    ClientFileManager(filemanager_thread::BlobClient, FileManagerThreadMsg),
     TotalSizeOfInFlightKeepAliveRecords(PipelineId, GenericSender<u64>),
     /// Break the load handler loop, send a reply when done cleaning up local resources
     /// and exit
@@ -917,7 +1635,8 @@ pub struct BlobTokenRevocationRequest {
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct BlobTokenRefreshRequest {
     pub blob_id: Uuid,
-    pub new_token_sender: GenericSender<Uuid>,
+    pub token: Uuid,
+    pub new_token_sender: GenericSender<Option<Uuid>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -950,7 +1669,6 @@ enum ToFetchThreadMessage {
     },
     StartFetch(
         /* request_builder */ RequestBuilder,
-        /* response_init */ Option<ResponseInit>,
         /* callback  */ BoxedFetchCallback,
         /* core resource thread channel */ CoreResourceThread,
     ),
@@ -1009,24 +1727,15 @@ impl FetchThread {
             match self.receiver.recv() {
                 Ok(ToFetchThreadMessage::StartFetch(
                     request_builder,
-                    response_init,
                     callback,
                     core_resource_thread,
                 )) => {
                     let request_builder_id = request_builder.id;
 
-                    // Only redirects have a `response_init` field.
-                    let message = match response_init {
-                        Some(response_init) => CoreResourceMsg::FetchRedirect(
-                            request_builder,
-                            response_init,
-                            self.to_fetch_sender.clone(),
-                        ),
-                        None => CoreResourceMsg::Fetch(
-                            request_builder,
-                            FetchChannels::ResponseMsg(self.to_fetch_sender.clone()),
-                        ),
-                    };
+                    let message = CoreResourceMsg::Fetch(
+                        Box::new(request_builder),
+                        FetchChannels::ResponseMsg(self.to_fetch_sender.clone(), None),
+                    );
 
                     if core_resource_thread.send(message).is_err() {
                         // In this case the connection with the resource threads has been
@@ -1084,16 +1793,10 @@ impl FetchThread {
     fn fetch_async(
         core_resource_thread: &CoreResourceThread,
         request: RequestBuilder,
-        response_init: Option<ResponseInit>,
         callback: BoxedFetchCallback,
     ) {
         let _ = FETCH_THREAD.get_or_init(FetchThread::spawn).sender.send(
-            ToFetchThreadMessage::StartFetch(
-                request,
-                response_init,
-                callback,
-                core_resource_thread.clone(),
-            ),
+            ToFetchThreadMessage::StartFetch(request, callback, core_resource_thread.clone()),
         );
     }
 
@@ -1136,10 +1839,9 @@ static FETCH_THREAD: OnceLock<FetchThreadHandle> = OnceLock::new();
 pub fn fetch_async(
     core_resource_thread: &CoreResourceThread,
     request: RequestBuilder,
-    response_init: Option<ResponseInit>,
     callback: BoxedFetchCallback,
 ) {
-    FetchThread::fetch_async(core_resource_thread, request, response_init, callback);
+    FetchThread::fetch_async(core_resource_thread, request, callback);
 }
 
 /// Instruct the resource thread to cancel an existing request. Does nothing if the
@@ -1288,20 +1990,27 @@ pub enum CookieSource {
     NonHTTP,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// Only script-visible fields cross the network process boundary.
+#[derive(Clone, Deserialize, MallocSizeOf, Serialize)]
 pub struct CookieChange {
-    pub cookie: Serde<Cookie<'static>>,
-    pub type_: CookieChangeType,
+    pub name: String,
+    /// Deleted cookies have no value in a change event.
+    pub value: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub enum CookieChangeType {
-    Changed,
-    Deleted,
+impl std::fmt::Debug for CookieChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.value.is_some() {
+            "CookieChange::Changed"
+        } else {
+            "CookieChange::Deleted"
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum CookieData {
+    Closed,
     Change(Vec<CookieChange>),
     Get(Option<Serde<Cookie<'static>>>),
     GetAll(Vec<Serde<Cookie<'static>>>),
@@ -1316,9 +2025,10 @@ pub struct CookieAsyncResponse {
 /// Network errors that have to be exported out of the loaders
 #[derive(Clone, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
 pub enum NetworkError {
+    LocalNetworkAccessDenied,
     LoadCancelled,
     /// SSL validation error, to be converted to Resource::BadCertHTML in the HTML parser.
-    SslValidation(String, Vec<u8>),
+    SslValidation(String, Vec<u8>, Option<Uuid>),
     /// Crash error, to be converted to Resource::Crash in the HTML parser.
     Crash(String),
     UnsupportedScheme,
@@ -1356,6 +2066,7 @@ impl fmt::Debug for NetworkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             NetworkError::UnsupportedScheme => write!(f, "Unsupported scheme"),
+            NetworkError::LocalNetworkAccessDenied => write!(f, "Local network access denied"),
             NetworkError::CorsGeneral => write!(f, "CORS check failed"),
             NetworkError::CrossOriginResponse => write!(f, "Cross-origin response"),
             NetworkError::CorsCredentials => write!(f, "Cross-origin credentials check failed"),
@@ -1383,7 +2094,7 @@ impl fmt::Debug for NetworkError {
             NetworkError::InvalidPort => write!(f, "Request attempted on bad port"),
             NetworkError::LocalDirectoryError => write!(f, "Local directory access failed"),
             NetworkError::LoadCancelled => write!(f, "Load cancelled"),
-            NetworkError::SslValidation(s, _) => write!(f, "SSL validation error: {}", s),
+            NetworkError::SslValidation(s, _, _) => write!(f, "SSL validation error: {}", s),
             NetworkError::Crash(s) => write!(f, "Crash: {}", s),
             NetworkError::PartialResponseToNonRangeRequestError => write!(
                 f,
@@ -1406,29 +2117,21 @@ impl NetworkError {
     pub fn is_permanent_failure(&self) -> bool {
         matches!(
             self,
-            NetworkError::ContentSecurityPolicy |
-                NetworkError::MixedContent |
-                NetworkError::SubresourceIntegrity |
-                NetworkError::Nosniff |
-                NetworkError::InvalidPort |
-                NetworkError::CorsGeneral |
-                NetworkError::CrossOriginResponse |
-                NetworkError::CorsCredentials |
-                NetworkError::CorsAllowMethods |
-                NetworkError::CorsAllowHeaders |
-                NetworkError::CorsMethod |
-                NetworkError::CorsAuthorization |
-                NetworkError::CorsHeaders |
-                NetworkError::UnsupportedScheme
+            NetworkError::ContentSecurityPolicy
+                | NetworkError::MixedContent
+                | NetworkError::SubresourceIntegrity
+                | NetworkError::Nosniff
+                | NetworkError::InvalidPort
+                | NetworkError::CorsGeneral
+                | NetworkError::CrossOriginResponse
+                | NetworkError::CorsCredentials
+                | NetworkError::CorsAllowMethods
+                | NetworkError::CorsAllowHeaders
+                | NetworkError::CorsMethod
+                | NetworkError::CorsAuthorization
+                | NetworkError::CorsHeaders
+                | NetworkError::UnsupportedScheme
         )
-    }
-
-    pub fn from_hyper_error(error: &HyperError, certificate: Option<CertificateDer>) -> Self {
-        let error_string = error.to_string();
-        match certificate {
-            Some(certificate) => NetworkError::SslValidation(error_string, certificate.to_vec()),
-            _ => NetworkError::HttpError(error_string),
-        }
     }
 }
 
@@ -1456,8 +2159,21 @@ pub fn trim_http_whitespace(mut slice: &[u8]) -> &[u8] {
 
 /// Returns true if a given string has a given suffix with case-insensitive match.
 pub fn ends_with_ignore_ascii_case(string: &str, suffix: &str) -> bool {
-    string.len() >= suffix.len() &&
-        string.as_bytes()[string.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+    string.len() >= suffix.len()
+        && string.as_bytes()[string.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+/// Validate the same configured value for the network stack and the DOM.
+pub fn browser_user_agent(value: &str) -> headers::UserAgent {
+    value
+        .parse()
+        .unwrap_or_else(|_| headers::UserAgent::from_static("Mozilla/5.0"))
+}
+
+#[test]
+fn invalid_user_agent_is_consistent_for_http_and_script() {
+    assert_eq!(browser_user_agent("Secro/1.0").as_str(), "Secro/1.0");
+    assert_eq!(browser_user_agent("bad\nvalue").as_str(), "Mozilla/5.0");
 }
 
 /// Returns the cached current system locale, or en-US by default.
@@ -1471,11 +2187,37 @@ pub fn get_current_locale() -> &'static (String, HeaderValue) {
         } else {
             locale_override
         };
-        let header_value = HeaderValue::from_str(&locale)
-            .ok()
-            .unwrap_or_else(|| HeaderValue::from_static("en-US"));
-        (locale, header_value)
+        browser_locale(&locale)
     })
+}
+
+fn browser_locale(locale: &str) -> (String, HeaderValue) {
+    let parsed = icu_locale_core::Locale::try_from_str(locale).ok();
+    let tag = parsed.map(|locale| locale.to_string());
+    if let Some(tag) = tag
+        && let Ok(header) = HeaderValue::from_str(&tag)
+    {
+        (tag, header)
+    } else {
+        ("en-US".into(), HeaderValue::from_static("en-US"))
+    }
+}
+
+#[test]
+fn navigator_language_and_http_header_agree() {
+    for (input, expected) in [
+        ("en-gb", "en-GB"),
+        ("sr-Latn-RS", "sr-Latn-RS"),
+        ("en-US-u-hc-h12", "en-US-u-hc-h12"),
+        ("", "en-US"),
+        ("en,fr;q=0.9", "en-US"),
+        ("en\nfr", "en-US"),
+        ("🟢", "en-US"),
+    ] {
+        let (script, network) = browser_locale(input);
+        assert_eq!(script, expected);
+        assert_eq!(network.to_str().unwrap(), script);
+    }
 }
 
 /// Step 12 of <https://fetch.spec.whatwg.org/#concept-fetch>
@@ -1490,4 +2232,24 @@ pub fn set_default_accept_language(headers: &mut HeaderMap) {
     headers.insert(header::ACCEPT_LANGUAGE, get_current_locale().1.clone());
 }
 
-pub static PRIVILEGED_SECRET: LazyLock<u32> = LazyLock::new(|| rng().next_u32());
+#[cfg(test)]
+mod tls_serialization_tests {
+    use super::*;
+
+    #[test]
+    fn tls_codes_preserve_numeric_wire_representation() {
+        let mut input = serde_json::to_value(TlsSecurityInfo::default()).unwrap();
+        input["protocol_version"] = 771.into();
+        input["cipher_suite"] = 4865.into();
+        input["kea_group_name"] = 29.into();
+        let info: TlsSecurityInfo = serde_json::from_value(input).unwrap();
+        assert_eq!(
+            info.protocol_version,
+            Some(ServoProtocolVersion(ProtocolVersion::TLSv1_2))
+        );
+        let output = serde_json::to_value(info).unwrap();
+        assert_eq!(output["protocol_version"], 771);
+        assert_eq!(output["cipher_suite"], 4865);
+        assert_eq!(output["kea_group_name"], 29);
+    }
+}

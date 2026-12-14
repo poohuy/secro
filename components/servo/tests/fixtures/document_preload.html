@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Loading preload fixture</title>
+<script>
+window.addEventListener("load", () => {
+    document.title = "Waiting for preload";
+    const link = document.createElement("link");
+    link.rel = "preload";
+    link.as = "fetch";
+    link.crossOrigin = "anonymous";
+    link.href = "/asset";
+    link.onerror = () => { document.title = "SW preload failed"; };
+    link.onload = async () => {
+        document.title = "Waiting for both consumers";
+        try {
+            const read = async () => (await fetch("/asset")).text();
+            const values = await Promise.all([read(), read()]);
+            document.title = "SW " + values.sort().join(",");
+        } catch (error) {
+            document.title = "SW error " + error;
+        }
+    };
+    document.head.appendChild(link);
+});
+</script>

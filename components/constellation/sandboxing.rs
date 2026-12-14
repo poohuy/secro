@@ -147,41 +147,53 @@ pub fn content_process_sandbox_profile() {
     process::exit(1);
 }
 
-#[cfg(any(
-    target_os = "windows",
-    target_os = "android",
-    target_env = "ohos",
-    target_arch = "arm",
-    target_arch = "aarch64",
-    target_arch = "riscv32",
-    target_arch = "riscv64"
+#[cfg(all(
+    not(target_os = "ios"),
+    any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android",
+        target_env = "ohos",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    )
 ))]
 pub fn spawn_multiprocess(
     content: UnprivilegedContent,
 ) -> Result<crate::process_manager::Process, ipc_channel::IpcError> {
     use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
-    // Note that this function can panic, due to process creation,
-    // avoiding this panic would require a mechanism for dealing
-    // with low-resource scenarios.
-    let (server, token) = IpcOneShotServer::<IpcSender<UnprivilegedContent>>::new()
-        .expect("Failed to create IPC one-shot server.");
+    #[cfg(not(target_os = "macos"))]
+    if content.opts().sandbox {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "content process sandbox unavailable",
+        )
+        .into());
+    }
+    let (server, token) = IpcOneShotServer::<IpcSender<UnprivilegedContent>>::new()?;
 
-    let path_to_self = env::current_exe().expect("Failed to get current executor.");
+    let path_to_self = env::current_exe()?;
     let mut child_process = process::Command::new(path_to_self);
+    #[cfg(target_os = "macos")]
+    if content.opts().sandbox {
+        // Seatbelt is activated in run_content_process before the JS runtime starts.
+        // Match the explicit environment of the sandbox launcher.
+        child_process.env_clear().env("GAOL_CHILD_PROCESS", "1");
+    }
     setup_common(&mut child_process, token);
 
-    #[allow(clippy::zombie_processes)]
-    let child = child_process
-        .spawn()
-        .expect("Failed to start unsandboxed child process!");
+    let child = crate::process_manager::Process::spawn(&mut child_process)?;
 
-    let (_receiver, sender) = server.accept().expect("Server failed to accept.");
+    let (_receiver, sender) = server.accept()?;
     sender.send(content)?;
 
-    Ok(crate::process_manager::Process::Unsandboxed(child))
+    Ok(child)
 }
 
 #[cfg(all(
+    not(target_os = "macos"),
     not(target_os = "windows"),
     not(target_os = "ios"),
     not(target_os = "android"),
@@ -217,46 +229,40 @@ pub fn spawn_multiprocess(
         }
     }
 
-    // Note that this function can panic, due to process creation,
-    // avoiding this panic would require a mechanism for dealing
-    // with low-resource scenarios.
-    let (server, token) = IpcOneShotServer::<IpcSender<UnprivilegedContent>>::new()
-        .expect("Failed to create IPC one-shot server.");
+    let (server, token) = IpcOneShotServer::<IpcSender<UnprivilegedContent>>::new()?;
 
     // If there is a sandbox, use the `gaol` API to create the child process.
     let process = if content.opts().sandbox {
-        let mut command = sandbox::Command::me().expect("Failed to get current sandbox.");
+        let mut command = sandbox::Command::me()?;
         setup_common(&mut command, token);
 
         let profile = content_process_sandbox_profile();
-        crate::process_manager::Process::Sandboxed(
-            Sandbox::new(profile)
-                .start(&mut command)
-                .expect("Failed to start sandboxed child process!")
-                .pid as u32,
-        )
+        crate::process_manager::Process::spawn_with_pid(|| {
+            Ok(Sandbox::new(profile).start(&mut command)?.pid)
+        })?
     } else {
-        let path_to_self = env::current_exe().expect("Failed to get current executor.");
+        let path_to_self = env::current_exe()?;
         let mut child_process = process::Command::new(path_to_self);
         setup_common(&mut child_process, token);
 
-        crate::process_manager::Process::Unsandboxed(
-            child_process
-                .spawn()
-                .expect("Failed to start unsandboxed child process!"),
-        )
+        crate::process_manager::Process::spawn(&mut child_process)?
     };
 
-    let (_receiver, sender) = server.accept().expect("Server failed to accept.");
+    let (_receiver, sender) = server.accept()?;
     sender.send(content)?;
 
     Ok(process)
 }
 
 #[cfg(target_os = "ios")]
-pub fn spawn_multiprocess(_content: UnprivilegedContent) -> Result<Process, Error> {
-    log::error!("Multiprocess is not supported on iOS.");
-    process::exit(1);
+pub fn spawn_multiprocess(
+    _content: UnprivilegedContent,
+) -> Result<crate::process_manager::Process, ipc_channel::IpcError> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "multiprocess is unavailable on iOS",
+    )
+    .into())
 }
 
 fn setup_common<C: CommandMethods>(command: &mut C, token: String) {

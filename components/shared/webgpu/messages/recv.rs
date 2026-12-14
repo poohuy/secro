@@ -111,7 +111,7 @@ pub enum WebGPURequest {
         device_id: DeviceId,
         program_id: ShaderModuleId,
         descriptor: ShaderModuleDescriptor<'static>,
-        callback: GenericCallback<CompilationInfo>,
+        callback: Option<GenericCallback<CompilationInfo>>,
     },
     /// Creates context
     CreateContext {

@@ -6,7 +6,6 @@ license.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
-repository.workspace = true
 description.workspace = true
 
 [lib]
@@ -50,9 +49,6 @@ webrtc = { workspace = true }
 servo-media-gstreamer-render-unix = { workspace = true, features = [
     "gl-egl",
 ] }
-
-[target.'cfg(target_os = "android")'.dependencies]
-servo-media-gstreamer-render-android = { workspace = true }
 
 [lints]
 workspace = true

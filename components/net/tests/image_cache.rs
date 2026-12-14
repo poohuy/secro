@@ -118,6 +118,85 @@ fn create_timing() -> ResourceFetchTiming {
 }
 
 #[test]
+fn image_cache_diagnostics_keep_page_content_out_of_logs() {
+    if let Some(log) = crate::capture_test_diagnostics(
+        "image_cache::image_cache_diagnostics_keep_page_content_out_of_logs",
+        "net::image_cache",
+    ) {
+        for expected in [
+            "Image request needed",
+            "Starting image decode",
+            "Failed to parse SVG",
+            "Image request failed",
+            "Cached image load failed",
+        ] {
+            assert!(log.contains(expected), "missing diagnostic: {expected}");
+        }
+        for private_text in ["cache-private-", "https://", "data:image/"] {
+            assert!(!log.contains(private_text), "image cache logged page data");
+        }
+        return;
+    }
+
+    let (cache, key_receiver) = create_test_image_cache();
+    let origin = mock_origin();
+    for (address, bad_svg) in [
+        (
+            "https://cache-private-host.invalid/cache-private-path?cache-private-query#cache-private-fragment",
+            false,
+        ),
+        ("data:image/svg+xml,cache-private-payload", true),
+    ] {
+        let url = ServoUrl::parse(address).unwrap();
+        let ImageCacheResult::ReadyForRequest(id) =
+            cache.get_cached_image_status(url.clone(), &origin, None)
+        else {
+            panic!("expected a new image request");
+        };
+        let request = create_request_id();
+        let error = || NetworkError::HttpError("cache-private-error".to_owned());
+        if bad_svg {
+            cache.notify_pending_response(
+                id,
+                FetchResponseMsg::ProcessResponse(
+                    request,
+                    Ok(create_test_metadata(Some(mime::IMAGE_SVG))),
+                ),
+            );
+            cache.notify_pending_response(
+                id,
+                FetchResponseMsg::ProcessResponseChunk(
+                    request,
+                    b"<svg><cache-private-node></svg>".as_slice().into(),
+                ),
+            );
+        } else {
+            cache.notify_pending_response(
+                id,
+                FetchResponseMsg::ProcessResponse(request, Err(error())),
+            );
+        }
+        let result = if bad_svg { Ok(()) } else { Err(error()) };
+        cache.notify_pending_response(
+            id,
+            FetchResponseMsg::ProcessResponseEOF(request, result, create_timing()),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !matches!(
+            cache.get_cached_image_status(url.clone(), &origin, None),
+            ImageCacheResult::FailedToLoadOrDecode
+        ) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "image cache did not finish the request"
+            );
+            handle_pending_key_requests(&cache, &key_receiver);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
 fn test_get_cached_image_status_before_request() {
     let (cache, _key_receiver) = create_test_image_cache();
     let url = ServoUrl::parse("http://example.com/image.png").unwrap();
@@ -354,12 +433,10 @@ fn test_image_listener_on_complete_response() {
 
     loop {
         handle_pending_key_requests(&cache, &key_receiver);
-        match receiver.recv_timeout(Duration::from_millis(10)) {
-            Ok(response) => match response {
-                ImageResponse::Loaded(..) | ImageResponse::MetadataLoaded(..) => break,
-                _ => {},
-            },
-            Err(_) => {},
+        if let Ok(ImageResponse::Loaded(..) | ImageResponse::MetadataLoaded(..)) =
+            receiver.recv_timeout(Duration::from_millis(10))
+        {
+            break;
         }
     }
 }

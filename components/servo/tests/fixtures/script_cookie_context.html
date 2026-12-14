@@ -1,0 +1,46 @@
+<!doctype html><meta charset=utf-8><body><script>
+const step = location.search.slice(1);
+const storage = "https://storage.test";
+const other = "https://first.test";
+function report(result) {
+    if (self === top) document.title = result;
+    else parent.postMessage(result, location.origin === storage ? other : storage);
+}
+function child(origin, action) {
+    const frame = document.createElement("iframe");
+    addEventListener("message", event => {
+        if (event.source === frame.contentWindow && event.origin === origin) report(event.data);
+    });
+    frame.src = origin + "/script-cookies?" + action;
+    document.body.append(frame);
+}
+async function inspect() {
+    const attributes = {plain: "", lax: "; SameSite=Lax", strict: "; SameSite=Strict", shared: "; SameSite=None"};
+    if (step === "seed") {
+        for (const [name, attr] of Object.entries(attributes)) {
+            document.cookie = name + "=original; Path=/; Secure" + attr;
+        }
+    }
+    if (step === "probe") {
+        const all = await cookieStore.getAll();
+        if (document.cookie !== "shared=original" || all.length !== 1 || all[0].name !== "shared" ||
+            await cookieStore.get("strict") !== null) throw Error("cross-site read");
+        document.cookie = "lax=; Path=/; Secure; SameSite=Lax; Max-Age=0";
+        document.cookie = "plain=changed; Path=/; Secure";
+        await cookieStore.set({name: "strict", value: "changed", sameSite: "strict"});
+        await cookieStore.set({name: "shared", value: "written", sameSite: "none"});
+        if (document.cookie !== "shared=written") throw Error("cross-site write");
+        document.cookie = "shared=original; Path=/; Secure; SameSite=None";
+    } else {
+        const cookies = new Map((await cookieStore.getAll()).map(c => [c.name, c.value]));
+        const expected = Object.keys(attributes);
+        if (cookies.size !== expected.length || expected.some(name => cookies.get(name) !== "original") ||
+            document.cookie.split("; ").sort().join("; ") !== expected.map(n => n + "=original").sort().join("; ")) {
+            throw Error("first-party cookie state");
+        }
+    }
+}
+if (step === "nested") child(other, "frame");
+else if (step === "frame") child(storage, "probe");
+else inspect().then(() => report("WPT PASS"), error => report("WPT FAIL " + error));
+</script>

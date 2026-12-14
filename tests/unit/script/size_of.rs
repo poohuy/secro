@@ -37,7 +37,12 @@ sizeof_checker!(size_div, HTMLDivElement, 304);
 sizeof_checker!(size_span, HTMLSpanElement, 304);
 sizeof_checker!(size_htmlscript, HTMLScriptElement, 456);
 sizeof_checker!(size_htmlimage, HTMLImageElement, 536);
-sizeof_checker!(size_htmlvideo, HTMLVideoElement, 1168);
+// Only WebGPU builds store the planar texture in each video element.
+sizeof_checker!(
+    size_htmlvideo,
+    HTMLVideoElement,
+    if size_of::WEBGPU_ENABLED { 1168 } else { 1152 }
+);
 sizeof_checker!(size_text, Text, 168);
 sizeof_checker!(size_characterdata, CharacterData, 168);
 sizeof_checker!(size_contentattributedata, ContentAttributeData, 72);

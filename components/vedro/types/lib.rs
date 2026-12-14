@@ -63,6 +63,11 @@ impl FromStr for BucketMode {
     }
 }
 
+/// Limits for persistent cache names within one storage partition, in UTF-8 bytes.
+pub const MAX_CACHE_NAMES: usize = 256;
+pub const MAX_CACHE_NAME_BYTES: usize = 1024;
+pub const MAX_CACHE_NAMES_BYTES: usize = 64 * 1024;
+
 /// <https://storage.spec.whatwg.org/#storage-identifier>
 #[derive(Debug)]
 #[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]

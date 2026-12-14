@@ -889,12 +889,24 @@ pub(crate) trait ToDOMHighResTimeStamp {
 
 impl ToDOMHighResTimeStamp for Duration {
     fn to_dom_high_res_time_stamp(&self) -> DOMHighResTimeStamp {
-        // https://www.w3.org/TR/hr-time-2/#clock-resolution
-        // We need a granularity no finer than 5 microseconds. 5 microseconds isn't an
-        // exactly representable f64 so WPT tests might occasionally corner-case on
-        // rounding.  web-platform-tests/wpt#21526 wants us to use an integer number of
-        // microseconds; the next divisor of milliseconds up from 5 microseconds is 10.
-        let microseconds_rounded = (self.whole_microseconds() as f64 / 10.).floor() * 10.;
-        Finite::wrap(microseconds_rounded / 1000.)
+        // Use the non-isolated resolution for both windows and workers.
+        // Quantize before converting to floating-point milliseconds.
+        let tenths_of_millisecond = self.whole_nanoseconds().div_euclid(100_000);
+        Finite::wrap(tenths_of_millisecond as f64 / 10.0)
+    }
+}
+
+#[test]
+fn exposed_timestamps_have_one_hundred_microsecond_resolution() {
+    for (ns, ms) in [
+        (-100_001, -0.2),
+        (-1, -0.1),
+        (0, 0.0),
+        (99_999, 0.0),
+        (100_000, 0.1),
+        (199_999, 0.1),
+        (200_000, 0.2),
+    ] {
+        assert_eq!(*Duration::nanoseconds(ns).to_dom_high_res_time_stamp(), ms);
     }
 }

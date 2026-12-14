@@ -37,6 +37,7 @@ pub(crate) enum SharedWorkerEvent {
     ScriptLoaded,
     ScriptLoadFailed,
     PortReceived(MessagePortId),
+    PortRejected(MessagePortId),
     CspViolations(Vec<Violation>),
     Closing,
     Exited { panicked: bool },
@@ -57,6 +58,7 @@ struct Connection {
     is_initial: bool,
     port_id: MessagePortId,
     entangled_port_id: Option<MessagePortId>,
+    transfer_token: Option<servo_constellation_traits::PortToken>,
     port: Option<MessagePortImpl>,
     received: bool,
     reply: GenericCallback<SharedWorkerClientMessage>,
@@ -70,6 +72,7 @@ impl Connection {
             .send(ScriptToConstellationMessage::DisentanglePorts(
                 self.port_id,
                 self.entangled_port_id,
+                self.transfer_token,
             ))
         {
             warn!("Failed to close SharedWorker connection: {error}");
@@ -207,7 +210,7 @@ impl SharedWorkerManager {
         let caller_is_secure = request.creation.init.inherited_secure_context;
         let origin = request.creation.init.origin.clone();
         let key = WorkerKey {
-            top_level_site: request.creation.top_level_site.clone(),
+            top_level_site: request.creation.init.network_partition_key.clone(),
             url: request.creation.url.url(),
             name: request.creation.options.name.clone(),
         };
@@ -218,6 +221,7 @@ impl SharedWorkerManager {
             is_initial: false,
             port_id: *request.port.message_port_id(),
             entangled_port_id: request.port.entangled_port_id(),
+            transfer_token: request.port.transfer_token,
             port: Some(request.port),
             received: false,
             reply: request.reply,
@@ -384,6 +388,24 @@ impl SharedWorkerManager {
                     .find(|(other, _)| *other == connection_id)
                 {
                     connection.received = true;
+                }
+            },
+            SharedWorkerEvent::PortRejected(connection_id) => {
+                if let Some(index) = worker
+                    .connections
+                    .iter()
+                    .position(|(id, _)| *id == connection_id) &&
+                    let Some((_, connection)) = worker.connections.remove(index)
+                {
+                    connection.reply(SharedWorkerClientMessage::Error);
+                    connection.close();
+                    if !worker
+                        .connections
+                        .iter()
+                        .any(|(_, other)| other.owner == connection.owner)
+                    {
+                        worker.owners.remove(&connection.owner);
+                    }
                 }
             },
             SharedWorkerEvent::ScriptLoadFailed => self.finish(id, true),

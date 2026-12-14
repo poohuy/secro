@@ -84,12 +84,16 @@ impl WakeLockMethods<crate::DomTypeHolder> for WakeLock {
         self.type_.set(type_);
         let task_manager = global.task_manager();
         let task_source = task_manager.dom_manipulation_task_source();
-        let callback = callback_promise(&promise, self, task_source);
-        global.send_to_embedder(EmbedderMsg::RequestPermission(
-            webview_id,
-            embedder_traits::PermissionFeature::ScreenWakeLock(self.type_.get().convert()),
-            callback,
-        ));
+        let Some(callback) = callback_promise(&promise, self, task_source) else {
+            return promise;
+        };
+        let _ = global
+            .script_to_embedder_chan()
+            .send(EmbedderMsg::RequestPermission(
+                webview_id,
+                embedder_traits::PermissionFeature::ScreenWakeLock(self.type_.get().convert()),
+                callback,
+            ));
 
         promise
     }

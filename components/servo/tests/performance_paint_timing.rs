@@ -58,7 +58,7 @@ fn test_paint_timing_js_api() {
             obj.get("entryType"),
             Some(JSValue::String("paint".to_string())).as_ref()
         );
-        assert!(obj.get("startTime").is_some());
+        assert!(obj.contains_key("startTime"));
         assert_eq!(obj.get("duration"), Some(JSValue::Number(0.0)).as_ref());
         assert!(matches!(obj.get("paintTime"), Some(JSValue::Number(value)) if *value >= 0.0));
         assert!(
@@ -83,7 +83,7 @@ fn test_paint_timing_js_api() {
             obj.get("entryType"),
             Some(JSValue::String("paint".to_string())).as_ref()
         );
-        assert!(obj.get("startTime").is_some());
+        assert!(obj.contains_key("startTime"));
         assert_eq!(obj.get("duration"), Some(JSValue::Number(0.0)).as_ref());
         assert!(matches!(obj.get("paintTime"), Some(JSValue::Number(value)) if *value >= 0.0));
         assert!(
@@ -103,7 +103,7 @@ fn verify_first_paint(servo_test: &ServoTest, data_url: &str, expected_fp: i32) 
         .build();
 
     let store_result = evaluate_javascript(
-        &servo_test,
+        servo_test,
         webview.clone(),
         "paintEntries = false;
          finishedCallbacks = false;
@@ -116,7 +116,7 @@ fn verify_first_paint(servo_test: &ServoTest, data_url: &str, expected_fp: i32) 
 
     if expected_fp == 0 {
         let frame_store_result = evaluate_javascript(
-            &servo_test,
+            servo_test,
             webview.clone(),
             "frameCallbacks = 0;
              maxFrameCallbacks = 10;
@@ -137,7 +137,7 @@ fn verify_first_paint(servo_test: &ServoTest, data_url: &str, expected_fp: i32) 
 
     loop {
         let entries_available = evaluate_javascript(
-            &servo_test,
+            servo_test,
             webview.clone(),
             "paintEntries || finishedCallbacks;",
         )
@@ -149,7 +149,7 @@ fn verify_first_paint(servo_test: &ServoTest, data_url: &str, expected_fp: i32) 
     }
 
     let paint_entries = evaluate_javascript(
-        &servo_test,
+        servo_test,
         webview.clone(),
         "performance.getEntriesByType('paint').length;",
     );
@@ -157,7 +157,7 @@ fn verify_first_paint(servo_test: &ServoTest, data_url: &str, expected_fp: i32) 
 
     if expected_fp > 0 {
         let first_paint = evaluate_javascript(
-            &servo_test,
+            servo_test,
             webview.clone(),
             "performance.getEntriesByName('first-paint')[0].toJSON();",
         );
@@ -183,9 +183,10 @@ fn test_default_pref_with_unset_background() {
 #[test]
 fn test_non_default_pref_with_unset_background() {
     let servo_test = ServoTest::new_with_builder(|builder| {
-        let mut preferences = Preferences::default();
-        preferences.shell_background_color_rgba = [0.5, 0.5, 0.5, 1.0]; // Gray
-        builder.preferences(preferences)
+        builder.preferences(Preferences {
+            shell_background_color_rgba: [0.5, 0.5, 0.5, 1.0], // Gray
+            ..Default::default()
+        })
     });
 
     verify_first_paint(&servo_test, "data:text/html, <html>", 0);
@@ -205,9 +206,10 @@ fn test_default_pref_with_transparent_background() {
 #[test]
 fn test_non_default_pref_with_transparent_background() {
     let servo_test = ServoTest::new_with_builder(|builder| {
-        let mut preferences = Preferences::default();
-        preferences.shell_background_color_rgba = [0.5, 0.5, 0.5, 1.0]; // Gray
-        builder.preferences(preferences)
+        builder.preferences(Preferences {
+            shell_background_color_rgba: [0.5, 0.5, 0.5, 1.0], // Gray
+            ..Default::default()
+        })
     });
 
     verify_first_paint(
@@ -231,9 +233,10 @@ fn test_default_pref_with_background() {
 #[test]
 fn test_non_default_pref_with_background() {
     let servo_test = ServoTest::new_with_builder(|builder| {
-        let mut preferences = Preferences::default();
-        preferences.shell_background_color_rgba = [0.5, 0.5, 0.5, 1.0]; // Gray
-        builder.preferences(preferences)
+        builder.preferences(Preferences {
+            shell_background_color_rgba: [0.5, 0.5, 0.5, 1.0], // Gray
+            ..Default::default()
+        })
     });
 
     verify_first_paint(
@@ -246,9 +249,10 @@ fn test_non_default_pref_with_background() {
 #[test]
 fn test_non_default_pref_with_same_background() {
     let servo_test = ServoTest::new_with_builder(|builder| {
-        let mut preferences = Preferences::default();
-        preferences.shell_background_color_rgba = [0.0, 0.0, 1.0, 1.0]; // Blue
-        builder.preferences(preferences)
+        builder.preferences(Preferences {
+            shell_background_color_rgba: [0.0, 0.0, 1.0, 1.0], // Blue
+            ..Default::default()
+        })
     });
 
     verify_first_paint(

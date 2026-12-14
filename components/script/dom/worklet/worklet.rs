@@ -27,13 +27,12 @@ use js::jsapi::{GCReason, JSGCParamKey, JSTracer};
 use js::realm::CurrentRealm;
 use js::rust::wrappers2::{JS_GC, JS_GetGCParameter};
 use malloc_size_of::malloc_size_of_is_0;
-use net_traits::policy_container::PolicyContainer;
-use net_traits::request::{Destination, Origin, PreloadedResources, RequestClient};
+use net_traits::request::{Destination, RequestClient};
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_base::id::PipelineId;
-use servo_url::{ImmutableOrigin, ServoUrl};
+use servo_url::ServoUrl;
 use style::thread_state::{self, ThreadState};
 use swapper::{Swapper, swapper};
 use uuid::Uuid;
@@ -200,10 +199,12 @@ impl WorkletMethods<crate::DomTypeHolder> for Worklet {
                 self.window.pipeline_id(),
                 self.droppable_field.worklet_id,
                 self.global_type,
-                self.window.origin().immutable().clone(),
                 global_scope.api_base_url(),
                 module_url_record,
-                global_scope.policy_container(),
+                RequestClient {
+                    network_partition_key: global_scope.network_partition_key(),
+                    ..self.window.worker_script_request_client()
+                },
                 options.credentials,
                 pending_tasks_struct,
                 &promise,
@@ -260,10 +261,9 @@ pub trait WorkletThreadPool: JSTraceable {
         pipeline_id: PipelineId,
         worklet_id: WorkletId,
         global_type: WorkletGlobalScopeType,
-        origin: ImmutableOrigin,
         base_url: ServoUrl,
         script_url: ServoUrl,
-        policy_container: Arc<PolicyContainer>,
+        request_client: RequestClient,
         credentials: RequestCredentials,
         pending_tasks_struct: PendingTasksStruct,
         promise: &RootedPromise,
@@ -278,6 +278,7 @@ pub trait WorkletThreadPool: JSTraceable {
     /// Queue a [`WorkletTask`] for execution on this [`WorkletThreadPool`].
     /// The task will be executed in the context of the [`WorkletGlobalScope`]
     /// represented by the [`WorketId`].
+    #[cfg(feature = "testbinding")]
     fn perform_a_worklet_task(&self, worklet_id: WorkletId, worklet_task: WorkletTask);
 }
 
@@ -393,15 +394,15 @@ impl WorkletThreadPool for StatelessWorkletThreadPool {
         pipeline_id: PipelineId,
         worklet_id: WorkletId,
         global_type: WorkletGlobalScopeType,
-        origin: ImmutableOrigin,
         base_url: ServoUrl,
         script_url: ServoUrl,
-        policy_container: Arc<PolicyContainer>,
+        request_client: RequestClient,
         credentials: RequestCredentials,
         pending_tasks_struct: PendingTasksStruct,
         promise: &RootedPromise,
         inherited_secure_context: Option<bool>,
     ) {
+        let request_client = Arc::new(request_client);
         // Send each thread a control message asking it to load the script.
         for sender in &[
             &self.control_sender_0,
@@ -412,10 +413,9 @@ impl WorkletThreadPool for StatelessWorkletThreadPool {
                 pipeline_id,
                 worklet_id,
                 global_type,
-                origin: origin.clone(),
                 base_url: base_url.clone(),
                 script_url: script_url.clone(),
-                policy_container: policy_container.clone(),
+                request_client: request_client.clone(),
                 credentials,
                 pending_tasks_struct: pending_tasks_struct.clone(),
                 promise: TrustedPromise::from(promise),
@@ -444,6 +444,7 @@ impl WorkletThreadPool for StatelessWorkletThreadPool {
     }
 
     /// Queue the [`WorkletTask`] for execution on the primary thread.
+    #[cfg(feature = "testbinding")]
     fn perform_a_worklet_task(&self, worklet_id: WorkletId, worklet_task: WorkletTask) {
         let msg = WorkletData::Task(worklet_id, worklet_task);
         let _ = self.primary_sender.send(msg);
@@ -469,10 +470,9 @@ pub(crate) enum WorkletControl {
         pipeline_id: PipelineId,
         worklet_id: WorkletId,
         global_type: WorkletGlobalScopeType,
-        origin: ImmutableOrigin,
         base_url: ServoUrl,
         script_url: ServoUrl,
-        policy_container: Arc<PolicyContainer>,
+        request_client: Arc<RequestClient>,
         credentials: RequestCredentials,
         pending_tasks_struct: PendingTasksStruct,
         promise: TrustedPromise,
@@ -754,32 +754,15 @@ impl WorkletThread {
         &self,
         global_scope: &WorkletGlobalScope,
         pipeline_id: PipelineId,
-        origin: ImmutableOrigin,
         script_url: ServoUrl,
-        policy_container: Arc<PolicyContainer>,
+        request_client: Arc<RequestClient>,
         credentials: RequestCredentials,
         pending_tasks_struct: PendingTasksStruct,
         promise: TrustedPromise,
         cx: &mut JSContext,
     ) {
         debug!("Fetching from {}.", script_url);
-        // TODO: Settings object?
-
-        // TODO: Fetch the script asynchronously?
-        // TODO: Caching.
         let global = global_scope.upcast::<GlobalScope>();
-
-        // Step 1. Let requestURL be request's URL.
-        let request_client = RequestClient {
-            preloaded_resources: PreloadedResources::default(),
-            policy_container,
-            origin: Origin::Origin(origin),
-            is_nested_browsing_context: global.is_nested_browsing_context(),
-            insecure_requests_policy: global.insecure_requests_policy(),
-            upgrade_insecure_navigations_set: global.upgrade_insecure_navigations_set().clone(),
-            has_trustworthy_ancestor_origin: global.has_trustworthy_ancestor_origin(),
-            network_partition_key: None,
-        };
 
         // Step 2. If moduleResponsesMap[requestURL] is "fetching", wait in parallel until that entry's value changes, then queue a task on the networking task source to proceed with running the following steps.
         // NOTE: We do not perform the Step 2 because Worklet currently does not implement a `module responses map`
@@ -802,7 +785,7 @@ impl WorkletThread {
             cx,
             global,
             script_url,
-            request_client,
+            (*request_client).clone(),
             Destination::PaintWorklet,
             global.get_referrer(),
             credentials.convert(),
@@ -910,10 +893,9 @@ impl WorkletThread {
                 pipeline_id,
                 worklet_id,
                 global_type,
-                origin,
                 base_url,
                 script_url,
-                policy_container,
+                request_client,
                 credentials,
                 pending_tasks_struct,
                 promise,
@@ -933,9 +915,8 @@ impl WorkletThread {
                 self.fetch_and_invoke_a_worklet_script(
                     &global,
                     pipeline_id,
-                    origin,
                     script_url,
-                    policy_container,
+                    request_client,
                     credentials,
                     pending_tasks_struct,
                     promise,

@@ -4,12 +4,13 @@
 use std::thread;
 
 use log::warn;
+use net_traits::pub_domains::Site;
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
 use servo_base::id::{BrowsingContextId, WebViewId};
-use servo_url::ImmutableOrigin;
 use storage_traits::client_storage::{
     ClientStorageThreadHandle, ClientStorageThreadMessage, StorageProxyMap, StorageType,
 };
+use storage_traits::webstorage_thread::WebStorageArea;
 use vedro::{ClientStorageError, RegistryEngine, Shed, SqliteEngine};
 
 use crate::DataDirectory;
@@ -78,11 +79,19 @@ fn storage_shed<E>(
 ///
 /// Storage is unavailable for opaque origins, see
 /// <https://storage.spec.whatwg.org/#obtain-a-storage-key>.
-fn local_storage_origin(origin: &ImmutableOrigin) -> Result<String, String> {
-    if !origin.is_tuple() {
+fn local_storage_origin(area: &WebStorageArea) -> Result<String, String> {
+    if !area.origin.is_tuple() {
         return Err("Storage is unavailable for opaque origins".to_owned());
     }
-    Ok(origin.ascii_serialization().into_owned())
+    let origin = area.origin.ascii_serialization();
+    match &area.top_level_site {
+        // Preserve the shelf names of existing first-party profiles.
+        None => Ok(origin.into_owned()),
+        Some(Site::Tuple { scheme, host }) => Ok(format!("partition {scheme}://{host} {origin}")),
+        Some(Site::Opaque(_)) => {
+            Err("An opaque top-level site has no persistent storage key".into())
+        },
+    }
 }
 
 impl<E> ClientStorageThread<E>
@@ -111,24 +120,34 @@ where
                     origin,
                     sender,
                 } => {
-                    let result = storage_shed(storage_type, webview)
-                        .and_then(|shed| {
-                            self.engine.obtain_a_storage_bottle_map(
-                                shed,
-                                storage_identifier,
-                                &origin.ascii_serialization(),
-                            )
-                        })
-                        // <https://storage.spec.whatwg.org/#obtain-a-storage-bottle-map>
-                        // Step 8. Let proxyMap be a new storage proxy map whose backing map is
-                        // bottle’s map.
-                        // Step 9. Append proxyMap to bottle’s proxy map reference set.
-                        // Step 10. Return proxyMap.
-                        .map(|bottle_id| StorageProxyMap {
-                            bottle_id,
-                            handle: ClientStorageThreadHandle::new(self.sender.clone()),
-                        });
-                    let _ = sender.send(result.map_err(|e| format!("{:?}", e)));
+                    let result = local_storage_origin(&origin).and_then(|key| {
+                        storage_shed(storage_type, webview)
+                            .and_then(|shed| {
+                                self.engine.obtain_a_storage_bottle_map(
+                                    shed,
+                                    storage_identifier,
+                                    &key,
+                                )
+                            })
+                            // <https://storage.spec.whatwg.org/#obtain-a-storage-bottle-map>
+                            // Step 8. Let proxyMap be a new storage proxy map whose backing map is
+                            // bottle’s map.
+                            // Step 9. Append proxyMap to bottle’s proxy map reference set.
+                            // Step 10. Return proxyMap.
+                            .map(|bottle_id| StorageProxyMap {
+                                bottle_id,
+                                handle: ClientStorageThreadHandle::new(self.sender.clone()),
+                            })
+                            .map_err(|e| format!("{e:?}"))
+                    });
+                    let _ = sender.send(result);
+                },
+                ClientStorageThreadMessage::ListDatabases { bottle_id, sender } => {
+                    let _ = sender.send(
+                        self.engine
+                            .databases(bottle_id)
+                            .map_err(|e| format!("{e:?}")),
+                    );
                 },
                 ClientStorageThreadMessage::CreateDatabase {
                     bottle_id,

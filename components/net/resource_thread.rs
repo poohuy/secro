@@ -5,7 +5,6 @@
 //! A thread that takes a URL and streams back the binary data.
 
 use std::borrow::ToOwned;
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::PathBuf;
@@ -16,19 +15,15 @@ use cookie::Cookie;
 use embedder_traits::GenericEmbedderProxy;
 use hyper_serde::Serde;
 use log::{debug, trace};
-use malloc_size_of_derive::MallocSizeOf;
 use net_traits::blob_url_store::{BlobTokenCommunicator, parse_blob_url};
 use net_traits::filemanager_thread::FileTokenCheck;
 use net_traits::pub_domains::public_suffix_list_size_of;
-use net_traits::request::{
-    BackpressureMode, Destination, PreloadEntry, PreloadId, RequestBuilder, RequestId,
-};
-use net_traits::response::{Response, ResponseInit};
+use net_traits::request::{BackpressureMode, RequestBuilder, RequestId};
+use net_traits::response::Response;
 use net_traits::{
-    AsyncRuntime, ChannelFetchTaskTarget, CookieData, CookieSource, CoreResourceMsg,
-    CoreResourceThread, CustomResponseMediator, DiscardFetch, FetchChannels, FetchTaskTarget,
-    NetworkError, ResourceFetchTiming, ResourceThreads, ResourceTimingType, WebSocketDomAction,
-    WebSocketNetworkEvent,
+    AsyncRuntime, BrowserResourceThreads, ChannelFetchTaskTarget, CookieData, CookieSource,
+    CoreResourceMsg, CoreResourceThread, DiscardFetch, FetchChannels, FetchTaskTarget,
+    NetworkError, ResourceThreads, WebSocketDomAction, WebSocketNetworkEvent,
 };
 use parking_lot::{Mutex, RwLock};
 use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
@@ -41,32 +36,27 @@ use profile_traits::time::ProfilerChan;
 use rustc_hash::FxHashMap;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
-use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{
     self, CallbackSetter, GenericReceiver, GenericReceiverSet, GenericSelectionResult,
-    GenericSender,
 };
-use servo_url::{ImmutableOrigin, ServoUrl};
-use tokio::sync::{Mutex as TokioMutex, watch};
+use servo_url::ServoUrl;
+use tokio::sync::watch;
 
 use crate::async_runtime::{init_async_runtime, spawn_task};
 use crate::connector::{
-    CACertificates, CertificateErrorOverrideManager, create_http_client, create_tls_config,
+    CACertificates, CertificateErrorOverrideManager, HttpConnectionPools, ProxyConnector,
 };
-use crate::cookie::ServoCookie;
+use crate::cookie::{CookieAccess, ServoCookie};
 use crate::cookie_storage::CookieStorage;
 use crate::embedder::NetToEmbedderMsg;
 use crate::fetch::cors_cache::CorsCache;
-use crate::fetch::fetch_params::{FetchParams, SharedPreloadedResources};
 use crate::fetch::methods::{
-    AutoRequestBodyStreamCloser, BackpressureListener, CancellationListener, FetchContext,
-    SharedInflightKeepAliveRecords, WebSocketChannel, fetch,
-    transfers_request_body_stream_to_later_manual_redirect,
+    BackpressureListener, CancellationListener, FetchContext, WebSocketChannel, fetch,
 };
 use crate::filemanager_thread::FileManager;
 use crate::hsts::{self, HstsList};
 use crate::http_cache::{HttpCache, HttpCacheAssignment};
-use crate::http_loader::{HttpState, http_redirect_fetch};
+use crate::http_loader::HttpState;
 use crate::protocols::ProtocolRegistry;
 use crate::request_interceptor::RequestInterceptor;
 use crate::websocket_loader::create_handshake_request;
@@ -97,6 +87,37 @@ pub fn new_resource_threads(
     ignore_certificate_errors: bool,
     protocols: Arc<ProtocolRegistry>,
 ) -> (ResourceThreads, ResourceThreads, Box<dyn AsyncRuntime>) {
+    let (public, private, runtime) = new_browser_resource_threads(
+        devtools_sender,
+        time_profiler_chan,
+        mem_profiler_chan,
+        embedder_proxy,
+        storage_directory,
+        cache_directory,
+        certificate_path,
+        ignore_certificate_errors,
+        protocols,
+    );
+    (public.browser, private.browser, runtime)
+}
+
+/// Create independent browser and content endpoints for both profiles.
+#[expect(clippy::too_many_arguments)]
+pub fn new_browser_resource_threads(
+    devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
+    time_profiler_chan: ProfilerChan,
+    mem_profiler_chan: MemProfilerChan,
+    embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+    storage_directory: PathBuf,
+    cache_directory: PathBuf,
+    certificate_path: Option<String>,
+    ignore_certificate_errors: bool,
+    protocols: Arc<ProtocolRegistry>,
+) -> (
+    BrowserResourceThreads,
+    BrowserResourceThreads,
+    Box<dyn AsyncRuntime>,
+) {
     // Initialize the async runtime, and get a handle to it for use in clean shutdown.
     let async_runtime = init_async_runtime();
 
@@ -108,7 +129,7 @@ pub fn new_resource_threads(
         })
         .unwrap_or_default();
 
-    let (public_core, private_core) = new_core_resource_thread(
+    let (public_core, private_core) = new_core_resource_channels(
         devtools_sender,
         time_profiler_chan,
         mem_profiler_chan,
@@ -119,11 +140,7 @@ pub fn new_resource_threads(
         ignore_certificate_errors,
         protocols,
     );
-    (
-        ResourceThreads::new(public_core),
-        ResourceThreads::new(private_core),
-        async_runtime,
-    )
+    (public_core, private_core, async_runtime)
 }
 
 /// Create a CoreResourceThread
@@ -139,35 +156,70 @@ pub fn new_core_resource_thread(
     ignore_certificate_errors: bool,
     protocols: Arc<ProtocolRegistry>,
 ) -> (CoreResourceThread, CoreResourceThread) {
+    let (public, private) = new_core_resource_channels(
+        devtools_sender,
+        time_profiler_chan,
+        mem_profiler_chan,
+        embedder_proxy,
+        storage_directory,
+        cache_directory,
+        ca_certificates,
+        ignore_certificate_errors,
+        protocols,
+    );
+    (public.browser.core_thread, private.browser.core_thread)
+}
+
+#[expect(clippy::too_many_arguments)]
+pub fn new_core_resource_channels(
+    devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
+    time_profiler_chan: ProfilerChan,
+    mem_profiler_chan: MemProfilerChan,
+    embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+    storage_directory: PathBuf,
+    cache_directory: PathBuf,
+    ca_certificates: CACertificates<'static>,
+    ignore_certificate_errors: bool,
+    protocols: Arc<ProtocolRegistry>,
+) -> (BrowserResourceThreads, BrowserResourceThreads) {
     let (public_setup_chan, public_setup_port) = generic_channel::channel().unwrap();
     let (private_setup_chan, private_setup_port) = generic_channel::channel().unwrap();
+    let (public_content, public_content_port) = generic_channel::channel().unwrap();
+    let (private_content, private_content_port) = generic_channel::channel().unwrap();
     let (report_chan, report_port) = generic_channel::channel().unwrap();
-    let (revoke_sender, revoke_receiver) = generic_channel::channel().unwrap();
-    let (refresh_sender, refresh_receiver) = generic_channel::channel().unwrap();
-
-    let blob_token_communicator = Arc::new(Mutex::new(BlobTokenCommunicator {
-        revoke_sender,
-        refresh_token_sender: refresh_sender,
-    }));
+    let blob_channels = || {
+        let (revoke_sender, revoke) = generic_channel::channel().unwrap();
+        let (refresh_token_sender, refresh) = generic_channel::channel().unwrap();
+        (
+            Arc::new(Mutex::new(BlobTokenCommunicator {
+                revoke_sender,
+                refresh_token_sender,
+            })),
+            (revoke, refresh),
+        )
+    };
+    let (public_tokens, public_token_ports) = blob_channels();
+    let (private_tokens, private_token_ports) = blob_channels();
     thread::Builder::new()
         .name("ResourceManager".to_owned())
         .spawn(move || {
-            let resource_manager = CoreResourceManager::new(
-                devtools_sender,
-                time_profiler_chan,
-                embedder_proxy.clone(),
-                ca_certificates.clone(),
-                ignore_certificate_errors,
-                blob_token_communicator,
-            );
+            let manager = |tokens| {
+                CoreResourceManager::new(
+                    devtools_sender.clone(),
+                    time_profiler_chan.clone(),
+                    embedder_proxy.clone(),
+                    ca_certificates.clone(),
+                    ignore_certificate_errors,
+                    tokens,
+                )
+            };
 
             let mut channel_manager = ResourceChannelManager {
-                resource_manager,
+                public_manager: manager(public_tokens),
+                private_manager: manager(private_tokens),
                 storage_directory,
                 ca_certificates,
                 ignore_certificate_errors,
-                cancellation_listeners: Default::default(),
-                backpressure_channels: Default::default(),
             };
 
             mem_profiler_chan.run_with_memory_reporting(
@@ -175,9 +227,10 @@ pub fn new_core_resource_thread(
                     channel_manager.start(
                         public_setup_port,
                         private_setup_port,
+                        (public_content_port, private_content_port),
                         report_port,
-                        revoke_receiver,
-                        refresh_receiver,
+                        public_token_ports,
+                        private_token_ports,
                         protocols,
                         embedder_proxy,
                         cache_directory,
@@ -189,187 +242,33 @@ pub fn new_core_resource_thread(
             );
         })
         .expect("Thread spawning failed");
-    (public_setup_chan, private_setup_chan)
+    (
+        BrowserResourceThreads {
+            browser: ResourceThreads::new(public_setup_chan),
+            content: ResourceThreads::new(public_content),
+        },
+        BrowserResourceThreads {
+            browser: ResourceThreads::new(private_setup_chan),
+            content: ResourceThreads::new(private_content),
+        },
+    )
 }
 
 struct ResourceChannelManager {
-    resource_manager: CoreResourceManager,
+    public_manager: CoreResourceManager,
+    private_manager: CoreResourceManager,
     storage_directory: PathBuf,
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
+}
+
+#[derive(Default)]
+struct RequestControls {
     cancellation_listeners: FxHashMap<RequestId, Weak<CancellationListener>>,
     backpressure_channels: FxHashMap<RequestId, watch::Sender<u64>>,
 }
 
-/// This returns a tuple HttpState and a private HttpState.
-fn create_http_states(
-    storage_directory: PathBuf,
-    cache_directory: PathBuf,
-    ca_certificates: CACertificates<'static>,
-    ignore_certificate_errors: bool,
-    embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
-) -> (Arc<HttpState>, Arc<HttpState>) {
-    let auth_cache =
-        servo_base::read_json_from_file(&storage_directory, "auth_cache.json").unwrap_or_default();
-    let hsts_list =
-        servo_base::read_json_from_file(&storage_directory, "hsts_list.json").unwrap_or_default();
-    let cookie_jar = servo_base::read_json_from_file(&storage_directory, "cookie_jar.json")
-        .unwrap_or_else(|_| CookieStorage::new(150));
-
-    let override_manager = CertificateErrorOverrideManager::new();
-    let http_state = HttpState {
-        hsts_list: RwLock::new(hsts_list),
-        cookie_jar: RwLock::new(cookie_jar),
-        auth_cache: RwLock::new(auth_cache),
-        cors_cache: RwLock::new(CorsCache::default()),
-        history_states: RwLock::new(FxHashMap::default()),
-        http_cache: HttpCache::new(HttpCacheAssignment::Public(cache_directory)),
-        client: create_http_client(create_tls_config(
-            ca_certificates.clone(),
-            ignore_certificate_errors,
-            override_manager.clone(),
-        )),
-        override_manager,
-        embedder_proxy: embedder_proxy.clone(),
-    };
-
-    let override_manager = CertificateErrorOverrideManager::new();
-    let private_http_state = HttpState {
-        hsts_list: RwLock::new(HstsList::default()),
-        cookie_jar: RwLock::new(CookieStorage::new(150)),
-        auth_cache: RwLock::new(AuthCache::default()),
-        cors_cache: RwLock::new(CorsCache::default()),
-        history_states: RwLock::new(FxHashMap::default()),
-        http_cache: HttpCache::new(HttpCacheAssignment::Private),
-        client: create_http_client(create_tls_config(
-            ca_certificates,
-            ignore_certificate_errors,
-            override_manager.clone(),
-        )),
-        override_manager,
-        embedder_proxy,
-    };
-
-    (Arc::new(http_state), Arc::new(private_http_state))
-}
-
-impl ResourceChannelManager {
-    #[expect(clippy::too_many_arguments)]
-    fn start(
-        &mut self,
-        public_receiver: GenericReceiver<CoreResourceMsg>,
-        private_receiver: GenericReceiver<CoreResourceMsg>,
-        memory_reporter: GenericReceiver<CoreResourceMsg>,
-        revoke_receiver: GenericReceiver<CoreResourceMsg>,
-        refresh_receiver: GenericReceiver<CoreResourceMsg>,
-        protocols: Arc<ProtocolRegistry>,
-        embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
-        cache_directory: PathBuf,
-    ) {
-        let (public_http_state, private_http_state) = create_http_states(
-            self.storage_directory.clone(),
-            cache_directory,
-            self.ca_certificates.clone(),
-            self.ignore_certificate_errors,
-            embedder_proxy,
-        );
-
-        let mut rx_set = GenericReceiverSet::new();
-        let private_id = rx_set.add(private_receiver);
-        let public_id = rx_set.add(public_receiver);
-        let reporter_id = rx_set.add(memory_reporter);
-        let revoker_id = rx_set.add(revoke_receiver);
-        let refresh_id = rx_set.add(refresh_receiver);
-        let mut selector = rx_set.selector();
-
-        'outer: loop {
-            for received in selector.select().into_iter() {
-                match received {
-                    // Handles case where profiler thread shuts down before resource thread.
-                    GenericSelectionResult::ChannelClosed(_) => continue,
-                    GenericSelectionResult::Error(error) => {
-                        log::error!("Found selection error: {error}")
-                    },
-                    GenericSelectionResult::AllChannelsClosed(_) => break 'outer,
-                    GenericSelectionResult::MessageReceived(id, msg) => {
-                        if id == revoker_id {
-                            let CoreResourceMsg::RevokeTokenForFile(revocation_request) = msg
-                            else {
-                                log::error!("Blob revocation channel received unexpected message");
-                                continue;
-                            };
-                            self.resource_manager.filemanager.invalidate_token(
-                                &FileTokenCheck::Required(revocation_request.token),
-                                &revocation_request.blob_id,
-                            )
-                        } else if id == refresh_id {
-                            let CoreResourceMsg::RefreshTokenForFile(refresh_request) = msg else {
-                                log::error!("Blob revocation channel received unexpected message");
-                                continue;
-                            };
-
-                            let FileTokenCheck::Required(refreshed_token) = self
-                                .resource_manager
-                                .filemanager
-                                .get_token_for_file(&refresh_request.blob_id, true)
-                            else {
-                                unreachable!();
-                            };
-                            let _ = refresh_request.new_token_sender.send(refreshed_token);
-                        } else if id == reporter_id {
-                            if let CoreResourceMsg::CollectMemoryReport(report_chan) = msg {
-                                self.process_report(
-                                    report_chan,
-                                    &public_http_state,
-                                    &private_http_state,
-                                );
-                                continue;
-                            } else {
-                                log::error!("memory reporter should only send CollectMemoryReport");
-                            }
-                        } else {
-                            let group = if id == private_id {
-                                &private_http_state
-                            } else {
-                                assert_eq!(id, public_id);
-                                &public_http_state
-                            };
-                            if !self.process_msg(msg, group, Arc::clone(&protocols)) {
-                                return;
-                            }
-                        }
-                    },
-                }
-            }
-        }
-        log::info!("Resource thread terminated");
-    }
-
-    fn process_report(
-        &mut self,
-        msg: ReportsChan,
-        public_http_state: &Arc<HttpState>,
-        private_http_state: &Arc<HttpState>,
-    ) {
-        perform_memory_report(|ops| {
-            let mut reports = public_http_state.memory_reports("public", ops);
-            reports.extend(private_http_state.memory_reports("private", ops));
-            reports.extend(vec![
-                Report {
-                    path: path!["hsts-preload-list"],
-                    kind: ReportKind::ExplicitJemallocHeapSize,
-                    size: hsts::hsts_preload_size_of(ops),
-                },
-                Report {
-                    path: path!["public-suffix-list"],
-                    kind: ReportKind::ExplicitJemallocHeapSize,
-                    size: public_suffix_list_size_of(ops),
-                },
-            ]);
-            msg.send(ProcessReports::new(reports));
-        })
-    }
-
+impl RequestControls {
     fn cancellation_listener(&self, request_id: RequestId) -> Option<Arc<CancellationListener>> {
         self.cancellation_listeners
             .get(&request_id)
@@ -410,33 +309,417 @@ impl ResourceChannelManager {
         self.backpressure_channels.insert(request_id, sender);
         receiver
     }
+}
 
+fn delete_and_persist_cookies(
+    state: &HttpState,
+    directory: &std::path::Path,
+    delete: impl FnOnce(&mut CookieStorage),
+) -> Result<(), net_traits::SiteDataError> {
+    let mut cookies = state.cookie_jar.write();
+    delete(&mut cookies);
+    if !state.private_profile {
+        cookies
+            .persist(directory)
+            .map_err(|_| net_traits::SiteDataError::Storage)?;
+    }
+    Ok(())
+}
+
+/// This returns a tuple HttpState and a private HttpState.
+fn create_http_states(
+    storage_directory: PathBuf,
+    cache_directory: PathBuf,
+    ca_certificates: CACertificates<'static>,
+    ignore_certificate_errors: bool,
+    embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+) -> (Arc<HttpState>, Arc<HttpState>) {
+    let hsts_list =
+        servo_base::read_json_from_file(&storage_directory, "hsts_list.json").unwrap_or_default();
+    const COOKIES_PER_HOST: usize = 150;
+    let cookie_jar = CookieStorage::load(&storage_directory, COOKIES_PER_HOST);
+
+    let proxy_connector = ProxyConnector::from_preferences();
+    let override_manager = CertificateErrorOverrideManager::new();
+    let http_state = HttpState {
+        private_profile: false,
+        preloaded_resources: Default::default(),
+        in_flight_keep_alive_records: Default::default(),
+        hsts_list: RwLock::new(hsts_list),
+        cookie_jar: RwLock::new(cookie_jar),
+        cors_cache: RwLock::new(CorsCache::default()),
+        http_cache: HttpCache::new(HttpCacheAssignment::Public(cache_directory)),
+        connection_pools: HttpConnectionPools::new(
+            ca_certificates.clone(),
+            ignore_certificate_errors,
+            override_manager.clone(),
+            proxy_connector.clone(),
+        ),
+        override_manager,
+        embedder_proxy: embedder_proxy.clone(),
+    };
+
+    let override_manager = CertificateErrorOverrideManager::new();
+    let private_http_state = HttpState {
+        private_profile: true,
+        preloaded_resources: Default::default(),
+        in_flight_keep_alive_records: Default::default(),
+        hsts_list: RwLock::new(HstsList::default()),
+        cookie_jar: RwLock::new(CookieStorage::new(COOKIES_PER_HOST)),
+        cors_cache: RwLock::new(CorsCache::default()),
+        http_cache: HttpCache::new(HttpCacheAssignment::Private),
+        connection_pools: HttpConnectionPools::new(
+            ca_certificates,
+            ignore_certificate_errors,
+            override_manager.clone(),
+            proxy_connector,
+        ),
+        override_manager,
+        embedder_proxy,
+    };
+
+    (Arc::new(http_state), Arc::new(private_http_state))
+}
+
+/// Check the combined field value before handing a no-CORS request to Fetch.
+/// A renderer also creates single byte ranges for media and legacy CSP reports.
+fn valid_no_cors_headers(request: &RequestBuilder) -> bool {
+    use http::header;
+    use net_traits::request::{CredentialsMode, Destination, is_cors_safelisted_request_header};
+
+    request.headers.keys().all(|name| {
+        let mut fields = request.headers.get_all(name).iter();
+        let first = fields.next().expect("key has a value").as_bytes();
+        let mut combined = Vec::new();
+        let value = if let Some(second) = fields.next() {
+            if first.len() > 128 {
+                return false;
+            }
+            combined.extend_from_slice(first);
+            for next in std::iter::once(second).chain(fields) {
+                if next.len() > 128 || combined.len() + 2 + next.len() > 128 {
+                    return false;
+                }
+                combined.extend_from_slice(b", ");
+                combined.extend_from_slice(next.as_bytes());
+            }
+            combined.as_slice()
+        } else {
+            first
+        };
+        is_cors_safelisted_request_header(name, value)
+            || (name == header::CONTENT_TYPE
+                && value == b"application/csp-report"
+                && request.method == http::Method::POST
+                && request.destination == Destination::Report
+                && request.credentials_mode == CredentialsMode::CredentialsSameOrigin)
+    })
+}
+
+// Check the receiver chosen by the browser before dispatch. Newly added network
+// commands are browser-only until their content-side uses have been reviewed.
+fn prepare_content_message(message: &mut CoreResourceMsg) -> bool {
+    use net_traits::filemanager_thread::FileManagerThreadMsg;
+    if let CoreResourceMsg::Fetch(request, channels) = message {
+        use net_traits::request::{
+            CacheMode, RequestMode, ResponseTainting, is_cors_safelisted_method,
+            is_navigation_destination,
+        };
+        // A content fetch starts at its declared URL. Only the network records redirects
+        // and determines how the response can be exposed, including during a handshake.
+        request.url_list.clear();
+        request.response_tainting = ResponseTainting::Basic;
+        request.navigation_cookie_site = None;
+        request.navigation_cookie_partition = None;
+        request.require_network_client = true;
+        request.file_navigation = None;
+        request.blob_navigation = None;
+        request.navigation_controller = None;
+        // These fields only describe a document navigation, including a replacement crash page.
+        if request.mode != RequestMode::Navigate
+            || !is_navigation_destination(request.destination)
+            || !matches!(channels, FetchChannels::ResponseMsg(_, None))
+        {
+            request.crash = None;
+            request.user_activation = false;
+            request.reload_navigation = false;
+            request.history_navigation = false;
+        }
+        if !request.url.has_consistent_claim() {
+            return false;
+        }
+        match channels {
+            FetchChannels::WebSocket { .. } => return true, // The handshake validates and rebuilds its headers.
+            FetchChannels::ResponseMsg(_, Some(_)) => return false,
+            FetchChannels::ResponseMsg(_, None) | FetchChannels::Prefetch => {},
+        }
+        // The browser starts HTTP navigations and attaches their own response observer.
+        // A WebSocket handshake has a separate typed reply channel.
+        if matches!(request.mode, RequestMode::WebSocket { .. })
+            || net_traits::fetch::headers::is_forbidden_method(request.method.as_str().as_bytes())
+            || (request.body.is_some()
+                && matches!(request.method, http::Method::GET | http::Method::HEAD))
+            || (request.mode == RequestMode::NoCors && !is_cors_safelisted_method(&request.method))
+            || (request.cache_mode == CacheMode::OnlyIfCached
+                && request.mode != RequestMode::SameOrigin)
+            || (request.mode == RequestMode::Navigate
+                && matches!(request.url.scheme(), "http" | "https" | "file" | "blob"))
+        {
+            return false;
+        }
+        net_traits::fetch::headers::remove_forbidden_request_headers(&mut request.headers);
+        if request.mode == RequestMode::NoCors && !valid_no_cors_headers(request) {
+            return false;
+        }
+        // Compute preflight eligibility before Fetch supplies default network headers.
+        if request.mode == RequestMode::CorsMode
+            && (!is_cors_safelisted_method(&request.method)
+                || !net_traits::request::get_cors_unsafe_header_names(&request.headers).is_empty())
+        {
+            request.unsafe_request = true;
+        }
+        return true;
+    }
+    matches!(
+        message,
+        CoreResourceMsg::Cancel(_)
+            | CoreResourceMsg::SetResponseBackpressure(..)
+            | CoreResourceMsg::CookieStore(..)
+            | CoreResourceMsg::RemoveCookieListener(..)
+            | CoreResourceMsg::TotalSizeOfInFlightKeepAliveRecords(..)
+            | CoreResourceMsg::ClientFileManager(
+                _,
+                FileManagerThreadMsg::ReadFile(..)
+                    | FileManagerThreadMsg::PromoteMemory(..)
+                    | FileManagerThreadMsg::AddSlicedURLEntry(..)
+                    | FileManagerThreadMsg::DecRef(..)
+                    | FileManagerThreadMsg::ActivateBlobURL(..)
+                    | FileManagerThreadMsg::RevokeBlobURL(..)
+                    | FileManagerThreadMsg::GetTokenForFile(..)
+            )
+    )
+}
+
+impl ResourceChannelManager {
+    #[expect(clippy::too_many_arguments)]
+    fn start(
+        &mut self,
+        public_receiver: GenericReceiver<CoreResourceMsg>,
+        private_receiver: GenericReceiver<CoreResourceMsg>,
+        content: (
+            GenericReceiver<CoreResourceMsg>,
+            GenericReceiver<CoreResourceMsg>,
+        ),
+        memory_reporter: GenericReceiver<CoreResourceMsg>,
+        public_tokens: (
+            GenericReceiver<CoreResourceMsg>,
+            GenericReceiver<CoreResourceMsg>,
+        ),
+        private_tokens: (
+            GenericReceiver<CoreResourceMsg>,
+            GenericReceiver<CoreResourceMsg>,
+        ),
+        protocols: Arc<ProtocolRegistry>,
+        embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+        cache_directory: PathBuf,
+    ) {
+        let (public_http_state, private_http_state) = create_http_states(
+            self.storage_directory.clone(),
+            cache_directory,
+            self.ca_certificates.clone(),
+            self.ignore_certificate_errors,
+            embedder_proxy,
+        );
+
+        let mut public_controls = RequestControls::default();
+        let mut private_controls = RequestControls::default();
+        let mut rx_set = GenericReceiverSet::new();
+        let private_id = rx_set.add(private_receiver);
+        let public_id = rx_set.add(public_receiver);
+        let public_content_id = rx_set.add(content.0);
+        let private_content_id = rx_set.add(content.1);
+        let reporter_id = rx_set.add(memory_reporter);
+        let public_revoke = rx_set.add(public_tokens.0);
+        let public_refresh = rx_set.add(public_tokens.1);
+        let private_revoke = rx_set.add(private_tokens.0);
+        let private_refresh = rx_set.add(private_tokens.1);
+        let mut selector = rx_set.selector();
+
+        'outer: loop {
+            for received in selector.select().into_iter() {
+                match received {
+                    // Handles case where profiler thread shuts down before resource thread.
+                    GenericSelectionResult::ChannelClosed(_) => continue,
+                    GenericSelectionResult::Error(error) => {
+                        log::error!("Found selection error: {error}")
+                    },
+                    GenericSelectionResult::AllChannelsClosed(_) => break 'outer,
+                    GenericSelectionResult::MessageReceived(id, mut msg) => {
+                        if id == public_revoke || id == private_revoke {
+                            let CoreResourceMsg::RevokeTokenForFile(revocation_request) = msg
+                            else {
+                                log::error!("Blob revocation channel received unexpected message");
+                                continue;
+                            };
+                            let manager = if id == private_revoke {
+                                &self.private_manager
+                            } else {
+                                &self.public_manager
+                            };
+                            manager.filemanager.invalidate_token(
+                                &FileTokenCheck::Required(revocation_request.token),
+                                &revocation_request.blob_id,
+                            )
+                        } else if id == public_refresh || id == private_refresh {
+                            let CoreResourceMsg::RefreshTokenForFile(refresh_request) = msg else {
+                                log::error!("Blob revocation channel received unexpected message");
+                                continue;
+                            };
+
+                            let manager = if id == private_refresh {
+                                &self.private_manager
+                            } else {
+                                &self.public_manager
+                            };
+                            let file = refresh_request.blob_id;
+                            let token = manager
+                                .filemanager
+                                .refresh_token(&file, &refresh_request.token);
+                            if refresh_request.new_token_sender.send(token).is_err()
+                                && let Some(token) = token
+                            {
+                                manager
+                                    .filemanager
+                                    .invalidate_token(&FileTokenCheck::Required(token), &file);
+                            }
+                        } else if id == reporter_id {
+                            if let CoreResourceMsg::CollectMemoryReport(report_chan) = msg {
+                                self.process_report(
+                                    report_chan,
+                                    &public_http_state,
+                                    &private_http_state,
+                                );
+                                continue;
+                            } else {
+                                log::error!("memory reporter should only send CollectMemoryReport");
+                            }
+                        } else {
+                            let from_content = id == public_content_id || id == private_content_id;
+                            if from_content && !prepare_content_message(&mut msg) {
+                                if let CoreResourceMsg::Fetch(
+                                    request,
+                                    FetchChannels::ResponseMsg(sender, None),
+                                ) = msg
+                                {
+                                    // Deliver both Fetch notifications outside the profile control loop.
+                                    spawn_task(async move {
+                                        use net_traits::{
+                                            FetchResponseMsg, ResourceFetchTiming,
+                                            ResourceTimingType,
+                                        };
+                                        let _ = sender.send(FetchResponseMsg::ProcessResponse(
+                                            request.id,
+                                            Err(NetworkError::ConnectionFailure),
+                                        ));
+                                        let _ = sender.send(FetchResponseMsg::ProcessResponseEOF(
+                                            request.id,
+                                            Err(NetworkError::ConnectionFailure),
+                                            ResourceFetchTiming::new(ResourceTimingType::Error),
+                                        ));
+                                    });
+                                }
+                                continue;
+                            }
+                            let is_private = id == private_id || id == private_content_id;
+                            debug_assert!(is_private || id == public_id || id == public_content_id);
+                            // Shutdown persists the ordinary profile, even when requested by
+                            // the trusted private browser port. Private state is memory-only.
+                            let (group, controls, manager) =
+                                if is_private && !matches!(msg, CoreResourceMsg::Exit(_)) {
+                                    (
+                                        &private_http_state,
+                                        &mut private_controls,
+                                        &mut self.private_manager,
+                                    )
+                                } else {
+                                    (
+                                        &public_http_state,
+                                        &mut public_controls,
+                                        &mut self.public_manager,
+                                    )
+                                };
+                            if !manager.process_msg(
+                                msg,
+                                group,
+                                controls,
+                                Arc::clone(&protocols),
+                                &self.storage_directory,
+                            ) {
+                                return;
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        log::info!("Resource thread terminated");
+    }
+
+    fn process_report(
+        &mut self,
+        msg: ReportsChan,
+        public_http_state: &Arc<HttpState>,
+        private_http_state: &Arc<HttpState>,
+    ) {
+        perform_memory_report(|ops| {
+            let mut reports = public_http_state.memory_reports("public", ops);
+            reports.extend(private_http_state.memory_reports("private", ops));
+            reports.extend(vec![
+                Report {
+                    path: path!["hsts-preload-list"],
+                    kind: ReportKind::ExplicitJemallocHeapSize,
+                    size: hsts::hsts_preload_size_of(ops),
+                },
+                Report {
+                    path: path!["public-suffix-list"],
+                    kind: ReportKind::ExplicitJemallocHeapSize,
+                    size: public_suffix_list_size_of(ops),
+                },
+            ]);
+            msg.send(ProcessReports::new(reports));
+        })
+    }
+}
+
+impl CoreResourceManager {
     /// Returns false if the thread should exit.
     fn process_msg(
         &mut self,
         msg: CoreResourceMsg,
         http_state: &Arc<HttpState>,
+        controls: &mut RequestControls,
         protocols: Arc<ProtocolRegistry>,
+        storage_directory: &std::path::Path,
     ) -> bool {
         match msg {
             CoreResourceMsg::Fetch(request_builder, channels) => match channels {
-                FetchChannels::ResponseMsg(sender) => {
+                FetchChannels::ResponseMsg(sender, navigation_result) => {
                     let cancellation_listener =
-                        self.get_or_create_cancellation_listener(request_builder.id);
+                        controls.get_or_create_cancellation_listener(request_builder.id);
                     let backpressure_listener = match request_builder.backpressure_mode {
                         BackpressureMode::Disabled => None,
                         BackpressureMode::Controlled { initial_bytes } => Some(
-                            self.create_backpressure_channel(request_builder.id, initial_bytes),
+                            controls.create_backpressure_channel(request_builder.id, initial_bytes),
                         ),
                     };
                     let target = ChannelFetchTaskTarget {
                         sender,
+                        navigation_result,
                         expect_backpressure: backpressure_listener.is_some(),
                     };
 
-                    self.resource_manager.fetch(
-                        request_builder,
-                        None,
+                    self.fetch(
+                        *request_builder,
                         target,
                         http_state,
                         cancellation_listener,
@@ -449,10 +732,10 @@ impl ResourceChannelManager {
                     action_receiver,
                 } => {
                     let cancellation_listener =
-                        self.get_or_create_cancellation_listener(request_builder.id);
+                        controls.get_or_create_cancellation_listener(request_builder.id);
 
-                    self.resource_manager.websocket_connect(
-                        request_builder,
+                    self.websocket_connect(
+                        *request_builder,
                         event_sender,
                         action_receiver,
                         http_state,
@@ -460,9 +743,8 @@ impl ResourceChannelManager {
                         protocols,
                     )
                 },
-                FetchChannels::Prefetch => self.resource_manager.fetch(
-                    request_builder,
-                    None,
+                FetchChannels::Prefetch => self.fetch(
+                    *request_builder,
                     DiscardFetch,
                     http_state,
                     Arc::new(Default::default()),
@@ -470,73 +752,90 @@ impl ResourceChannelManager {
                     protocols,
                 ),
             },
+            CoreResourceMsg::ApproveCertificate(owner, token, callback) => {
+                let accepted = http_state.override_manager.approve_exception(owner, token);
+                let _ = callback.send(accepted);
+            },
             CoreResourceMsg::Cancel(request_ids) => {
+                http_state
+                    .preloaded_resources
+                    .lock()
+                    .unwrap()
+                    .cancel_navigations(&request_ids);
                 for cancellation_listener in request_ids
                     .into_iter()
-                    .filter_map(|request_id| self.cancellation_listener(request_id))
+                    .filter_map(|request_id| controls.cancellation_listener(request_id))
                 {
                     cancellation_listener.cancel();
                 }
             },
             CoreResourceMsg::SetResponseBackpressure(request_id, num_bytes) => {
-                if let Some(sender) = self.backpressure_sender(request_id) {
+                if let Some(sender) = controls.backpressure_sender(request_id) {
                     let _ = sender.send(num_bytes);
                 }
             },
             CoreResourceMsg::DeleteCookiesForSites(sites, sender) => {
-                http_state
-                    .cookie_jar
-                    .write()
-                    .delete_cookies_for_sites(&sites);
-                let _ = sender.send(());
+                let result = delete_and_persist_cookies(http_state, storage_directory, |jar| {
+                    jar.delete_cookies_for_sites(&sites);
+                });
+                let _ = sender.send(result);
             },
             CoreResourceMsg::DeleteSessionCookies(sender) => {
                 http_state.cookie_jar.write().clear_session_cookies();
                 let _ = sender.send(());
             },
             CoreResourceMsg::DeleteCookies(request, sender) => {
-                http_state
-                    .cookie_jar
-                    .write()
-                    .clear_storage(request.as_ref());
+                let result = delete_and_persist_cookies(http_state, storage_directory, |jar| {
+                    jar.clear_storage(request.as_ref());
+                });
                 if let Some(sender) = sender {
-                    let _ = sender.send(());
+                    let _ = sender.send(result);
+                } else if let Err(error) = result {
+                    log::warn!("{error}");
                 }
                 return true;
             },
-            CoreResourceMsg::DeleteCookie(request, name) => {
-                http_state
-                    .cookie_jar
-                    .write()
-                    .delete_cookie_with_name(&request, name);
-                return true;
-            },
-            CoreResourceMsg::FetchRedirect(request_builder, res_init, sender) => {
-                let cancellation_listener =
-                    self.get_or_create_cancellation_listener(request_builder.id);
-                let backpressure_listener = match request_builder.backpressure_mode {
-                    BackpressureMode::Disabled => None,
-                    BackpressureMode::Controlled { initial_bytes } => {
-                        Some(self.create_backpressure_channel(request_builder.id, initial_bytes))
+            CoreResourceMsg::WebDriverCookies(url, partition, command) => {
+                let access = CookieAccess::from(CookieSource::HTTP).with_partition(partition);
+                use embedder_traits::{WebDriverCookieCommand, WebDriverErrorStatus};
+                match command {
+                    WebDriverCookieCommand::Get(name, reply) => {
+                        let mut jar = http_state.cookie_jar.write();
+                        jar.remove_expired_cookies_for_url(&url);
+                        let cookies = jar
+                            .cookies_data_for_url(&url, access)
+                            .filter(|cookie| {
+                                name.as_deref().is_none_or(|name| cookie.name() == name)
+                            })
+                            .map(Serde)
+                            .collect();
+                        reply.send_or_ignore(Ok(cookies));
                     },
-                };
-                let target = ChannelFetchTaskTarget {
-                    sender,
-                    expect_backpressure: backpressure_listener.is_some(),
-                };
-
-                self.resource_manager.fetch(
-                    request_builder,
-                    Some(res_init),
-                    target,
-                    http_state,
-                    cancellation_listener,
-                    backpressure_listener,
-                    protocols,
-                )
+                    WebDriverCookieCommand::Add(cookie, reply) => {
+                        let result = if cookie
+                            .domain()
+                            .is_some_and(|domain| Some(domain) != url.host_str())
+                        {
+                            Err(WebDriverErrorStatus::InvalidCookieDomain)
+                        } else if self.set_cookie_for_url(&url, cookie, access, http_state) {
+                            Ok(())
+                        } else {
+                            Err(WebDriverErrorStatus::UnableToSetCookie)
+                        };
+                        reply.send_or_ignore(result);
+                    },
+                    WebDriverCookieCommand::Delete(name, reply) => {
+                        let result =
+                            delete_and_persist_cookies(http_state, storage_directory, |jar| {
+                                jar.delete_visible_cookies(&url, name.as_deref(), &access);
+                            });
+                        reply
+                            .send_or_ignore(result.map_err(|_| WebDriverErrorStatus::UnknownError));
+                    },
+                }
             },
             CoreResourceMsg::SetCookieForUrl(request, cookie, source, sender) => {
-                self.resource_manager.set_cookie_for_url(
+                self.set_cookie_for_url(
                     &request,
                     cookie.into_inner().to_owned(),
                     source,
@@ -546,27 +845,64 @@ impl ResourceChannelManager {
                     let _ = sender.send(());
                 }
             },
-            CoreResourceMsg::SetCookiesForUrl(request, cookies, source) => {
-                for cookie in cookies {
-                    self.resource_manager.set_cookie_for_url(
-                        &request,
-                        cookie.into_inner(),
-                        source,
-                        http_state,
-                    );
+            CoreResourceMsg::DocumentCookies {
+                url,
+                partition,
+                request,
+            } => {
+                let mut jar = http_state.cookie_jar.write();
+                let access =
+                    CookieAccess::script(partition.as_ref().is_none_or(|key| key.cross_site))
+                        .with_partition(partition);
+                match request {
+                    net_traits::DocumentCookieRequest::Get(reply) => {
+                        jar.remove_expired_cookies_for_url(&url);
+                        reply.send_or_ignore(jar.cookies_for_url(&url, access));
+                    },
+                    net_traits::DocumentCookieRequest::Set(input, reply) => {
+                        if let Some(cookie) = ServoCookie::from_cookie_string(&input, &url, &access)
+                        {
+                            jar.push(cookie, &url, access);
+                        }
+                        reply.send_or_ignore(());
+                    },
                 }
             },
-            CoreResourceMsg::SetCookieForUrlAsync(cookie_store_id, url, cookie, source) => {
-                self.resource_manager.set_cookie_for_url(
-                    &url,
-                    cookie.into_inner().to_owned(),
-                    source,
-                    http_state,
-                );
-                http_state
-                    .cookie_jar
-                    .read()
-                    .send_response(cookie_store_id, CookieData::Set(Ok(())));
+            CoreResourceMsg::CookieStore(token, operation) => {
+                use net_traits::CookieStoreOperation;
+                let mut jar = http_state.cookie_jar.write();
+                let Some((url, access)) = jar.query_target(token) else {
+                    return true;
+                };
+                let data = match operation {
+                    CookieStoreOperation::Get(name) => {
+                        jar.remove_expired_cookies_for_url(&url);
+                        CookieData::Get(
+                            jar.query_visible_cookies(&url, name, access)
+                                .into_iter()
+                                .next()
+                                .map(Serde),
+                        )
+                    },
+                    CookieStoreOperation::GetAll(name) => {
+                        jar.remove_expired_cookies_for_url(&url);
+                        CookieData::GetAll(
+                            jar.query_visible_cookies(&url, name, access)
+                                .into_iter()
+                                .map(Serde)
+                                .collect(),
+                        )
+                    },
+                    CookieStoreOperation::Set(cookie) => {
+                        if let Some(cookie) =
+                            ServoCookie::new_wrapped(cookie.into_inner(), &url, &access)
+                        {
+                            jar.push(cookie, &url, access);
+                        }
+                        CookieData::Set(Ok(()))
+                    },
+                };
+                jar.send_response(token, data);
             },
             CoreResourceMsg::GetCookieStringForUrl(url, consumer, source) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
@@ -582,26 +918,6 @@ impl ResourceChannelManager {
                     .collect();
                 consumer.send_or_ignore(cookies);
             },
-            CoreResourceMsg::GetCookieDataForUrlAsync(cookie_store_id, url, name) => {
-                let mut cookie_jar = http_state.cookie_jar.write();
-                cookie_jar.remove_expired_cookies_for_url(&url);
-                let cookie = cookie_jar
-                    .query_cookies(&url, name)
-                    .into_iter()
-                    .map(Serde)
-                    .next();
-                cookie_jar.send_response(cookie_store_id, CookieData::Get(cookie));
-            },
-            CoreResourceMsg::GetAllCookieDataForUrlAsync(cookie_store_id, url, name) => {
-                let mut cookie_jar = http_state.cookie_jar.write();
-                cookie_jar.remove_expired_cookies_for_url(&url);
-                let cookies = cookie_jar
-                    .query_cookies(&url, name)
-                    .into_iter()
-                    .map(Serde)
-                    .collect();
-                cookie_jar.send_response(cookie_store_id, CookieData::GetAll(cookies));
-            },
             CoreResourceMsg::EmbedderGetCookiesForUrl(operation_id, url, source) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
                 cookie_jar.remove_expired_cookies_for_url(&url);
@@ -615,12 +931,7 @@ impl ResourceChannelManager {
                 );
             },
             CoreResourceMsg::EmbedderSetCookieForUrl(operation_id, url, cookie, source) => {
-                self.resource_manager.set_cookie_for_url(
-                    &url,
-                    cookie.into_inner(),
-                    source,
-                    http_state,
-                );
+                self.set_cookie_for_url(&url, cookie.into_inner(), source, http_state);
                 http_state
                     .embedder_proxy
                     .send(NetToEmbedderMsg::EmbedderCookieOperationResponse(
@@ -628,11 +939,14 @@ impl ResourceChannelManager {
                     ));
             },
             CoreResourceMsg::EmbedderClearCookies(operation_id) => {
-                http_state.cookie_jar.write().clear_storage(None);
+                let result = delete_and_persist_cookies(http_state, storage_directory, |jar| {
+                    jar.clear_storage(None);
+                });
                 http_state
                     .embedder_proxy
-                    .send(NetToEmbedderMsg::EmbedderCookieOperationResponse(
+                    .send(NetToEmbedderMsg::EmbedderCookiesCleared(
                         operation_id,
+                        result,
                     ));
             },
             CoreResourceMsg::EmbedderClearSessionCookies(operation_id) => {
@@ -643,80 +957,129 @@ impl ResourceChannelManager {
                         operation_id,
                     ));
             },
-            CoreResourceMsg::NewCookieListener(cookie_store_id, callback, url) => {
+            CoreResourceMsg::WorkerCookieSubscriptions(key, operation, reply, events) => {
+                let result = http_state
+                    .cookie_jar
+                    .write()
+                    .worker_subscriptions(key, operation, events);
+                let _ = reply.send(result);
+            },
+            CoreResourceMsg::ForgetWorkerCookieSubscriptions(key) => {
                 http_state
                     .cookie_jar
                     .write()
-                    .add_listener(cookie_store_id, url, callback);
+                    .forget_worker_subscriptions(&key);
             },
-            CoreResourceMsg::RemoveCookieListener(cookie_store_id) => {
+            CoreResourceMsg::NewCookieListener(context, callback, reply) => {
+                let mut jar = http_state.cookie_jar.write();
+                let token = jar.add_listener(context, callback);
+                if reply.send(token).is_err() {
+                    jar.remove_listener(token);
+                }
+            },
+            CoreResourceMsg::RemoveCookieListener(token) => {
+                http_state.cookie_jar.write().remove_listener(token);
+            },
+            CoreResourceMsg::SetNetworkDocumentContext(token, context, ready) => {
+                let network_token = context.as_ref().map(|_| token);
+                let allows_browser_internals = context
+                    .as_ref()
+                    .is_some_and(|document| document.allows_browser_internals);
                 http_state
-                    .cookie_jar
-                    .write()
-                    .remove_listener(cookie_store_id);
+                    .preloaded_resources
+                    .lock()
+                    .unwrap()
+                    .set_document(token, context);
+                if let Some((page_metadata_token, ready)) = ready {
+                    let _ = ready.send(Some(net_traits::request::DocumentGrant {
+                        token: network_token,
+                        page_metadata_token,
+                        allows_browser_internals,
+                    }));
+                }
             },
-            CoreResourceMsg::NetworkMediator(mediator_chan, origin) => {
-                self.resource_manager
-                    .sw_managers
-                    .insert(origin, mediator_chan);
+            CoreResourceMsg::SetDocumentWorker(token, route) => {
+                http_state
+                    .preloaded_resources
+                    .lock()
+                    .unwrap()
+                    .set_controller(token, route);
+            },
+            CoreResourceMsg::RevokeDocumentResources(token) => {
+                self.filemanager
+                    .revoke_client(net_traits::filemanager_thread::BlobClient::Document(token));
+                http_state.cookie_jar.write().revoke_document(token);
+                http_state.preloaded_resources.lock().unwrap().revoke(token);
+            },
+            CoreResourceMsg::SetNetworkWorkerContext(token, context, ready) => {
+                let revoking = context.is_none();
+                http_state
+                    .preloaded_resources
+                    .lock()
+                    .unwrap()
+                    .set_worker(token, context);
+                let abandoned = ready.is_some_and(|ready| ready.send(()).is_err());
+                if abandoned {
+                    http_state
+                        .preloaded_resources
+                        .lock()
+                        .unwrap()
+                        .set_worker(token, None);
+                }
+                if revoking || abandoned {
+                    self.filemanager
+                        .revoke_client(net_traits::filemanager_thread::BlobClient::Worker(token));
+                }
             },
             CoreResourceMsg::ListCookies(sender) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
                 cookie_jar.remove_all_expired_cookies();
-                sender.send_or_ignore(cookie_jar.cookie_site_descriptors());
-            },
-            CoreResourceMsg::GetHistoryState(history_state_id, consumer) => {
-                let history_states = http_state.history_states.read();
-                consumer.send_or_ignore(history_states.get(&history_state_id).cloned());
-            },
-            CoreResourceMsg::SetHistoryState(history_state_id, structured_data) => {
-                let mut history_states = http_state.history_states.write();
-                history_states.insert(history_state_id, structured_data);
-            },
-            CoreResourceMsg::RemoveHistoryStates(states_to_remove) => {
-                let mut history_states = http_state.history_states.write();
-                for history_state in states_to_remove {
-                    history_states.remove(&history_state);
-                }
+                let result = if cookie_jar.unreadable_profile {
+                    Err(net_traits::SiteDataError::Storage)
+                } else {
+                    Ok(cookie_jar.cookie_site_descriptors())
+                };
+                sender.send_or_ignore(result);
             },
             CoreResourceMsg::GetCacheEntries(sender) => {
                 sender.send_or_ignore(http_state.http_cache.cache_entry_descriptors());
             },
             CoreResourceMsg::ClearCache(sender) => {
-                http_state.http_cache.clear();
+                let result = http_state.http_cache.clear();
                 if let Some(sender) = sender {
-                    sender.send_or_ignore(());
+                    sender.send_or_ignore(result);
                 }
             },
-            CoreResourceMsg::ToFileManager(msg) => self.resource_manager.filemanager.handle(msg),
-            CoreResourceMsg::TotalSizeOfInFlightKeepAliveRecords(pipeline_id, sender) => {
-                let total = self
-                    .resource_manager
-                    .in_flight_keep_alive_records
+            CoreResourceMsg::ToFileManager(msg) => self.filemanager.handle(msg),
+            CoreResourceMsg::ClientFileManager(client, msg) => {
+                let owner = http_state
+                    .preloaded_resources
                     .lock()
-                    .get(&pipeline_id)
-                    .map(|records| {
-                        records
-                            .iter()
-                            .map(|record| record.keep_alive_body_length)
-                            .sum()
+                    .unwrap()
+                    .blob_owner(client)
+                    .cloned();
+                if let Some(owner) = owner
+                    && msg.origin().is_some_and(|origin| {
+                        *origin == owner.origin || (!origin.is_tuple() && !owner.origin.is_tuple())
                     })
-                    .unwrap_or_default();
+                {
+                    self.filemanager.for_client(client, &owner).handle(msg);
+                } else {
+                    self.filemanager.deny(msg);
+                }
+            },
+            CoreResourceMsg::TotalSizeOfInFlightKeepAliveRecords(pipeline_id, sender) => {
+                let total = http_state.in_flight_keep_alive_records.total(pipeline_id);
                 sender.send_or_ignore(total);
             },
             CoreResourceMsg::Exit(sender) => {
-                let auth_cache = http_state.auth_cache.read();
-                servo_base::write_json_to_file(
-                    &*auth_cache,
-                    &self.storage_directory,
-                    "auth_cache.json",
-                );
-                let jar = http_state.cookie_jar.read();
-                servo_base::write_json_to_file(&*jar, &self.storage_directory, "cookie_jar.json");
+                if let Err(error) = http_state.cookie_jar.read().persist(storage_directory) {
+                    log::warn!("Could not save cookie profile ({:?})", error.kind());
+                }
                 let hsts = http_state.hsts_list.read();
-                servo_base::write_json_to_file(&*hsts, &self.storage_directory, "hsts_list.json");
+                servo_base::write_json_to_file(&*hsts, storage_directory, "hsts_list.json");
 
-                self.resource_manager.exit();
+                self.exit();
 
                 let _ = sender.send(());
                 return false;
@@ -729,33 +1092,12 @@ impl ResourceChannelManager {
                 })
             },
             // Ignore these messages as they are only sent on very specific channels.
-            CoreResourceMsg::CollectMemoryReport(_) |
-            CoreResourceMsg::RevokeTokenForFile(..) |
-            CoreResourceMsg::RefreshTokenForFile(..) => {},
+            CoreResourceMsg::CollectMemoryReport(_)
+            | CoreResourceMsg::RevokeTokenForFile(..)
+            | CoreResourceMsg::RefreshTokenForFile(..) => {},
         }
         true
     }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
-pub struct AuthCacheEntry {
-    pub user_name: String,
-    pub password: String,
-}
-
-impl Default for AuthCache {
-    fn default() -> Self {
-        Self {
-            version: 1,
-            entries: HashMap::new(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
-pub struct AuthCache {
-    pub version: u32,
-    pub entries: HashMap<String, AuthCacheEntry>,
 }
 
 #[cfg(feature = "devtools")]
@@ -765,20 +1107,17 @@ type DevtoolsMessage = devtools_traits::DevtoolsControlMsg;
 type DevtoolsMessage = ();
 
 pub struct CoreResourceManager {
+    #[cfg(feature = "devtools")]
     devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
-    sw_managers: HashMap<ImmutableOrigin, GenericSender<CustomResponseMediator>>,
     filemanager: FileManager,
     request_interceptor: RequestInterceptor,
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
-    preloaded_resources: SharedPreloadedResources,
-    /// <https://fetch.spec.whatwg.org/#concept-fetch-record>
-    in_flight_keep_alive_records: SharedInflightKeepAliveRecords,
 }
 
 impl CoreResourceManager {
     pub fn new(
-        devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
+        _devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
         _profiler_chan: ProfilerChan,
         embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
         ca_certificates: CACertificates<'static>,
@@ -786,36 +1125,12 @@ impl CoreResourceManager {
         blob_token_communicator: Arc<Mutex<BlobTokenCommunicator>>,
     ) -> CoreResourceManager {
         CoreResourceManager {
-            devtools_sender,
-            sw_managers: Default::default(),
+            #[cfg(feature = "devtools")]
+            devtools_sender: _devtools_sender,
             filemanager: FileManager::new(embedder_proxy.clone(), blob_token_communicator),
             request_interceptor: RequestInterceptor::new(embedder_proxy),
             ca_certificates,
             ignore_certificate_errors,
-            preloaded_resources: Default::default(),
-            in_flight_keep_alive_records: Default::default(),
-        }
-    }
-
-    fn handle_preloaded_response(
-        preloaded_resources: SharedPreloadedResources,
-        preload_id: PreloadId,
-        response: Response,
-    ) {
-        // https://html.spec.whatwg.org/multipage/#preload
-        // Step 11.1. If bodyBytes is a byte sequence, then set response's body to bodyBytes as a body.
-        // Step 11.2. Otherwise, set response to a network error.
-        let response = response
-            .get_network_error()
-            .map(|_| {
-                Response::network_error(NetworkError::ResourceLoadError("Failed to preload".into()))
-            })
-            .unwrap_or(response);
-        let mut preloaded_resources = preloaded_resources.lock().unwrap();
-        // Step 11.5. If entry's on response available is null, then set entry's response to response;
-        // otherwise call entry's on response available given response.
-        if let Some(entry) = preloaded_resources.get_mut(&preload_id) {
-            entry.with_response(response);
         }
     }
 
@@ -828,20 +1143,17 @@ impl CoreResourceManager {
         &mut self,
         request: &ServoUrl,
         cookie: Cookie<'static>,
-        source: CookieSource,
+        access: impl Into<CookieAccess>,
         http_state: &Arc<HttpState>,
-    ) {
-        if let Some(cookie) = ServoCookie::new_wrapped(cookie, request, source) {
-            let mut cookie_jar = http_state.cookie_jar.write();
-            cookie_jar.push(cookie, request, source)
-        }
+    ) -> bool {
+        let access = access.into();
+        ServoCookie::new_wrapped(cookie, request, &access)
+            .is_some_and(|cookie| http_state.cookie_jar.write().push(cookie, request, access))
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn fetch<Target: 'static + FetchTaskTarget + Send>(
         &self,
-        request_builder: RequestBuilder,
-        res_init_: Option<ResponseInit>,
+        mut request_builder: RequestBuilder,
         mut sender: Target,
         http_state: &Arc<HttpState>,
         cancellation_listener: Arc<CancellationListener>,
@@ -851,51 +1163,105 @@ impl CoreResourceManager {
         let http_state = http_state.clone();
         #[cfg(feature = "devtools")]
         let devtools_chan = self.devtools_sender.clone();
-        let filemanager = self.filemanager.clone();
+        let mut filemanager = self.filemanager.clone();
         let request_interceptor = self.request_interceptor.clone();
 
-        let timing_type = match request_builder.destination {
-            Destination::Document => ResourceTimingType::Navigation,
-            _ => ResourceTimingType::Resource,
-        };
-
+        let worker_navigation = request_builder
+            .navigation_controller
+            .as_ref()
+            .map(|_| request_builder.id);
+        if let Some((worker, route)) = request_builder.navigation_controller.take() {
+            http_state
+                .preloaded_resources
+                .lock()
+                .unwrap()
+                .set_navigation_controller(request_builder.id, worker, route);
+        }
+        if let Some(source) = request_builder.file_navigation {
+            http_state
+                .preloaded_resources
+                .lock()
+                .unwrap()
+                .prepare_file_navigation(request_builder.id, &request_builder.url, source);
+        }
+        let blob_navigation = request_builder.blob_navigation;
+        if let Some(source) = blob_navigation {
+            use net_traits::filemanager_thread::BlobClient;
+            use net_traits::request::LocalNavigationSource;
+            let claim = match source {
+                LocalNavigationSource::Selected => {
+                    filemanager.navigation_claim(&request_builder.url, None)
+                },
+                LocalNavigationSource::FromDocument(token) => {
+                    let registry = http_state.preloaded_resources.lock().unwrap();
+                    registry
+                        .blob_owner(BlobClient::Document(token))
+                        .and_then(|owner| {
+                            filemanager.navigation_claim(&request_builder.url, Some(owner))
+                        })
+                },
+                LocalNavigationSource::Denied => None,
+            };
+            let url = request_builder.url.url();
+            request_builder.url = if let Some((owner, guard)) = claim {
+                filemanager = owner;
+                net_traits::blob_url_store::UrlWithBlobClaim::new(url, Some(guard))
+            } else {
+                net_traits::blob_url_store::UrlWithBlobClaim::new(url, None)
+            };
+        }
         let request = request_builder.build();
         let url = request.current_url();
 
-        // In the case of a valid blob URL, acquiring a token granting access to a file,
-        // regardless if the URL is revoked after token acquisition.
-        //
-        // Ideally all callers should have claimed the blob entry themselves, but we're not there
-        // yet.
-        let (file_token, blob_url_file_id) = match url.scheme() {
-            "blob" => {
-                if let Some(token) = request.current_url_with_blob_claim().token() {
-                    (FileTokenCheck::Required(token.token), Some(token.file_id))
-                } else if let Ok(id) = parse_blob_url(&url) {
-                    // See https://github.com/servo/servo/issues/25226
-                    log::warn!(
-                        "Failed to claim blob URL entry of valid blob URL before passing it to `net`. This causes race conditions."
-                    );
-                    (self.filemanager.get_token_for_file(&id, false), Some(id))
+        let mut has_owner = !request.require_network_client;
+        if url.scheme() == "blob"
+            && request.require_network_client
+            && let Some(client) = request.client.as_ref()
+            && let Some(owner) = http_state
+                .preloaded_resources
+                .lock()
+                .unwrap()
+                .owner(&request)
+                .cloned()
+        {
+            let source = net_traits::filemanager_thread::BlobClient::from_tokens(
+                client.network_document_token,
+                client.network_worker_token,
+            );
+            filemanager = filemanager.for_client(source, &owner);
+            has_owner = true;
+        }
+        let (file_token, blob_url_file_id) = if url.scheme() == "blob" {
+            if has_owner && let Some(token) = request.current_url_with_blob_claim().token() {
+                let check = FileTokenCheck::Required(token.token);
+                if filemanager.accepts_claim(&token.file_id, &check, &token.origin) {
+                    (check, Some(token.file_id))
                 } else {
                     (FileTokenCheck::ShouldFail, None)
                 }
-            },
-            _ => (FileTokenCheck::NotRequired, None),
+            } else if !request.require_network_client
+                && blob_navigation.is_none()
+                && let Ok(id) = parse_blob_url(&url)
+            {
+                (filemanager.get_token_for_file(&id, &url.origin()), Some(id))
+            } else {
+                (FileTokenCheck::ShouldFail, None)
+            }
+        } else {
+            (FileTokenCheck::NotRequired, None)
         };
 
         let ca_certificates = self.ca_certificates.clone();
         let ignore_certificate_errors = self.ignore_certificate_errors;
-        let in_flight_keep_alive_records = self.in_flight_keep_alive_records.clone();
-        let preloaded_resources = self.preloaded_resources.clone();
-        if let Some(ref preload_id) = request.preload_id {
-            let mut preloaded_resources = self.preloaded_resources.lock().unwrap();
-            let entry = PreloadEntry::new(request.integrity_metadata.clone());
-            preloaded_resources.insert(preload_id.clone(), entry);
-        }
+        let in_flight_keep_alive_records = http_state.in_flight_keep_alive_records.clone();
+        let preloaded_resources = http_state.preloaded_resources.clone();
+        let preload_sender = if request.preload_id.is_some() {
+            preloaded_resources.lock().unwrap().register(&request)
+        } else {
+            None
+        };
 
         spawn_task(async move {
-            // XXXManishearth: Check origin against pipeline id (also ensure that the mode is allowed)
             // todo load context / mimesniff in fetch
             // todo referrer policy?
             // todo service worker stuff
@@ -906,49 +1272,35 @@ impl CoreResourceManager {
                 devtools_chan,
                 filemanager,
                 file_token,
-                request_interceptor: Arc::new(TokioMutex::new(request_interceptor)),
+                request_interceptor,
                 cancellation_listener,
                 backpressure_listener,
                 protocols,
                 websocket_chan: None,
                 ca_certificates,
                 ignore_certificate_errors,
-                preloaded_resources: preloaded_resources.clone(),
+                preloaded_resources,
                 in_flight_keep_alive_records,
             };
 
-            match res_init_ {
-                Some(res_init) => {
-                    let response = Response::from_init(res_init, timing_type);
-
-                    let timing = ResourceFetchTiming::new(request.timing_type()).into();
-                    let mut fetch_params = FetchParams::new(request, timing);
-                    let mut request_body_stream_closer =
-                        AutoRequestBodyStreamCloser::new(fetch_params.request.body.as_ref());
-                    let response = http_redirect_fetch(
-                        &mut fetch_params,
-                        response,
-                        true,
-                        &mut sender,
-                        &mut None,
-                        &context,
-                    )
-                    .await;
-                    if transfers_request_body_stream_to_later_manual_redirect(
-                        &fetch_params.request,
-                        &response,
-                    ) {
-                        request_body_stream_closer.disarm();
-                    }
-                },
-                None => {
-                    let preload_id = request.preload_id.clone();
-                    let response = fetch(request, &mut sender, &context).await;
-                    if let Some(preload_id) = preload_id {
-                        Self::handle_preloaded_response(preloaded_resources, preload_id, response);
-                    }
-                },
-            };
+            let response = fetch(request, &mut sender, &context).await;
+            if let Some(id) = worker_navigation {
+                context
+                    .preloaded_resources
+                    .lock()
+                    .unwrap()
+                    .finish_worker_navigation(id);
+            }
+            if let Some(sender) = preload_sender {
+                let response = if response.get_network_error().is_some() {
+                    Response::network_error(NetworkError::ResourceLoadError(
+                        "Failed to preload".into(),
+                    ))
+                } else {
+                    response
+                };
+                let _ = sender.send(response);
+            }
 
             // Remove token after fetch.
             if let Some(id) = blob_url_file_id.as_ref() {
@@ -962,7 +1314,7 @@ impl CoreResourceManager {
     /// <https://websockets.spec.whatwg.org/#concept-websocket-establish>
     fn websocket_connect(
         &self,
-        mut request: RequestBuilder,
+        request: RequestBuilder,
         event_sender: ProfileGenericCallback<WebSocketNetworkEvent>,
         action_receiver: CallbackSetter<WebSocketDomAction>,
         http_state: &Arc<HttpState>,
@@ -977,25 +1329,13 @@ impl CoreResourceManager {
 
         let ca_certificates = self.ca_certificates.clone();
         let ignore_certificate_errors = self.ignore_certificate_errors;
-        let in_flight_keep_alive_records = self.in_flight_keep_alive_records.clone();
-        let preloaded_resources = self.preloaded_resources.clone();
+        let in_flight_keep_alive_records = http_state.in_flight_keep_alive_records.clone();
+        let preloaded_resources = http_state.preloaded_resources.clone();
 
         spawn_task(async move {
             let mut event_sender = event_sender;
 
-            // Let requestURL be a copy of url, with its scheme set to "http", if url’s scheme is
-            // "ws"; otherwise to "https"
-            let scheme = match request.url.scheme() {
-                "ws" => "http",
-                _ => "https",
-            };
-            request
-                .url
-                .as_mut_url()
-                .set_scheme(scheme)
-                .unwrap_or_else(|_| panic!("Can't set scheme to {scheme}"));
-
-            match create_handshake_request(request, http_state.clone()) {
+            match create_handshake_request(request) {
                 Ok(request) => {
                     let context = FetchContext {
                         state: http_state,
@@ -1004,7 +1344,7 @@ impl CoreResourceManager {
                         devtools_chan,
                         filemanager,
                         file_token: FileTokenCheck::NotRequired,
-                        request_interceptor: Arc::new(TokioMutex::new(request_interceptor)),
+                        request_interceptor,
                         cancellation_listener,
                         backpressure_listener: Default::default(),
                         protocols: protocols.clone(),
@@ -1025,5 +1365,265 @@ impl CoreResourceManager {
                 },
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod profile_control_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_document_load_carries_navigation_diagnostics() {
+        use net_traits::request::{Destination, Referrer, RequestMode};
+        use servo_base::generic_channel::GenericCallback;
+
+        let mut request = RequestBuilder::new(
+            None,
+            net_traits::blob_url_store::UrlWithBlobClaim::for_url(
+                servo_url::ServoUrl::parse("about:blank").unwrap(),
+            )
+            .unwrap(),
+            Referrer::NoReferrer,
+        )
+        .mode(RequestMode::Navigate);
+        request.crash = Some("navigation diagnostic".into());
+        request.user_activation = true;
+        request.reload_navigation = true;
+        let (reply, _responses) = GenericCallback::new_blocking().unwrap();
+        let (asset_reply, _asset_responses) = GenericCallback::new_blocking().unwrap();
+        let event_sender = ProfileGenericCallback::new(|_| {}).unwrap();
+        let (_actions, action_receiver) = generic_channel::lazy_callback();
+        for (channels, destination, navigation) in [
+            (
+                FetchChannels::ResponseMsg(reply, None),
+                Destination::Document,
+                true,
+            ),
+            (
+                FetchChannels::ResponseMsg(asset_reply, None),
+                Destination::Image,
+                false,
+            ),
+            (FetchChannels::Prefetch, Destination::Document, false),
+            (
+                FetchChannels::WebSocket {
+                    event_sender,
+                    action_receiver,
+                },
+                Destination::Document,
+                false,
+            ),
+        ] {
+            let mut message = CoreResourceMsg::Fetch(
+                Box::new(request.clone().destination(destination)),
+                channels,
+            );
+            assert!(prepare_content_message(&mut message));
+            let CoreResourceMsg::Fetch(prepared, _) = message else {
+                unreachable!()
+            };
+            assert_eq!(
+                prepared.crash.as_deref(),
+                navigation.then_some("navigation diagnostic")
+            );
+            assert_eq!(prepared.user_activation, navigation);
+            assert_eq!(prepared.reload_navigation, navigation);
+        }
+    }
+
+    #[test]
+    fn content_fetch_keeps_author_headers_and_leaves_cookie_selection_to_the_network() {
+        use http::header::{self, HeaderValue};
+        use net_traits::request::{Referrer, RequestMode, ResponseTainting};
+
+        let mut request = RequestBuilder::new(
+            None,
+            net_traits::blob_url_store::UrlWithBlobClaim::from_url_without_having_claimed_blob(
+                servo_url::ServoUrl::parse("https://example.test/").unwrap(),
+            ),
+            Referrer::NoReferrer,
+        )
+        .mode(RequestMode::CorsMode);
+        request.url_list.push(request.url.clone());
+        request.response_tainting = ResponseTainting::Opaque;
+        request.crash = Some("navigation diagnostic".into());
+        request.user_activation = true;
+        request.reload_navigation = true;
+        request.history_navigation = true;
+        request.navigation_cookie_partition = net_traits::CookiePartitionKey::new(
+            &net_traits::pub_domains::Site::from_origin(&request.url.origin()),
+            true,
+        );
+        assert!(request.navigation_cookie_partition.is_some());
+        for name in [
+            "cookie",
+            "cookie2",
+            "proxy-authorization",
+            "origin",
+            "referer",
+            "sec-fetch-user",
+            "host",
+            "content-length",
+            "authorization",
+            "x-application",
+        ] {
+            request
+                .headers
+                .append(name, HeaderValue::from_static("fixture"));
+        }
+        request
+            .headers
+            .append(header::COOKIE, HeaderValue::from_static("second"));
+        request
+            .headers
+            .append("x-http-method", HeaderValue::from_static("PATCH"));
+        request
+            .headers
+            .append("x-http-method", HeaderValue::from_static("get, TrAcE"));
+        request
+            .headers
+            .insert("x-method-override", HeaderValue::from_static("PATCH"));
+        let mut message = CoreResourceMsg::Fetch(Box::new(request), FetchChannels::Prefetch);
+        assert!(prepare_content_message(&mut message));
+        let CoreResourceMsg::Fetch(request, _) = message else {
+            unreachable!()
+        };
+        assert_eq!(request.headers.len(), 3);
+        assert!(request.url_list.is_empty());
+        assert_eq!(request.response_tainting, ResponseTainting::Basic);
+        assert!(request.crash.is_none());
+        assert!(!request.user_activation);
+        assert!(!request.reload_navigation);
+        assert!(!request.history_navigation);
+        assert!(request.navigation_cookie_partition.is_none());
+        assert_eq!(request.headers[header::AUTHORIZATION], "fixture");
+        assert_eq!(request.headers["x-application"], "fixture");
+        assert_eq!(request.headers["x-method-override"], "PATCH");
+        let mut method = request;
+        for name in ["CONNECT", "track", "TrAcE"] {
+            method.method = name.parse().unwrap();
+            let mut message = CoreResourceMsg::Fetch(method.clone(), FetchChannels::Prefetch);
+            assert!(!prepare_content_message(&mut message));
+        }
+    }
+
+    #[test]
+    fn content_request_modes_enforce_method_cache_body_and_header_limits() {
+        use http::{Method, header};
+        use net_traits::request::{
+            BodySource, CacheMode, CredentialsMode, Destination, Referrer, RequestBody, RequestMode,
+        };
+
+        let base = RequestBuilder::new(
+            None,
+            net_traits::blob_url_store::UrlWithBlobClaim::for_url(
+                ServoUrl::parse("https://request.test/").unwrap(),
+            )
+            .unwrap(),
+            Referrer::NoReferrer,
+        );
+        let prepare = |request: RequestBuilder| {
+            let mut msg = CoreResourceMsg::Fetch(Box::new(request), FetchChannels::Prefetch);
+            if !prepare_content_message(&mut msg) {
+                return None;
+            }
+            let CoreResourceMsg::Fetch(request, _) = msg else {
+                unreachable!()
+            };
+            Some(request)
+        };
+        for (mode, accepted) in [(RequestMode::NoCors, false), (RequestMode::CorsMode, true)] {
+            let mut request = base.clone().mode(mode).method(Method::PUT);
+            request.user_activation = true;
+            request.reload_navigation = true;
+            request.history_navigation = true;
+            let result = prepare(request);
+            assert_eq!(result.is_some(), accepted);
+            if let Some(request) = result {
+                assert!(request.unsafe_request);
+                assert!(
+                    !request.user_activation
+                        && !request.reload_navigation
+                        && !request.history_navigation
+                );
+            }
+        }
+        let mut cors = base.clone().mode(RequestMode::CorsMode);
+        cors.headers
+            .insert("x-application", "value".parse().unwrap());
+        assert!(prepare(cors).unwrap().unsafe_request);
+        let cached = base.clone().cache_mode(CacheMode::OnlyIfCached);
+        assert!(prepare(cached.clone().mode(RequestMode::CorsMode)).is_none());
+        assert!(prepare(cached.mode(RequestMode::SameOrigin)).is_some());
+        for method in [Method::GET, Method::HEAD, Method::POST] {
+            let (sender, _receiver) = ipc_channel::ipc::channel().unwrap();
+            let request = base
+                .clone()
+                .method(method.clone())
+                .body(Some(RequestBody::new(sender, BodySource::Object, Some(0))));
+            assert_eq!(prepare(request).is_some(), method == Method::POST);
+        }
+        let mut request = base.clone();
+        request
+            .headers
+            .append(header::ACCEPT, "a".repeat(125).parse().unwrap());
+        request.headers.append(header::ACCEPT, "b".parse().unwrap());
+        assert!(prepare(request.clone()).is_some());
+        request.headers.append(header::ACCEPT, "".parse().unwrap());
+        assert!(prepare(request).is_none());
+        let mut request = base.clone();
+        request
+            .headers
+            .insert(header::RANGE, "bytes=0-".parse().unwrap());
+        assert!(prepare(request.clone()).is_some());
+        request
+            .headers
+            .append(header::RANGE, "bytes=20-".parse().unwrap());
+        assert!(prepare(request).is_none());
+        let mut report = base.method(Method::POST).destination(Destination::Report);
+        report.headers.insert(
+            header::CONTENT_TYPE,
+            "application/csp-report".parse().unwrap(),
+        );
+        assert!(prepare(report.clone()).is_some());
+        assert!(prepare(report.clone().credentials_mode(CredentialsMode::Include)).is_none());
+        assert!(prepare(report.clone().destination(Destination::None)).is_none());
+        report
+            .headers
+            .insert("x-application", "fixture".parse().unwrap());
+        assert!(prepare(report).is_none());
+    }
+
+    #[test]
+    fn certificate_approval_requires_the_browser_network_port() {
+        let reply = servo_base::generic_channel::GenericCallback::new(|_| {}).unwrap();
+        let mut message = CoreResourceMsg::ApproveCertificate(
+            servo_base::id::TEST_PIPELINE_ID,
+            uuid::Uuid::new_v4(),
+            reply,
+        );
+        assert!(!prepare_content_message(&mut message));
+    }
+
+    #[test]
+    fn request_controls_are_independent_for_the_same_id_in_two_profiles() {
+        let request = RequestId(uuid::Uuid::new_v4());
+        let mut ordinary = RequestControls::default();
+        let mut private = RequestControls::default();
+        let running = ordinary.get_or_create_cancellation_listener(request);
+        let other = private.get_or_create_cancellation_listener(request);
+        private.cancellation_listener(request).unwrap().cancel();
+        assert!(other.cancelled());
+        assert!(!running.cancelled());
+
+        let ordinary_bytes = ordinary.create_backpressure_channel(request, 4);
+        let private_bytes = private.create_backpressure_channel(request, 8);
+        private
+            .backpressure_sender(request)
+            .unwrap()
+            .send(16)
+            .unwrap();
+        assert_eq!(*private_bytes.borrow(), 16);
+        assert_eq!(*ordinary_bytes.borrow(), 4);
     }
 }

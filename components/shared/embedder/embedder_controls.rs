@@ -144,7 +144,7 @@ pub struct ContextMenuElementInformation {
 /// Request to present an IME to the user when an editable element is focused. If `type` is
 /// [`InputMethodType::Text`], then the `text` parameter specifies the pre-existing text content and
 /// `insertion_point` the zero-based index into the string of the insertion point.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct InputMethodRequest {
     pub input_method_type: InputMethodType,
     pub text: String,
@@ -153,10 +153,50 @@ pub struct InputMethodRequest {
     pub allow_virtual_keyboard: bool,
 }
 
+impl InputMethodType {
+    /// Password editors expose their purpose to the input method, without the
+    /// existing characters or the cursor offset. Read other editors on demand.
+    pub fn editing_context(
+        self,
+        read: impl FnOnce() -> (String, Option<u32>),
+    ) -> (String, Option<u32>) {
+        if self == Self::Password {
+            return (String::new(), None);
+        }
+        read()
+    }
+}
+
+impl std::fmt::Debug for InputMethodRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InputMethodRequest")
+            .field("input_method_type", &self.input_method_type)
+            .field("multiline", &self.multiline)
+            .field("allow_virtual_keyboard", &self.allow_virtual_keyboard)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Filter for file selection;
 /// the `String` content is expected to be extension (e.g, "doc", without the prefixing ".")
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct FilterPattern(pub String);
+
+/// Paths approved by the browser for one live file-input request. This type
+/// stays on the trusted side of the renderer boundary.
+pub struct ApprovedFileSelection {
+    pub paths: Vec<PathBuf>,
+    pub active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub type FileSelectionToken = uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub enum FileSelectionSource {
+    Native,
+    TestingApi,
+    WebDriver(Option<FileSelectionToken>),
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct FilePickerRequest {
@@ -164,7 +204,7 @@ pub struct FilePickerRequest {
     pub current_paths: Vec<PathBuf>,
     pub filter_patterns: Vec<FilterPattern>,
     pub allow_select_multiple: bool,
-    pub accept_current_paths_for_testing: bool,
+    pub selection_source: FileSelectionSource,
     /// <https://wicg.github.io/entries-api/#html-forms>
     /// To reflect `webkidirectory` flag.
     pub select_directory: bool,
@@ -239,4 +279,26 @@ pub enum ConfirmResponse {
 pub enum PromptResponse {
     Ok(String),
     Cancel,
+}
+
+#[cfg(test)]
+mod input_method_tests {
+    use super::*;
+
+    #[test]
+    fn password_context_is_never_read_and_ime_diagnostics_omit_editable_values() {
+        let context = InputMethodType::Password.editing_context(|| panic!("read password context"));
+        assert_eq!(context, (String::new(), None));
+        let request = InputMethodRequest {
+            input_method_type: InputMethodType::Text,
+            text: "private-edit-fixture".into(),
+            insertion_point: Some(7),
+            multiline: false,
+            allow_virtual_keyboard: true,
+        };
+        let diagnostic = format!("{request:?}");
+        assert!(diagnostic.contains("Text"));
+        assert!(!diagnostic.contains(&request.text));
+        assert!(!diagnostic.contains("insertion_point"));
+    }
 }

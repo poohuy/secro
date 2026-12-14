@@ -4,9 +4,8 @@
 
 //! Utilities to throw exceptions from Rust bindings.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::ptr::NonNull;
-use std::slice::from_raw_parts;
 
 #[cfg(feature = "js_backtrace")]
 use backtrace::Backtrace;
@@ -261,29 +260,26 @@ impl ErrorInfo {
                 return None;
             }
             let report = report.report_;
-            let filename = {
-                let filename = unsafe { (*report)._base.filename.data_ as *const u8 };
-                if !filename.is_null() {
-                    let filename = unsafe {
-                        let length = (0..).find(|idx| *filename.offset(*idx) == 0).unwrap();
-                        from_raw_parts(filename, length as usize)
-                    };
-                    String::from_utf8_lossy(filename).into_owned()
-                } else {
-                    "none".to_string()
-                }
+            // The borrowed report owns both NUL-terminated strings during this callback.
+            let filename = unsafe { (*report)._base.filename.data_ };
+            let filename = if filename.is_null() {
+                "none".to_string()
+            } else {
+                unsafe { CStr::from_ptr(filename.cast()) }
+                    .to_string_lossy()
+                    .into_owned()
             };
 
             let lineno = unsafe { (*report)._base.lineno };
             let column = unsafe { (*report)._base.column._base };
 
-            let message = {
-                let message = unsafe { (*report)._base.message_.data_ as *const u8 };
-                let message = unsafe {
-                    let length = (0..).find(|idx| *message.offset(*idx) == 0).unwrap();
-                    from_raw_parts(message, length as usize)
-                };
-                String::from_utf8_lossy(message).into_owned()
+            let message = unsafe { (*report)._base.message_.data_ };
+            let message = if message.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(message.cast()) }
+                    .to_string_lossy()
+                    .into_owned()
             };
 
             Some(ErrorInfo {

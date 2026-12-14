@@ -6,13 +6,11 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::ptr::NonNull;
 
-use cookie::Cookie;
 use embedder_traits::{
     CustomHandlersAutomationMode, JSValue, JavaScriptEvaluationError,
     JavaScriptEvaluationResultSerializationError, WebDriverFrameId, WebDriverJSResult,
 };
 use euclid::default::{Point2D, Rect, Size2D};
-use hyper_serde::Serde;
 use js::context::JSContext;
 use js::conversions::{FromJSValConvertible, jsstr_to_string};
 use js::gc::RootedVec;
@@ -23,8 +21,6 @@ use js::rust::wrappers2::{
     IsArgumentsObject, JS_CallFunctionName, JS_HasOwnProperty, JS_TypeOfValue,
 };
 use js::rust::{HandleObject, HandleValue, IdVector};
-use net_traits::CookieSource::{HTTP, NonHTTP};
-use net_traits::CoreResourceMsg::{DeleteCookie, DeleteCookies, GetCookiesForUrl, SetCookieForUrl};
 use script_bindings::codegen::GenericBindings::PermissionStatusBinding::{
     PermissionName, PermissionState,
 };
@@ -37,7 +33,7 @@ use script_bindings::js::{
 use script_bindings::num::Finite;
 use script_bindings::reflector::DomObject;
 use script_bindings::settings_stack::run_a_script;
-use servo_base::generic_channel::{self, GenericOneshotSender, GenericSend, GenericSender};
+use servo_base::generic_channel::{GenericOneshotSender, GenericSender};
 use servo_base::id::{BrowsingContextId, PipelineId};
 use servo_config::pref;
 use webdriver::command::SetPermissionState;
@@ -249,7 +245,7 @@ pub(crate) fn handle_get_known_element(
 }
 
 /// <https://w3c.github.io/webdriver/#dfn-get-a-known-element>
-fn get_known_element(
+pub(super) fn get_known_element(
     documents: &DocumentCollection,
     pipeline: PipelineId,
     node_id: String,
@@ -1193,6 +1189,7 @@ fn handle_send_keys_file(
     cx: &mut JSContext,
     file_input: &HTMLInputElement,
     text: &str,
+    file_selection: Option<embedder_traits::FileSelectionToken>,
     reply_sender: GenericSender<Result<bool, ErrorStatus>>,
 ) {
     // Step 1. Let files be the result of splitting text
@@ -1232,7 +1229,7 @@ fn handle_send_keys_file(
     //
     // Do not reply to the response yet, as we are waiting for the files to arrive
     // asynchronously.
-    file_input.select_files_for_webdriver(cx, files, reply_sender);
+    file_input.select_files_for_webdriver(cx, files, file_selection, reply_sender);
 }
 
 /// We have verify previously that input element is not textual.
@@ -1281,22 +1278,12 @@ fn handle_send_keys_non_typeable(
 /// composition event is still needed or not.
 pub(crate) fn handle_will_send_keys(
     cx: &mut JSContext,
-    documents: &DocumentCollection,
-    pipeline: PipelineId,
-    element_id: String,
+    element: &Element,
     text: String,
     strict_file_interactability: bool,
+    file_selection: Option<embedder_traits::FileSelectionToken>,
     reply: GenericSender<Result<bool, ErrorStatus>>,
 ) {
-    // Set 5. Let element be the result of trying to get a known element.
-    let element = match get_known_element(documents, pipeline, element_id) {
-        Ok(element) => element,
-        Err(error) => {
-            let _ = reply.send(Err(error));
-            return;
-        },
-    };
-
     let input_element = element.downcast::<HTMLInputElement>();
     let mut element_has_focus = false;
 
@@ -1308,7 +1295,7 @@ pub(crate) fn handle_will_send_keys(
     // Step 7. If file is false or the session's strict file interactability
     if !is_file_input || strict_file_interactability {
         // Step 7.1. Scroll into view the element
-        scroll_into_view(cx, &element);
+        scroll_into_view(cx, element);
 
         // TODO: Step 7.2 - 7.5
         // Wait until element become keyboard-interactable
@@ -1342,7 +1329,7 @@ pub(crate) fn handle_will_send_keys(
     if let Some(input_element) = input_element {
         // Step 8 (Handle file upload)
         if is_file_input {
-            handle_send_keys_file(cx, input_element, &text, reply);
+            handle_send_keys_file(cx, input_element, &text, file_selection, reply);
             return;
         }
 
@@ -1451,158 +1438,6 @@ pub(crate) fn handle_get_page_source(
                 }),
         )
         .unwrap();
-}
-
-pub(crate) fn handle_get_cookies(
-    documents: &DocumentCollection,
-    pipeline: PipelineId,
-    reply: GenericSender<Result<Vec<Serde<Cookie<'static>>>, ErrorStatus>>,
-) {
-    reply
-        .send(
-            // TODO: Return an error if the pipeline doesn't exist
-            match documents.find_document(pipeline) {
-                Some(document) => {
-                    let url = document.url();
-                    let (sender, receiver) = generic_channel::channel().unwrap();
-                    let _ = document
-                        .window()
-                        .as_global_scope()
-                        .resource_threads()
-                        .send(GetCookiesForUrl(url, sender, NonHTTP));
-                    Ok(receiver.recv().unwrap())
-                },
-                None => Ok(Vec::new()),
-            },
-        )
-        .unwrap();
-}
-
-/// <https://w3c.github.io/webdriver/webdriver-spec.html#get-cookie>
-pub(crate) fn handle_get_cookie(
-    documents: &DocumentCollection,
-    pipeline: PipelineId,
-    name: String,
-    reply: GenericSender<Result<Vec<Serde<Cookie<'static>>>, ErrorStatus>>,
-) {
-    reply
-        .send(
-            // TODO: Return an error if the pipeline doesn't exist
-            match documents.find_document(pipeline) {
-                Some(document) => {
-                    let url = document.url();
-                    let (sender, receiver) = generic_channel::channel().unwrap();
-                    let _ = document
-                        .window()
-                        .as_global_scope()
-                        .resource_threads()
-                        .send(GetCookiesForUrl(url, sender, NonHTTP));
-                    let cookies = receiver.recv().unwrap();
-                    Ok(cookies
-                        .into_iter()
-                        .filter(|cookie| cookie.name() == &*name)
-                        .collect())
-                },
-                None => Ok(Vec::new()),
-            },
-        )
-        .unwrap();
-}
-
-/// <https://w3c.github.io/webdriver/webdriver-spec.html#add-cookie>
-pub(crate) fn handle_add_cookie(
-    documents: &DocumentCollection,
-    pipeline: PipelineId,
-    cookie: Cookie<'static>,
-    reply: GenericSender<Result<(), ErrorStatus>>,
-) {
-    // TODO: Return a different error if the pipeline doesn't exist
-    let document = match documents.find_document(pipeline) {
-        Some(document) => document,
-        None => {
-            return reply.send(Err(ErrorStatus::NoSuchWindow)).unwrap();
-        },
-    };
-    let url = document.url();
-    let method = if cookie.http_only().unwrap_or(false) {
-        HTTP
-    } else {
-        NonHTTP
-    };
-
-    let domain = cookie.domain().map(ToOwned::to_owned);
-    // Step 6.
-    reply
-        .send(match (document.is_cookie_averse(), domain) {
-            // If session's current browsing context's document element is a
-            // cookie-averse Document object, return error with error code invalid cookie domain.
-            (true, _) => Err(ErrorStatus::InvalidCookieDomain),
-            (false, Some(ref domain)) if url.host_str().is_some_and(|host| host == domain) => {
-                let _ = document
-                    .window()
-                    .as_global_scope()
-                    .resource_threads()
-                    .send(SetCookieForUrl(url, Serde(cookie), method, None));
-                Ok(())
-            },
-            // If cookie domain is not equal to session's current browsing context's
-            // active document's domain, return error with error code invalid cookie domain.
-            (false, Some(_)) => Err(ErrorStatus::InvalidCookieDomain),
-            (false, None) => {
-                let _ = document
-                    .window()
-                    .as_global_scope()
-                    .resource_threads()
-                    .send(SetCookieForUrl(url, Serde(cookie), method, None));
-                Ok(())
-            },
-        })
-        .unwrap();
-}
-
-/// <https://w3c.github.io/webdriver/#delete-all-cookies>
-pub(crate) fn handle_delete_cookies(
-    documents: &DocumentCollection,
-    pipeline: PipelineId,
-    reply: GenericSender<Result<(), ErrorStatus>>,
-) {
-    let document = match documents.find_document(pipeline) {
-        Some(document) => document,
-        None => {
-            return reply.send(Err(ErrorStatus::UnknownError)).unwrap();
-        },
-    };
-    let url = document.url();
-    document
-        .window()
-        .as_global_scope()
-        .resource_threads()
-        .send(DeleteCookies(Some(url), None))
-        .unwrap();
-    reply.send(Ok(())).unwrap();
-}
-
-/// <https://w3c.github.io/webdriver/#delete-cookie>
-pub(crate) fn handle_delete_cookie(
-    documents: &DocumentCollection,
-    pipeline: PipelineId,
-    name: String,
-    reply: GenericSender<Result<(), ErrorStatus>>,
-) {
-    let document = match documents.find_document(pipeline) {
-        Some(document) => document,
-        None => {
-            return reply.send(Err(ErrorStatus::UnknownError)).unwrap();
-        },
-    };
-    let url = document.url();
-    document
-        .window()
-        .as_global_scope()
-        .resource_threads()
-        .send(DeleteCookie(url, name))
-        .unwrap();
-    reply.send(Ok(())).unwrap();
 }
 
 pub(crate) fn handle_get_title(
@@ -2282,6 +2117,9 @@ pub(crate) fn set_permission(
         return;
     };
 
+    if name == PermissionName::Notifications {
+        crate::dom::notification::NotificationPermissionRequests::invalidate(&global);
+    }
     // TODO: Make this per-origin instead of per-document/globalscope according to spec.
     global
         .permission_state_invocation_results()

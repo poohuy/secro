@@ -1,0 +1,66 @@
+<!doctype html><meta charset=utf-8><body><script>
+const args = new URLSearchParams(location.search);
+const embedded = "https://storage.test";
+if (location.origin !== embedded) {
+    const frame = document.createElement("iframe");
+    args.set("parent", location.origin);
+    frame.src = embedded + location.pathname + "?" + args;
+    addEventListener("message", event => {
+        if (event.source === frame.contentWindow && event.origin === embedded)
+            document.title = event.data;
+    });
+    document.body.append(frame);
+} else {
+    async function inspect() {
+        const database = "records", cache = "assets";
+        const expected = args.get("old");
+        window.stage = "enumerate databases";
+        const found = (await indexedDB.databases()).some(db => db.name === database && db.version === 1);
+        window.stage = "enumerate caches";
+        const cached = await caches.has(cache);
+        const names = await caches.keys();
+        window.stage = "estimate";
+        const {usage, quota} = await navigator.storage.estimate();
+        if (found !== !!expected || cached !== !!expected || names.includes(cache) !== cached ||
+            !(quota > 0) || (usage > 0) !== !!expected)
+            throw Error(JSON.stringify({found, cached, names, usage, quota, expected}));
+        const result = request => new Promise((resolve, reject) => {
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+        });
+        const action = args.get("action");
+        if (!expected && action !== "write") return;
+        window.stage = "open database";
+        const req = indexedDB.open(database, 1);
+        req.onupgradeneeded = () => req.result.createObjectStore("markers");
+        const db = await result(req);
+        try {
+            const tx = db.transaction("markers", action === "write" ? "readwrite" : "readonly");
+            const completed = new Promise((resolve, reject) => {
+                tx.oncomplete = resolve;
+                tx.onabort = () => reject(tx.error);
+            });
+            const store = tx.objectStore("markers");
+            const read = store.get("key");
+            let old;
+            read.onsuccess = () => {
+                old = read.result || "";
+                if (action === "write") store.put(args.get("value"), "key");
+            };
+            await completed;
+            if (old !== expected) throw Error("marker " + old + " expected " + expected);
+        } finally { db.close(); }
+        window.stage = "open cache";
+        if (action === "write") await caches.open(cache);
+        if (action === "delete") {
+            await result(indexedDB.deleteDatabase(database));
+            if (!await caches.delete(cache)) throw Error("missing cache to delete");
+        }
+    }
+    function report(message) {
+        if (self === top) document.title = message;
+        else parent.postMessage(message, new URLSearchParams(location.search).get("parent"));
+    }
+    inspect().then(() => report("WPT PASS"), e => report("WPT FAIL " + e));
+}
+</script>

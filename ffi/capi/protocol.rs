@@ -42,11 +42,11 @@ pub struct ServoProtocolResponse {
 ///
 /// The callback receives:
 /// - `request`: a handle to the request. Inspect it with the
-///              `servo_protocol_request_*` functions.
+///   `servo_protocol_request_*` functions.
 /// - `response`: a handle to the response. Fill it in with the
-///               `servo_protocol_response_*` functions before returning.
+///   `servo_protocol_response_*` functions before returning.
 /// - `user_data`: the user data pointer that was passed to
-///                `servo_builder_add_protocol_handler`.
+///   `servo_builder_add_protocol_handler`.
 ///
 /// The callback is invoked on one of Servo's internal threads, not on the
 /// embedder thread that runs `servo_spin_event_loop`.

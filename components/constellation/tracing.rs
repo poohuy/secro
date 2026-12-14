@@ -50,6 +50,12 @@ mod from_embedder {
         fn log_target(&self) -> &'static str {
             match self {
                 Self::Exit => target!("Exit"),
+                Self::ConfirmFilePicker(..) => target!("ConfirmFilePicker"),
+                Self::WorkerRegistrationSites(..) => target!("WorkerRegistrationSites"),
+                Self::ClearWorkerRegistrationSites(..) => target!("ClearWorkerRegistrationSites"),
+                Self::CheckLocalNetwork(..) => target!("CheckLocalNetwork"),
+                Self::ResolveLocalNetwork(..) => target!("ResolveLocalNetwork"),
+                Self::ResolveClipboardPermission(..) => target!("ResolveClipboardPermission"),
                 Self::AllowNavigationResponse(..) => target!("AllowNavigationResponse"),
                 Self::LoadUrl(..) => target!("LoadUrl"),
                 Self::TraverseHistory(..) => target!("TraverseHistory"),
@@ -128,11 +134,13 @@ mod from_script {
                 Self::ServiceWorkerStateUpdateDone(..) => target!("ServiceWorkerStateUpdateDone"),
                 Self::ServiceWorkerAlgorithm(..) => target!("ServiceWorkerAlgorithm"),
                 Self::CompleteMessagePortTransfer(..) => target!("CompleteMessagePortTransfer"),
-                Self::MessagePortTransferResult(..) => target!("MessagePortTransferResult"),
                 Self::NewMessagePort(..) => target!("NewMessagePort"),
                 Self::NewMessagePortRouter(..) => target!("NewMessagePortRouter"),
                 Self::RemoveMessagePortRouter(..) => target!("RemoveMessagePortRouter"),
-                Self::RerouteMessagePort(..) => target!("RerouteMessagePort"),
+                Self::PostPortMessage(..) => target!("PostPortMessage"),
+                Self::DiscardPortTransfers(..) => target!("DiscardPortTransfers"),
+                Self::EnablePortQueue(..) => target!("EnablePortQueue"),
+                Self::TakePortMessage(..) => target!("TakePortMessage"),
                 Self::MessagePortShipped(..) => target!("MessagePortShipped"),
                 Self::EntanglePorts(..) => target!("EntanglePorts"),
                 Self::DisentanglePorts(..) => target!("DisentanglePorts"),
@@ -147,6 +155,13 @@ mod from_script {
                 Self::ScheduleBroadcast(..) => target!("ScheduleBroadcast"),
                 Self::RegisterInterest(..) => target!("RegisterInterest"),
                 Self::UnregisterInterest(..) => target!("UnregisterInterest"),
+                Self::RegistrationCookieSubscriptions(..) => {
+                    target!("RegistrationCookieSubscriptions")
+                },
+                Self::OpenCookieStore(..) => target!("OpenCookieStore"),
+                Self::DocumentCookie(..) => target!("DocumentCookie"),
+                Self::Storage(..) => target!("Storage"),
+                Self::WebStorage(..) => target!("WebStorage"),
                 Self::BroadcastStorageEvent(..) => target!("BroadcastStorageEvent"),
                 Self::ChangeRunningAnimationsState(..) => target!("ChangeRunningAnimationsState"),
                 Self::RegisterWorkerAnimationFrameProvider(..) => {
@@ -165,7 +180,6 @@ mod from_script {
                 Self::FocusRemoteBrowsingContext(..) => target!("FocusRemoteBrowsingContext"),
                 Self::GetTopForBrowsingContext(..) => target!("GetTopForBrowsingContext"),
                 Self::GetBrowsingContextInfo(..) => target!("GetBrowsingContextInfo"),
-                Self::GetDocumentOrigin(..) => target!("GetDocumentOrigin"),
                 Self::IsCurrentlyFullyActive(..) => target!("IsCurrentlyFullyActive"),
                 Self::GetDocumentOriginDetails(..) => {
                     target!("GetDocumentOriginDetails")
@@ -174,6 +188,7 @@ mod from_script {
                 Self::GetChildBrowsingContextId(..) => target!("GetChildBrowsingContextId"),
                 Self::LoadFinished { .. } => target!("LoadFinished"),
                 Self::LoadUrl(..) => target!("LoadUrl"),
+                Self::ApproveCertificate(..) => target!("ApproveCertificate"),
                 Self::AbortLoadUrl => target!("AbortLoadUrl"),
                 Self::PostMessage { .. } => target!("PostMessage"),
                 Self::NavigatedToFragment(..) => target!("NavigatedToFragment"),
@@ -186,7 +201,8 @@ mod from_script {
                 Self::ScriptNewIFrame(..) => target!("ScriptNewIFrame"),
                 Self::CreateAuxiliaryWebView(..) => target!("ScriptNewAuxiliary"),
                 Self::ActivateDocument => target!("ActivateDocument"),
-                Self::SetFinalUrl(..) => target!("SetFinalUrl"),
+                Self::StartNavigationFetch(..) => target!("StartNavigationFetch"),
+                Self::DocumentCreated(..) => target!("DocumentCreated"),
                 Self::LogEntry(..) => target!("LogEntry"),
                 Self::DiscardDocument => target!("DiscardDocument"),
                 Self::DiscardTopLevelBrowsingContext => target!("DiscardTopLevelBrowsingContext"),
@@ -198,6 +214,7 @@ mod from_script {
                 #[cfg(feature = "webgpu")]
                 Self::GetWebGPUChan(..) => target!("GetWebGPUChan"),
                 Self::TitleChanged(..) => target!("TitleChanged"),
+                Self::FaviconChanged(..) => target!("FaviconChanged"),
                 Self::IFrameSizes(..) => target!("IFrameSizes"),
                 Self::ReportMemory(..) => target!("ReportMemory"),
                 Self::FinishJavaScriptEvaluation(..) => target!("FinishJavaScriptEvaluation"),
@@ -205,9 +222,14 @@ mod from_script {
                 Self::RespondToScreenshotReadinessRequest(..) => {
                     target!("RespondToScreenshotReadinessRequest")
                 },
-                Self::TriggerGarbageCollection => target!("TriggerGarbageCollection"),
+                Self::TriggerGarbageCollection(..) => target!("TriggerGarbageCollection"),
                 Self::AcquireWakeLock(..) => target!("AcquireWakeLock"),
                 Self::ReleaseWakeLock(..) => target!("ReleaseWakeLock"),
+                Self::RequestFilePicker(..) => target!("RequestFilePicker"),
+                Self::EditClipboard(..) => target!("EditClipboard"),
+                Self::RequestMediaCapture(..) => target!("RequestMediaCapture"),
+                Self::RequestNotificationPermission(..) => target!("RequestNotificationPermission"),
+                Self::RequestClipboardText(..) => target!("RequestClipboardText"),
                 Self::AddTupleToUpgradeInsecureNavigationsSet(..) => {
                     target!("AddTupleToUpgradeInsecureNavigationsSet")
                 },

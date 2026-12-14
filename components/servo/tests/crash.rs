@@ -23,10 +23,14 @@ use crate::common::{
 #[test]
 fn test_crash_in_webview() {
     let servo_test = ServoTest::new_with_builder(|builder| {
-        let mut preferences = Preferences::default();
-        preferences.dom_servo_helpers_enabled = true;
-        let mut opts = Opts::default();
-        opts.hard_fail = false;
+        let preferences = Preferences {
+            dom_servo_helpers_enabled: true,
+            ..Default::default()
+        };
+        let opts = Opts {
+            hard_fail: false,
+            ..Default::default()
+        };
         builder.preferences(preferences).opts(opts)
     });
 

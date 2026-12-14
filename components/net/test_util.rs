@@ -37,14 +37,18 @@ static PEM_FILE: &[u8] = include_bytes!("tests/privatekey_for_testing.key");
 static ASYNC_RUNTIME: LazyLock<Arc<Mutex<Box<dyn AsyncRuntime>>>> =
     LazyLock::new(|| Arc::new(Mutex::new(init_async_runtime())));
 
+pub fn ensure_async_runtime() {
+    if !async_runtime_initialized() {
+        LazyLock::force(&ASYNC_RUNTIME);
+    }
+}
+
 pub fn create_embedder_proxy() -> EmbedderProxy {
     create_generic_embedder_proxy::<EmbedderMsg>()
 }
 
 pub fn create_generic_embedder_proxy<T>() -> GenericEmbedderProxy<T> {
-    if !async_runtime_initialized() {
-        let _init = ASYNC_RUNTIME.clone();
-    }
+    ensure_async_runtime();
     let (sender, _) = unbounded();
     let event_loop_waker = || {
         struct DummyEventLoopWaker {}
@@ -64,7 +68,7 @@ pub fn create_generic_embedder_proxy<T>() -> GenericEmbedderProxy<T> {
     };
 
     GenericEmbedderProxy {
-        sender: sender,
+        sender,
         event_loop_waker: event_loop_waker(),
     }
 }
@@ -88,12 +92,22 @@ where
         + Sync
         + 'static,
 {
-    if !async_runtime_initialized() {
-        let _ = &*ASYNC_RUNTIME;
-    }
+    make_server_with_listener(StdTcpListener::bind("0.0.0.0:0").unwrap(), handler)
+}
+
+pub fn make_server_with_listener<H>(
+    listener: StdTcpListener,
+    handler: H,
+) -> (Server, UrlWithBlobClaim)
+where
+    H: Fn(HyperRequest<Incoming>, &mut HyperResponse<BoxBody<Bytes, hyper::Error>>)
+        + Send
+        + Sync
+        + 'static,
+{
+    ensure_async_runtime();
     let handler = Arc::new(handler);
 
-    let listener = StdTcpListener::bind("0.0.0.0:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let listener = spawn_blocking_task(async move { TcpListener::from_std(listener).unwrap() });
 
@@ -108,7 +122,7 @@ where
             let stream = tokio::select! {
                 stream = listener.accept() => stream.unwrap().0,
                 _val = &mut rx => {
-                    let _ = graceful.shutdown();
+                    graceful.shutdown().await;
                     break;
                 }
             };
@@ -137,7 +151,7 @@ where
         }
     };
 
-    let _ = spawn_task(server);
+    spawn_task(server);
     (
         Server {
             close_channel: tx,
@@ -170,9 +184,9 @@ fn load_private_key_from_file() -> Result<PrivateKeyDer<'static>, Box<dyn std::e
         PrivatePkcs8KeyDer::pem_reader_iter(&mut cursor).collect::<Result<Vec<_>, _>>()?;
 
     match keys.len() {
-        0 => Err(format!("No PKCS8-encoded private key found").into()),
-        1 => Ok(PrivateKeyDer::try_from(keys.remove(0))?),
-        _ => Err(format!("More than one PKCS8-encoded private key found").into()),
+        0 => Err("No PKCS8-encoded private key found".into()),
+        1 => Ok(keys.remove(0).into()),
+        _ => Err("More than one PKCS8-encoded private key found".into()),
     }
 }
 
@@ -183,11 +197,21 @@ where
         + Sync
         + 'static,
 {
-    if !async_runtime_initialized() {
-        let _ = &*ASYNC_RUNTIME;
-    }
+    make_ssl_server_with_listener(StdTcpListener::bind("[::0]:0").unwrap(), handler)
+}
+
+pub fn make_ssl_server_with_listener<H>(
+    listener: StdTcpListener,
+    handler: H,
+) -> (Server, UrlWithBlobClaim)
+where
+    H: Fn(HyperRequest<Incoming>, &mut HyperResponse<BoxBody<Bytes, hyper::Error>>)
+        + Send
+        + Sync
+        + 'static,
+{
+    ensure_async_runtime();
     let handler = Arc::new(handler);
-    let listener = StdTcpListener::bind("[::0]:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let listener = spawn_blocking_task(async move { TcpListener::from_std(listener).unwrap() });
 
@@ -206,40 +230,32 @@ where
 
     let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
     let server = async move {
+        let mut connections = tokio::task::JoinSet::new();
         loop {
             let stream = tokio::select! {
-                stream = listener.accept() => stream.unwrap().0,
-                _ = &mut rx => break
+                stream = listener.accept() => stream.expect("accept TLS test connection").0,
+                _ = connections.join_next(), if !connections.is_empty() => continue,
+                _ = &mut rx => break,
             };
-
-            let stream = stream.into_std().unwrap();
-            stream
-                .set_read_timeout(Some(std::time::Duration::new(5, 0)))
-                .unwrap();
-            let stream = TcpStream::from_std(stream).unwrap();
-
             let handler = handler.clone();
             let acceptor = acceptor.clone();
-
-            let stream = match acceptor.accept(stream).await {
-                Ok(stream) => stream,
-                Err(_) => {
-                    eprintln!("Error handling TLS stream.");
-                    continue;
-                },
-            };
-
-            let _ = http1::Builder::new()
-                .serve_connection(
-                    TokioIo::new(stream),
-                    service_fn(move |req: HyperRequest<Incoming>| {
-                        let mut response =
-                            HyperResponse::new(Empty::new().map_err(|_| unreachable!()).boxed());
-                        handler(req, &mut response);
-                        ready(Ok::<_, Infallible>(response))
-                    }),
-                )
-                .await;
+            connections.spawn(async move {
+                let Ok(stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |req: HyperRequest<Incoming>| {
+                            let mut response = HyperResponse::new(
+                                Empty::new().map_err(|_| unreachable!()).boxed(),
+                            );
+                            handler(req, &mut response);
+                            ready(Ok::<_, Infallible>(response))
+                        }),
+                    )
+                    .await;
+            });
         }
     };
 

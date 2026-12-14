@@ -2,13 +2,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use dom_struct::dom_struct;
 use embedder_traits::{
-    EmbedderMsg, Notification as EmbedderNotification,
+    AllowOrDeny, EmbedderMsg, Notification as EmbedderNotification,
     NotificationAction as EmbedderNotificationAction,
 };
 use js::context::JSContext;
@@ -26,21 +28,23 @@ use rustc_hash::FxHashSet;
 use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::reflect_dom_object_with_proto;
+use servo_base::generic_channel::GenericCallback;
+use servo_constellation_traits::ScriptToConstellationMessage;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use uuid::Uuid;
 
-use crate::dom::bindings::callback::{ExceptionHandling, RootedCallback};
+use crate::dom::bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
 use crate::dom::bindings::codegen::Bindings::NotificationBinding::{
     NotificationAction, NotificationDirection, NotificationMethods, NotificationOptions,
     NotificationPermission, NotificationPermissionCallback,
 };
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
-    PermissionDescriptor, PermissionName, PermissionState, PermissionStatusMethods,
+    PermissionName, PermissionState,
 };
 use crate::dom::bindings::codegen::UnionTypes::UnsignedLongOrUnsignedLongSequence;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::{DOMString, USVString};
@@ -49,11 +53,12 @@ use crate::dom::csp::{GlobalCspReporting, Violation};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::performanceresourcetiming::InitiatorType;
-use crate::dom::permissions::{PermissionAlgorithm, Permissions, descriptor_permission_state};
+use crate::dom::permissions::{descriptor_permission_state, record_permission_request_result};
 use crate::dom::permissionstatus::PermissionStatus;
-use crate::dom::promise::{Promise, RootedPromise};
+use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::serviceworkerregistration::ServiceWorkerRegistration;
+use crate::dom::window::Window;
 use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
 use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
@@ -64,6 +69,7 @@ use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 #[dom_struct]
 pub(crate) struct Notification {
     eventtarget: EventTarget,
+    closed: Cell<bool>,
     /// <https://notifications.spec.whatwg.org/#service-worker-registration>
     serviceworker_registration: Option<Dom<ServiceWorkerRegistration>>,
     /// <https://notifications.spec.whatwg.org/#concept-title>
@@ -221,6 +227,7 @@ impl Notification {
 
         Self {
             eventtarget: EventTarget::new_inherited(),
+            closed: Cell::new(false),
             // A non-persistent notification is a notification whose service worker registration is null.
             serviceworker_registration: None,
             title: title.traced(),
@@ -401,41 +408,8 @@ impl NotificationMethods<crate::DomTypeHolder> for Notification {
         global: &GlobalScope,
         permission_callback: Option<RootedCallback<NotificationPermissionCallback>>,
     ) -> RootedPromise {
-        // Step 2: Let promise be a new promise in this’s relevant Realm.
         let promise = Promise::new(cx, global);
-
-        // TODO: Step 3: Run these steps in parallel:
-        // Step 3.1: Let permissionState be the result of requesting permission to use "notifications".
-        let notification_permission = request_notification_permission(cx, global);
-
-        // Step 3.2: Queue a global task on the DOM manipulation task source given global to run these steps:
-        let trusted_promise = TrustedPromise::from(&promise);
-        let uuid = Uuid::new_v4().simple().to_string();
-        let uuid_ = uuid.clone();
-
-        if let Some(callback) = permission_callback {
-            global.add_notification_permission_request_callback(uuid, callback);
-        }
-
-        global.task_manager().dom_manipulation_task_source().queue(
-            task!(request_permission: move |cx| {
-                let promise = trusted_promise.root(cx);
-                let global = promise.global();
-
-                // Step 3.2.1: If deprecatedCallback is given,
-                //             then invoke deprecatedCallback with « permissionState » and "report".
-                if let Some(callback) = global
-                    .remove_notification_permission_request_callback(uuid_)
-                    .as_deref()
-                {
-                    let _ = callback.Call__(cx, notification_permission, ExceptionHandling::Report);
-                }
-
-                // Step 3.2.2: Resolve promise with permissionState.
-                promise.resolve_native(cx, &notification_permission);
-            }),
-        );
-
+        NotificationPermissionRequests::request(global, &promise, permission_callback, None);
         promise
     }
 
@@ -556,6 +530,10 @@ impl NotificationMethods<crate::DomTypeHolder> for Notification {
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-close>
     fn Close(&self) {
+        if self.closed.replace(true) {
+            return;
+        }
+        self.pending_request_ids.borrow_mut().clear();
         // TODO: If notification is a persistent notification and notification was closed by the end user
         // then fire a service worker notification event named "notificationclose" given notification.
 
@@ -693,32 +671,170 @@ fn validate_and_normalize_vibration_pattern(
 
 /// <https://notifications.spec.whatwg.org/#get-the-notifications-permission-state>
 fn get_notifications_permission_state(global: &GlobalScope) -> NotificationPermission {
-    let permission_state = descriptor_permission_state(PermissionName::Notifications, Some(global));
-    match permission_state {
+    notification_permission(descriptor_permission_state(
+        PermissionName::Notifications,
+        Some(global),
+    ))
+}
+
+fn notification_permission(state: PermissionState) -> NotificationPermission {
+    match state {
         PermissionState::Granted => NotificationPermission::Granted,
         PermissionState::Denied => NotificationPermission::Denied,
         PermissionState::Prompt => NotificationPermission::Default,
     }
 }
 
-fn request_notification_permission(
-    cx: &mut JSContext,
-    global: &GlobalScope,
-) -> NotificationPermission {
-    let promise = &Promise::new(cx, global);
-    let descriptor = PermissionDescriptor {
-        name: PermissionName::Notifications,
-    };
-    let status = PermissionStatus::new(cx, global, &descriptor);
+#[derive(JSTraceable, MallocSizeOf)]
+struct NotificationPermissionWaiter {
+    promise: TracedPromise,
+    callback: Option<TracedCallback<NotificationPermissionCallback>>,
+    status: Option<Dom<PermissionStatus>>,
+}
 
-    // The implementation of `request_notification_permission` seemed to be synchronous
-    Permissions::permission_request(cx, promise, &descriptor, &status);
+/// Both web APIs share one outstanding prompt for this document. A revoked prompt
+/// can still receive an embedder reply, but cannot change the document's permission.
+#[derive(Default, JSTraceable, MallocSizeOf)]
+pub(crate) struct NotificationPermissionRequests {
+    next_id: Cell<u64>,
+    active: Cell<Option<u64>>,
+    waiters: DomRefCell<HashMap<u64, Vec<NotificationPermissionWaiter>>>,
+}
 
-    match status.State() {
-        PermissionState::Granted => NotificationPermission::Granted,
-        PermissionState::Denied => NotificationPermission::Denied,
-        // Should only receive "Granted" or "Denied" from the permission request
-        PermissionState::Prompt => NotificationPermission::Default,
+enum NotificationDecision {
+    Known(PermissionState),
+    Reply(Option<AllowOrDeny>),
+}
+
+impl NotificationPermissionRequests {
+    pub(crate) fn request(
+        global: &GlobalScope,
+        promise: &RootedPromise,
+        callback: Option<RootedCallback<NotificationPermissionCallback>>,
+        status: Option<&PermissionStatus>,
+    ) {
+        let state = descriptor_permission_state(PermissionName::Notifications, Some(global));
+        let requests = global.notification_permission_requests();
+        let pending = requests
+            .active
+            .get()
+            .filter(|_| state == PermissionState::Prompt);
+        let id = pending.unwrap_or_else(|| {
+            let id = requests.next_id.get();
+            requests.next_id.set(id + 1);
+            id
+        });
+        requests
+            .waiters
+            .borrow_mut()
+            .entry(id)
+            .or_default()
+            .push(NotificationPermissionWaiter {
+                promise: promise.to_traced(),
+                callback: callback.map(|cb| cb.to_traced()),
+                status: status.map(Dom::from_ref),
+            });
+        if pending.is_some() {
+            return;
+        }
+        if state != PermissionState::Prompt || !global.is::<Window>() {
+            let result = if state == PermissionState::Prompt {
+                PermissionState::Denied
+            } else {
+                state
+            };
+            Self::queue_completion(global, id, NotificationDecision::Known(result));
+            return;
+        }
+
+        requests.active.set(Some(id));
+        let owner = Trusted::new(global);
+        let tasks = global
+            .task_manager()
+            .dom_manipulation_task_source()
+            .to_sendable();
+        if let Ok(reply) = GenericCallback::new_once(move |reply| {
+            tasks.queue(task!(notification_permission_reply: move |cx| {
+                Self::complete(cx, &owner.root(), id, NotificationDecision::Reply(reply.ok()));
+            }));
+        }) {
+            let _ = global.script_to_constellation_chan().send(
+                ScriptToConstellationMessage::RequestNotificationPermission(reply),
+            );
+        }
+    }
+
+    pub(crate) fn invalidate(global: &GlobalScope) {
+        if let Some(id) = global.notification_permission_requests().active.take() {
+            Self::queue_completion(
+                global,
+                id,
+                NotificationDecision::Known(PermissionState::Denied),
+            );
+        }
+    }
+
+    fn queue_completion(global: &GlobalScope, id: u64, decision: NotificationDecision) {
+        let owner = Trusted::new(global);
+        global.task_manager().dom_manipulation_task_source().queue(
+            task!(notification_permission_completion: move |cx| {
+                Self::complete(cx, &owner.root(), id, decision);
+            }),
+        );
+    }
+
+    fn complete(cx: &mut JSContext, global: &GlobalScope, id: u64, decision: NotificationDecision) {
+        let requests = global.notification_permission_requests();
+        let waiters = {
+            let batches = requests.waiters.borrow();
+            let Some(waiters) = batches.get(&id) else {
+                return;
+            };
+            // Keep the traced batch in the global until every JS reference has a root.
+            waiters
+                .iter()
+                .map(|w| {
+                    (
+                        w.promise.root(cx),
+                        w.callback.as_ref().map(|c| c.root(cx)),
+                        w.status.as_ref().map(|s| DomRoot::from_ref(&**s)),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        requests.waiters.borrow_mut().remove(&id);
+        let state = match decision {
+            NotificationDecision::Known(state) => state,
+            NotificationDecision::Reply(_) if requests.active.get() != Some(id) => {
+                PermissionState::Denied
+            },
+            NotificationDecision::Reply(decision) => {
+                requests.active.set(None);
+                let current =
+                    descriptor_permission_state(PermissionName::Notifications, Some(global));
+                match (current, decision) {
+                    (PermissionState::Prompt, Some(answer)) => record_permission_request_result(
+                        PermissionName::Notifications,
+                        global,
+                        answer,
+                    ),
+                    (PermissionState::Prompt, None) => PermissionState::Denied,
+                    (current, _) => current,
+                }
+            },
+        };
+        let permission = notification_permission(state);
+        for (promise, callback, status) in waiters {
+            if let Some(status) = status {
+                status.set_state(state);
+                promise.resolve_native(cx, &status);
+            } else {
+                if let Some(callback) = callback {
+                    let _ = callback.Call__(cx, permission, ExceptionHandling::Report);
+                }
+                promise.resolve_native(cx, &permission);
+            }
+        }
     }
 }
 
@@ -864,6 +980,9 @@ impl Notification {
             }
         }
 
+        if pending_requests.is_empty() {
+            self.queue_show();
+        }
         for (request, resource_type) in pending_requests {
             self.fetch_and_show_when_ready(request, resource_type);
         }
@@ -964,6 +1083,9 @@ impl Notification {
         resource_type: &ResourceType,
         image: Option<Arc<RasterImage>>,
     ) {
+        if !self.pending_request_ids.borrow_mut().remove(&request_id) {
+            return;
+        }
         match resource_type {
             ResourceType::Image => {
                 *self.image_resource.borrow_mut() = image;
@@ -981,14 +1103,31 @@ impl Notification {
             },
         }
 
-        let mut pending_requests_id = self.pending_request_ids.borrow_mut();
-        pending_requests_id.remove(&request_id);
-
         // <https://notifications.spec.whatwg.org/#notification-show-steps>
         // step 2: Wait for any fetches to complete and notification’s resources to be set
-        if pending_requests_id.is_empty() {
-            self.show();
+        if self.pending_request_ids.borrow().is_empty() {
+            self.queue_show();
         }
+    }
+
+    fn queue_show(&self) {
+        let notification = Trusted::new(self);
+        self.global()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(task!(show_notification: move || {
+                let notification = notification.root();
+                if notification.closed.get() {
+                    return;
+                }
+                let global = notification.global();
+                if get_notifications_permission_state(&global) != NotificationPermission::Granted {
+                    global.task_manager().dom_manipulation_task_source()
+                        .queue_simple_event(notification.upcast(), atom!("error"));
+                    return;
+                }
+                notification.show();
+            }));
     }
 
     fn fetch(

@@ -20,7 +20,9 @@ use js::gc::RootedVec;
 use js::jsapi::{self, ESClass, Heap, PropertyDescriptor};
 #[cfg(feature = "devtools")]
 use js::jsapi::{JS_GetFunctionArity, SavedFrameSelfHosted};
-use js::jsval::{Int32Value, JSVal, ObjectValue, UndefinedValue};
+#[cfg(feature = "devtools")]
+use js::jsval::ObjectValue;
+use js::jsval::{Int32Value, JSVal, UndefinedValue};
 #[cfg(feature = "devtools")]
 use js::realm::CurrentRealm;
 #[cfg(feature = "devtools")]
@@ -38,9 +40,10 @@ use js::rust::{HandleObject, HandleValue, IdVector, ToNumber, ToString};
 #[cfg(feature = "devtools")]
 use script_bindings::codegen::PrototypeList::proto_id_to_name;
 use script_bindings::conversions::get_dom_class;
+#[cfg(feature = "devtools")]
+use script_bindings::js::JS_GetPrototype;
 use script_bindings::js::{
-    GetPropertyKeys, JS_GetOwnPropertyDescriptorById, JS_GetPropertyById, JS_GetPrototype,
-    JS_IdToValue,
+    GetPropertyKeys, JS_GetOwnPropertyDescriptorById, JS_GetPropertyById, JS_IdToValue,
 };
 
 use crate::dom::bindings::codegen::Bindings::ConsoleBinding::consoleMethods;
@@ -86,6 +89,7 @@ impl Console {
     }
 
     /// Same as Console::method but sends to devtools instead if enabled.
+    #[cfg(feature = "devtools")]
     fn method_for_devtools(
         cx: &mut JSContext,
         global: &GlobalScope,
@@ -93,7 +97,6 @@ impl Console {
         messages: Vec<HandleValue>,
         include_stacktrace: IncludeStackTrace,
     ) {
-        #[cfg(feature = "devtools")]
         if global.devtools_chan().is_some() {
             rooted_vec!(let mut seen);
             let devtools_arguments = if messages.first().is_none_or(|message| !message.is_string())
@@ -125,7 +128,7 @@ impl Console {
         global: &GlobalScope,
         level: ConsoleLogLevel,
         messages: Vec<HandleValue>,
-        include_stacktrace: IncludeStackTrace,
+        _include_stacktrace: IncludeStackTrace,
     ) {
         // If the first argument is a string, apply sprintf-style substitutions per the
         // WHATWG Console spec formatter. The result is a single formatted string followed
@@ -146,7 +149,8 @@ impl Console {
             stringify_handle_values(cx, &messages)
         };
 
-        Console::method_for_devtools(cx, global, level, messages, include_stacktrace);
+        #[cfg(feature = "devtools")]
+        Console::method_for_devtools(cx, global, level, messages, _include_stacktrace);
 
         let prefix = global.current_group_label().unwrap_or_default();
         let formatted_message = format!("{prefix}{embedder_msg}");

@@ -6,13 +6,17 @@
 //! in them, persisted in a SQLite database.
 
 use std::fmt::Debug;
-use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use rusqlite::{Connection, OptionalExtension, Transaction};
+use cap_std::fs::Dir;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction};
 use uuid::Uuid;
-use vedro_types::{BucketMode, StorageIdentifier, StorageType};
+use vedro_types::{
+    BucketMode, MAX_CACHE_NAME_BYTES, MAX_CACHE_NAMES, MAX_CACHE_NAMES_BYTES, StorageIdentifier,
+    StorageType,
+};
 
 use crate::ClientStorageError;
 
@@ -24,6 +28,7 @@ const STORAGE_SHELF_QUOTA_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 pub trait RegistryEngine {
     type Error: Debug;
+    fn databases(&self, bottle_id: i64) -> Result<Vec<(String, PathBuf)>, Self::Error>;
     fn create_database(
         &mut self,
         bottle_id: i64,
@@ -47,33 +52,147 @@ pub trait RegistryEngine {
     fn estimate(&mut self, origin: &str) -> Result<(u64, u64), String>;
 }
 
+/// Only a UUID from the registry may select a directory. Legacy profiles
+/// include the previous absolute path; its prefix never participates in file I/O.
+fn directory_id(stored: &str) -> rusqlite::Result<Uuid> {
+    let invalid =
+        || rusqlite::Error::InvalidPath(PathBuf::from("invalid database directory identifier"));
+    let mut parts = stored.rsplit(['/', '\\']);
+    let name = parts.next().ok_or_else(invalid)?;
+    let id = Uuid::parse_str(name).map_err(|_| invalid())?;
+    if id.to_string() != name {
+        return Err(invalid());
+    }
+    if let Some(shard) = parts.next() &&
+        (shard != &name[35..] || parts.next() != Some("bottles"))
+    {
+        return Err(invalid());
+    }
+    Ok(id)
+}
+
+struct DatabaseDirectories {
+    path: PathBuf,
+    root: Dir,
+}
+
+impl DatabaseDirectories {
+    fn open(path: &Path) -> io::Result<Self> {
+        let parent = path
+            .parent()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .canonicalize()?;
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let root = Dir::open_ambient_dir(&parent, cap_std::ambient_authority())?;
+        let root = Self::open_child(&root, Path::new(name))?;
+        let path = parent.join(name);
+        Ok(Self { path, root })
+    }
+
+    fn open_child(parent: &Dir, name: &Path) -> io::Result<Dir> {
+        let parent = parent.try_clone()?.into_std_file();
+        cap_primitives::fs::open_dir_nofollow(&parent, name).map(Dir::from_std_file)
+    }
+
+    fn child(parent: &Dir, name: &str, create: bool) -> io::Result<Dir> {
+        if create &&
+            let Err(error) = parent.create_dir(name) &&
+            error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(error);
+        }
+        Self::open_child(parent, Path::new(name))
+    }
+
+    fn shard(&self, id: Uuid, create: bool) -> io::Result<Dir> {
+        let bottles = Self::child(&self.root, "bottles", create)?;
+        Self::child(&bottles, &id.to_string()[35..], create)
+    }
+
+    fn open_database(&self, id: Uuid) -> io::Result<Dir> {
+        Self::child(&self.shard(id, false)?, &id.to_string(), false)
+    }
+
+    fn path(&self, id: Uuid) -> PathBuf {
+        let name = id.to_string();
+        self.path.join("bottles").join(&name[35..]).join(name)
+    }
+}
+
 pub struct SqliteEngine {
     connection: Connection,
-    base_dir: PathBuf,
+    directories: Option<DatabaseDirectories>,
 }
 
 impl SqliteEngine {
     pub fn new(base_dir: PathBuf) -> rusqlite::Result<Self> {
-        let db_path = base_dir.join("reg.sqlite");
-        let connection = Connection::open(db_path)?;
+        let directories = DatabaseDirectories::open(&base_dir)
+            .map_err(|_| rusqlite::Error::InvalidPath(base_dir))?;
+        let db_path = directories.path.join("reg.sqlite");
+        let connection = Connection::open_with_flags(
+            db_path,
+            OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
         Self::init(&connection)?;
-        Ok(SqliteEngine {
+        Self::migrate_directories(&connection)?;
+        Ok(Self {
             connection,
-            base_dir,
+            directories: Some(directories),
         })
     }
 
-    /// Creates a registry whose SQLite database is kept in memory, for tests.
-    ///
-    /// Only the registry database is in memory. `create_database()` still creates directories
-    /// under `base_dir/bottles`, so callers should pass a temporary directory.
+    /// The fallback registry can still answer in-memory requests when its
+    /// backing directory is unavailable. File operations then report an error.
     pub fn memory(base_dir: PathBuf) -> rusqlite::Result<Self> {
         let connection = Connection::open_in_memory()?;
         Self::init(&connection)?;
-        Ok(SqliteEngine {
+        Self::migrate_directories(&connection)?;
+        let directories = std::fs::create_dir_all(&base_dir)
+            .and_then(|()| DatabaseDirectories::open(&base_dir))
+            .ok();
+        Ok(Self {
             connection,
-            base_dir,
+            directories,
         })
+    }
+
+    fn migrate_directories(db: &Connection) -> rusqlite::Result<()> {
+        let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        match version {
+            0 => {},
+            1 => return Ok(()),
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        }
+        let tx = db.unchecked_transaction()?;
+        // Bound both the number and size of paths read from an old profile.
+        let mut last = 0_i64;
+        loop {
+            let mut stmt = tx.prepare("SELECT id,path FROM directories WHERE id > ?1 AND length(CAST(path AS BLOB)) <= 32768 ORDER BY id LIMIT 128")?;
+            let rows = stmt
+                .query_map([last], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            if rows.is_empty() {
+                break;
+            }
+            for (row, stored) in rows {
+                last = row;
+                if let Ok(id) = directory_id(&stored) {
+                    tx.execute(
+                        "UPDATE directories SET path=?1 WHERE id=?2",
+                        (id.to_string(), row),
+                    )?;
+                }
+            }
+        }
+        tx.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS unique_database_directory ON directories(path)",
+            [],
+        )?;
+        tx.pragma_update(None, "user_version", 1)?;
+        tx.commit()
     }
 
     fn init(connection: &Connection) -> rusqlite::Result<()> {
@@ -369,10 +488,14 @@ fn set_bucket_mode(bucket_id: i64, mode: BucketMode, tx: &Transaction) -> rusqli
 ///
 /// This cannot be an exact amount as user agents might, and are encouraged to, use deduplication,
 /// compression, and other techniques that obscure exactly how much bytes a storage shelf uses.
-fn storage_usage_for_bucket(bucket_id: i64, tx: &Transaction) -> Result<u64, String> {
+fn storage_usage_for_bucket(
+    bucket_id: i64,
+    tx: &Transaction,
+    directories: Option<&DatabaseDirectories>,
+) -> Result<u64, String> {
     let mut stmt = tx
         .prepare(
-            "SELECT directories.path
+            "SELECT CASE WHEN length(CAST(directories.path AS BLOB))=36 THEN directories.path END
              FROM directories
              JOIN databases ON directories.database_id = databases.id
              JOIN bottles ON databases.bottle_id = bottles.id
@@ -386,7 +509,12 @@ fn storage_usage_for_bucket(bucket_id: i64, tx: &Transaction) -> Result<u64, Str
 
     let mut usage = 0_u64;
     for path in rows {
-        usage += directory_size(&PathBuf::from(path.map_err(|error| error.to_string())?))?;
+        let id = directory_id(&path.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let dir = directories
+            .ok_or("database directory unavailable")?
+            .open_database(id)
+            .map_err(|e| e.to_string())?;
+        usage = usage.saturating_add(directory_size(dir, 0).map_err(|e| e.to_string())?);
     }
     Ok(usage)
 }
@@ -410,28 +538,83 @@ fn storage_quota_for_bucket(_bucket_id: i64, _tx: &Transaction) -> Result<u64, S
 ///
 /// The storage usage of a storage shelf is an implementation-defined rough estimate of the amount
 /// of bytes used by it.
-fn directory_size(path: &PathBuf) -> Result<u64, String> {
-    let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
-    if metadata.is_file() {
-        return Ok(metadata.len());
+fn directory_size(directory: Dir, depth: usize) -> io::Result<u64> {
+    if depth > 64 {
+        return Err(io::ErrorKind::InvalidData.into());
     }
-
-    if !metadata.is_dir() {
-        return Ok(0);
-    }
-
     let mut size = 0_u64;
-    for entry in fs::read_dir(path).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
-        size += directory_size(&entry.path())?;
+    for entry in directory.entries()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let metadata = directory.symlink_metadata(&name)?;
+        if metadata.is_file() {
+            size = size.saturating_add(metadata.len());
+        } else if metadata.is_dir() {
+            size = size.saturating_add(directory_size(
+                DatabaseDirectories::open_child(&directory, Path::new(&name))?,
+                depth + 1,
+            )?);
+        }
     }
     Ok(size)
+}
+
+fn is_cache_bottle(db: &Connection, bottle: i64) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT identifier = ?2 FROM bottles WHERE id = ?1",
+        (bottle, StorageIdentifier::Caches.as_str()),
+        |r| r.get(0),
+    )
+}
+
+fn cache_quota_error() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_TOOBIG),
+        Some("CacheStorage name quota exceeded".to_owned()),
+    )
+}
+
+/// Only numeric length fields cross into Rust, including for oversized legacy profiles.
+/// The caller holds one snapshot across validation and use.
+fn check_cache_names(db: &Connection, bottle: i64) -> rusqlite::Result<()> {
+    let (count, longest, total): (usize, usize, usize) = db.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(bytes),0), COALESCE(SUM(bytes),0)
+         FROM (SELECT length(CAST(name AS BLOB)) AS bytes FROM databases WHERE bottle_id=?1 LIMIT ?2)",
+        (bottle, (MAX_CACHE_NAMES + 1) as i64), |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+    )?;
+    if count > MAX_CACHE_NAMES || longest > MAX_CACHE_NAME_BYTES || total > MAX_CACHE_NAMES_BYTES {
+        return Err(cache_quota_error());
+    }
+    Ok(())
 }
 
 impl RegistryEngine for SqliteEngine {
     type Error = rusqlite::Error;
 
     /// Create a database for the indexedDB endpoint.
+    fn databases(&self, bottle_id: i64) -> Result<Vec<(String, PathBuf)>, Self::Error> {
+        let tx = self.connection.unchecked_transaction()?;
+        if is_cache_bottle(&tx, bottle_id)? {
+            check_cache_names(&tx, bottle_id)?;
+        }
+        let mut stmt = tx.prepare(
+            "SELECT databases.name, CASE WHEN length(CAST(directories.path AS BLOB)) = 36 THEN directories.path END FROM databases
+             JOIN directories ON databases.id = directories.database_id
+             WHERE databases.bottle_id = ?1 ORDER BY databases.id",
+        )?;
+        stmt.query_map([bottle_id], |r| {
+            let id = directory_id(&r.get::<_, String>(1)?)?;
+            let dirs = self
+                .directories
+                .as_ref()
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            dirs.open_database(id)
+                .map_err(|_| rusqlite::Error::InvalidPath(dirs.path(id)))?;
+            Ok((r.get(0)?, dirs.path(id)))
+        })?
+        .collect()
+    }
+
     fn create_database(
         &mut self,
         bottle_id: i64,
@@ -439,6 +622,10 @@ impl RegistryEngine for SqliteEngine {
     ) -> Result<(PathBuf, bool), ClientStorageError<Self::Error>> {
         let tx = self.connection.transaction()?;
 
+        let is_cache = is_cache_bottle(&tx, bottle_id)?;
+        if is_cache && name.len() > MAX_CACHE_NAME_BYTES {
+            return Err(cache_quota_error().into());
+        }
         // TODO: combine this into a single query (utilizing WITH and a join).
         let database_id: i64 = tx
             .query_row(
@@ -450,45 +637,46 @@ impl RegistryEngine for SqliteEngine {
             )
             .map_err(ClientStorageError::Internal)?;
 
+        if is_cache {
+            check_cache_names(&tx, bottle_id)?;
+        }
         let existing_path: Option<String> = tx
             .query_row(
-                "SELECT path FROM directories WHERE database_id = ?1;",
+                "SELECT CASE WHEN length(CAST(path AS BLOB))=36 THEN path END FROM directories WHERE database_id = ?1;",
                 [database_id],
                 |row| row.get(0),
             )
             .optional()
             .map_err(ClientStorageError::Internal)?;
 
-        if let Some(p) = existing_path {
-            // If it exists, we don't need the transaction anymore
-            return Ok((PathBuf::from(p), false));
+        let dirs = self
+            .directories
+            .as_ref()
+            .ok_or(ClientStorageError::DirectoryCreationFailed)?;
+        if let Some(stored) = existing_path {
+            let id = directory_id(&stored)?;
+            dirs.open_database(id)
+                .map_err(|_| ClientStorageError::DirectoryCreationFailed)?;
+            return Ok((dirs.path(id), false));
         }
 
-        let dir = Uuid::new_v4().to_string();
-        let cluster = dir.chars().last().unwrap();
-        let path = self
-            .base_dir
-            .join("bottles")
-            .join(cluster.to_string())
-            .join(dir);
-
-        let path_str = path.to_str().ok_or_else(|| {
-            ClientStorageError::Internal(rusqlite::Error::InvalidParameterName(String::from(
-                "path",
-            )))
-        })?;
-
+        let id = Uuid::new_v4();
+        let name = id.to_string();
         tx.execute(
-            "INSERT INTO directories (database_id, path) VALUES (?1, ?2);",
-            (database_id, path_str),
-        )
-        .map_err(ClientStorageError::Internal)?;
-
-        tx.commit().map_err(ClientStorageError::Internal)?;
-
-        std::fs::create_dir_all(&path).map_err(|_| ClientStorageError::DirectoryCreationFailed)?;
-
-        Ok((path, true))
+            "INSERT INTO directories(database_id,path) VALUES (?1,?2)",
+            (database_id, &name),
+        )?;
+        let shard = dirs
+            .shard(id, true)
+            .map_err(|_| ClientStorageError::DirectoryCreationFailed)?;
+        shard
+            .create_dir(&name)
+            .map_err(|_| ClientStorageError::DirectoryCreationFailed)?;
+        if let Err(error) = tx.commit() {
+            let _ = shard.remove_dir(&name);
+            return Err(error.into());
+        }
+        Ok((dirs.path(id), true))
     }
 
     /// Delete a database for the indexedDB endpoint.
@@ -506,7 +694,7 @@ impl RegistryEngine for SqliteEngine {
         )?;
 
         let path: String = tx.query_row(
-            "SELECT path FROM directories WHERE database_id = ?1;",
+            "SELECT CASE WHEN length(CAST(path AS BLOB))=36 THEN path END FROM directories WHERE database_id = ?1;",
             [database_id],
             |row| row.get(0),
         )?;
@@ -519,14 +707,20 @@ impl RegistryEngine for SqliteEngine {
         if tx.changes() == 0 {
             return Err(ClientStorageError::DatabaseDoesNotExist);
         }
-        // Note: directory deleted through SQL cascade.
-
+        let id = directory_id(&path)?;
+        let dirs = self
+            .directories
+            .as_ref()
+            .ok_or(ClientStorageError::DirectoryDeletionFailed)?;
+        let removed = dirs
+            .shard(id, false)
+            .and_then(|shard| shard.remove_dir_all(id.to_string()));
+        if let Err(error) = removed &&
+            error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(ClientStorageError::DirectoryDeletionFailed);
+        }
         tx.commit()?;
-
-        // Delete the directory on disk.
-        // Note: on Windows this needs to be done outside of the transaction,
-        // because the transaction holds a file lock.
-        std::fs::remove_dir_all(&path).map_err(|_| ClientStorageError::DirectoryDeletionFailed)?;
 
         Ok(())
     }
@@ -632,7 +826,8 @@ impl RegistryEngine for SqliteEngine {
         let shelf = obtain_a_local_storage_shelf(origin, &tx)?;
 
         // Let usage be storage usage for shelf.
-        let usage = storage_usage_for_bucket(shelf.default_bucket_id, &tx)?;
+        let usage =
+            storage_usage_for_bucket(shelf.default_bucket_id, &tx, self.directories.as_ref())?;
         // Let quota be storage quota for shelf.
         let quota = storage_quota_for_bucket(shelf.default_bucket_id, &tx)?;
 

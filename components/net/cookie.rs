@@ -9,11 +9,11 @@ use std::borrow::ToOwned;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::SystemTime;
 
-use cookie::Cookie;
-use log::{Level, debug, log_enabled};
+use cookie::{Cookie, SameSite};
 use malloc_size_of_derive::MallocSizeOf;
-use net_traits::pub_domains::is_pub_domain;
-use net_traits::{CookieSource, ends_with_ignore_ascii_case};
+use net_traits::pub_domains::{Site, is_pub_domain, is_same_site};
+use net_traits::request::{Destination, Origin, Request, RequestMode};
+use net_traits::{CookiePartitionKey, CookieSource, ends_with_ignore_ascii_case};
 use nom::branch::alt;
 use nom::bytes::complete::{tag, tag_no_case, take, take_while_m_n};
 use nom::combinator::{opt, recognize, value};
@@ -23,6 +23,10 @@ use nom::{IResult, Parser};
 use serde::{Deserialize, Serialize};
 use servo_url::ServoUrl;
 use time::{Date, Duration, Month, OffsetDateTime, Time};
+
+use crate::fetch::fetch_params::SharedPreloadedResources;
+
+const MAX_COOKIE_ATTRIBUTE_BYTES: usize = 1024;
 
 /// A stored cookie that wraps the definition in cookie-rs. This is used to implement
 /// various behaviours defined in the spec that rely on an associated request URL,
@@ -34,6 +38,8 @@ pub struct ServoCookie {
         serialize_with = "hyper_serde::serialize"
     )]
     pub cookie: Cookie<'static>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) partition_key: Option<CookiePartitionKey>,
     pub host_only: bool,
     pub persistent: bool,
     pub creation_time: SystemTime,
@@ -41,42 +47,228 @@ pub struct ServoCookie {
     pub expiry_time: Option<SystemTime>,
 }
 
+/// RFC 6265bis excludes ASCII controls other than horizontal tab from Set-Cookie.
+fn contains_cookie_control(value: &str) -> bool {
+    value
+        .bytes()
+        .any(|byte| byte.is_ascii_control() && byte != b'\t')
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CookieAccess {
+    pub(crate) source: CookieSource,
+    same_site: SameSiteAccess,
+    pub(crate) partition: Option<CookiePartitionKey>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SameSiteAccess {
+    Denied,
+    All,
+    LaxOrNone,
+    NoneOnly,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CookieOperation {
+    Send,
+    Store,
+}
+
+impl CookieAccess {
+    pub fn script(cross_site: bool) -> Self {
+        Self {
+            source: CookieSource::NonHTTP,
+            partition: None,
+            same_site: if cross_site {
+                SameSiteAccess::NoneOnly
+            } else {
+                SameSiteAccess::All
+            },
+        }
+    }
+
+    pub fn for_script(site: &Site, cross_site: bool) -> Self {
+        Self::script(cross_site).with_partition(CookiePartitionKey::new(site, cross_site))
+    }
+
+    pub(crate) fn http(
+        request: &Request,
+        operation: CookieOperation,
+        documents: &SharedPreloadedResources,
+    ) -> Self {
+        let needs_authority = request.require_network_client ||
+            request.client.as_ref().is_some_and(|client| {
+                client.network_document_token.is_some() || client.network_worker_token.is_some()
+            });
+        let target_site = Site::from_origin(&request.current_url().origin());
+        let mut partition = None;
+        let cross_site_client = if needs_authority {
+            let registry = documents.lock().unwrap();
+            let Some(client) = registry.network_client(request) else {
+                return Self {
+                    source: CookieSource::HTTP,
+                    same_site: SameSiteAccess::Denied,
+                    partition: None,
+                };
+            };
+            partition = CookiePartitionKey::new(
+                &client.top_level_site,
+                client.cross_site || client.top_level_site != target_site,
+            );
+            client.cross_site || !is_same_site(&client.origin, &request.url_list[0].origin())
+        } else if request.mode != RequestMode::Navigate &&
+            let Some(client) = &request.client
+        {
+            let first = request.url_list[0].origin();
+            !matches!(&client.origin, Origin::Origin(origin) if is_same_site(origin, &first)) ||
+                client
+                    .network_partition_key
+                    .as_ref()
+                    .is_some_and(|site| site != &Site::from_origin(&first))
+        } else {
+            false
+        };
+        let crossed_site = cross_site_client ||
+            request.crosses_cookie_site(request.navigation_cookie_site.as_ref());
+        let top_level = request.mode == RequestMode::Navigate &&
+            request.destination == Destination::Document &&
+            request
+                .client
+                .as_ref()
+                .is_none_or(|client| !client.is_nested_browsing_context);
+        if !needs_authority && request.mode == RequestMode::Navigate {
+            if top_level {
+                partition = CookiePartitionKey::new(&target_site, false);
+            } else if let Some(parent) = &request.navigation_cookie_partition {
+                partition = CookiePartitionKey::new(
+                    &parent.top_level_site,
+                    parent.cross_site || parent.top_level_site != target_site,
+                );
+            }
+        }
+        let same_site = match (crossed_site, top_level, operation) {
+            (false, _, _) | (_, true, CookieOperation::Store) => SameSiteAccess::All,
+            (_, true, CookieOperation::Send) if request.method.is_safe() => {
+                SameSiteAccess::LaxOrNone
+            },
+            _ => SameSiteAccess::NoneOnly,
+        };
+        Self {
+            source: CookieSource::HTTP,
+            same_site,
+            partition,
+        }
+    }
+
+    pub fn with_partition(mut self, partition: Option<CookiePartitionKey>) -> Self {
+        self.partition = partition;
+        self
+    }
+
+    pub(crate) fn permits(&self, cookie: &Cookie<'_>) -> bool {
+        match self.same_site {
+            SameSiteAccess::Denied => false,
+            SameSiteAccess::All => true,
+            SameSiteAccess::LaxOrNone => cookie.same_site() != Some(SameSite::Strict),
+            SameSiteAccess::NoneOnly => cookie.same_site() == Some(SameSite::None),
+        }
+    }
+}
+
+impl From<CookieSource> for CookieAccess {
+    fn from(source: CookieSource) -> Self {
+        Self {
+            source,
+            same_site: SameSiteAccess::All,
+            partition: None,
+        }
+    }
+}
+
+impl From<&CookieAccess> for CookieAccess {
+    fn from(access: &CookieAccess) -> Self {
+        access.clone()
+    }
+}
+
 impl ServoCookie {
+    pub(crate) fn valid_storage_attributes(cookie: &Cookie<'_>) -> bool {
+        // The 4096-octet limit applies to the name and value together, excluding attributes.
+        cookie.name().len().saturating_add(cookie.value().len()) <= 4096 &&
+            !contains_cookie_control(cookie.name()) &&
+            !contains_cookie_control(cookie.value()) &&
+            !cookie.path().is_some_and(contains_cookie_control) &&
+            !cookie.domain().is_some_and(contains_cookie_control) &&
+            (cookie.partitioned() != Some(true) || cookie.secure() == Some(true)) &&
+            (cookie.same_site() != Some(SameSite::None) || cookie.secure() == Some(true))
+    }
+
     pub fn from_cookie_string(
         cookie_str: &str,
         request: &ServoUrl,
-        source: CookieSource,
+        access: impl Into<CookieAccess>,
     ) -> Option<ServoCookie> {
-        let mut cookie = Cookie::parse(cookie_str.to_owned()).ok()?;
-
-        // Cookie::parse uses RFC 2616 <http://tools.ietf.org/html/rfc2616#section-3.3.1> to parse
-        // cookie expiry date. If it fails to parse the expiry date, try to parse again with
-        // less strict algorithm from RFC6265.
-        // TODO: We can remove this code and the ServoCookie::parse_date function if cookie-rs
-        // library fixes this upstream.
-        if cookie.expires_datetime().is_none() {
-            let expiry_date_str = cookie_str
-                .split(';')
-                .filter_map(|key_value| {
-                    key_value
-                        .find('=')
-                        .map(|i| (key_value[..i].trim(), key_value[(i + 1)..].trim()))
-                })
-                .find_map(|(key, value)| key.eq_ignore_ascii_case("expires").then_some(value));
-            if let Some(date_str) = expiry_date_str {
-                cookie.set_expires(Self::parse_date(date_str));
-            }
+        if contains_cookie_control(cookie_str) {
+            return None;
         }
-
-        ServoCookie::new_wrapped(cookie, request, source)
+        let mut fields = cookie_str.split(';');
+        let mut normalized = fields.next()?.to_owned();
+        let mut expires = None;
+        for attribute in fields {
+            let (name, value) = attribute.split_once('=').unwrap_or((attribute, ""));
+            let value = value.trim_matches([' ', '\t']);
+            if value.len() > MAX_COOKIE_ATTRIBUTE_BYTES {
+                continue;
+            }
+            if name
+                .trim_matches([' ', '\t'])
+                .eq_ignore_ascii_case("expires") &&
+                let Some(date) = Self::parse_date(value)
+            {
+                expires = Some(date);
+            }
+            normalized.push(';');
+            normalized.push_str(attribute);
+        }
+        let mut cookie = Cookie::parse(normalized).ok()?;
+        // The cookie date grammar also accepts obsolete date formats.
+        if let Some(expires) = expires {
+            cookie.set_expires(expires);
+        }
+        ServoCookie::new_wrapped(cookie, request, access)
     }
 
     /// Steps 6-22 from <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-15.html#name-storage-model>
     pub fn new_wrapped(
         mut cookie: Cookie<'static>,
         request: &ServoUrl,
-        source: CookieSource,
+        access: impl Into<CookieAccess>,
     ) -> Option<ServoCookie> {
+        // Typed callers supply already separated attributes.
+        if cookie
+            .path()
+            .is_some_and(|value| value.len() > MAX_COOKIE_ATTRIBUTE_BYTES)
+        {
+            cookie.unset_path();
+        }
+        if cookie
+            .domain()
+            .is_some_and(|value| value.len() > MAX_COOKIE_ATTRIBUTE_BYTES)
+        {
+            cookie.unset_domain();
+        }
+        if !Self::valid_storage_attributes(&cookie) {
+            return None;
+        }
+        let access = access.into();
+        let source = access.source;
+        let partition_key = if cookie.partitioned() == Some(true) {
+            Some(access.partition?)
+        } else {
+            None
+        };
+        let url_host = request.host_str()?;
         let persistent;
         let expiry_time;
 
@@ -87,7 +279,7 @@ impl ServoCookie {
 
             // The user agent MUST limit the maximum value of the Max-Age attribute.
             // The limit SHOULD NOT be greater than 400 days (34560000 seconds) in the future.
-            let clamped_max_age = max_age.min(Duration::seconds(34_560_000));
+            let clamped_max_age = max_age.clamp(Duration::ZERO, Duration::seconds(34_560_000));
 
             // 2. Set the cookie's expiry-time to attribute-value of the last
             // attribute in the cookie-attribute-list with an attribute-name of "Max-Age".
@@ -122,24 +314,14 @@ impl ServoCookie {
             expiry_time = None;
         }
 
-        let url_host = request.host_str().unwrap_or("");
-
         // Step 7. If the cookie-attribute-list contains an attribute with an attribute-name of "Domain":
-        let mut domain = if let Some(domain) = cookie.domain() {
-            // 1. Let the domain-attribute be the attribute-value of the last attribute in the
-            // cookie-attribute-list [..]
-            // NOTE: This is done by the cookie crate
-            domain.to_owned()
+        // cookie-rs strips a single leading dot. The suffix list and the storage key
+        // both need the same canonical ASCII domain as the URL.
+        let domain = cookie.domain().unwrap_or_default();
+        if !domain.is_ascii() || domain.starts_with('.') {
+            return None;
         }
-        // Otherwise:
-        else {
-            // 1. Let the domain-attribute be the empty string.
-            String::new()
-        };
-
-        // TODO Step 8. If the domain-attribute contains a character that is not in the range of [USASCII] characters,
-        // abort these steps and ignore the cookie entirely.
-        // NOTE: (is this done by the cookies crate?)
+        let mut domain = domain.to_ascii_lowercase();
 
         // Step 9. If the user agent is configured to reject "public suffixes" and the domain-attribute
         // is a public suffix:
@@ -184,18 +366,12 @@ impl ServoCookie {
         // set the cookie's path to attribute-value of the last attribute in the cookie-attribute-list
         // with both an attribute-name of "Path" and an attribute-value whose length is no more than 1024 octets.
         // Otherwise, set the cookie's path to the default-path of the request-uri.
-        let mut has_path_specified = true;
-        let mut path = cookie
+        let explicit_root_path = cookie.path() == Some("/");
+        let path = cookie
             .path()
-            .unwrap_or_else(|| {
-                has_path_specified = false;
-                ""
-            })
+            .filter(|path| path.starts_with('/'))
+            .unwrap_or_else(|| Self::default_path(request.path()))
             .to_owned();
-        // TODO: Why do we do this?
-        if !path.starts_with('/') {
-            path = ServoCookie::default_path(request.path()).to_string();
-        }
         cookie.set_path(path);
 
         // Step 12. If the cookie-attribute-list contains an attribute with an attribute-name of "Secure",
@@ -218,65 +394,47 @@ impl ServoCookie {
             return None;
         }
 
-        // TODO: Step 16, Ignore cookies from insecure request uris based on existing cookies
-
-        // TODO: Steps 17-19, same-site-flag
-
-        // Step 20. If the cookie-name begins with a case-insensitive match for the string "__Secure-",
-        // abort these steps and ignore the cookie entirely unless the cookie's secure-only-flag is true.
-        let has_case_insensitive_prefix = |value: &str, prefix: &str| {
-            value
-                .get(..prefix.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
-        };
-        if has_case_insensitive_prefix(cookie.name(), "__Secure-") &&
-            !cookie.secure().unwrap_or(false)
-        {
+        if !Self::prefix_is_valid(&cookie, host_only, explicit_root_path) {
             return None;
-        }
-
-        // Step 21. If the cookie-name begins with a case-insensitive match for the string "__Host-",
-        // abort these steps and ignore the cookie entirely unless the cookie meets all the following criteria:
-        if has_case_insensitive_prefix(cookie.name(), "__Host-") {
-            // 1. The cookie's secure-only-flag is true.
-            if !secure_only {
-                return None;
-            }
-
-            // 2. The cookie's host-only-flag is true.
-            if !host_only {
-                return None;
-            }
-
-            // 3. The cookie-attribute-list contains an attribute with an attribute-name of "Path",
-            // and the cookie's path is /.
-            if !has_path_specified || !cookie.path().is_some_and(|path| path == "/") {
-                return None;
-            }
-        }
-
-        // Step 22. If the cookie-name is empty and either of the following conditions are true,
-        // abort these steps and ignore the cookie entirely:
-        if cookie.name().is_empty() {
-            // 1. the cookie-value begins with a case-insensitive match for the string "__Secure-"
-            if has_case_insensitive_prefix(cookie.value(), "__Secure-") {
-                return None;
-            }
-
-            // 2. the cookie-value begins with a case-insensitive match for the string "__Host-"
-            if has_case_insensitive_prefix(cookie.value(), "__Host-") {
-                return None;
-            }
         }
 
         Some(ServoCookie {
             cookie,
+            partition_key,
             host_only,
             persistent,
             creation_time: SystemTime::now(),
             last_access: SystemTime::now(),
             expiry_time,
         })
+    }
+
+    /// Validate prefix guarantees both when receiving a cookie and when opening a profile.
+    pub(crate) fn prefix_is_valid(
+        cookie: &Cookie<'_>,
+        host_only: bool,
+        explicit_root_path: bool,
+    ) -> bool {
+        let begins = |value: &str, prefix: &str| {
+            value
+                .get(..prefix.len())
+                .is_some_and(|part| part.eq_ignore_ascii_case(prefix))
+        };
+        let name = cookie.name();
+        if name.is_empty() {
+            return ["__Secure-", "__Host-", "__Http-"]
+                .iter()
+                .all(|prefix| !begins(cookie.value(), prefix));
+        }
+        let host_prefix = begins(name, "__Host-");
+        let http_prefix = begins(name, "__Http-") || begins(name, "__Host-Http-");
+        if (host_prefix || http_prefix || begins(name, "__Secure-")) &&
+            cookie.secure() != Some(true)
+        {
+            return false;
+        }
+        (!http_prefix || cookie.http_only() == Some(true)) &&
+            (!host_prefix || (host_only && explicit_root_path))
     }
 
     pub fn touch(&mut self) {
@@ -334,29 +492,22 @@ impl ServoCookie {
     }
 
     /// <http://tools.ietf.org/html/rfc6265#section-5.4> step 1
-    pub fn appropriate_for_url(&self, url: &ServoUrl, source: CookieSource) -> bool {
-        if log_enabled!(Level::Debug) {
-            debug!(
-                " === SENT COOKIE : {} {} {:?} {:?}",
-                self.cookie.name(),
-                self.cookie.value(),
-                self.cookie.domain(),
-                self.cookie.path()
-            );
-        }
+    pub fn appropriate_for_url(&self, url: &ServoUrl, access: impl Into<CookieAccess>) -> bool {
+        self.appropriate_for_access(url, &access.into())
+    }
 
-        let domain = url.host_str();
-        // Either: The cookie's host-only-flag is true and the canonicalized host of the
-        // retrieval's URI is identical to the cookie's domain
-        // Or: The cookie's host-only-flag is false and the canonicalized host of the
-        // retrieval's URI domain-matches the cookie's domain
+    pub(crate) fn appropriate_for_access(&self, url: &ServoUrl, access: &CookieAccess) -> bool {
+        if self.partition_key.is_some() && self.partition_key != access.partition {
+            return false;
+        }
+        let (Some(host), Some(cookie_domain)) = (url.host_str(), self.cookie.domain()) else {
+            return false;
+        };
         if self.host_only {
-            if self.cookie.domain() != domain {
+            if host != cookie_domain {
                 return false;
             }
-        } else if let (Some(domain), Some(cookie_domain)) = (domain, &self.cookie.domain()) &&
-            !ServoCookie::domain_match(domain, cookie_domain)
-        {
+        } else if !ServoCookie::domain_match(host, cookie_domain) {
             return false;
         }
 
@@ -373,13 +524,10 @@ impl ServoCookie {
         }
 
         // If the cookie's http-only-flag is true, then exclude the cookie if the retrieval's type is "non-HTTP"
-        if self.cookie.http_only().unwrap_or(false) && source == CookieSource::NonHTTP {
+        if self.cookie.http_only().unwrap_or(false) && access.source == CookieSource::NonHTTP {
             return false;
         }
-        // TODO: Apply same site checks
-        // TOOD: Apply Partitioning checks
-
-        true
+        access.permits(&self.cookie)
     }
 
     /// <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-20.html#name-dates>

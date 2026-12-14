@@ -12,15 +12,18 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::reflect_dom_object;
 use servo_base::id::ServiceWorkerId;
 use servo_constellation_traits::{
-    DOMMessage, ScriptToConstellationMessage, ServiceWorkerState as ConstellationServiceWorkerState,
+    DOMMessage, ScriptToConstellationMessage, ServiceWorkerMessageSource,
+    ServiceWorkerState as ConstellationServiceWorkerState,
 };
 use servo_url::ServoUrl;
 
 use crate::dom::abstractworker::SimpleWorkerErrorHandler;
 use crate::dom::bindings::codegen::Bindings::MessagePortBinding::StructuredSerializeOptions;
+use crate::dom::bindings::codegen::Bindings::NavigatorBinding::NavigatorMethods;
 use crate::dom::bindings::codegen::Bindings::ServiceWorkerBinding::{
     ServiceWorkerMethods, ServiceWorkerState,
 };
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
@@ -30,6 +33,8 @@ use crate::dom::bindings::str::USVString;
 use crate::dom::bindings::structuredclone;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
+use crate::dom::window::Window;
 use crate::tasks::task::TaskOnce;
 
 pub(crate) type TrustedServiceWorkerAddress = Trusted<ServiceWorker>;
@@ -121,11 +126,33 @@ impl ServiceWorker {
         if let ServiceWorkerState::Redundant = self.state.get() {
             return Err(Error::InvalidState(None));
         }
-        // Step 7
-        let data = structuredclone::write(cx, message, Some(transfer))?;
-        let incumbent = GlobalScope::incumbent().expect("no incumbent global?");
+        let incumbent = GlobalScope::incumbent().ok_or(Error::InvalidState(None))?;
         let pipeline_id = incumbent.pipeline_id();
+        let source = if let Some(window) = incumbent.downcast::<Window>() {
+            let navigator = window.Navigator(cx);
+            Some(ServiceWorkerMessageSource::Window(
+                navigator.ServiceWorker(cx).message_client(
+                    window,
+                    self.worker_id,
+                    self.get_script_url(),
+                    self.scope_url.clone(),
+                )?,
+            ))
+        } else {
+            incumbent
+                .downcast::<ServiceWorkerGlobalScope>()
+                .map(|worker| {
+                    ServiceWorkerMessageSource::Worker(
+                        worker.service_worker_id(),
+                        incumbent.creation_url(),
+                        worker.scope_url(),
+                    )
+                })
+        };
+        let data = structuredclone::write(cx, message, Some(transfer))?;
         let msg_vec = DOMMessage {
+            target: self.worker_id,
+            source,
             origin: incumbent.origin().immutable().clone(),
             pipeline_id,
             data,

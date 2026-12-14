@@ -14,9 +14,9 @@ interface ServiceWorkerGlobalScope : WorkerGlobalScope {
 
   //[NewObject] Promise<void> skipWaiting();
 
-  //attribute EventHandler oninstall;
-  //attribute EventHandler onactivate;
-  //attribute EventHandler onfetch;
+  attribute EventHandler oninstall;
+  attribute EventHandler onactivate;
+  attribute EventHandler onfetch;
 
   // event
   attribute EventHandler onmessage; // event.source of the message events is Client object

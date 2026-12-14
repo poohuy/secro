@@ -17,7 +17,7 @@ use std::borrow::ToOwned;
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use std::{env, fmt, process, thread};
@@ -29,8 +29,8 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use embedder_traits::{
     CustomHandlersAutomationMode, EventLoopWaker, ImeEvent, InputEvent, JSValue,
     JavaScriptEvaluationError, JavaScriptEvaluationResultSerializationError, NewWindowTypeHint,
-    WebDriverCommandMsg, WebDriverFrameId, WebDriverJSResult, WebDriverLoadStatus,
-    WebDriverLoadStatusMessage, WebDriverScriptCommand,
+    WebDriverCommandMsg, WebDriverCookieCommand, WebDriverFrameId, WebDriverJSResult,
+    WebDriverLoadStatus, WebDriverLoadStatusMessage, WebDriverScriptCommand,
 };
 use euclid::{Point2D, Rect, Size2D};
 use http::method::Method;
@@ -148,7 +148,7 @@ pub fn start_server(
     thread::Builder::new()
         .name("WebDriverHttpServer".to_owned())
         .spawn(move || {
-            let address = SocketAddrV4::new("0.0.0.0".parse().unwrap(), port);
+            let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
             match webdriver::server::start(
                 SocketAddr::V4(address),
                 vec![],
@@ -1868,8 +1868,10 @@ impl Handler {
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
         let (sender, receiver) = generic_channel::channel().unwrap();
-        let cmd = WebDriverScriptCommand::GetCookies(sender);
-        self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
+        self.send_message_to_embedder(WebDriverCommandMsg::Cookies(
+            self.browsing_context_id()?,
+            WebDriverCookieCommand::Get(None, sender),
+        ))?;
         let cookies = wait_for_ipc_response_flatten(receiver)?;
         let response = cookies
             .into_iter()
@@ -1886,8 +1888,10 @@ impl Handler {
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
         let (sender, receiver) = generic_channel::channel().unwrap();
-        let cmd = WebDriverScriptCommand::GetCookie(name, sender);
-        self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
+        self.send_message_to_embedder(WebDriverCommandMsg::Cookies(
+            self.browsing_context_id()?,
+            WebDriverCookieCommand::Get(Some(name), sender),
+        ))?;
         let cookies = wait_for_ipc_response_flatten(receiver)?;
         let Some(response) = cookies
             .into_iter()
@@ -1930,9 +1934,7 @@ impl Handler {
         if let Some(ref domain) = params.domain {
             cookie_builder = cookie_builder.domain(domain.clone());
         }
-        if let Some(ref path) = params.path {
-            cookie_builder = cookie_builder.path(path.clone());
-        }
+        cookie_builder = cookie_builder.path(params.path.as_deref().unwrap_or("/").to_owned());
         if let Some(ref expiry) = params.expiry {
             let datetime = OffsetDateTime::from_unix_timestamp(expiry.0 as i64).map_err(|_| {
                 WebDriverError::new(ErrorStatus::InvalidArgument, "invalid expiry time")
@@ -1951,8 +1953,10 @@ impl Handler {
             }?;
         }
 
-        let cmd = WebDriverScriptCommand::AddCookie(cookie_builder.build(), sender);
-        self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
+        self.send_message_to_embedder(WebDriverCommandMsg::Cookies(
+            self.browsing_context_id()?,
+            WebDriverCookieCommand::Add(cookie_builder.build(), sender),
+        ))?;
         wait_for_ipc_response_flatten(receiver)?;
         Ok(WebDriverResponse::Void)
     }
@@ -1965,8 +1969,10 @@ impl Handler {
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
         let (sender, receiver) = generic_channel::channel().unwrap();
-        let cmd = WebDriverScriptCommand::DeleteCookie(name, sender);
-        self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
+        self.send_message_to_embedder(WebDriverCommandMsg::Cookies(
+            self.browsing_context_id()?,
+            WebDriverCookieCommand::Delete(Some(name), sender),
+        ))?;
         wait_for_ipc_response_flatten(receiver)?;
         Ok(WebDriverResponse::Void)
     }
@@ -1979,8 +1985,10 @@ impl Handler {
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
         let (sender, receiver) = generic_channel::channel().unwrap();
-        let cmd = WebDriverScriptCommand::DeleteCookies(sender);
-        self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
+        self.send_message_to_embedder(WebDriverCommandMsg::Cookies(
+            self.browsing_context_id()?,
+            WebDriverCookieCommand::Delete(None, sender),
+        ))?;
         wait_for_ipc_response_flatten(receiver)?;
         Ok(WebDriverResponse::Void)
     }
@@ -2244,6 +2252,7 @@ impl Handler {
             element.to_string(),
             keys.text.to_string(),
             self.session()?.strict_file_interactability(),
+            None,
             sender,
         );
         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
@@ -2642,9 +2651,18 @@ impl Handler {
     fn handle_reset_all_cookies(&self) -> WebDriverResult<WebDriverResponse> {
         let (sender, receiver) = unbounded();
         self.send_message_to_embedder(WebDriverCommandMsg::ResetAllCookies(sender))?;
-        if receiver.recv().is_err() {
-            log::warn!("Communication failure while clearing cookies; status unknown");
-        }
+        receiver
+            .recv_timeout(Duration::from_secs(15))
+            .map_err(|error| {
+                WebDriverError::new(
+                    match error {
+                        RecvTimeoutError::Timeout => ErrorStatus::Timeout,
+                        RecvTimeoutError::Disconnected => ErrorStatus::UnknownError,
+                    },
+                    "Cookie deletion was not confirmed",
+                )
+            })?
+            .map_err(|status| WebDriverError::new(status, "Could not clear the cookie profile"))?;
         Ok(WebDriverResponse::Void)
     }
 

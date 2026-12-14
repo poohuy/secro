@@ -121,7 +121,29 @@ impl ServoUrl {
     /// In the future this may be removed if the helper is added upstream in rust-url
     /// see <https://github.com/servo/rust-url/issues/1063> for details
     pub fn is_equal_excluding_fragments(&self, other: &ServoUrl) -> bool {
-        self.0[..Position::AfterQuery] == other.0[..Position::AfterQuery]
+        self.as_str_without_fragment() == other.as_str_without_fragment()
+    }
+
+    /// The serialized URL that identifies the fetched resource.
+    pub fn as_str_without_fragment(&self) -> &str {
+        &self.0[..Position::AfterQuery]
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/nav-history-apis.html#can-have-its-url-rewritten>
+    pub fn can_rewrite_for_history(&self, target: &Self) -> bool {
+        if self.scheme() != target.scheme() ||
+            self.username() != target.username() ||
+            self.password() != target.password() ||
+            self.host() != target.host() ||
+            self.port() != target.port()
+        {
+            return false;
+        }
+        match self.scheme() {
+            "http" | "https" => true,
+            "file" => self.path() == target.path(),
+            _ => self.path() == target.path() && self.query() == target.query(),
+        }
     }
 
     pub fn as_str(&self) -> &str {
@@ -274,6 +296,25 @@ impl ServoUrl {
     /// <https://html.spec.whatwg.org/multipage/#matches-about:blank>
     pub fn matches_about_blank(&self) -> bool {
         self.matches_about_url("blank")
+    }
+
+    /// URLs of service worker scripts and scopes after Start Register removes fragments.
+    pub fn is_service_worker_url(&self) -> bool {
+        matches!(self.scheme(), "http" | "https") &&
+            self.username().is_empty() &&
+            self.password().is_none() &&
+            self.fragment().is_none() &&
+            !self.path().as_bytes().windows(3).any(|bytes| {
+                bytes.eq_ignore_ascii_case(b"%2f") || bytes.eq_ignore_ascii_case(b"%5c")
+            })
+    }
+
+    /// Whether this URL is eligible for browser privileges after a verified navigation.
+    pub fn is_browser_internal_page(&self, embedder_pages: &[ServoUrl]) -> bool {
+        self.matches_about_url("memory") ||
+            embedder_pages
+                .iter()
+                .any(|page| self.is_equal_excluding_fragments(page))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#matches-about:srcdoc>

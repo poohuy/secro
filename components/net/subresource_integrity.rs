@@ -4,12 +4,9 @@
 
 use std::iter::Filter;
 use std::str::Split;
-use std::sync::LazyLock;
 
 use base64::Engine;
 use net_traits::response::{Response, ResponseBody, ResponseType};
-use parking_lot::MutexGuard;
-use regex::Regex;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
 type StaticCharVec = &'static [char];
@@ -19,7 +16,7 @@ type StaticCharVec = &'static [char];
 static HTML_SPACE_CHARACTERS: StaticCharVec =
     &['\u{0020}', '\u{0009}', '\u{000a}', '\u{000c}', '\u{000d}'];
 
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 /// The algorithm used. The order is specified <https://w3c.github.io/webappsec-subresource-integrity>
 pub enum Algorithm {
     Sha256 = 1,
@@ -61,9 +58,6 @@ impl<'a> SriEntry<'a> {
     }
 }
 
-static BASE64_GRAMMAR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9+/_-]+={0,2}$").unwrap());
-
 fn parse_token<'a>(token: &'a str) -> Option<SriEntry<'a>> {
     // Step 2.1. Let expression-and-options be the result of splitting item on U+003F (?).
     let mut expression_and_option = token.split('?');
@@ -82,10 +76,8 @@ fn parse_token<'a>(token: &'a str) -> Option<SriEntry<'a>> {
 
     // Step 2.3. Let base64-value be the empty string.
     // Step 2.7. If algorithm-and-value[1] exists, set base64-value to algorithm-and-value[1].
-    let digest = algorithm_and_value
-        .next()
-        // check if digest follows the base64 grammar defined by CSP spec
-        .filter(|value| BASE64_GRAMMAR.is_match(value))?;
+    // A recognized algorithm with a missing or malformed digest still requires a match.
+    let digest = algorithm_and_value.next().unwrap_or_default();
 
     let opt = expression_and_option.next();
     Some(SriEntry::new(algorithm, digest, opt))
@@ -114,54 +106,17 @@ pub fn parsed_metadata<'a>(integrity_metadata: &'a str) -> Vec<SriEntry<'a>> {
 
 /// <https://w3c.github.io/webappsec-subresource-integrity/#get-the-strongest-metadata>
 pub fn get_strongest_metadata<'a>(integrity_metadata_list: Vec<SriEntry<'a>>) -> Vec<SriEntry<'a>> {
-    let mut result: Vec<SriEntry> = vec![integrity_metadata_list[0].clone()];
-    let mut current_algorithm = result[0].algorithm;
-
-    for integrity_metadata in integrity_metadata_list.into_iter().skip(1) {
-        let prioritized_hash = if integrity_metadata.algorithm < current_algorithm {
-            Some(current_algorithm)
-        } else if integrity_metadata.algorithm > current_algorithm {
-            Some(integrity_metadata.algorithm)
-        } else {
-            None
-        };
-
-        if prioritized_hash.is_none() {
-            result.push(integrity_metadata);
-        } else if let Some(algorithm) = prioritized_hash &&
-            algorithm != current_algorithm
-        {
-            result = vec![integrity_metadata];
-            current_algorithm = algorithm;
-        }
-    }
-
-    result
-}
-
-/// <https://w3c.github.io/webappsec-subresource-integrity/#apply-algorithm-to-response>
-fn apply_algorithm_to_response(body: MutexGuard<ResponseBody>, algorithm: Algorithm) -> String {
-    if let ResponseBody::Done(ref vec) = *body {
-        match algorithm {
-            Algorithm::Sha256 => {
-                let mut hasher = Sha256::default();
-                hasher.update(vec);
-                base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
-            },
-            Algorithm::Sha384 => {
-                let mut hasher = Sha384::default();
-                hasher.update(vec);
-                base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
-            },
-            Algorithm::Sha512 => {
-                let mut hasher = Sha512::default();
-                hasher.update(vec);
-                base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
-            },
-        }
-    } else {
-        unreachable!("Tried to calculate digest of incomplete response body")
-    }
+    let Some(strongest) = integrity_metadata_list
+        .iter()
+        .map(|entry| entry.algorithm)
+        .max()
+    else {
+        return vec![];
+    };
+    integrity_metadata_list
+        .into_iter()
+        .filter(|entry| entry.algorithm == strongest)
+        .collect()
 }
 
 /// <https://w3c.github.io/webappsec-subresource-integrity/#is-response-eligible>
@@ -174,32 +129,26 @@ fn is_eligible_for_integrity_validation(response: &Response) -> bool {
 
 /// <https://w3c.github.io/webappsec-subresource-integrity/#does-response-match-metadatalist>
 pub fn is_response_integrity_valid(integrity_metadata: &str, response: &Response) -> bool {
-    let parsed_metadata_list: Vec<SriEntry> = parsed_metadata(integrity_metadata);
-
-    // Step 2 & 4
-    if parsed_metadata_list.is_empty() {
+    let strongest = get_strongest_metadata(parsed_metadata(integrity_metadata));
+    let Some(first) = strongest.first() else {
         return true;
-    }
-
-    // Step 3
+    };
     if !is_eligible_for_integrity_validation(response) {
         return false;
     }
-
-    // Step 5
-    let metadata: Vec<SriEntry> = get_strongest_metadata(parsed_metadata_list);
-    for item in metadata {
-        let body = response.body.lock();
-        let digest = item.val;
-
-        let hashed = apply_algorithm_to_response(body, item.algorithm);
-
-        if hashed == digest {
-            return true;
-        }
-    }
-
-    false
+    let body = response.body.lock();
+    let bytes: &[u8] = match &*body {
+        ResponseBody::Done(bytes) => bytes,
+        ResponseBody::Empty => &[],
+        ResponseBody::Receiving(_) => return false,
+    };
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let digest = match first.algorithm {
+        Algorithm::Sha256 => base64.encode(Sha256::digest(bytes)),
+        Algorithm::Sha384 => base64.encode(Sha384::digest(bytes)),
+        Algorithm::Sha512 => base64.encode(Sha512::digest(bytes)),
+    };
+    strongest.iter().any(|entry| entry.val == digest)
 }
 
 pub fn split_html_space_chars(s: &str) -> Filter<Split<'_, StaticCharVec>, fn(&&str) -> bool> {

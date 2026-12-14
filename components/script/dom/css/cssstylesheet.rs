@@ -9,6 +9,7 @@ use js::context::{JSContext, NoGC};
 use js::realm::CurrentRealm;
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
+#[cfg(feature = "devtools")]
 use script_bindings::codegen::GenericBindings::StyleSheetBinding::StyleSheetMethods;
 use script_bindings::inheritance::Castable;
 use script_bindings::reflector::{reflect_dom_object, reflect_dom_object_with_proto};
@@ -172,10 +173,12 @@ impl CSSStyleSheet {
         self.style_stylesheet.borrow().disabled()
     }
 
+    #[cfg(feature = "devtools")]
     pub(crate) fn href(&self) -> Option<DOMString> {
         self.upcast::<StyleSheet>().GetHref()
     }
 
+    #[cfg(feature = "devtools")]
     pub(crate) fn title(&self) -> DOMString {
         self.upcast::<StyleSheet>().GetTitle().unwrap_or_default()
     }
@@ -187,6 +190,7 @@ impl CSSStyleSheet {
         sheet.contents(&guard).rules.read_with(&guard).0.len() as u32
     }
 
+    #[cfg(feature = "devtools")]
     pub(crate) fn origin(&self) -> Origin {
         let guard = self.style_shared_lock.read();
         self.style_stylesheet()

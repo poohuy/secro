@@ -244,7 +244,11 @@ impl PipelineNamespace {
     }
 }
 
-thread_local!(pub static PIPELINE_NAMESPACE: Cell<Option<PipelineNamespace>> = const { Cell::new(None) });
+thread_local! {
+    #[cfg_attr(target_os = "android", expect(clippy::missing_const_for_thread_local,
+        reason = "Android std uses a lazy TLS key even for this const initializer"))]
+    pub static PIPELINE_NAMESPACE: Cell<Option<PipelineNamespace>> = const { Cell::new(None) };
+}
 
 #[derive(
     Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, Ord, PartialEq, PartialOrd, Serialize,
@@ -399,9 +403,27 @@ impl PartialEq<BrowsingContextId> for WebViewId {
     }
 }
 
-namespace_id! {MessagePortId, MessagePortIndex, "MessagePort"}
+// SpiderMonkey uses an eight-byte side-table key while cloning. IPC port identities
+// remain independent of that key, including when an object is transferred again.
+namespace_id! {MessagePortDataId, MessagePortIndex, "MessagePortData"}
 
-namespace_id! {MessagePortRouterId, MessagePortRouterIndex, "MessagePortRouter"}
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct MessagePortId(Uuid);
+
+impl MessagePortId {
+    pub fn allocate() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct MessagePortRouterId(Uuid);
+
+impl MessagePortRouterId {
+    pub fn allocate() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
 
 namespace_id! {BroadcastChannelRouterId, BroadcastChannelRouterIndex, "BroadcastChannelRouter"}
 
@@ -412,6 +434,12 @@ namespace_id! {ServiceWorkerRegistrationId, ServiceWorkerRegistrationIndex, "Ser
 /// Identifies a worker instance.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
 pub struct WorkerId(pub Uuid);
+
+impl WorkerId {
+    pub fn issue() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
 
 impl fmt::Display for WorkerId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -575,8 +603,11 @@ impl From<ImageKey> for PainterId {
 }
 
 static SCRIPT_EVENT_LOOP_ID: AtomicU32 = AtomicU32::new(1);
-thread_local!(pub static INSTALLED_SCRIPT_EVENT_LOOP_ID: Cell<Option<ScriptEventLoopId>> =
-    const { Cell::new(None) });
+thread_local! {
+    #[cfg_attr(target_os = "android", expect(clippy::missing_const_for_thread_local,
+        reason = "Android std uses a lazy TLS key even for this const initializer"))]
+    pub static INSTALLED_SCRIPT_EVENT_LOOP_ID: Cell<Option<ScriptEventLoopId>> = const { Cell::new(None) };
+}
 
 #[derive(
     Clone, Copy, Debug, PartialEq, PartialOrd, Ord, Hash, Eq, Serialize, Deserialize, MallocSizeOf,

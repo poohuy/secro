@@ -5,7 +5,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use log::error;
 use rusqlite::Connection;
 use servo_base::threadpool::ThreadPool;
 
@@ -102,22 +101,5 @@ impl WebStorageEngine for SqliteEngine {
         }
         tx.commit()?;
         Ok(())
-    }
-
-    fn save(&mut self, data: &OriginEntry) {
-        fn save_inner(conn: &mut Connection, data: &OriginEntry) -> rusqlite::Result<()> {
-            let tx = conn.transaction()?;
-            tx.execute("DELETE FROM data;", [])?;
-            let mut stmt = tx.prepare("INSERT INTO data (key, value) VALUES (?, ?);")?;
-            for (key, value) in data.inner() {
-                stmt.execute(rusqlite::params![key, value])?;
-            }
-            drop(stmt);
-            tx.commit()?;
-            Ok(())
-        }
-        if let Err(e) = save_inner(&mut self.connection, data) {
-            error!("localstorage save error: {:?}", e);
-        }
     }
 }

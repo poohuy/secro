@@ -10,6 +10,14 @@ use crate::DomTypes;
 use crate::interfaces::PromiseHelpers;
 
 pub trait RoutedPromiseListener<D: DomTypes, R: Serialize + DeserializeOwned + Send> {
+    fn handle_transport_error(
+        &self,
+        cx: &mut JSContext,
+        promise: &<D::Promise as PromiseHelpers<D>>::StackRoot,
+    ) {
+        promise.reject_error(cx, crate::error::Error::Operation(None));
+    }
+
     fn handle_response(
         &self,
         cx: &mut JSContext,

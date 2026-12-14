@@ -26,6 +26,12 @@ where
         ))
     }
 
+    pub fn new_once<F: FnOnce(Result<T, SendError>) + Send + 'static>(
+        callback: F,
+    ) -> Result<Self, SendError> {
+        servo_base::generic_channel::GenericCallback::new_once(callback).map(Self)
+    }
+
     pub fn new_blocking(
         time_profiler_chan: ProfilerChan,
     ) -> Result<(Self, GenericReceiver<T>), SendError> {

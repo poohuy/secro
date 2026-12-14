@@ -3,39 +3,80 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 mod common;
+#[path = "common/fixture_view.rs"]
+mod fixture_view;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::net::TcpListener;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use cookie::Cookie;
+use embedder_traits::WebResourceResponse;
 use http::HeaderValue;
 use http_body_util::combinators::BoxBody;
 use hyper::body::{Bytes, Incoming};
 use hyper::{Request as HyperRequest, Response as HyperResponse};
-use net::test_util::{Server, make_body, make_server, replace_host_table};
+use net::test_util::{Server, make_body, make_server_with_listener};
 use net_traits::CookieSource;
-use net_traits::blob_url_store::UrlWithBlobClaim;
-use servo::{JSValue, Servo, ServoUrl, SiteData, StorageType, WebView, WebViewBuilder};
+use servo::{
+    JSValue, Servo, ServoUrl, SiteData, StorageType, WebResourceLoad, WebView, WebViewDelegate,
+};
 
-use crate::common::{ServoTest, WebViewDelegateImpl, evaluate_javascript};
+use crate::common::{ServoTest, evaluate_javascript};
+use crate::fixture_view::{open_loopback_view, open_view, wait_for_document};
+
+const PAGE: &[u8] = b"<!doctype html><title>Site data fixture</title>";
+
+fn load_fixture(servo: &ServoTest, view: &WebView, url: &url::Url) {
+    view.load(url.clone());
+    wait_for_document(servo, view, url);
+    assert_eq!(
+        evaluate_javascript(
+            servo,
+            view.clone(),
+            "document.title === 'Site data fixture' ? document.title : [document.title, document.body?.textContent.trim().slice(0, 400)].join(' - ')"
+        ),
+        Ok(JSValue::String("Site data fixture".into())),
+        "{url}"
+    );
+}
+
+#[derive(Default)]
+struct SiteDataPage {
+    expected: RefCell<Option<url::Url>>,
+}
+
+impl WebViewDelegate for SiteDataPage {
+    fn load_web_resource(&self, _: WebView, load: WebResourceLoad) {
+        let url = load.request().url.clone().into_url();
+        let mut response = WebResourceResponse::new(url.clone());
+        if self.expected.borrow().as_ref() != Some(&url) {
+            response.status_code = http::StatusCode::NOT_FOUND;
+            load.intercept(response).finish();
+            return;
+        }
+        response.headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html"),
+        );
+        let mut stream = load.intercept(response);
+        stream.send_body_data(PAGE.to_vec());
+        stream.finish();
+    }
+}
 
 pub struct WebViewTest {
     servo_test: ServoTest,
-    delegate: Rc<WebViewDelegateImpl>,
+    delegate: Rc<SiteDataPage>,
     webview: WebView,
 }
 
 impl WebViewTest {
     fn new() -> Self {
         let servo_test = ServoTest::new();
-        let delegate = Rc::new(WebViewDelegateImpl::default());
-        let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
-            .delegate(delegate.clone())
-            .build();
-        let delegate_clone = delegate.clone();
-        servo_test.spin(move || !delegate_clone.url_changed.get());
+        let delegate = Rc::new(SiteDataPage::default());
+        let webview = open_view(&servo_test, delegate.clone());
 
         Self {
             servo_test,
@@ -45,19 +86,18 @@ impl WebViewTest {
     }
 
     fn servo(&self) -> &Servo {
-        &self.servo_test.servo()
+        self.servo_test.servo()
     }
 
     fn load_and_wait(&self, url: ServoUrl) {
-        self.delegate.reset();
-        self.webview.load(url.clone().into_url());
-        let delegate_clone = self.delegate.clone();
-        self.servo_test
-            .spin(move || !delegate_clone.url_changed.get());
+        let url = url.into_url();
+        *self.delegate.expected.borrow_mut() = Some(url.clone());
+        load_fixture(&self.servo_test, &self.webview, &url);
     }
 
-    fn evaluate_javascript(&self, script: impl ToString) {
-        let _ = evaluate_javascript(&self.servo_test, self.webview.clone(), script);
+    fn evaluate_javascript(&self, script: &str) -> JSValue {
+        evaluate_javascript(&self.servo_test, self.webview.clone(), script)
+            .expect("site data fixture script must succeed")
     }
 }
 
@@ -67,31 +107,9 @@ impl WebViewTest {
 type TestSiteDataStep<'a> = (SiteData, Option<Box<dyn Fn(&SiteData) + 'a>>);
 
 fn run_test_site_data_steps(webview_test: &WebViewTest, steps: &[TestSiteDataStep]) {
-    let ip = "127.0.0.1".parse().unwrap();
-    let host_table: HashMap<_, _> = steps
-        .iter()
-        .map(|step| (format!("www.{}", step.0.name()), ip))
-        .collect();
-    replace_host_table(host_table);
-
-    static MESSAGE: &'static [u8] = b"<!DOCTYPE html>\nHello";
-    let handler =
-        move |_: HyperRequest<Incoming>,
-              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
-            *response.body_mut() = make_body(MESSAGE.to_vec());
-        };
-
-    let mut servers: Vec<(Server, UrlWithBlobClaim)> =
-        (0..steps.len()).map(|_| make_server(handler)).collect();
-    servers.sort_by(|(_, a), (_, b)| a.cmp(b));
-
-    for ((site, callback), (server, url)) in steps.iter().zip(servers.into_iter()) {
-        let port = url.port().unwrap();
-        let custom_url = ServoUrl::parse(&format!("http://www.{}:{port}", site.name())).unwrap();
-
-        webview_test.load_and_wait(custom_url.clone());
-
-        let _ = server.close();
+    for (site, callback) in steps {
+        let url = ServoUrl::parse(&format!("http://www.{}/", site.name())).unwrap();
+        webview_test.load_and_wait(url);
 
         let storage_types = site.storage_types();
 
@@ -111,6 +129,49 @@ fn run_test_site_data_steps(webview_test: &WebViewTest, steps: &[TestSiteDataSte
             callback(site);
         }
     }
+}
+
+#[test]
+fn list_and_clear_report_each_failed_store_and_profile() {
+    use servo::{Opts, SiteDataError, SiteDataFailure, SiteDataProfile};
+
+    let directory = tempfile::tempdir().unwrap();
+    let cookies = directory.path().join("cookie_jar.json");
+    let workers = directory.path().join("service-workers-v1.sqlite");
+    std::fs::write(&cookies, b"unreadable fixture").unwrap();
+    std::fs::create_dir(&workers).unwrap();
+    let fixture = ServoTest::new_with_builder(|builder| {
+        builder.opts(Opts {
+            storage_directory: Some(directory.path().to_owned()),
+            ..Default::default()
+        })
+    });
+    let manager = fixture.servo.site_data_manager();
+    let types = StorageType::Cookies | StorageType::Session | StorageType::ServiceWorkers;
+    let expected = [
+        SiteDataFailure {
+            storage_type: StorageType::ServiceWorkers,
+            profile: SiteDataProfile::Both,
+            error: SiteDataError::Storage,
+        },
+        SiteDataFailure {
+            storage_type: StorageType::Cookies,
+            profile: SiteDataProfile::Public,
+            error: SiteDataError::Storage,
+        },
+    ];
+    assert_eq!(manager.site_data_with_status(types).failures, expected);
+    assert_eq!(
+        manager
+            .clear_site_data(&["example.test"], types)
+            .unwrap_err(),
+        expected
+    );
+    assert_eq!(std::fs::read(&cookies).unwrap(), b"unreadable fixture");
+    std::fs::remove_dir(workers).unwrap();
+    manager.try_clear_cookies().unwrap();
+    assert!(manager.site_data_with_status(types).failures.is_empty());
+    manager.clear_site_data(&["example.test"], types).unwrap();
 }
 
 #[test]
@@ -306,7 +367,9 @@ fn test_clear_site_data_cookies() {
         ]
     );
 
-    site_data_manager.clear_site_data(&["site-data-0.test"], StorageType::Cookies);
+    site_data_manager
+        .clear_site_data(&["site-data-0.test"], StorageType::Cookies)
+        .unwrap();
 
     let sites = site_data_manager.site_data(StorageType::all());
     assert_eq!(
@@ -324,7 +387,9 @@ fn test_clear_site_data_cookies() {
         ]
     );
 
-    site_data_manager.clear_site_data(&["site-data-0a.test"], StorageType::Cookies);
+    site_data_manager
+        .clear_site_data(&["site-data-0a.test"], StorageType::Cookies)
+        .unwrap();
 
     let sites = site_data_manager.site_data(StorageType::all());
     assert_eq!(
@@ -341,10 +406,12 @@ fn test_clear_site_data_cookies() {
         ]
     );
 
-    site_data_manager.clear_site_data(
-        &["site-data-0c.test", "site-data-3.test"],
-        StorageType::Cookies,
-    );
+    site_data_manager
+        .clear_site_data(
+            &["site-data-0c.test", "site-data-3.test"],
+            StorageType::Cookies,
+        )
+        .unwrap();
 
     let sites = site_data_manager.site_data(StorageType::all());
     assert_eq!(
@@ -409,7 +476,9 @@ fn test_clear_site_data_local() {
         ]
     );
 
-    site_data_manager.clear_site_data(&["site-data-1.test"], StorageType::Local);
+    site_data_manager
+        .clear_site_data(&["site-data-1.test"], StorageType::Local)
+        .unwrap();
 
     let sites = site_data_manager.site_data(StorageType::all());
     assert_eq!(
@@ -427,7 +496,9 @@ fn test_clear_site_data_local() {
         ]
     );
 
-    site_data_manager.clear_site_data(&["site-data-1a.test"], StorageType::Local);
+    site_data_manager
+        .clear_site_data(&["site-data-1a.test"], StorageType::Local)
+        .unwrap();
 
     let sites = site_data_manager.site_data(StorageType::all());
     assert_eq!(
@@ -444,10 +515,12 @@ fn test_clear_site_data_local() {
         ]
     );
 
-    site_data_manager.clear_site_data(
-        &["site-data-1c.test", "site-data-3.test"],
-        StorageType::Local,
-    );
+    site_data_manager
+        .clear_site_data(
+            &["site-data-1c.test", "site-data-3.test"],
+            StorageType::Local,
+        )
+        .unwrap();
 
     let sites = site_data_manager.site_data(StorageType::all());
     assert_eq!(
@@ -518,7 +591,9 @@ fn test_clear_site_data_session() {
         ]
     );
 
-    site_data_manager.clear_site_data(&["site-data-2.test"], StorageType::Session);
+    site_data_manager
+        .clear_site_data(&["site-data-2.test"], StorageType::Session)
+        .unwrap();
 
     let sites = site_data_manager.site_data(StorageType::all());
     assert_eq!(
@@ -536,7 +611,9 @@ fn test_clear_site_data_session() {
         ]
     );
 
-    site_data_manager.clear_site_data(&["site-data-2a.test"], StorageType::Session);
+    site_data_manager
+        .clear_site_data(&["site-data-2a.test"], StorageType::Session)
+        .unwrap();
 
     let sites = site_data_manager.site_data(StorageType::all());
     assert_eq!(
@@ -553,10 +630,12 @@ fn test_clear_site_data_session() {
         ]
     );
 
-    site_data_manager.clear_site_data(
-        &["site-data-2c.test", "site-data-3.test"],
-        StorageType::Session,
-    );
+    site_data_manager
+        .clear_site_data(
+            &["site-data-2c.test", "site-data-3.test"],
+            StorageType::Session,
+        )
+        .unwrap();
 
     let sites = site_data_manager.site_data(StorageType::all());
     assert_eq!(
@@ -575,77 +654,65 @@ fn test_clear_site_data_session() {
 
 #[test]
 fn test_clear_cookies() {
-    let servo_test = ServoTest::new();
-
-    static MESSAGE: &'static [u8] = b"<!DOCTYPE html>\nHello";
-
-    let handler =
-        move |_: HyperRequest<Incoming>,
-              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
-            *response.body_mut() = make_body(MESSAGE.to_vec());
-        };
-    let (server, url) = make_server(handler);
-
-    let delegate = Rc::new(WebViewDelegateImpl::default());
-
-    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
-        .delegate(delegate.clone())
-        .url(url.as_url().clone())
-        .build();
-
-    servo_test.spin(move || !delegate.url_changed.get());
-
-    let _ = server.close();
-
-    let result = evaluate_javascript(
-        &servo_test,
-        webview.clone(),
-        "document.cookie = 'foo1=bar1';\
-         document.cookie = 'foo2=bar2';\
-         document.cookie = 'foo3=bar3';\
-         document.cookie;",
+    let fixture = WebViewTest::new();
+    fixture.load_and_wait(ServoUrl::parse("http://www.site-data-0.test/").unwrap());
+    let cookies = fixture.evaluate_javascript(
+        "document.cookie = 'foo1=bar1'; document.cookie = 'foo2=bar2'; document.cookie = 'foo3=bar3'; document.cookie",
     );
     assert_eq!(
-        result,
-        Ok(JSValue::String("foo1=bar1; foo2=bar2; foo3=bar3".into()))
+        cookies,
+        JSValue::String("foo1=bar1; foo2=bar2; foo3=bar3".into())
     );
+    fixture.servo().site_data_manager().clear_cookies(None);
+    assert_eq!(
+        fixture.evaluate_javascript("document.cookie"),
+        JSValue::String(String::new())
+    );
+}
 
-    servo_test.servo().site_data_manager().clear_cookies(None);
+fn cookie_server(
+    handle: impl Fn(&HyperRequest<Incoming>, &mut http::HeaderMap) + Send + Sync + 'static,
+) -> (Server, url::Url) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let (server, _) = make_server_with_listener(
+        listener,
+        move |request, response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+            let headers = response.headers_mut();
+            headers.insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html"),
+            );
+            handle(&request, headers);
+            *response.body_mut() = make_body(PAGE.to_vec());
+        },
+    );
+    (server, url)
+}
 
-    let result = evaluate_javascript(&servo_test, webview.clone(), "document.cookie");
-    assert_eq!(result, Ok(JSValue::String(String::new())));
+fn load_page_with_cookie(servo: &ServoTest) -> (WebView, url::Url) {
+    let (server, url) = cookie_server(|_, headers| {
+        headers.insert(
+            http::header::SET_COOKIE,
+            HeaderValue::from_static("foo=bar; Path=/"),
+        );
+    });
+    let view = open_loopback_view(servo, &url);
+    load_fixture(servo, &view, &url);
+    server.close();
+    (view, url)
 }
 
 #[test]
 fn test_get_cookie() {
     let servo_test = ServoTest::new();
 
-    // Serve a minimal page that sets a cookie via Set-Cookie response header.
-    let handler =
-        move |_: HyperRequest<Incoming>,
-              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
-            response.headers_mut().insert(
-                http::header::SET_COOKIE,
-                HeaderValue::from_static("foo=bar; Path=/"),
-            );
-            *response.body_mut() = make_body(b"<!DOCTYPE html><p>hi</p>".to_vec());
-        };
-    let (server, url) = make_server(handler);
-
-    let delegate = Rc::new(WebViewDelegateImpl::default());
-    let _webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
-        .delegate(delegate.clone())
-        .url(url.url().into_url())
-        .build();
-
-    // Wait for LoadStatus::Complete to ensure the HTTP response and Set-Cookie header are processed.
-    servo_test.spin(move || !delegate.load_status_changed.get());
-    let _ = server.close();
+    let (_view, url) = load_page_with_cookie(&servo_test);
 
     let cookies = servo_test
         .servo()
         .site_data_manager()
-        .cookies_for_url(url.url().into_url(), CookieSource::NonHTTP);
+        .cookies_for_url(url, CookieSource::NonHTTP);
     assert_eq!(cookies.len(), 1);
     assert_eq!(cookies[0].name(), "foo");
     assert_eq!(cookies[0].value(), "bar");
@@ -658,26 +725,16 @@ fn test_set_cookie() {
     let received_cookie: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let received_cookie_clone = received_cookie.clone();
 
-    // Serve a minimal page; on the second load, capture the Cookie request header.
-    let handler =
-        move |req: HyperRequest<Incoming>,
-              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
-            if let Some(cookie) = req.headers().get(http::header::COOKIE) {
-                *received_cookie_clone.lock().unwrap() = Some(cookie.to_str().unwrap().to_string());
-            }
-            *response.body_mut() = make_body(b"<!DOCTYPE html><p>hi</p>".to_vec());
-        };
-    let (server, url) = make_server(handler);
-    let page_url = url.url().into_url();
-
-    let delegate = Rc::new(WebViewDelegateImpl::default());
-    let delegate_clone = delegate.clone();
-    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
-        .delegate(delegate.clone())
-        .url(page_url.clone())
-        .build();
-
-    servo_test.spin(move || !delegate.load_status_changed.get());
+    let (server, page_url) = cookie_server(move |request, _| {
+        if request.uri().path() == "/check-cookie" {
+            *received_cookie_clone.lock().unwrap() = request
+                .headers()
+                .get(http::header::COOKIE)
+                .map(|value| value.to_str().unwrap().to_owned());
+        }
+    });
+    let webview = open_loopback_view(&servo_test, &page_url);
+    load_fixture(&servo_test, &webview, &page_url);
 
     // Set a cookie via the site data manager.
     let cookie = Cookie::build(("foo", "bar")).path("/").build();
@@ -697,13 +754,12 @@ fn test_set_cookie() {
     assert_eq!(cookies[0].value(), "bar");
 
     // Load the page again and verify the cookie is sent in the request.
-    delegate_clone.reset();
-    delegate_clone.load_status_changed.set(false);
-    webview.load(page_url.into());
-    let delegate_clone2 = delegate_clone.clone();
-    servo_test.spin(move || !delegate_clone2.load_status_changed.get());
-
-    let _ = server.close();
+    load_fixture(
+        &servo_test,
+        &webview,
+        &page_url.join("check-cookie").unwrap(),
+    );
+    server.close();
 
     assert_eq!(
         *received_cookie.lock().unwrap(),
@@ -715,27 +771,7 @@ fn test_set_cookie() {
 fn test_get_cookie_async() {
     let servo_test = ServoTest::new();
 
-    // Serve a minimal page that sets a cookie via Set-Cookie response header.
-    let handler =
-        move |_: HyperRequest<Incoming>,
-              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
-            response.headers_mut().insert(
-                http::header::SET_COOKIE,
-                HeaderValue::from_static("foo=bar; Path=/"),
-            );
-            *response.body_mut() = make_body(b"<!DOCTYPE html><p>hi</p>".to_vec());
-        };
-    let (server, url) = make_server(handler);
-
-    let delegate = Rc::new(WebViewDelegateImpl::default());
-    let _webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
-        .delegate(delegate.clone())
-        .url(url.url().into_url())
-        .build();
-
-    // Wait for LoadStatus::Complete to ensure the HTTP response and Set-Cookie header are processed.
-    servo_test.spin(move || !delegate.load_status_changed.get());
-    let _ = server.close();
+    let (_view, url) = load_page_with_cookie(&servo_test);
 
     // Issue an async cookie request and verify it does not block.
     let result: Rc<RefCell<Option<Vec<Cookie<'static>>>>> = Rc::new(RefCell::new(None));
@@ -745,14 +781,10 @@ fn test_get_cookie_async() {
     servo_test
         .servo()
         .site_data_manager()
-        .cookies_for_url_async(
-            url.as_url().clone(),
-            CookieSource::NonHTTP,
-            move |cookies| {
-                assert!(continued_clone.get(), "callback fired synchronously");
-                *result_clone.borrow_mut() = Some(cookies);
-            },
-        );
+        .cookies_for_url_async(url, CookieSource::NonHTTP, move |cookies| {
+            assert!(continued_clone.get(), "callback fired synchronously");
+            *result_clone.borrow_mut() = Some(cookies);
+        });
     assert!(result.borrow().is_none(), "result available before spin");
     continued_after_call.set(true);
 

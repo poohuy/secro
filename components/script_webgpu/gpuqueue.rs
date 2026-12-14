@@ -411,7 +411,9 @@ where
     ) -> <D::Promise as PromiseHelpers<D>>::StackRoot {
         let global = self.global_from_reflector();
         let promise = D::Promise::new(cx, &global);
-        let callback = promise.callback_promise_dom_manipulation_task_source(self);
+        let Some(callback) = promise.callback_promise_dom_manipulation_task_source(self) else {
+            return promise;
+        };
 
         if let Err(e) = self
             .channel

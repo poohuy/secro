@@ -6,7 +6,6 @@ license.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
-repository.workspace = true
 description.workspace = true
 
 [lib]
@@ -28,6 +27,7 @@ embedder_traits = { workspace = true }
 headers = { workspace = true }
 http = { workspace = true }
 hyper-util = { workspace = true }
+icu_locale_core = { workspace = true }
 hyper_serde = { workspace = true }
 ipc-channel = { workspace = true }
 log = { workspace = true }
@@ -46,9 +46,9 @@ rustc-hash = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
-serde_with = { workspace = true }
 servo-base = { workspace = true }
 servo-config = { workspace = true }
+sfv = "0.16"
 servo-url = { workspace = true }
 servo_arc = { workspace = true }
 sys-locale = { workspace = true }
@@ -59,6 +59,7 @@ uuid = { workspace = true }
 webrender_api = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 servo-default-resources = { workspace = true }
 
 [lints]

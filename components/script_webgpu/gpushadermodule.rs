@@ -129,19 +129,15 @@ where
             &promise,
         );
         let callback = promise.callback_promise_dom_manipulation_task_source(&*shader_module);
-        device
-            .channel()
-            .0
-            .send(WebGPURequest::CreateShaderModule {
-                device_id: device.id().0,
-                program_id,
-                descriptor: ShaderModuleDescriptor {
-                    code: Cow::Owned(descriptor.code.0.clone()),
-                    label: Some(Cow::Owned(descriptor.parent.label.0.clone())),
-                },
-                callback,
-            })
-            .expect("Failed to create WebGPU ShaderModule");
+        let _ = device.channel().0.send(WebGPURequest::CreateShaderModule {
+            device_id: device.id().0,
+            program_id,
+            descriptor: ShaderModuleDescriptor {
+                code: Cow::Owned(descriptor.code.0.clone()),
+                label: Some(Cow::Owned(descriptor.parent.label.0.clone())),
+            },
+            callback,
+        });
         shader_module
     }
 }

@@ -7,6 +7,7 @@ use std::str::{Chars, FromStr};
 
 use data_url::mime::Mime as DataUrlMime;
 use headers::HeaderMap;
+use servo_url::ServoUrl;
 
 /// <https://fetch.spec.whatwg.org/#http-tab-or-space>
 const HTTP_TAB_OR_SPACE: &[char] = &['\u{0009}', '\u{0020}'];
@@ -25,11 +26,120 @@ pub fn get_value_from_header_list(name: &str, headers: &HeaderMap) -> Option<Vec
     Some(values.collect::<Vec<&[u8]>>().join(&[0x2C, 0x20][..]))
 }
 
+/// Check the registration scope against the main script's response.
+/// <https://w3c.github.io/ServiceWorker/#update-algorithm>
+pub fn service_worker_scope_allowed(
+    script_url: &ServoUrl,
+    scope: &ServoUrl,
+    headers: Option<&HeaderMap>,
+) -> Result<bool, url::ParseError> {
+    let header = headers
+        .and_then(|headers| get_value_from_header_list("service-worker-allowed", headers))
+        .map(|bytes| bytes.into_iter().map(char::from).collect::<String>());
+    let maximum = script_url.join(header.as_deref().unwrap_or("./"))?;
+    let script_origin = script_url.origin();
+    Ok(scope.origin() == script_origin &&
+        maximum.origin() == script_origin &&
+        scope.path().starts_with(maximum.path()))
+}
+
 /// <https://fetch.spec.whatwg.org/#forbidden-method>
 pub fn is_forbidden_method(method: &[u8]) -> bool {
     method.eq_ignore_ascii_case(b"connect") ||
         method.eq_ignore_ascii_case(b"trace") ||
         method.eq_ignore_ascii_case(b"track")
+}
+
+/// <https://fetch.spec.whatwg.org/#forbidden-request-header>
+pub fn is_forbidden_request_header(name: &str, value: &[u8]) -> bool {
+    let forbidden_header_names = [
+        "accept-charset",
+        "accept-encoding",
+        "access-control-request-headers",
+        "access-control-request-method",
+        "connection",
+        "content-length",
+        "cookie",
+        "cookie2",
+        "date",
+        "dnt",
+        "expect",
+        "host",
+        "keep-alive",
+        "origin",
+        "referer",
+        "set-cookie",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "via",
+        // This list is defined in the fetch spec, however the draft spec for private-network-access
+        // proposes this additional forbidden name, which is currently included in WPT tests. See:
+        // https://wicg.github.io/private-network-access/#forbidden-header-names
+        "access-control-request-private-network",
+    ];
+
+    // Step 1: If name is a byte-case-insensitive match for one of (forbidden_header_names), return
+    // true
+    if forbidden_header_names
+        .into_iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
+    {
+        return true;
+    }
+
+    let forbidden_header_prefixes = ["sec-", "proxy-"];
+
+    // Step 2: If name when byte-lowercased starts with `proxy-` or `sec-`, then return true.
+    if forbidden_header_prefixes.into_iter().any(|prefix| {
+        name.as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
+    }) {
+        return true;
+    }
+
+    let potentially_forbidden_header_names = [
+        "x-http-method",
+        "x-http-method-override",
+        "x-method-override",
+    ];
+
+    // Step 3: If name is a byte-case-insensitive match for one of (potentially_forbidden_header_names)
+    if potentially_forbidden_header_names
+        .into_iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
+    {
+        // Step 3.1: Let parsedValues be the result of getting, decoding, and splitting value.
+        let parsed_values = get_decode_and_split_header_value(value.to_vec());
+
+        // Step 3.2: For each method of parsedValues: if the isomorphic encoding of method is a
+        // forbidden method, then return true.
+        return parsed_values
+            .iter()
+            .any(|s| is_forbidden_method(s.as_bytes()));
+    }
+
+    // Step 4: Return false.
+    false
+}
+
+/// Discard browser-controlled header fields before a renderer request reaches Fetch.
+pub fn remove_forbidden_request_headers(headers: &mut HeaderMap) {
+    let forbidden: Vec<_> = headers
+        .keys()
+        .filter(|name| {
+            headers
+                .get_all(*name)
+                .iter()
+                .any(|value| is_forbidden_request_header(name.as_str(), value.as_bytes()))
+        })
+        .cloned()
+        .collect();
+    for name in forbidden {
+        headers.remove(name);
+    }
 }
 
 /// <https://fetch.spec.whatwg.org/#concept-header-list-get-decode-split>

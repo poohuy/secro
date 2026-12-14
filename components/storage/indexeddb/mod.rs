@@ -21,28 +21,36 @@ use profile_traits::path;
 use rusqlite::Error as RusqliteError;
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender, ReceiveError};
+use servo_base::id::PipelineId;
 use servo_base::threadpool::ThreadPool;
-use servo_url::origin::ImmutableOrigin;
-use storage_traits::client_storage::StorageProxyMap;
+use storage_traits::client_storage::{
+    ClientStorageThreadHandle, StorageIdentifier, StorageProxyMap,
+};
 use storage_traits::indexeddb::{
     AsyncOperation, BackendError, BackendResult, ConnectionMsg, CreateObjectResult, DatabaseInfo,
-    DbResult, IndexedDBIndex, IndexedDBObjectStore, IndexedDBThreadMsg, IndexedDBTxnMode, KeyPath,
-    SyncOperation, TxnCompleteMsg,
+    DbResult, IndexedDBCommand, IndexedDBIndex, IndexedDBObjectStore, IndexedDBThreadMsg,
+    IndexedDBTxnMode, KeyPath, SyncOperation, TxnCompleteMsg,
 };
+use storage_traits::webstorage_thread::WebStorageArea;
 use uuid::Uuid;
 
 use crate::indexeddb::engines::{KvsEngine, KvsOperation, KvsTransaction, SqliteEngine};
 use crate::shared::is_sqlite_disk_full_error;
 
 pub trait IndexedDBThreadFactory {
-    fn new(mem_profiler_chan: MemProfilerChan, reporter_name: String) -> Self;
-}
-
-impl IndexedDBThreadFactory for GenericSender<IndexedDBThreadMsg> {
     fn new(
+        client: ClientStorageThreadHandle,
         mem_profiler_chan: MemProfilerChan,
         reporter_name: String,
-    ) -> GenericSender<IndexedDBThreadMsg> {
+    ) -> Self;
+}
+
+impl IndexedDBThreadFactory for GenericSender<IndexedDBCommand> {
+    fn new(
+        client: ClientStorageThreadHandle,
+        mem_profiler_chan: MemProfilerChan,
+        reporter_name: String,
+    ) -> GenericSender<IndexedDBCommand> {
         let (chan, port) = generic_channel::channel().unwrap();
         let chan2 = chan.clone();
 
@@ -52,10 +60,10 @@ impl IndexedDBThreadFactory for GenericSender<IndexedDBThreadMsg> {
             .name("IndexedDBManager".to_owned())
             .spawn(move || {
                 mem_profiler_chan.run_with_memory_reporting(
-                    || IndexedDBManager::new(port, manager_sender).start(),
+                    || IndexedDBManager::new(port, manager_sender, client).start(),
                     reporter_name,
                     chan2,
-                    IndexedDBThreadMsg::CollectMemoryReport,
+                    IndexedDBCommand::CollectMemoryReport,
                 );
             })
             .expect("Thread spawning failed");
@@ -67,7 +75,7 @@ impl IndexedDBThreadFactory for GenericSender<IndexedDBThreadMsg> {
 /// A key used to track databases.
 #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
 pub struct IndexedDBDescription {
-    pub origin: ImmutableOrigin,
+    pub origin: WebStorageArea,
     pub name: String,
 }
 
@@ -88,6 +96,7 @@ struct TxnScopeStore {
 
 #[derive(MallocSizeOf)]
 struct TxnInfo {
+    owner: PipelineId,
     created_seq: u64,
     mode: IndexedDBTxnMode,
     scope: Vec<TxnScopeStore>,
@@ -97,7 +106,7 @@ struct TxnInfo {
 #[derive(MallocSizeOf)]
 struct IndexedDBEnvironment<E: KvsEngine> {
     engine: E,
-    manager_sender: GenericSender<IndexedDBThreadMsg>,
+    manager_sender: GenericSender<IndexedDBCommand>,
     transactions: FxHashMap<u64, KvsTransaction>,
     next_created_seq: u64,
     txn_info: FxHashMap<u64, TxnInfo>,
@@ -115,10 +124,7 @@ struct IndexedDBEnvironment<E: KvsEngine> {
 }
 
 impl<E: KvsEngine> IndexedDBEnvironment<E> {
-    fn new(
-        engine: E,
-        manager_sender: GenericSender<IndexedDBThreadMsg>,
-    ) -> IndexedDBEnvironment<E> {
+    fn new(engine: E, manager_sender: GenericSender<IndexedDBCommand>) -> IndexedDBEnvironment<E> {
         IndexedDBEnvironment {
             engine,
             manager_sender,
@@ -138,7 +144,13 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
         }
     }
 
-    fn register_transaction(&mut self, txn: u64, mode: IndexedDBTxnMode, scope: Vec<String>) {
+    fn register_transaction(
+        &mut self,
+        owner: PipelineId,
+        txn: u64,
+        mode: IndexedDBTxnMode,
+        scope: Vec<String>,
+    ) {
         if self.txn_info.contains_key(&txn) {
             return;
         }
@@ -166,6 +178,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
         self.txn_info.insert(
             txn,
             TxnInfo {
+                owner,
                 created_seq,
                 mode: mode.clone(),
                 scope,
@@ -290,7 +303,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
     }
 
     /// <https://w3c.github.io/IndexedDB/#transaction-scheduling>
-    fn schedule_transactions(&mut self, origin: ImmutableOrigin, db_name: &str) {
+    fn schedule_transactions(&mut self, origin: WebStorageArea, db_name: &str) {
         let readonly_len = self.queued_readonly.len();
         for _ in 0..readonly_len {
             let Some(txn) = self.queued_readonly.pop_front() else {
@@ -368,7 +381,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
     // Executes all requests for a transaction (without committing)
     fn start_transaction(
         &mut self,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         db_name: String,
         txn: u64,
         sender: Option<GenericSender<BackendResult<()>>>,
@@ -408,13 +421,13 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
                 // Notify the manager thread when the engine finishes so it can:
                 // - clear running_readonly / running_readwrite
                 // - re-run scheduling (maybe start next queued txn or next batch)
-                if let Err(err) = manager_sender.send(IndexedDBThreadMsg::EngineTxnBatchComplete {
+                if let Err(err) = manager_sender.send(IndexedDBCommand::EngineTxnBatchComplete {
                     origin,
                     db_name,
                     txn,
                 }) {
                     error!(
-                        "Failed to send IndexedDBThreadMsg::EngineTxnBatchComplete: {:?}",
+                        "Failed to send IndexedDBCommand::EngineTxnBatchComplete: {:?}",
                         err
                     );
                     // TODO: Prevent backend/manager shutdown while a transaction batch is
@@ -815,9 +828,9 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
     /// callback to [`Self::pending_abort_callbacks`].
     ///
     /// TODO: implement the abort algorithm and rollback for the engine.
-    fn abort(&mut self, origin: &ImmutableOrigin, database_name: &str, transaction: u64) -> bool {
+    fn abort(&mut self, origin: &WebStorageArea, database_name: &str, transaction: u64) -> bool {
         let message = || TxnCompleteMsg {
-            origin: origin.clone(),
+            origin: origin.origin.clone(),
             db_name: database_name.into(),
             txn: transaction,
             result: Err(BackendError::Abort),
@@ -826,9 +839,6 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
         let Some(abort_callbacks) = self.pending_abort_callbacks.remove(&transaction) else {
             return false;
         };
-        if abort_callbacks.is_empty() {
-            return false;
-        }
 
         for callback in self
             .take_pending_commit_callbacks(transaction)
@@ -863,6 +873,7 @@ fn backend_error_from_sqlite_error(err: RusqliteError) -> BackendError {
 #[derive(MallocSizeOf)]
 enum OpenRequest {
     Open {
+        owner: PipelineId,
         /// The callback used to send a result to script.
         sender: GenericCallback<ConnectionMsg>,
 
@@ -894,10 +905,11 @@ enum OpenRequest {
         proxy_map: StorageProxyMap,
     },
     Delete {
+        owner: PipelineId,
         /// The callback used to send a result to script.
         sender: GenericCallback<BackendResult<u64>>,
 
-        _origin: ImmutableOrigin,
+        _origin: WebStorageArea,
 
         /// The name of the database.
         /// Note: will be used when the full spec is implemented.
@@ -914,9 +926,16 @@ enum OpenRequest {
 }
 
 impl OpenRequest {
+    fn owner(&self) -> PipelineId {
+        match self {
+            Self::Open { owner, .. } | Self::Delete { owner, .. } => *owner,
+        }
+    }
+
     fn get_id(&self) -> Uuid {
         let id = match self {
             OpenRequest::Open {
+                owner: _,
                 sender: _,
                 db_name: _,
                 version: _,
@@ -928,6 +947,7 @@ impl OpenRequest {
                 proxy_map: _,
             } => id,
             OpenRequest::Delete {
+                owner: _,
                 sender: _,
                 _origin: _,
                 db_name: _,
@@ -942,6 +962,7 @@ impl OpenRequest {
     fn is_open(&self) -> bool {
         match self {
             OpenRequest::Open {
+                owner: _,
                 sender: _,
                 db_name: _,
                 version: _,
@@ -953,6 +974,7 @@ impl OpenRequest {
                 proxy_map: _,
             } => true,
             OpenRequest::Delete {
+                owner: _,
                 sender: _,
                 _origin: _,
                 db_name: _,
@@ -968,6 +990,7 @@ impl OpenRequest {
     fn is_pending(&self) -> bool {
         match self {
             OpenRequest::Open {
+                owner: _,
                 sender: _,
                 db_name: _,
                 version: _,
@@ -984,6 +1007,7 @@ impl OpenRequest {
                     !pending_versionchange.is_empty()
             },
             OpenRequest::Delete {
+                owner: _,
                 sender: _,
                 _origin: _,
                 db_name: _,
@@ -999,6 +1023,7 @@ impl OpenRequest {
     fn abort(&self) -> Option<VersionUpgrade> {
         match self {
             OpenRequest::Open {
+                owner: _,
                 sender,
                 db_name,
                 version: _,
@@ -1021,6 +1046,7 @@ impl OpenRequest {
                 pending_upgrade.clone()
             },
             OpenRequest::Delete {
+                owner: _,
                 sender,
                 _origin: _,
                 db_name: _,
@@ -1048,6 +1074,7 @@ struct VersionUpgrade {
 /// <https://w3c.github.io/IndexedDB/#connection>
 #[derive(MallocSizeOf)]
 struct Connection {
+    owner: PipelineId,
     /// <https://w3c.github.io/IndexedDB/#connection-close-pending-flag>
     close_pending: bool,
 
@@ -1056,8 +1083,9 @@ struct Connection {
 }
 
 struct IndexedDBManager {
-    port: GenericReceiver<IndexedDBThreadMsg>,
-    manager_sender: GenericSender<IndexedDBThreadMsg>,
+    client: ClientStorageThreadHandle,
+    port: GenericReceiver<IndexedDBCommand>,
+    manager_sender: GenericSender<IndexedDBCommand>,
     databases: HashMap<IndexedDBDescription, IndexedDBEnvironment<SqliteEngine>>,
     thread_pool: Arc<ThreadPool>,
 
@@ -1076,12 +1104,14 @@ struct IndexedDBManager {
 
 impl IndexedDBManager {
     fn new(
-        port: GenericReceiver<IndexedDBThreadMsg>,
-        manager_sender: GenericSender<IndexedDBThreadMsg>,
+        port: GenericReceiver<IndexedDBCommand>,
+        manager_sender: GenericSender<IndexedDBCommand>,
+        client: ClientStorageThreadHandle,
     ) -> IndexedDBManager {
         debug!("New indexedDBManager");
 
         IndexedDBManager {
+            client,
             port,
             manager_sender,
             databases: HashMap::new(),
@@ -1110,21 +1140,30 @@ impl IndexedDBManager {
             };
             trace!("got message: {:?}", message);
             match message {
-                IndexedDBThreadMsg::Sync(SyncOperation::Exit(sender)) => {
+                IndexedDBCommand::Revoke(owner) => self.revoke_document(owner),
+                IndexedDBCommand::Exit(sender) => {
                     let _ = sender.send(());
                     break;
                 },
-                IndexedDBThreadMsg::Sync(operation) => {
-                    self.handle_sync_operation(operation);
+                IndexedDBCommand::Document(owner, request)
+                    if !self.owns_request(owner, &request) =>
+                {
+                    request.reject()
                 },
-                IndexedDBThreadMsg::Async(
-                    origin,
-                    db_name,
-                    store_name,
-                    txn,
-                    _request_id,
-                    mode,
-                    operation,
+                IndexedDBCommand::Document(owner, IndexedDBThreadMsg::Sync(operation)) => {
+                    self.handle_sync_operation(owner, operation);
+                },
+                IndexedDBCommand::Document(
+                    _,
+                    IndexedDBThreadMsg::Async(
+                        origin,
+                        db_name,
+                        store_name,
+                        txn,
+                        _request_id,
+                        mode,
+                        operation,
+                    ),
                 ) => {
                     if let Some(db) = self.get_database_mut(origin.clone(), db_name.clone()) {
                         // Queues an operation for a transaction without starting it
@@ -1132,7 +1171,7 @@ impl IndexedDBManager {
                         db.schedule_transactions(origin, &db_name);
                     }
                 },
-                IndexedDBThreadMsg::EngineTxnBatchComplete {
+                IndexedDBCommand::EngineTxnBatchComplete {
                     origin,
                     db_name,
                     txn,
@@ -1167,24 +1206,23 @@ impl IndexedDBManager {
                         });
 
                     if should_notify {
-                        self.handle_sync_operation(SyncOperation::TxnMaybeCommit {
-                            origin,
-                            db_name,
-                            txn,
-                        });
+                        self.handle_txn_maybe_commit(origin, db_name, txn);
                     }
                 },
-                IndexedDBThreadMsg::CollectMemoryReport(sender) => {
+                IndexedDBCommand::CollectMemoryReport(sender) => {
                     let reports = self.collect_memory_reports();
                     sender.send(ProcessReports::new(reports));
                 },
-                IndexedDBThreadMsg::AsyncSchemaOperation {
-                    origin,
-                    database_name,
-                    store_name,
-                    operation,
-                    transaction_serial_number,
-                } => {
+                IndexedDBCommand::Document(
+                    _,
+                    IndexedDBThreadMsg::AsyncSchemaOperation {
+                        origin,
+                        database_name,
+                        store_name,
+                        operation,
+                        transaction_serial_number,
+                    },
+                ) => {
                     if let Some(database) =
                         self.get_database_mut(origin.clone(), database_name.clone())
                     {
@@ -1204,7 +1242,7 @@ impl IndexedDBManager {
         }
     }
 
-    fn dispatch_txn_maybe_commit(&self, origin: ImmutableOrigin, db_name: String, txn: u64) {
+    fn dispatch_txn_maybe_commit(&self, origin: WebStorageArea, db_name: String, txn: u64) {
         let key = IndexedDBDescription {
             origin,
             name: db_name.clone(),
@@ -1223,7 +1261,7 @@ impl IndexedDBManager {
         }
     }
 
-    fn handle_txn_maybe_commit(&mut self, origin: ImmutableOrigin, db_name: String, txn: u64) {
+    fn handle_txn_maybe_commit(&mut self, origin: WebStorageArea, db_name: String, txn: u64) {
         let key = IndexedDBDescription {
             origin: origin.clone(),
             name: db_name.clone(),
@@ -1246,7 +1284,7 @@ impl IndexedDBManager {
         for callback in callbacks {
             if callback
                 .send(TxnCompleteMsg {
-                    origin: origin.clone(),
+                    origin: origin.origin.clone(),
                     db_name: db_name.clone(),
                     txn,
                     result: Ok(()),
@@ -1265,7 +1303,7 @@ impl IndexedDBManager {
     fn handle_upgrade_transaction_finished(
         &mut self,
         name: String,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         txn: u64,
         committed: bool,
     ) {
@@ -1282,6 +1320,7 @@ impl IndexedDBManager {
                 return debug_assert!(false, "A pending open request should exist.");
             };
             let OpenRequest::Open {
+                owner: _,
                 pending_upgrade: Some(pending_upgrade),
                 ..
             } = front
@@ -1296,6 +1335,7 @@ impl IndexedDBManager {
                 return;
             };
             let OpenRequest::Open {
+                owner: _,
                 sender,
                 db_name,
                 version: _,
@@ -1340,6 +1380,7 @@ impl IndexedDBManager {
                 return debug_assert!(false, "A pending open request should exist.");
             };
             let OpenRequest::Open {
+                owner: _,
                 pending_upgrade: Some(pending_upgrade),
                 id,
                 proxy_map,
@@ -1482,7 +1523,7 @@ impl IndexedDBManager {
         &mut self,
         name: String,
         id: Uuid,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         proxy_map: &StorageProxyMap,
     ) {
         let key = IndexedDBDescription { name, origin };
@@ -1519,7 +1560,7 @@ impl IndexedDBManager {
     fn abort_pending_upgrades(
         &mut self,
         pending_upgrades: HashMap<String, HashSet<Uuid>>,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         proxy_map: StorageProxyMap,
     ) {
         for (name, ids) in pending_upgrades.into_iter() {
@@ -1569,20 +1610,17 @@ impl IndexedDBManager {
     /// <https://w3c.github.io/IndexedDB/#open-a-database-connection>
     fn open_a_database_connection(
         &mut self,
+        owner: PipelineId,
         sender: GenericCallback<ConnectionMsg>,
-        origin: ImmutableOrigin,
-        db_name: String,
+        key: IndexedDBDescription,
         version: Option<u64>,
         id: Uuid,
         proxy_map: StorageProxyMap,
     ) {
-        let key = IndexedDBDescription {
-            name: db_name.clone(),
-            origin,
-        };
         let open_request = OpenRequest::Open {
+            owner,
             sender,
-            db_name,
+            db_name: key.name.clone(),
             version,
             processed: false,
             pending_close: Default::default(),
@@ -1609,7 +1647,7 @@ impl IndexedDBManager {
 
     fn get_database(
         &self,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         db_name: String,
     ) -> Option<&IndexedDBEnvironment<SqliteEngine>> {
         let idb_description = IndexedDBDescription {
@@ -1622,7 +1660,7 @@ impl IndexedDBManager {
 
     fn get_database_mut(
         &mut self,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         db_name: String,
     ) -> Option<&mut IndexedDBEnvironment<SqliteEngine>> {
         let idb_description = IndexedDBDescription {
@@ -1644,6 +1682,7 @@ impl IndexedDBManager {
             return debug_assert!(false, "An open request should be in the queue.");
         };
         let OpenRequest::Open {
+            owner,
             sender,
             db_name,
             version: _,
@@ -1675,7 +1714,12 @@ impl IndexedDBManager {
 
         // Step 4: Set db’s upgrade transaction to transaction.
         // Backend tracks the active upgrade transaction in `pending_upgrade` below.
-        db.register_transaction(transaction, IndexedDBTxnMode::Versionchange, scope.clone());
+        db.register_transaction(
+            *owner,
+            transaction,
+            IndexedDBTxnMode::Versionchange,
+            scope.clone(),
+        );
 
         // Step 5: Set transaction’s state to inactive.
         // Step 6: Start transaction.
@@ -1727,7 +1771,7 @@ impl IndexedDBManager {
         name: String,
         from_id: Uuid,
         old_version: u64,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
     ) {
         let key = IndexedDBDescription {
             name: name.clone(),
@@ -1741,6 +1785,7 @@ impl IndexedDBManager {
                 return debug_assert!(false, "An open request should be in the queue.");
             };
             let OpenRequest::Open {
+                owner: _,
                 sender,
                 db_name: _,
                 version,
@@ -1818,6 +1863,7 @@ impl IndexedDBManager {
             return debug_assert!(false, "An open request should be in the queue.");
         };
         let OpenRequest::Open {
+            owner,
             sender,
             db_name,
             version,
@@ -1969,6 +2015,7 @@ impl IndexedDBManager {
         // Step 8: Let connection be a new connection to db.
         // Step 9: Set connection’s version to version.
         let connection = Connection {
+            owner: *owner,
             close_pending: false,
             sender: sender.clone(),
         };
@@ -2036,12 +2083,14 @@ impl IndexedDBManager {
     /// The part adding the request to the connection queue.
     fn start_delete_database(
         &mut self,
+        owner: PipelineId,
         key: IndexedDBDescription,
         id: Uuid,
         proxy_map: StorageProxyMap,
         sender: GenericCallback<BackendResult<u64>>,
     ) {
         let open_request = OpenRequest::Delete {
+            owner,
             sender,
             _origin: key.origin.clone(),
             db_name: key.name.clone(),
@@ -2075,6 +2124,7 @@ impl IndexedDBManager {
             return debug_assert!(false, "An open request should be in the queue.");
         };
         let OpenRequest::Delete {
+            owner: _,
             sender,
             _origin: _,
             db_name,
@@ -2164,7 +2214,7 @@ impl IndexedDBManager {
     }
 
     /// <https://w3c.github.io/IndexedDB/#closing-connection>
-    fn close_database(&mut self, origin: ImmutableOrigin, id: Uuid, name: String) {
+    fn close_database(&mut self, origin: WebStorageArea, id: Uuid, name: String) {
         // Step 1: Set connection’s close pending flag to true.
         // TODO: seems like a script only flag.
 
@@ -2192,6 +2242,7 @@ impl IndexedDBManager {
                 return;
             };
             if let OpenRequest::Open {
+                owner: _,
                 sender: _,
                 db_name: _,
                 version,
@@ -2204,6 +2255,7 @@ impl IndexedDBManager {
             } = open_request
             {
                 pending_close.remove(&id);
+                pending_versionchange.remove(&id);
                 (
                     // Note: need to exclude requests that have already started upgrading.
                     pending_close.is_empty() &&
@@ -2238,7 +2290,145 @@ impl IndexedDBManager {
         }
     }
 
-    fn handle_sync_operation(&mut self, operation: SyncOperation) {
+    fn owns_request(
+        &self,
+        owner: PipelineId,
+        request: &IndexedDBThreadMsg<WebStorageArea>,
+    ) -> bool {
+        use SyncOperation as Op;
+        let key = |origin: &WebStorageArea, name: &str| IndexedDBDescription {
+            origin: origin.clone(),
+            name: name.into(),
+        };
+        let transaction = |origin, name: &str, txn: &u64| {
+            self.databases
+                .get(&key(origin, name))
+                .and_then(|db| db.txn_info.get(txn))
+                .filter(|info| info.owner == owner)
+        };
+        let owns_connection = |origin, name: &str, id: &Uuid| {
+            self.connections
+                .get(&key(origin, name))
+                .and_then(|connections| connections.get(id))
+                .is_some_and(|connection| connection.owner == owner)
+        };
+        match request {
+            IndexedDBThreadMsg::Async(origin, name, store, txn, _, mode, op) => {
+                transaction(origin, name, txn).is_some_and(|info| {
+                    let upgrade = info.mode == IndexedDBTxnMode::Versionchange;
+                    let in_scope = upgrade || info.scope.iter().any(|item| &item.name == store);
+                    let allowed_operation = match op {
+                        AsyncOperation::ReadOnly(_) => true,
+                        AsyncOperation::ReadWrite(_) => info.mode != IndexedDBTxnMode::Readonly,
+                        AsyncOperation::Schema(_) => upgrade,
+                    };
+                    &info.mode == mode && in_scope && allowed_operation
+                })
+            },
+            IndexedDBThreadMsg::AsyncSchemaOperation {
+                origin, database_name, transaction_serial_number, ..
+            } => {
+                transaction(origin, database_name, transaction_serial_number)
+                    .is_some_and(|info| info.mode == IndexedDBTxnMode::Versionchange)
+            },
+            IndexedDBThreadMsg::Sync(op) => match op {
+                Op::Commit(_, origin, name, txn) |
+                Op::Abort(_, origin, name, txn) |
+                Op::TransactionFinished {origin, db_name: name, txn} |
+                Op::RequestHandled {origin, db_name: name, txn, ..} => {
+                    transaction(origin, name, txn).is_some()
+                },
+                Op::UpgradeTransactionFinished { origin, db_name, txn, .. } => {
+                    self.connection_queues.get(&key(origin, db_name))
+                        .and_then(|queue| queue.front())
+                        .is_some_and(|request| matches!(request,
+                            OpenRequest::Open {owner: opened_by, pending_upgrade: Some(upgrade), ..}
+                            if *opened_by == owner && upgrade.transaction == *txn))
+                },
+                Op::CloseDatabase(origin, id, name) => owns_connection(origin, name, id),
+                Op::NotifyEndOfVersionChange {origin, id, name, ..} => {
+                    owns_connection(origin, name, id) && self.connection_queues.get(&key(origin, name))
+                        .and_then(|queue| queue.front())
+                        .is_some_and(|request| matches!(request,
+                            OpenRequest::Open {pending_versionchange, ..} if pending_versionchange.contains(id)))
+                },
+                Op::CreateTransaction {connection, origin, db_name, mode, ..} => {
+                    *mode != IndexedDBTxnMode::Versionchange && owns_connection(origin, db_name, connection)
+                },
+                Op::AbortPendingUpgrades { origin, pending_upgrades } => {
+                    pending_upgrades.iter().all(|(name, ids)| {
+                        let queue = self.connection_queues.get(&key(origin, name));
+                        ids.iter().all(|id| {
+                            owns_connection(origin, name, id) || queue.is_some_and(|requests| {
+                                requests.iter().any(|r| r.owner() == owner && r.get_id() == *id)
+                            })
+                        })
+                    })
+                },
+                Op::OpenDatabase(_, origin, name, _, id) | Op::DeleteDatabase(_, origin, name, id) => {
+                    let db = key(origin, name);
+                    !self.connections.get(&db).is_some_and(|connections| connections.contains_key(id)) &&
+                        !self.connection_queues.get(&db).is_some_and(|queue| queue.iter().any(|r| r.get_id() == *id))
+                },
+                Op::GetDatabases(..) | Op::GetObjectStore(..) => true,
+            },
+        }
+    }
+
+    fn revoke_document(&mut self, owner: PipelineId) {
+        let mut requests = Vec::new();
+        for (key, queue) in &self.connection_queues {
+            let ids: HashSet<_> = queue
+                .iter()
+                .filter(|r| r.owner() == owner)
+                .map(OpenRequest::get_id)
+                .collect();
+            if !ids.is_empty() {
+                requests.push((key.clone(), ids));
+            }
+        }
+        for (key, ids) in requests {
+            if let Ok(proxy) = self
+                .client
+                .local_bottle(StorageIdentifier::IndexedDB, &key.origin)
+            {
+                self.abort_pending_upgrades(HashMap::from([(key.name, ids)]), key.origin, proxy);
+            }
+        }
+        let open: Vec<_> = self
+            .connections
+            .iter()
+            .flat_map(|(key, connections)| {
+                connections
+                    .iter()
+                    .filter(move |(_, connection)| connection.owner == owner)
+                    .map(move |(id, _)| (key.clone(), *id))
+            })
+            .collect();
+        for (key, id) in open {
+            self.close_database(key.origin, id, key.name);
+        }
+        for (key, db) in &mut self.databases {
+            let txns: Vec<_> = db
+                .txn_info
+                .iter()
+                .filter(|(_, info)| info.owner == owner)
+                .map(|(txn, _)| *txn)
+                .collect();
+            for txn in txns {
+                db.pending_abort_callbacks.entry(txn).or_default();
+                if db.running_readwrite != Some(txn) && !db.running_readonly.contains(&txn) {
+                    db.abort(&key.origin, &key.name, txn);
+                }
+            }
+        }
+    }
+
+    fn handle_sync_operation(
+        &mut self,
+        owner: PipelineId,
+        operation: SyncOperation<WebStorageArea>,
+    ) {
         match operation {
             SyncOperation::GetDatabases(sender, origin) => {
                 // The in-parallel steps of https://www.w3.org/TR/IndexedDB/#dom-idbfactory-databases
@@ -2247,44 +2437,36 @@ impl IndexedDBManager {
                 // If this cannot be determined for any reason,
                 // then queue a database task to reject p with an appropriate error
                 // (e.g. an "UnknownError" DOMException) and terminate these steps.
-                // TODO: separate database and connection concepts.
-                // For now using `self.databases`, which track connections.
-
-                // Step 4.2: Let result be a new list.
-                let info_list: Vec<DatabaseInfo> = self
-                    .databases
-                    .iter()
-                    .filter_map(|(description, info)| {
-                        // Step 4.3: For each db of databases:
-                        if let Ok(version) = info.version() {
-                            // Step 4.3.4: If db’s version is 0, then continue.
-                            if version == 0 {
-                                None
+                let result = self
+                    .client
+                    .local_bottle(StorageIdentifier::IndexedDB, &origin)
+                    .and_then(|bottle| bottle.databases())
+                    .map_err(|_| BackendError::Abort)
+                    .and_then(|entries| {
+                        let mut databases = Vec::new();
+                        for (name, path) in entries {
+                            let key = IndexedDBDescription {
+                                origin: origin.clone(),
+                                name: name.clone(),
+                            };
+                            // An upgrade is only visible once its transaction commits.
+                            let version = if let Some(queue) = self.connection_queues.get(&key) &&
+                                let Some(OpenRequest::Open {
+                                    pending_upgrade: Some(VersionUpgrade { old, .. }),
+                                    ..
+                                }) = queue.front()
+                            {
+                                *old
                             } else {
-                                // Step 4.3.5: Let info be a new IDBDatabaseInfo dictionary.
-                                // Step 4.3.6: Set info’s name dictionary member to db’s name.
-                                // Step 4.3.7: Set info’s version dictionary member to db’s version.
-                                // Step 4.3.8: Append info to result.
-                                if description.origin == origin {
-                                    Some(DatabaseInfo {
-                                        name: description.name.clone(),
-                                        version,
-                                    })
-                                } else {
-                                    None
-                                }
+                                SqliteEngine::stored_version(&path)
+                                    .map_err(|_| BackendError::Abort)?
+                            };
+                            if version > 0 {
+                                databases.push(DatabaseInfo { name, version });
                             }
-                        } else {
-                            None
                         }
-                    })
-                    .collect();
-
-                // IndexedDB `databases()` / "get a list of databases" returns the visible list;
-                // filtering out non-user-visible entries must not turn success into an internal error.
-                // https://w3c.github.io/IndexedDB/#dom-idbfactory-databases
-                let result = Ok(info_list);
-
+                        Ok(databases)
+                    });
                 // Step 4.4: Queue a database task to resolve p with result.
                 if sender.send(result).is_err() {
                     debug!("Couldn't send SyncOperation::GetDatabases reply.");
@@ -2293,22 +2475,64 @@ impl IndexedDBManager {
             SyncOperation::CloseDatabase(origin, id, db_name) => {
                 self.close_database(origin, id, db_name);
             },
-            SyncOperation::OpenDatabase(sender, origin, db_name, version, id, proxy_map) => {
-                self.open_a_database_connection(sender, origin, db_name, version, id, proxy_map);
+            SyncOperation::OpenDatabase(sender, origin, db_name, version, id) => {
+                let proxy_map = match self
+                    .client
+                    .local_bottle(StorageIdentifier::IndexedDB, &origin)
+                {
+                    Ok(map) => map,
+                    Err(e) => {
+                        let _ = sender.send(ConnectionMsg::DatabaseError {
+                            name: db_name,
+                            id,
+                            error: e.into(),
+                        });
+                        return;
+                    },
+                };
+                self.open_a_database_connection(
+                    owner,
+                    sender,
+                    IndexedDBDescription {
+                        origin,
+                        name: db_name,
+                    },
+                    version,
+                    id,
+                    proxy_map,
+                );
             },
             SyncOperation::AbortPendingUpgrades {
                 pending_upgrades,
                 origin,
-                proxy_map,
             } => {
+                if pending_upgrades.is_empty() {
+                    return;
+                }
+                let Ok(proxy_map) = self
+                    .client
+                    .local_bottle(StorageIdentifier::IndexedDB, &origin)
+                else {
+                    return;
+                };
                 self.abort_pending_upgrades(pending_upgrades, origin, proxy_map);
             },
-            SyncOperation::DeleteDatabase(callback, origin, db_name, proxy_map, id) => {
+            SyncOperation::DeleteDatabase(callback, origin, db_name, id) => {
+                let proxy_map = match self
+                    .client
+                    .local_bottle(StorageIdentifier::IndexedDB, &origin)
+                {
+                    Ok(map) => map,
+                    Err(e) => {
+                        let _ = callback.send(Err(e.into()));
+                        return;
+                    },
+                };
                 let idb_description = IndexedDBDescription {
                     origin,
                     name: db_name,
                 };
-                self.start_delete_database(idb_description, id, proxy_map, callback);
+                self.start_delete_database(owner, idb_description, id, proxy_map, callback);
             },
             SyncOperation::GetObjectStore(sender, origin, db_name, store_name) => {
                 // FIXME:(arihant2math) Should we error out more aggressively here?
@@ -2332,7 +2556,7 @@ impl IndexedDBManager {
                     if db.can_commit_now(txn) {
                         if callback
                             .send(TxnCompleteMsg {
-                                origin: origin.clone(),
+                                origin: origin.origin.clone(),
                                 db_name: db_name.clone(),
                                 txn,
                                 result: Ok(()),
@@ -2350,7 +2574,7 @@ impl IndexedDBManager {
                     db.schedule_transactions(origin, &db_name);
                 } else if callback
                     .send(TxnCompleteMsg {
-                        origin,
+                        origin: origin.origin,
                         db_name: db_name.clone(),
                         txn,
                         // If the database entry has already been removed, treat commit as a
@@ -2396,19 +2620,8 @@ impl IndexedDBManager {
                         false
                     };
                 if should_notify {
-                    self.handle_sync_operation(SyncOperation::TxnMaybeCommit {
-                        origin,
-                        db_name,
-                        txn,
-                    });
+                    self.handle_txn_maybe_commit(origin, db_name, txn);
                 }
-            },
-            SyncOperation::TxnMaybeCommit {
-                origin,
-                db_name,
-                txn,
-            } => {
-                self.handle_txn_maybe_commit(origin, db_name, txn);
             },
             SyncOperation::TransactionFinished {
                 origin,
@@ -2428,6 +2641,7 @@ impl IndexedDBManager {
                 }
             },
             SyncOperation::CreateTransaction {
+                connection: _,
                 sender,
                 origin,
                 db_name,
@@ -2441,27 +2655,9 @@ impl IndexedDBManager {
                 if let Some(db) = self.databases.get_mut(&key) {
                     let transaction_id = self.serial_number_counter;
                     self.serial_number_counter += 1;
-                    db.register_transaction(transaction_id, mode, scope);
+                    db.register_transaction(owner, transaction_id, mode, scope);
                     db.schedule_transactions(origin, &db_name);
                     let _ = sender.send(Ok(transaction_id));
-                } else {
-                    let _ = sender.send(Err(BackendError::DbNotFound));
-                }
-            },
-            SyncOperation::UpgradeVersion(sender, origin, db_name, _txn, version) => {
-                if let Some(db) = self.get_database_mut(origin, db_name) {
-                    if version > db.version().unwrap_or(0) {
-                        let _ = db.set_version(version);
-                    }
-                    // erroring out if the version is not upgraded can be and non-replicable
-                    let _ = sender.send(db.version().map_err(backend_error_from_sqlite_error));
-                } else {
-                    let _ = sender.send(Err(BackendError::DbNotFound));
-                }
-            },
-            SyncOperation::Version(sender, origin, db_name) => {
-                if let Some(db) = self.get_database(origin, db_name) {
-                    let _ = sender.send(db.version().map_err(backend_error_from_sqlite_error));
                 } else {
                     let _ = sender.send(Err(BackendError::DbNotFound));
                 }
@@ -2474,9 +2670,6 @@ impl IndexedDBManager {
             } => {
                 self.handle_version_change_done(name, id, old_version, origin);
             },
-            SyncOperation::Exit(_) => {
-                unreachable!("We must've already broken out of event loop.");
-            },
         }
     }
 
@@ -2486,12 +2679,12 @@ impl IndexedDBManager {
     fn handle_abort(
         &mut self,
         abort_callback: GenericCallback<TxnCompleteMsg>,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         database_name: String,
         transaction: u64,
     ) {
         let message = || TxnCompleteMsg {
-            origin: origin.clone(),
+            origin: origin.origin.clone(),
             db_name: database_name.clone(),
             txn: transaction,
             result: Err(BackendError::Abort),
@@ -2565,10 +2758,10 @@ mod tests {
         let thread_pool = ThreadPool::global();
         let description = IndexedDBDescription {
             name: "test_db".to_string(),
-            origin: test_origin(),
+            origin: test_origin().into(),
         };
         let engine = SqliteEngine::new(
-            base_dir.path().to_path_buf(),
+            base_dir.path().canonicalize().unwrap(),
             true,
             &description,
             thread_pool,
@@ -2601,10 +2794,10 @@ mod tests {
         let thread_pool = ThreadPool::global();
         let description = IndexedDBDescription {
             name: "test_db".to_string(),
-            origin: test_origin(),
+            origin: test_origin().into(),
         };
         let engine = SqliteEngine::new(
-            base_dir.path().to_path_buf(),
+            base_dir.path().canonicalize().unwrap(),
             true,
             &description,
             thread_pool,
@@ -2616,7 +2809,12 @@ mod tests {
         env.create_object_store("books", None, true).unwrap();
         assert_eq!(env.key_generator_current_number("books"), Some(1));
 
-        env.register_transaction(1, IndexedDBTxnMode::Readwrite, vec!["books".to_string()]);
+        env.register_transaction(
+            servo_base::id::TEST_PIPELINE_ID,
+            1,
+            IndexedDBTxnMode::Readwrite,
+            vec!["books".to_string()],
+        );
         env.set_key_generator_current_number("books", 345680)
             .unwrap();
 

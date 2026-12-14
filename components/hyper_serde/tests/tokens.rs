@@ -52,6 +52,25 @@ fn test_cookie() {
 }
 
 #[test]
+fn cookie_transport_preserves_absent_secure() {
+    for raw in [
+        "a=b; SameSite=None",
+        "a=b; Partitioned",
+        "a=b; SameSite=None; Partitioned",
+        "a=b; SameSite=None; Partitioned; Secure",
+    ] {
+        let cookie = Cookie::parse(raw).unwrap();
+        let encoded = serde_json::to_string(&Ser::new(&cookie)).unwrap();
+        let decoded = serde_json::from_str::<De<Cookie>>(&encoded)
+            .unwrap()
+            .into_inner();
+        assert_eq!(decoded.secure(), cookie.secure());
+        assert_eq!(decoded.same_site(), cookie.same_site());
+        assert_eq!(decoded.partitioned(), cookie.partitioned());
+    }
+}
+
+#[test]
 fn test_headers_empty() {
     let headers = HeaderMap::new();
 

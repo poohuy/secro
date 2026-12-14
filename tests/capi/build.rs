@@ -54,11 +54,17 @@ fn main() {
     // [artifact dependencies][1] once that feature is stabilized.
     // [1]: https://doc.rust-lang.org/nightly/cargo/reference/unstable.html#artifact-dependencies
     let root_dir = crate_dir.parent().unwrap().parent().unwrap();
-    println!(
-        "cargo:rerun-if-changed={}",
-        root_dir.join("components").display()
-    );
-    println!("cargo:rerun-if-changed={}", root_dir.join("ffi").display());
+    for input in [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo",
+        "components",
+        "ffi",
+        "third_party",
+        "tests/capi/c",
+    ] {
+        println!("cargo:rerun-if-changed={}", root_dir.join(input).display());
+    }
 
     let target = env::var("TARGET").expect("TARGET should be set by cargo");
     let profile = env::var("PROFILE").expect("PROFILE should be set by cargo");
@@ -68,6 +74,8 @@ fn main() {
     // profile name `cargo cinstall` expects.
     let (profile_dir, profile_name) = match profile.as_str() {
         "release" => ("release", "release"),
+        // Keep the unwind table of the macOS dylib within the linker's 24-bit offset limit.
+        "debug" if target.ends_with("-apple-darwin") => ("medium", "medium"),
         _ => ("debug", "dev"),
     };
     let root = crate_dir

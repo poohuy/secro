@@ -31,10 +31,10 @@ use dom_struct::dom_struct;
 use js::gc::Traceable as JSTraceable;
 use jstraceable_derive::JSTraceable;
 use malloc_size_of_derive::MallocSizeOf;
-use script_bindings::inheritance::HasParent;
 use script_bindings::reflector::{DomObject, MutDomObject, Reflector};
 
-#[dom_struct]
+// This benchmark uses the generated equality implementation on a Rust-only type.
+#[dom_struct(no_has_parent)]
 struct BenchDom {
     reflector: Reflector,
 }

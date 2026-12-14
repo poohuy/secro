@@ -213,6 +213,7 @@ impl LinkProcessingOptions {
             None,
             self.referrer,
         )
+        .pipeline_id(Some(document.pipeline_id()))
         .policy_container(self.policy_container)
         .client(self.request_client)
         .initiator(Initiator::Link)

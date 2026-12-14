@@ -228,6 +228,7 @@ pub struct Preferences {
     pub dom_storage_manager_api_enabled: bool,
     // feature: ServiceWorker | #36538 | Web/API/Service_Worker_API
     pub dom_serviceworker_enabled: bool,
+    pub dom_serviceworker_lifecycle_timeout_seconds: u64,
     pub dom_serviceworker_timeout_seconds: u64,
     // feature: SharedWorker | #7458 | Web/API/SharedWorker
     pub dom_sharedworker_enabled: bool,
@@ -430,6 +431,8 @@ pub struct Preferences {
     pub session_history_max_length: i64,
     /// The background color of shell's viewport. This will be used by OpenGL's `glClearColor`.
     pub shell_background_color_rgba: [f64; 4],
+    /// Allow pages to read native GPU identifiers through WebGL and WebGPU.
+    pub gpu_renderer_diagnostics_enabled: bool,
     pub webgl_testing_context_creation_error: bool,
     /// Maximum number of workers for the main thread pool
     pub thread_pool_workers_max: u64,
@@ -512,6 +515,7 @@ impl Preferences {
             dom_script_asynch: false,
             dom_storage_manager_api_enabled: false,
             dom_serviceworker_enabled: false,
+            dom_serviceworker_lifecycle_timeout_seconds: 300,
             dom_serviceworker_timeout_seconds: 60,
             dom_sharedworker_enabled: true,
             dom_servo_helpers_enabled: false,
@@ -632,7 +636,8 @@ impl Preferences {
             network_enforce_tls_onion: false,
             network_http_cache_enabled: true,
             network_http_disk_cache_enabled: false,
-            network_http_disk_cache_size: 1024 * 1024 * 100, // Roughly 100MB
+            // Total disk budget, including headroom for SQLite rollback and page overhead.
+            network_http_disk_cache_size: 1024 * 1024 * 100,
             network_http_proxy_uri: String::new(),
             network_https_proxy_uri: String::new(),
             network_http_no_proxy: String::new(),
@@ -651,6 +656,7 @@ impl Preferences {
             // According to this example 2-4 give the best results.
             thread_pool_canvas_workers: 3,
             thread_pool_webrender_workers_max: 4,
+            gpu_renderer_diagnostics_enabled: false,
             webgl_testing_context_creation_error: false,
             user_agent: String::new(),
             viewport_meta_enabled: false,

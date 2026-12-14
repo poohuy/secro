@@ -6,7 +6,6 @@ license.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
-repository.workspace = true
 description.workspace = true
 
 [lib]
@@ -33,6 +32,7 @@ pixels = { workspace = true }
 rustc-hash = { workspace = true }
 servo-base = { workspace = true }
 servo-canvas-traits = { workspace = true }
+servo-config = { workspace = true }
 surfman = { workspace = true }
 webrender_api = { workspace = true }
 webxr = { workspace = true, optional = true }

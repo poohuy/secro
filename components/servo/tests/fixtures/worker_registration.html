@@ -1,0 +1,135 @@
+<!doctype html><meta charset="utf-8">
+<script>
+(async () => {
+    if ("indexedDB" in self) throw new Error("IndexedDB must stay disabled in this profile");
+    const workers = navigator.serviceWorker;
+    if (location.search === "?versions") {
+        async function checkJob(name, job) {
+            try { return await job; }
+            catch (error) { throw new Error(name + " failed: " + error); }
+        }
+        const versions = {scope: "/versions/", updateViaCache: "none"};
+        const original = await checkJob("first registration", workers.register("/version.js?first", versions));
+        await until(() => original.active?.state === "activated");
+        const first = original.active;
+        for (const name of ["reject", "next"]) {
+            const update = await checkJob(name + " candidate", workers.register("/version.js?" + name, versions));
+            const candidate = update.installing;
+            const current = await workers.getRegistration(versions.scope);
+            if (current.active.scriptURL !== first.scriptURL || current.installing.scriptURL !== candidate.scriptURL ||
+                !candidate.scriptURL.endsWith("?" + name) || await message(first, "version") !== "?first")
+                throw Error("mixed installed and candidate versions");
+            if (await message(candidate, "update") !== "InvalidStateError")
+                throw Error("installing worker accepted a recursive update");
+            if (await message(candidate, name === "reject" ? "reject" : "install") !== "?" + name)
+                throw Error("candidate executed wrong script");
+            if (name === "reject") {
+                await until(() => candidate.state === "redundant");
+                if (first.state !== "activated" || await message(first, "version") !== "?first")
+                    throw Error("failed update discarded active version");
+            } else {
+                await until(() => candidate.state === "activated");
+                if (first.state !== "redundant" || await message(candidate, "version") !== "?next")
+                    throw Error("new version did not take over");
+            }
+        }
+        const installed = original.active;
+        if (original.updateViaCache !== "none" || await message(installed, "update") !== true)
+            throw Error("worker could not update its own registration");
+        for (const mode of ["all", "imports", "none"]) {
+            const current = await checkJob("cache mode " + mode,
+                workers.register("/version.js?next", {...versions, updateViaCache: mode}));
+            if (current !== original || current.active !== installed || current.installing ||
+                current.updateViaCache !== mode) throw Error("cache mode changed the active version");
+        }
+        if (await checkJob("unchanged update", original.update()) !== original || original.installing || original.active !== installed)
+            throw Error("identical scripts replaced the active version");
+        await fetch("/switch-dependency", {method: "POST"});
+        const changed = await checkJob("changed import", original.update());
+        const refreshed = changed.installing;
+        if (!refreshed || changed.active !== installed ||
+            await message(installed, "dependency") !== "original" ||
+            await message(refreshed, "dependency") !== "changed")
+            throw Error("changed import was not isolated from the active version");
+        await message(refreshed, "install");
+        await until(() => refreshed.state === "activated");
+        await fetch("/switch-dependency", {method: "POST"});
+        const rejected = await original.update().then(() => false, () => true);
+        if (!rejected || original.active !== refreshed || await message(refreshed, "dependency") !== "changed")
+            throw Error("failed dependency refresh lost the installed worker");
+        if (await message(refreshed, "unregister") !== true) throw Error("worker could not unregister itself");
+        if (await original.unregister()) throw Error("absent registration removed twice");
+        document.title = "SW PASS";
+        return;
+    }
+    let rejected = false;
+    try { await workers.register("/sw.js"); }
+    catch (e) { if (e.name !== "SecurityError") throw e; rejected = true; }
+    if (!rejected) throw new Error("accepted script with text/plain MIME");
+    if (await workers.getRegistration(location.href)) throw new Error("failed registration persisted");
+    const registration = await workers.register("/sw.js");
+    if (registration.scope !== location.origin + "/") throw new Error("unexpected scope");
+    if (!await registration.unregister()) throw new Error("could not unregister");
+    async function message(worker, value) {
+        const {port1, port2} = new MessageChannel();
+        try {
+            return await new Promise((resolve, reject) => {
+                const timer = setTimeout(() => reject(Error("worker did not answer " + value)), 5000);
+                port1.onmessage = e => { clearTimeout(timer); resolve(e.data); };
+                worker.postMessage(value, [port2]);
+            });
+        } finally { port1.close(); }
+    }
+    async function until(check) {
+        const deadline = performance.now() + 8000;
+        while (!await check()) {
+            if (performance.now() > deadline) throw Error("timed out waiting for " + check);
+            await new Promise(resolve => setTimeout(resolve, 20));
+        }
+    }
+    for (const scope of ["/accepted/", "/rejected/"]) {
+        const reg = await workers.register("/lifecycle.js", {scope});
+        const worker = reg.installing;
+        await until(async () => (await message(worker, "status")).phases.includes("install"));
+        if (worker.state !== "installing" || reg.active) throw Error("install advanced before waitUntil");
+        await message(worker, "finish install");
+        if (scope === "/rejected/") {
+            await until(() => worker.state === "redundant");
+            if (await workers.getRegistration(scope)) throw Error("rejected installation survived");
+            continue;
+        }
+        await until(async () => (await message(worker, "status")).phases.includes("activate"));
+        if (worker.state !== "activating") throw Error("activation advanced before waitUntil");
+        await reg.cookies.subscribe([{name: "activationMarker"}]);
+        document.cookie = "activationMarker=1; Path=/";
+        await message(worker, "finish activate");
+        await until(() => worker.state === "activated");
+        await until(async () => (await message(worker, "status")).phases.includes("cookie"));
+        const result = await message(worker, "status");
+        if (!result.imported || result.phases.join(",") !== "install,installed,activate,activated,cookie")
+            throw Error("wrong lifecycle " + JSON.stringify(result));
+        if (!await reg.unregister()) throw Error("could not remove lifecycle registration");
+    }
+    const slow = await workers.register("/lifecycle.js", {scope: "/slow-install/"});
+    const candidate = slow.installing;
+    await until(() => candidate.state === "redundant");
+    if (await workers.getRegistration("/slow-install/")) throw Error("expired installation survived");
+    const next = await workers.register("/lifecycle.js", {scope: "/slow-activate/"});
+    const active = next.installing || next.waiting || next.active;
+    await until(async () => (await message(active, "status")).phases.includes("activate"));
+    await next.cookies.subscribe([{name: "activationMarker"}]);
+    document.cookie = "activationMarker=resumed; Path=/";
+    await until(() => active.state === "activated");
+    await until(async () => (await message(active, "status")).phases.includes("cookie"));
+    if ((await message(active, "status")).phases.join(",") !== "cookie")
+        throw Error("expired activation kept its previous global or lost a cookie event");
+    if (!await next.unregister()) throw Error("could not remove resumed registration");
+    const cache = await caches.open("registration-check");
+    if (!await caches.has("registration-check") || !((await caches.keys()).includes("registration-check"))) throw Error("cache was not created");
+    if ((await cache.keys()).length || !await caches.delete("registration-check") || await caches.has("registration-check")) throw Error("cache lifecycle");
+    const usage = await navigator.storage.estimate();
+    if (typeof usage.usage !== "number" || typeof usage.quota !== "number") throw Error("invalid storage estimate");
+    if (await navigator.storage.persisted() || await navigator.storage.persist()) throw Error("unexpected persistence grant");
+    document.title = "SW PASS";
+})().catch(e => document.title = "SW FAIL " + e);
+</script>

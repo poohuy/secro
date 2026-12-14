@@ -745,8 +745,8 @@ mod test {
 
     #[test]
     fn test_supported_images() {
-        let gif1 = [b'G', b'I', b'F', b'8', b'7', b'a'];
-        let gif2 = [b'G', b'I', b'F', b'8', b'9', b'a'];
+        let gif1 = *b"GIF87a";
+        let gif2 = *b"GIF89a";
         let jpeg = [0xff, 0xd8, 0xff];
         let png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
         let webp = [

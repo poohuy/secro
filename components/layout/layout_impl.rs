@@ -1204,10 +1204,9 @@ impl LayoutThread {
 
         let lcp_candidate = self
             .paint_timing_handler
-            .borrow()
-            .as_ref()
-            .map(|handler| handler.largest_contentful_paint_candidate())
-            .unwrap_or_default();
+            .borrow_mut()
+            .as_mut()
+            .and_then(PaintTimingHandler::take_pending_lcp_candidate);
 
         Some(ReflowResult {
             reflow_phases_run,
@@ -1684,7 +1683,7 @@ impl LayoutThread {
                 reflow_request.halt_lcp,
             );
 
-        if let Some(lcp_candidate) = paint_timing_handler.largest_contentful_paint_candidate() {
+        if let Some(lcp_candidate) = paint_timing_handler.pending_lcp_candidate() {
             stacking_context_tree.paint_info.lcp_candidate =
                 Some((lcp_candidate.id, lcp_candidate.area));
         } else {
@@ -1853,6 +1852,8 @@ fn get_ua_stylesheets(shared_lock: &SharedRwLock) -> Rc<UserAgentStylesheets> {
     // is currently the case in Servo. If this were to change, these user agent stylesheets
     // would need to be managed by the ScriptThread instance.
     thread_local! {
+        #[cfg_attr(target_os = "android", expect(clippy::missing_const_for_thread_local,
+            reason = "Android std uses a lazy TLS key even for this const initializer"))]
         static USER_AGENT_STYLESHEETS: OnceCell<Rc<UserAgentStylesheets>> = const { OnceCell::new() };
     }
 

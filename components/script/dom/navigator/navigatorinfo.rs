@@ -65,7 +65,7 @@ pub(crate) fn Platform() -> DOMString {
 
 #[expect(non_snake_case)]
 pub(crate) fn UserAgent(user_agent: &str) -> DOMString {
-    DOMString::from(user_agent)
+    DOMString::from(net_traits::browser_user_agent(user_agent).as_str())
 }
 
 #[expect(non_snake_case)]

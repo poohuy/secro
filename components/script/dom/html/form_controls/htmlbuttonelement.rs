@@ -12,10 +12,13 @@ use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
 use script_bindings::dom::UnrootedDom;
+use servo_constellation_traits::ScriptToConstellationMessage;
 use style::selector_parser::PseudoElement;
 use stylo_dom::ElementState;
+use uuid::Uuid;
 
 use crate::dom::activation::Activatable;
+use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLButtonElementBinding::HTMLButtonElementMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
@@ -50,12 +53,30 @@ pub(crate) enum ButtonType {
 pub(crate) struct HTMLButtonElement {
     htmlelement: HTMLElement,
     button_type: Cell<ButtonType>,
+    #[no_trace]
+    certificate_decision: Cell<Option<Uuid>>,
     form_owner: MutNullableDom<HTMLFormElement>,
     labels_node_list: MutNullableDom<NodeList>,
     validity_state: MutNullableDom<ValidityState>,
 }
 
 impl HTMLButtonElement {
+    /// Only the parser of a browser-generated certificate error page arms this button.
+    pub(crate) fn enable_certificate_decision(&self, cx: &mut JSContext, token: Uuid) {
+        self.certificate_decision.set(Some(token));
+        self.SetDisabled(cx, false);
+    }
+
+    fn approve_certificate(&self, cx: &mut JSContext, token: Uuid) {
+        let document = self.upcast::<Node>().owner_document();
+        let window = document.window();
+        if document.is_fully_active() && window.is_top_level() {
+            window.send_to_constellation(ScriptToConstellationMessage::ApproveCertificate(token));
+            self.certificate_decision.set(None);
+            self.SetDisabled(cx, true);
+        }
+    }
+
     fn new_inherited(
         local_name: LocalName,
         prefix: Option<Prefix>,
@@ -69,6 +90,7 @@ impl HTMLButtonElement {
                 document,
             ),
             button_type: Cell::new(ButtonType::Auto),
+            certificate_decision: Cell::new(None),
             form_owner: Default::default(),
             labels_node_list: Default::default(),
             validity_state: Default::default(),
@@ -546,7 +568,7 @@ impl Activatable for HTMLButtonElement {
     fn activation_behavior(
         &self,
         cx: &mut js::context::JSContext,
-        _: &Event,
+        event: &Event,
         event_target: &EventTarget,
     ) {
         // Step 1. If element is disabled, then return.
@@ -560,6 +582,13 @@ impl Activatable for HTMLButtonElement {
             .owner_document_unrooted(cx.no_gc())
             .is_fully_active()
         {
+            return;
+        }
+
+        if let Some(token) = self.certificate_decision.get() {
+            if event.IsTrusted() {
+                self.approve_certificate(cx, token);
+            }
             return;
         }
 

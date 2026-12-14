@@ -20,6 +20,7 @@ use style_traits::CSSPixel;
 use url::Url;
 use webdriver::command::SetPermissionState;
 use webdriver::error::ErrorStatus;
+pub use webdriver::error::ErrorStatus as WebDriverErrorStatus;
 
 use crate::{InputEvent, JSValue, JavaScriptEvaluationError, ScreenshotCaptureError};
 
@@ -105,6 +106,8 @@ pub enum WebDriverCommandMsg {
     /// Pass a webdriver command to the script thread of the current pipeline
     /// of a browsing context.
     ScriptCommand(BrowsingContextId, WebDriverScriptCommand),
+    /// An authorized cookie command for the active document of a browsing context.
+    Cookies(BrowsingContextId, WebDriverCookieCommand),
     /// Dispatch an input event to the given [`WebView`]. Once the event has been handled in the
     /// page DOM a single message should be sent through the [`Sender`], if provided, informing the
     /// WebDriver server that the inpute event has been handled.
@@ -155,12 +158,12 @@ pub enum WebDriverCommandMsg {
     RemoveLoadStatusSender(WebViewId),
     FocusBrowsingContext(BrowsingContextId),
     Shutdown,
-    ResetAllCookies(Sender<()>),
+    ResetAllCookies(Sender<Result<(), WebDriverErrorStatus>>),
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-pub enum WebDriverScriptCommand {
-    AddCookie(
+#[derive(Deserialize, Serialize)]
+pub enum WebDriverCookieCommand {
+    Add(
         #[serde(
             deserialize_with = "::hyper_serde::deserialize",
             serialize_with = "::hyper_serde::serialize"
@@ -168,8 +171,44 @@ pub enum WebDriverScriptCommand {
         Cookie<'static>,
         GenericSender<Result<(), ErrorStatus>>,
     ),
-    DeleteCookies(GenericSender<Result<(), ErrorStatus>>),
-    DeleteCookie(String, GenericSender<Result<(), ErrorStatus>>),
+    Get(
+        Option<String>,
+        GenericSender<Result<Vec<Serde<Cookie<'static>>>, ErrorStatus>>,
+    ),
+    Delete(Option<String>, GenericSender<Result<(), ErrorStatus>>),
+}
+
+impl std::fmt::Debug for WebDriverCookieCommand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Add(..) => "AddCookie",
+            Self::Get(..) => "GetCookies",
+            Self::Delete(..) => "DeleteCookies",
+        })
+    }
+}
+
+impl WebDriverCookieCommand {
+    pub fn no_such_window(self) {
+        match self {
+            Self::Get(_, reply) => reply.send_or_ignore(Err(ErrorStatus::NoSuchWindow)),
+            Self::Add(_, reply) | Self::Delete(_, reply) => {
+                reply.send_or_ignore(Err(ErrorStatus::NoSuchWindow));
+            },
+        }
+    }
+
+    pub fn cookie_averse_document(self) {
+        match self {
+            Self::Get(_, reply) => reply.send_or_ignore(Ok(vec![])),
+            Self::Delete(_, reply) => reply.send_or_ignore(Ok(())),
+            Self::Add(_, reply) => reply.send_or_ignore(Err(ErrorStatus::InvalidCookieDomain)),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub enum WebDriverScriptCommand {
     ElementClear(String, GenericSender<Result<(), ErrorStatus>>),
     ExecuteScriptWithCallback(String, GenericSender<WebDriverJSResult>),
     FindElementsCSSSelector(String, GenericSender<Result<Vec<String>, ErrorStatus>>),
@@ -230,11 +269,6 @@ pub enum WebDriverScriptCommand {
     GetActiveElement(GenericSender<Option<String>>),
     GetComputedLabel(String, GenericSender<Result<String, ErrorStatus>>),
     GetComputedRole(String, GenericSender<Result<Option<String>, ErrorStatus>>),
-    GetCookie(
-        String,
-        GenericSender<Result<Vec<Serde<Cookie<'static>>>, ErrorStatus>>,
-    ),
-    GetCookies(GenericSender<Result<Vec<Serde<Cookie<'static>>>, ErrorStatus>>),
     GetElementAttribute(
         String,
         String,
@@ -265,6 +299,7 @@ pub enum WebDriverScriptCommand {
         String,
         String,
         bool,
+        Option<crate::FileSelectionToken>,
         GenericSender<Result<bool, ErrorStatus>>,
     ),
     SetProtocolHandlerAutomationMode(CustomHandlersAutomationMode),

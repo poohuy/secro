@@ -220,7 +220,7 @@ impl SharedWorkerGlobalScope {
         control_receiver: Receiver<SharedWorkerControlMsg>,
         insecure_requests_policy: InsecureRequestsPolicy,
         font_context: Arc<FontContext>,
-        debugger_global: Option<&WorkerDebuggerGlobalScope>,
+        _debugger_global: Option<&WorkerDebuggerGlobalScope>,
         cx: &mut JSContext,
     ) -> DomRoot<Self> {
         let scope = Box::new(Self {
@@ -247,7 +247,7 @@ impl SharedWorkerGlobalScope {
             pending_connect: DomRefCell::new(VecDeque::new()),
             control_receiver,
             #[cfg(feature = "devtools")]
-            debugger_global: debugger_global.map(Dom::from_ref),
+            debugger_global: _debugger_global.map(Dom::from_ref),
         });
         SharedWorkerGlobalScopeBinding::Wrap::<crate::DomTypeHolder>(cx, &scope.origin(), scope)
     }
@@ -274,10 +274,13 @@ impl SharedWorkerGlobalScope {
         let creation = start.creation;
         let worker_url = creation.url.into_url();
         let mut init = creation.init;
+        #[cfg(feature = "devtools")]
         let pipeline_id = init.pipeline_id;
         let webview_id = creation.webview_id;
         let referrer = creation.referrer;
         let request_client = RequestClient {
+            network_worker_token: None,
+            network_document_token: init.network_document_token.take(),
             preloaded_resources: PreloadedResources::default(),
             policy_container: creation.policy_container,
             origin: Origin::Origin(init.origin.clone()),
@@ -287,7 +290,7 @@ impl SharedWorkerGlobalScope {
                 .inherited_upgrade_insecure_navigations_set
                 .clone(),
             has_trustworthy_ancestor_origin: creation.has_trustworthy_ancestor_origin,
-            network_partition_key: creation.top_level_site,
+            network_partition_key: init.network_partition_key.clone(),
         };
         // <https://html.spec.whatwg.org/multipage/#set-up-a-worker-environment-settings-object>
         // Step 3. Let origin be a unique opaque origin if worker global scope's url's scheme is "data"; otherwise outside settings's origin.
@@ -314,7 +317,6 @@ impl SharedWorkerGlobalScope {
             &init.script_to_constellation_chan,
             &init.script_to_embedder_chan,
             &init.resource_threads,
-            &init.storage_threads,
             #[cfg(feature = "webgpu")]
             &gpu_id_hub,
         );
@@ -488,7 +490,14 @@ impl SharedWorkerGlobalScope {
 
     /// onComplete of <https://html.spec.whatwg.org/multipage/#run-a-worker> and
     /// <https://html.spec.whatwg.org/multipage/#dom-sharedworker>
-    fn handle_connect(&self, port: MessagePortImpl, cx: &mut JSContext) -> DomRoot<MessagePort> {
+    fn handle_connect(
+        &self,
+        port: MessagePortImpl,
+        cx: &mut JSContext,
+    ) -> Option<DomRoot<MessagePort>> {
+        if !port.can_receive() {
+            return None;
+        }
         // Step 3. Let inside port be a new MessagePort object in inside settings's realm.
         // Step 11.5.5. Let insidePort be a new MessagePort in insideSettings's realm.
         let inside_port = MessagePort::new_transferred(
@@ -498,8 +507,8 @@ impl SharedWorkerGlobalScope {
             port.entangled_port_id(),
         );
         self.upcast::<GlobalScope>()
-            .track_message_port(&inside_port, Some(port));
-        inside_port
+            .track_message_port(&inside_port, Some(port))
+            .then_some(inside_port)
     }
 
     /// onComplete of <https://html.spec.whatwg.org/multipage/#run-a-worker> and
@@ -559,7 +568,10 @@ impl SharedWorkerGlobalScope {
                 connection_id,
                 port,
             } => {
-                let port = self.handle_connect(port, cx);
+                let Some(port) = self.handle_connect(port, cx) else {
+                    self.send_event(SharedWorkerEvent::PortRejected(connection_id));
+                    return;
+                };
                 self.send_event(SharedWorkerEvent::PortReceived(connection_id));
                 if self.workerglobalscope.is_execution_ready() {
                     self.dispatch_connect_event(&port);

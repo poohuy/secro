@@ -327,7 +327,9 @@ where
         // Step 4: Set this.[[pending_map]] to p.
         *self.pending_map.safe_borrow_mut(cx) = Some(p.to_traced());
         // Step 5: Issue the validation steps on the Device timeline of this.[[device]].
-        let callback = p.callback_promise_dom_manipulation_task_source(self);
+        let Some(callback) = p.callback_promise_dom_manipulation_task_source(self) else {
+            return p;
+        };
         if let Err(e) = self
             .droppable
             .channel
@@ -547,6 +549,14 @@ where
 }
 
 impl<D: Equivalence> RoutedPromiseListener<D, Result<Mapping, BufferMapError>> for GPUBuffer<D> {
+    fn handle_transport_error(
+        &self,
+        cx: &mut JSContext,
+        promise: &<D::Promise as PromiseHelpers<D>>::StackRoot,
+    ) {
+        self.map_failure(cx, promise);
+    }
+
     fn handle_response(
         &self,
         cx: &mut js::context::JSContext,

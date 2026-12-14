@@ -246,12 +246,15 @@ int test_rendering_context_create_and_free(void)
     return 0;
 }
 
-int test_rendering_context_zero_size_returns_null(void)
+int test_rendering_context_invalid_size_returns_null(void)
 {
-    RenderingContext* context = servo_rendering_context_create_software(0, 0);
-    if (context != NULL) {
-        servo_rendering_context_free(context);
-        return 1;
+    const uint32_t sizes[][2] = { { 0, 0 }, { 100, 0 }, { 0, 100 }, { UINT32_MAX, 1 }, { 1, UINT32_MAX } };
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        RenderingContext* context = servo_rendering_context_create_software(sizes[i][0], sizes[i][1]);
+        if (context != NULL) {
+            servo_rendering_context_free(context);
+            return 1;
+        }
     }
     return 0;
 }
@@ -421,7 +424,7 @@ int run_c_api_tests(void)
     RUN_TEST(test_preferences_f64_roundtrip);
     RUN_TEST(test_preferences_f64_array_roundtrip);
     RUN_TEST(test_rendering_context_create_and_free);
-    RUN_TEST(test_rendering_context_zero_size_returns_null);
+    RUN_TEST(test_rendering_context_invalid_size_returns_null);
     RUN_TEST(test_webview_builder_create_and_free);
     RUN_TEST(test_webview_builder_set_url_valid);
     RUN_TEST(test_webview_builder_set_url_invalid);

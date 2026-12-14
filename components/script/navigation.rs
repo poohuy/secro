@@ -2,30 +2,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! The listener that encapsulates all state for an in-progress document request.
-//! Any redirects that are encountered are followed. Whenever a non-redirect
-//! response is received, it is forwarded to the appropriate script thread.
-
-use std::cell::Cell;
 use std::rc::Rc;
 
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::Sender;
 use embedder_traits::ViewportDetails;
 use embedder_traits::user_contents::UserContentManagerId;
-use http::header;
 use js::context::JSContext;
-use net_traits::blob_url_store::UrlWithBlobClaim;
-use net_traits::fetch::fetch_controller::FetchController;
-use net_traits::request::{
-    CredentialsMode, InsecureRequestsPolicy, Origin, PreloadedResources, RedirectMode,
-    RequestBuilder, RequestClient, RequestMode,
-};
-use net_traits::response::ResponseInit;
-use net_traits::{
-    BoxedFetchCallback, CoreResourceThread, DOCUMENT_ACCEPT_HEADER_VALUE, FetchResponseMsg,
-    Metadata, ReferrerPolicy, fetch_async, set_default_accept_language,
-};
+use net_traits::request::RequestId;
+use net_traits::{FetchResponseMsg, ReferrerPolicy};
 use script_bindings::inheritance::Castable;
 use script_traits::{DocumentActivity, NewPipelineInfo, WebViewState};
 use servo_base::cross_process_instant::CrossProcessInstant;
@@ -49,90 +34,15 @@ use crate::dom::windowproxy::WindowProxy;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::messaging::MainThreadScriptMsg;
 
-#[derive(Clone)]
-pub struct NavigationListener {
-    request_builder: RequestBuilder,
-    main_thread_sender: Sender<MainThreadScriptMsg>,
-    // Whether or not results are sent to the main thread. After a redirect results are no longer sent,
-    // as the main thread has already started a new request.
-    send_results_to_main_thread: Cell<bool>,
-}
-
-impl NavigationListener {
-    pub(crate) fn into_callback(self) -> BoxedFetchCallback {
-        Box::new(move |response_msg| self.notify_fetch(response_msg))
-    }
-
-    pub fn new(
-        request_builder: RequestBuilder,
-        main_thread_sender: Sender<MainThreadScriptMsg>,
-    ) -> NavigationListener {
-        NavigationListener {
-            request_builder,
-            main_thread_sender,
-            send_results_to_main_thread: Cell::new(true),
-        }
-    }
-
-    pub fn initiate_fetch(
-        self,
-        core_resource_thread: &CoreResourceThread,
-        response_init: Option<ResponseInit>,
-    ) {
-        fetch_async(
-            core_resource_thread,
-            self.request_builder.clone(),
-            response_init,
-            self.into_callback(),
-        );
-    }
-
-    fn notify_fetch(&self, message: FetchResponseMsg) {
-        // If we've already asked the main thread to redirect the response, then stop sending results
-        // for this fetch. The main thread has already replaced it.
-        if !self.send_results_to_main_thread.get() {
-            return;
-        }
-
-        // If this is a redirect, don't send any more message after this one.
-        if Self::http_redirect_metadata(&message).is_some() {
-            self.send_results_to_main_thread.set(false);
-        }
-
-        let pipeline_id = self
-            .request_builder
-            .pipeline_id
-            .expect("Navigation should always have an associated Pipeline");
-        let result = self
-            .main_thread_sender
-            .send(MainThreadScriptMsg::NavigationResponse {
-                pipeline_id,
-                message: Box::new(message),
-            });
-
-        if let Err(error) = result {
-            warn!(
-                "Failed to send network message to pipeline {:?}: {error:?}",
-                pipeline_id
-            );
-        }
-    }
-
-    pub(crate) fn http_redirect_metadata(message: &FetchResponseMsg) -> Option<&Metadata> {
-        let FetchResponseMsg::ProcessResponse(_, Ok(metadata)) = message else {
-            return None;
-        };
-
-        // Don't allow redirects for non HTTP(S) URLs.
-        let metadata = metadata.metadata();
-        if !matches!(
-            metadata.location_url,
-            Some(Ok(ref location_url)) if matches!(location_url.scheme(), "http" | "https")
-        ) {
-            return None;
-        }
-
-        Some(metadata)
+pub(crate) fn navigation_listener(
+    pipeline_id: PipelineId,
+    main_thread: Sender<MainThreadScriptMsg>,
+) -> impl FnMut(FetchResponseMsg) + Send {
+    move |message| {
+        let _ = main_thread.send(MainThreadScriptMsg::NavigationResponse {
+            pipeline_id,
+            message: Box::new(message),
+        });
     }
 }
 
@@ -168,16 +78,12 @@ pub(crate) struct InProgressLoad {
     /// Timestamp reporting the time when the browser started this load.
     #[no_trace]
     pub(crate) navigation_start: CrossProcessInstant,
-    /// For cancelling the fetch
+    /// Single-use identifier for the network request prepared by the browser.
     #[no_trace]
-    pub(crate) controller: FetchController,
+    pub(crate) navigation_request: Option<RequestId>,
     /// The [`LoadData`] associated with this load.
     #[no_trace]
     pub(crate) load_data: LoadData,
-    /// A list of URL to keep track of all the redirects that have happened during
-    /// this load.
-    #[no_trace]
-    pub(crate) url_list: Vec<UrlWithBlobClaim>,
     #[no_trace]
     /// The [`UserContentManagerId`] associated with this load's `WebView`.
     pub(crate) user_content_manager_id: Option<UserContentManagerId>,
@@ -194,8 +100,6 @@ impl InProgressLoad {
         new_pipeline_info: NewPipelineInfo,
         webview_state: Rc<WebViewState>,
     ) -> InProgressLoad {
-        let url = new_pipeline_info.load_data.url.clone();
-
         InProgressLoad {
             pipeline_id: new_pipeline_info.new_pipeline_id,
             browsing_context_id: new_pipeline_info.browsing_context_id,
@@ -206,9 +110,8 @@ impl InProgressLoad {
             activity: DocumentActivity::FullyActive,
             throttled: false,
             navigation_start: CrossProcessInstant::now(),
-            controller: Default::default(),
+            navigation_request: new_pipeline_info.navigation_request,
             load_data: new_pipeline_info.load_data,
-            url_list: vec![UrlWithBlobClaim::from_url_without_having_claimed_blob(url)],
             user_content_manager_id: new_pipeline_info.user_content_manager_id,
             target_snapshot_params: new_pipeline_info.target_snapshot_params,
             frame_name: new_pipeline_info.frame_name,
@@ -217,68 +120,6 @@ impl InProgressLoad {
 
     pub(crate) fn webview_id(&self) -> WebViewId {
         self.webview_state.id
-    }
-
-    pub(crate) fn request_builder(&mut self) -> RequestBuilder {
-        let client_origin = match self.load_data.load_origin {
-            LoadOrigin::Script(ref initiator_origin) => initiator_origin.immutable().clone(),
-            _ => ImmutableOrigin::new_opaque(),
-        };
-
-        let id = self.pipeline_id;
-        let webview_id = self.webview_state.id;
-
-        let insecure_requests_policy = self
-            .load_data
-            .inherited_insecure_requests_policy
-            .unwrap_or(InsecureRequestsPolicy::DoNotUpgrade);
-
-        let request_client = RequestClient {
-            preloaded_resources: PreloadedResources::default(),
-            policy_container: self.load_data.policy_container.clone().unwrap_or_default(),
-            origin: Origin::Origin(client_origin),
-            is_nested_browsing_context: self.parent_info.is_some(),
-            insecure_requests_policy,
-            upgrade_insecure_navigations_set: self
-                .load_data
-                .inherited_upgrade_insecure_navigations_set
-                .clone(),
-            has_trustworthy_ancestor_origin: self.load_data.has_trustworthy_ancestor_origin,
-            network_partition_key: None,
-        };
-
-        let mut request_builder = RequestBuilder::new(
-            Some(webview_id),
-            UrlWithBlobClaim::from_url_without_having_claimed_blob(self.load_data.url.clone()),
-            self.load_data.referrer.clone(),
-        )
-        .method(self.load_data.method.clone())
-        .destination(self.load_data.destination)
-        .mode(RequestMode::Navigate)
-        .credentials_mode(CredentialsMode::Include)
-        .use_url_credentials(true)
-        .pipeline_id(Some(id))
-        .referrer_policy(self.load_data.referrer_policy)
-        .policy_container(self.load_data.policy_container.clone().unwrap_or_default())
-        .headers(self.load_data.headers.clone())
-        .body(self.load_data.data.clone())
-        .redirect_mode(RedirectMode::Manual)
-        .crash(self.load_data.crash.clone())
-        .client(request_client)
-        .user_activation(self.load_data.has_transient_activation)
-        .url_list(self.url_list.clone());
-
-        request_builder.reload_navigation = self.load_data.reload_navigation;
-        request_builder.history_navigation = self.load_data.history_navigation;
-
-        if !request_builder.headers.contains_key(header::ACCEPT) {
-            request_builder
-                .headers
-                .insert(header::ACCEPT, DOCUMENT_ACCEPT_HEADER_VALUE);
-        }
-        set_default_accept_language(&mut request_builder.headers);
-
-        request_builder
     }
 }
 
@@ -359,6 +200,7 @@ fn navigate_to_fragment(
     doc.set_url(url.clone());
     // Step 14. Update document for history step application given navigable's active document,
     // historyEntry, true, scriptHistoryIndex, scriptHistoryLength, and historyHandling.
+    window.History(cx).clear_state_for_fragment(cx);
     doc.update_document_for_history_step_application(&old_url, url);
     // Step 15. Scroll to the fragment given navigable's active document.
     let Some(fragment) = url.fragment() else {

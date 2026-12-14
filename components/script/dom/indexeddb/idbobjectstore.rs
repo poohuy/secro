@@ -17,7 +17,6 @@ use script_bindings::codegen::GenericUnionTypes::StringOrStringSequence;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::error::ErrorResult;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
-use servo_base::generic_channel::{GenericSend, GenericSender};
 use storage_traits::indexeddb::{
     self, AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, AsyncSchemaOperation,
     IndexedDBKeyType, IndexedDBThreadMsg,
@@ -231,10 +230,6 @@ impl IDBObjectStore {
 
     pub(crate) fn transaction(&self) -> DomRoot<IDBTransaction> {
         self.transaction.as_rooted()
-    }
-
-    fn get_idb_thread(&self) -> GenericSender<IndexedDBThreadMsg> {
-        self.global().storage_threads().sender()
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#clone>
@@ -618,8 +613,9 @@ impl IDBObjectStore {
         };
 
         if self
-            .get_idb_thread()
-            .send(IndexedDBThreadMsg::AsyncSchemaOperation {
+            .global()
+            .script_to_constellation_chan()
+            .send_indexeddb(IndexedDBThreadMsg::AsyncSchemaOperation {
                 origin: self.global().origin().immutable().clone(),
                 database_name: self.db_name.to_string(),
                 store_name: self.name.borrow().clone().into(),
@@ -960,8 +956,9 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
             new_name: name.to_string(),
         };
         if self
-            .get_idb_thread()
-            .send(IndexedDBThreadMsg::AsyncSchemaOperation {
+            .global()
+            .script_to_constellation_chan()
+            .send_indexeddb(IndexedDBThreadMsg::AsyncSchemaOperation {
                 origin: self.global().origin().immutable().clone(),
                 database_name: self.db_name.to_string(),
                 store_name: old_name.to_string(),
@@ -1062,8 +1059,9 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         };
 
         if self
-            .get_idb_thread()
-            .send(IndexedDBThreadMsg::AsyncSchemaOperation {
+            .global()
+            .script_to_constellation_chan()
+            .send_indexeddb(IndexedDBThreadMsg::AsyncSchemaOperation {
                 origin: self.global().origin().immutable().clone(),
                 database_name: self.db_name.to_string(),
                 store_name: self.name.borrow().clone().into(),
@@ -1105,8 +1103,9 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
             index_name: name.to_string(),
         };
         if self
-            .get_idb_thread()
-            .send(IndexedDBThreadMsg::AsyncSchemaOperation {
+            .global()
+            .script_to_constellation_chan()
+            .send_indexeddb(IndexedDBThreadMsg::AsyncSchemaOperation {
                 origin: self.global().origin().immutable().clone(),
                 database_name: self.db_name.to_string(),
                 store_name: self.name.borrow().clone().into(),

@@ -8,6 +8,13 @@ use js::context::JSContext;
 use js::jsapi::JS::{HeapState, RuntimeHeapState};
 
 thread_local!(
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "Android std uses a lazy TLS key even for this const initializer"
+        )
+    )]
     static THREAD_ACTIVE: Cell<bool> = const { Cell::new(true) };
 );
 

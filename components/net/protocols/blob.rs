@@ -5,7 +5,6 @@
 use std::future::{Future, ready};
 use std::pin::Pin;
 
-use headers::{HeaderMapExt, Range};
 use http::Method;
 use log::debug;
 use net_traits::blob_url_store::{BlobURLStoreError, parse_blob_url};
@@ -29,14 +28,26 @@ impl ProtocolHandler for BlobProtocolHander {
         context: &FetchContext,
     ) -> Pin<Box<dyn Future<Output = Response> + Send>> {
         let url_and_blob_claim = request.current_url_with_blob_claim();
-        debug!("Loading blob {}", url_and_blob_claim.as_str());
+        debug!("Loading blob for request {:?}", request.id);
 
         // Step 2.
         if request.method != Method::GET {
             return Box::pin(ready(Response::network_error(NetworkError::InvalidMethod)));
         }
 
-        let range_header = request.headers.typed_get::<Range>();
+        if request.url_list.len() != 1 ||
+            !url_and_blob_claim.has_consistent_claim() ||
+            (request.require_network_client &&
+                !matches!(
+                    context.file_token,
+                    net_traits::filemanager_thread::FileTokenCheck::Required(_)
+                ))
+        {
+            return Box::pin(ready(Response::network_error(
+                NetworkError::ResourceLoadError("Blob claim unavailable".into()),
+            )));
+        }
+        let range_header = request.headers.get(http::header::RANGE);
         let is_range_request = range_header.is_some();
 
         let (file_id, origin) = if let Some(token) = url_and_blob_claim.token() {
@@ -77,8 +88,8 @@ impl ProtocolHandler for BlobProtocolHander {
         ) {
             let _ = done_sender.send(Data::Done);
             let err = match err {
-                BlobURLStoreError::InvalidRange => {
-                    range_not_satisfiable_error(&mut response);
+                BlobURLStoreError::InvalidRange(size) => {
+                    range_not_satisfiable_error(&mut response, size);
                     return Box::pin(ready(response));
                 },
                 _ => format!("{:?}", err),

@@ -6,7 +6,6 @@ license.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
-repository.workspace = true
 description.workspace = true
 autotests = false # Inhibit lookup for tests/*.rs without [[test]] sections
 
@@ -20,9 +19,11 @@ doctest = false
 aws-lc-rs = ["dep:aws-lc-rs", "rustls/aws-lc-rs"]
 devtools = ["dep:devtools_traits"]
 test-util = ["hyper-util/server-graceful", "dep:servo-default-resources", "net_traits/test-util"]
-tracing = ["dep:tracing"]
+tracing = ["dep:tracing", "profile_traits/tracing"]
 
 [dependencies]
+servo-system-resolver = { workspace = true }
+cap-std = { workspace = true }
 aws-lc-rs = { workspace = true, optional = true }
 async-compression = { workspace = true, features = ["brotli", "gzip", "tokio", "zlib", "zstd"] }
 async-recursion = { workspace = true }
@@ -42,6 +43,7 @@ futures-core = { workspace = true }
 futures-util = { workspace = true }
 headers = { workspace = true }
 http = { workspace = true }
+if-addrs = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1", "http2"] }
 hyper-rustls = { workspace = true }
@@ -80,7 +82,6 @@ servo-tracing = { workspace = true }
 servo-url = { workspace = true }
 servo_arc = { workspace = true }
 sea-query = { workspace = true }
-sea-query-rusqlite = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
 smallvec = { workspace = true }
@@ -99,6 +100,9 @@ walkdir = { workspace = true }
 webpki-roots = { workspace = true }
 webrender_api = { workspace = true }
 
+[target.'cfg(not(target_env = "ohos"))'.dependencies]
+tokio = { workspace = true, features = ["process", "io-util"] }
+
 [dev-dependencies]
 flate2 = { workspace = true }
 fst = { workspace = true }
@@ -110,6 +114,7 @@ net = { package = "servo-net", path = ".", features = ["devtools", "test-util", 
 rustls = { workspace = true, features = ["aws-lc-rs"] }
 servo-default-resources = { workspace = true }
 fonts = { workspace = true, features = ["harfrust"] }
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true
@@ -117,3 +122,9 @@ workspace = true
 [[test]]
 name = "main"
 path = "tests/main.rs"
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+same-file = "1.0.6"

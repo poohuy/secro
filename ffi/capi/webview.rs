@@ -146,7 +146,7 @@ pub unsafe extern "C" fn servo_webview_builder_set_url(
 ///   yet been freed nor passed to another API that takes ownership of
 ///   it.
 /// - `delegate` must uphold the safety requirements documented on the
-///    `ServoWebViewDelegate` type.
+///   `ServoWebViewDelegate` type.
 ///
 /// Servo copies the delegate's function pointers — they must remain
 /// valid for the lifetime of the `WebView` (or until a new delegate is set).
@@ -403,12 +403,12 @@ pub unsafe extern "C" fn servo_webview_load(webview: *mut WebView, url: *const c
 ///
 /// The callback receives:
 /// - `data`  : pointer to raw pixel data, or `NULL` on error. Data is in
-///             RGBA format with 4 bytes per pixel.
+///   RGBA format with 4 bytes per pixel.
 /// - `width` : image width in pixels or 0 on error.
 /// - `height`: image height in pixels or 0 on error.
 /// - `error` : error code represented by one of
-///             the `SERVO_SCREENSHOT_CAPTURE_ERROR_*` constants.
-///             Only valid when `data` is `NULL`.
+///   the `SERVO_SCREENSHOT_CAPTURE_ERROR_*` constants.
+///   Only valid when `data` is `NULL`.
 /// - `user_data`: the user data pointer that was passed to`servo_webview_take_screenshot`.
 ///
 /// The `data` pointer is valid only for the duration of the callback.
@@ -504,12 +504,12 @@ pub unsafe extern "C" fn servo_webview_take_screenshot(
 ///
 /// The callback receives:
 /// - `value`: a handle to the value, or `NULL` on error. Inspect it with
-///            the `servo_js_value_*` functions.
+///   the `servo_js_value_*` functions.
 /// - `error`: error code represented by one of the
-///            `SERVO_JAVASCRIPT_EVALUATION_ERROR_*` constants.
-///            Only valid when `value` is `NULL`.
+///   `SERVO_JAVASCRIPT_EVALUATION_ERROR_*` constants.
+///   Only valid when `value` is `NULL`.
 /// - `user_data`: the user data pointer that was passed to
-///                `servo_webview_evaluate_javascript`.
+///   `servo_webview_evaluate_javascript`.
 ///
 /// `value`, and every value and string reached from it, is valid only for
 /// the duration of the callback. The ownership of `value` remains with Servo.

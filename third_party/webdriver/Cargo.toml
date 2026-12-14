@@ -1,0 +1,91 @@
+[package]
+edition = "2024"
+name = "webdriver"
+version = "0.54.0"
+authors = ["Mozilla"]
+build = false
+include = ["/src"]
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Library implementing the wire protocol for the W3C WebDriver specification."
+documentation = "https://docs.rs/webdriver"
+readme = "README.md"
+keywords = [
+    "automation",
+    "browser",
+    "protocol",
+    "w3c",
+    "webdriver",
+]
+license = "MPL-2.0"
+repository = "https://hg.mozilla.org/mozilla-central/file/tip/testing/webdriver"
+resolver = "2"
+
+[features]
+default = ["server"]
+server = [
+    "tokio",
+    "warp",
+]
+
+[lib]
+name = "webdriver"
+path = "src/lib.rs"
+
+[dependencies.base64]
+version = "0.22"
+
+[dependencies.bytes]
+version = "1.0"
+
+[dependencies.http]
+version = "1.4"
+
+[dependencies.icu_segmenter]
+version = "2.0"
+features = [
+    "auto",
+    "compiled_data",
+]
+default-features = false
+
+[dependencies.log]
+version = "0.4"
+
+[dependencies.serde]
+version = "1.0"
+
+[dependencies.serde_derive]
+version = "1.0"
+
+[dependencies.serde_json]
+version = "1.0"
+
+[dependencies.thiserror]
+version = "1"
+
+[dependencies.time]
+version = "0.3"
+
+[dependencies.tokio]
+version = "1.0"
+features = [
+    "macros",
+    "net",
+    "rt",
+    "signal",
+    "sync",
+]
+optional = true
+
+[dependencies.url]
+version = "2.4"
+
+[dependencies.warp]
+version = "0.4.2"
+features = ["server"]
+optional = true
+default-features = false

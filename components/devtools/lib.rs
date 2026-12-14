@@ -16,18 +16,20 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use devtools_traits::{
     ChromeToDevtoolsControlMsg, ConsoleLogLevel, ConsoleMessage, ConsoleMessageFields,
     DebuggerValue, DevtoolScriptControlMsg, DevtoolsControlMsg, DevtoolsPageInfo, DomMutation,
     EnvironmentInfo, FrameInfo, FrameOffset, NavigationState, NetworkEvent, PauseReason,
     ScriptToDevtoolsControlMsg, SourceInfo, WorkerId, get_time_stamp,
 };
-use embedder_traits::{AllowOrDeny, EmbedderMsg, EmbedderProxy};
-use log::{trace, warn};
+use embedder_traits::{AllowOrDeny, DevtoolsConnectionId, EmbedderMsg, EmbedderProxy};
+use log::warn;
 use malloc_size_of::MallocSizeOf;
 use malloc_size_of_derive::MallocSizeOf;
 use profile_traits::path;
@@ -39,6 +41,7 @@ use serde_json::{Map, Number, Value};
 use servo_base::generic_channel::{self, GenericSender};
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 use servo_config::pref;
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::actor::{Actor, ActorEncode, ActorRegistry, new_actor_name};
@@ -94,8 +97,10 @@ mod actors {
     pub mod worker;
 }
 mod id;
+mod listener;
 mod network_handler;
 mod protocol;
+use listener::DevtoolsListener;
 mod resource;
 use profile_traits::mem::{
     ProcessReports, ProfilerChan, Report, ReportKind, perform_memory_report,
@@ -173,6 +178,8 @@ struct DevtoolsInstance {
     #[conditional_malloc_size_of]
     connections: Arc<Mutex<FxHashMap<StreamId, DevtoolsConnection>>>,
     next_resource_id: u64,
+    #[ignore_malloc_size_of = "OS event waker and listener thread"]
+    listener: DevtoolsListener,
 }
 
 impl DevtoolsInstance {
@@ -190,36 +197,41 @@ impl DevtoolsInstance {
         } else {
             SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), 7000)
         };
+        Self::listen_at(address, sender, receiver, embedder)
+    }
+
+    fn listen_at(
+        address: SocketAddr,
+        sender: Sender<DevtoolsControlMsg>,
+        receiver: Receiver<DevtoolsControlMsg>,
+        embedder: EmbedderProxy,
+    ) -> Option<Self> {
         println!("Binding devtools to {address}");
 
-        let bound = TcpListener::bind(address).ok().and_then(|l| {
-            l.local_addr()
-                .map(|addr| addr.port())
-                .ok()
-                .map(|port| (l, port))
+        let mut random = rng();
+        let token = format!("{:016x}{:016x}", random.next_u64(), random.next_u64());
+        let listener = TcpListener::bind(address).and_then(|socket| {
+            let port = socket.local_addr()?.port();
+            let stopping = Arc::new(AtomicBool::new(false));
+            let clients = start_devtools_authorization(
+                embedder.clone(),
+                token.clone(),
+                sender.clone(),
+                stopping.clone(),
+            );
+            DevtoolsListener::start(socket, clients, stopping).map(|listener| (listener, port))
         });
-
-        // A token shared with the embedder to bypass permission prompt.
-        let port = if bound.is_some() {
-            Ok(address.port())
-        } else {
-            Err(())
-        };
-        let token = format!("{:X}", rng().next_u32());
-        embedder.send(EmbedderMsg::OnDevtoolsStarted(port, token.clone()));
-
-        let listener = match bound {
-            Some((l, _)) => l,
-            None => {
-                return None;
-            },
-        };
+        embedder.send(EmbedderMsg::OnDevtoolsStarted(
+            listener.as_ref().map(|(_, port)| *port).map_err(|_| ()),
+            token,
+        ));
+        let (listener, _) = listener.ok()?;
 
         // Create basic actors
         let mut registry = ActorRegistry::default();
         RootActor::register(&mut registry);
 
-        let instance = Self {
+        Some(Self {
             registry: Arc::new(registry),
             id_map: Arc::new(Mutex::new(IdMap::default())),
             browsing_contexts: FxHashMap::default(),
@@ -230,63 +242,64 @@ impl DevtoolsInstance {
             actor_workers: FxHashMap::default(),
             connections: Default::default(),
             next_resource_id: 1,
+            listener,
+        })
+    }
+
+    fn add_client(&self, stream: TcpStream, id: StreamId) {
+        if self.connections.lock().unwrap().len() >= DEVTOOLS_MAX_CLIENTS {
+            return;
+        }
+        if stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .is_err()
+        {
+            return;
+        }
+        let mut connection: DevtoolsConnection = stream.into();
+        let greeting = self.registry.encode::<RootActor, _>("root");
+        if connection.write_json_packet(&greeting).is_err() {
+            return;
+        }
+
+        // Send the greeting before making the connection visible to broadcasters.
+        let first = {
+            let mut connections = self.connections.lock().unwrap();
+            let first = connections.is_empty();
+            connections.insert(id, connection.clone());
+            first
         };
-
-        thread::Builder::new()
-            .name("DevtoolsCliAcceptor".to_owned())
-            .spawn(move || {
-                // accept connections and process them, spawning a new thread for each one
-                for stream in listener.incoming() {
-                    let mut stream = stream.expect("Can't retrieve stream");
-                    if !allow_devtools_client(&mut stream, &embedder, &token) {
-                        continue;
-                    };
-                    // connection succeeded and accepted
-                    sender
-                        .send(DevtoolsControlMsg::FromChrome(
-                            ChromeToDevtoolsControlMsg::AddClient(stream),
-                        ))
-                        .unwrap();
-                }
-            })
-            .expect("Thread spawning failed");
-
-        Some(instance)
+        let registry = self.registry.clone();
+        let connections = self.connections.clone();
+        let sender = self.sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("DevtoolsClientHandler".to_owned())
+            .spawn(move || handle_client(registry, connection, id, connections, sender))
+        {
+            if let Some(connection) = self.connections.lock().unwrap().remove(&id) {
+                let _ = connection.shutdown(Shutdown::Both);
+            }
+            warn!("Could not start DevTools client handler: {error}");
+            return;
+        }
+        if first {
+            for name in self.browsing_contexts.values() {
+                self.registry
+                    .find::<BrowsingContextActor>(name)
+                    .instruct_script_to_send_live_updates(true);
+            }
+        }
     }
 
     fn run(mut self) {
         let mut next_id = StreamId(0);
         while let Ok(msg) = self.receiver.recv() {
-            trace!("{:?}", msg);
             match msg {
                 DevtoolsControlMsg::FromChrome(ChromeToDevtoolsControlMsg::AddClient(stream)) => {
                     let id = next_id;
                     next_id = StreamId(id.0 + 1);
 
-                    {
-                        let connections = self.connections.lock().unwrap();
-                        if connections.is_empty() {
-                            // We used to have no connection, now we have one.
-                            // Therefore, we need updates from script threads.
-                            for browsing_context_name in self.browsing_contexts.values() {
-                                let browsing_context_actor = self
-                                    .registry
-                                    .find::<BrowsingContextActor>(browsing_context_name);
-                                browsing_context_actor.instruct_script_to_send_live_updates(true);
-                            }
-                        }
-                    }
-
-                    let connection: DevtoolsConnection = stream.into();
-                    let registry = self.registry.clone();
-                    let connections = self.connections.clone();
-                    let sender_clone = self.sender.clone();
-                    thread::Builder::new()
-                        .name("DevtoolsClientHandler".to_owned())
-                        .spawn(move || {
-                            handle_client(registry, connection, id, connections, sender_clone)
-                        })
-                        .expect("Thread spawning failed");
+                    self.add_client(stream, id);
                 },
                 DevtoolsControlMsg::FromScript(ScriptToDevtoolsControlMsg::FramerateTick(
                     actor_name,
@@ -434,6 +447,7 @@ impl DevtoolsInstance {
             }
         }
 
+        self.listener.stop();
         // Shut down all active connections
         let mut connections = self.connections.lock().unwrap();
         for connection in connections.values_mut() {
@@ -882,7 +896,7 @@ impl DevtoolsInstance {
         {
             Some(source_actor) => source_actor.name().into(),
             None => {
-                warn!("No source actor found for URL: {}", frame.url);
+                warn!("No DevTools source actor found for frame");
                 return;
             },
         };
@@ -932,30 +946,163 @@ impl DevtoolsInstance {
     }
 }
 
-fn allow_devtools_client(stream: &mut TcpStream, embedder: &EmbedderProxy, token: &str) -> bool {
-    // By-pass prompt if we receive a valid token.
-    let token = format!("25:{{\"auth_token\":\"{}\"}}", token);
-    let mut buf = [0; 28];
-    let timeout = std::time::Duration::from_millis(500);
-    // This will read but not consume the bytes from the stream.
-    stream.set_read_timeout(Some(timeout)).unwrap();
-    let peek = stream.peek(&mut buf);
-    stream.set_read_timeout(None).unwrap();
-    if let Ok(len) = peek &&
-        len == buf.len() &&
-        let Ok(s) = std::str::from_utf8(&buf) &&
-        s == token
-    {
-        // Consume the message as it was relevant to us.
-        let _ = stream.read_exact(&mut buf);
-        return true;
-    };
+// Bound the number of untrusted clients consuming threads or waiting for authorization.
+const DEVTOOLS_MAX_CLIENTS: usize = 32;
+const DEVTOOLS_AUTH_WORKERS: usize = 4;
+const DEVTOOLS_PENDING_CLIENTS: usize = 4;
+const DEVTOOLS_APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
 
-    // No token found. Prompt user
-    let (request_sender, request_receiver) =
-        generic_channel::channel().expect("Failed to create IPC channel!");
-    embedder.send(EmbedderMsg::RequestDevtoolsConnection(request_sender));
-    request_receiver.recv().unwrap() == AllowOrDeny::Allow
+fn start_devtools_authorization(
+    embedder: EmbedderProxy,
+    token: String,
+    sender: Sender<DevtoolsControlMsg>,
+    stopping: Arc<AtomicBool>,
+) -> Sender<TcpStream> {
+    let (clients, pending) = bounded(DEVTOOLS_PENDING_CLIENTS);
+    let approval_in_progress = Arc::new(Mutex::new(()));
+    let token: Arc<str> = token.into();
+
+    for _ in 0..DEVTOOLS_AUTH_WORKERS {
+        let (pending, embedder, token, sender, approval_in_progress) = (
+            pending.clone(),
+            embedder.clone(),
+            token.clone(),
+            sender.clone(),
+            approval_in_progress.clone(),
+        );
+        let stopping = stopping.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("DevtoolsAuthorization".to_owned())
+            .spawn(move || {
+                while let Ok(mut stream) = pending.recv() {
+                    if stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if allow_devtools_client(
+                        &mut stream,
+                        &embedder,
+                        &token,
+                        &approval_in_progress,
+                        &stopping,
+                        DEVTOOLS_APPROVAL_TIMEOUT,
+                    ) && !stopping.load(Ordering::Acquire) &&
+                        sender
+                            .send(DevtoolsControlMsg::FromChrome(
+                                ChromeToDevtoolsControlMsg::AddClient(stream),
+                            ))
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        {
+            warn!("Could not start DevTools authorization worker: {error}");
+        }
+    }
+
+    clients
+}
+
+fn allow_devtools_client(
+    stream: &mut TcpStream,
+    embedder: &EmbedderProxy,
+    token: &str,
+    approval_in_progress: &Mutex<()>,
+    stopping: &AtomicBool,
+    approval_timeout: Duration,
+) -> bool {
+    let payload = format!(r#"{{"auth_token":"{token}"}}"#);
+    let frame = format!("{}:{payload}", payload.len());
+    let mut buf = vec![0; frame.len()];
+    let timeout = Duration::from_millis(500);
+    let deadline = Instant::now() + timeout;
+    if stream.set_read_timeout(Some(timeout)).is_err() {
+        return false;
+    }
+    loop {
+        match stream.peek(&mut buf) {
+            Ok(0) => return false,
+            Ok(len) if len == buf.len() => {
+                if bool::from(frame.as_bytes().ct_eq(&buf)) {
+                    return stream.read_exact(&mut buf).is_ok() &&
+                        stream.set_read_timeout(None).is_ok();
+                }
+                break;
+            },
+            Ok(_) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                thread::sleep(remaining.min(Duration::from_millis(5)));
+            },
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            },
+            Err(_) => return false,
+        }
+    }
+    if stream.set_read_timeout(None).is_err() || stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+
+    // Only one client may hold an approval request. Token-based authorization can continue
+    // independently, and other clients can retry once the pending request completes.
+    let Ok(_approval) = approval_in_progress.try_lock() else {
+        return false;
+    };
+    let Ok(peer) = stream.peer_addr() else {
+        return false;
+    };
+    let Some((request_sender, request_receiver)) = generic_channel::channel() else {
+        return false;
+    };
+    if stopping.load(Ordering::Acquire) {
+        return false;
+    }
+    let id = DevtoolsConnectionId::issue();
+    embedder.send(EmbedderMsg::RequestDevtoolsConnection(
+        id,
+        peer,
+        request_sender,
+    ));
+    let deadline = Instant::now() + approval_timeout;
+    let authorized = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || stopping.load(Ordering::Acquire) {
+            break false;
+        }
+        // A client can receive TCP connection confirmation after the initial token
+        // window. It may still authenticate while the embedder is considering permission.
+        match stream.peek(&mut buf) {
+            Ok(0) => break false,
+            Ok(len) if len == buf.len() && bool::from(frame.as_bytes().ct_eq(&buf)) => {
+                break stream.read_exact(&mut buf).is_ok() && stream.set_nonblocking(false).is_ok();
+            },
+            Ok(_) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {},
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break false,
+        }
+        match request_receiver.try_recv_timeout(remaining.min(Duration::from_millis(100))) {
+            Ok(decision) => {
+                break matches!(decision, AllowOrDeny::Allow) &&
+                    stream.set_nonblocking(false).is_ok();
+            },
+            Err(generic_channel::TryReceiveError::Empty) => {},
+            Err(_) => break false,
+        }
+    };
+    drop(request_receiver);
+    // Publish dismissal before another worker can acquire the approval lock.
+    embedder.send(EmbedderMsg::DismissDevtoolsConnection(id));
+    authorized
 }
 
 /// Process the input from a single devtools client until EOF.
@@ -966,31 +1113,18 @@ fn handle_client(
     connections: Arc<Mutex<FxHashMap<StreamId, DevtoolsConnection>>>,
     sender: Sender<DevtoolsControlMsg>,
 ) {
-    let Ok(peer) = stream.peer_addr() else {
-        let _ = sender.send(DevtoolsControlMsg::ClientExited);
-        return;
-    };
-    log::info!("Connection established to {peer}");
-    let msg = registry.encode::<RootActor, _>("root");
-    if let Err(error) = stream.write_json_packet(&msg) {
-        warn!("Failed to send initial packet from root actor: {error:?}");
-        let _ = sender.send(DevtoolsControlMsg::ClientExited);
-        return;
-    }
-
-    connections
-        .lock()
-        .unwrap()
-        .insert(stream_id, stream.clone());
-
     loop {
         match stream.read_json_packet() {
             Ok(Some(json_packet)) => {
-                if let Err(()) = registry.handle_message(
-                    json_packet.as_object().unwrap(),
-                    &mut stream,
-                    stream_id,
-                ) {
+                let Some(message) = json_packet.as_object() else {
+                    log::warn!("DevTools client sent a non-object packet");
+                    let _ = stream.shutdown(Shutdown::Both);
+                    break;
+                };
+                if registry
+                    .handle_message(message, &mut stream, stream_id)
+                    .is_err()
+                {
                     log::error!("Devtools actor stopped responding");
                     let _ = stream.shutdown(Shutdown::Both);
                     break;
@@ -1168,4 +1302,187 @@ fn table_descriptor(
         is_accessor: None,
     })
     .unwrap()
+}
+
+#[cfg(test)]
+mod devtools_authorization_tests {
+    use std::io::Write;
+
+    use embedder_traits::EventLoopWaker;
+
+    use super::*;
+
+    struct NoopWaker;
+
+    impl EventLoopWaker for NoopWaker {
+        fn clone_box(&self) -> Box<dyn EventLoopWaker> {
+            Box::new(Self)
+        }
+
+        fn wake(&self) {}
+    }
+
+    #[test]
+    fn server_exit_releases_port_clients_and_pending_approval() {
+        let timeout = Duration::from_secs(4);
+        let (embedder_sender, embedder) = unbounded();
+        let (control, messages) = unbounded();
+        let server = DevtoolsInstance::listen_at(
+            "127.0.0.1:0".parse().unwrap(),
+            control.clone(),
+            messages,
+            EmbedderProxy {
+                sender: embedder_sender,
+                event_loop_waker: Box::new(NoopWaker),
+            },
+        )
+        .unwrap();
+        let EmbedderMsg::OnDevtoolsStarted(Ok(port), token) =
+            embedder.recv_timeout(timeout).unwrap()
+        else {
+            panic!("server did not start");
+        };
+        let address = (Ipv4Addr::LOCALHOST, port);
+        let (done, stopped) = bounded(1);
+        thread::spawn(move || {
+            server.run();
+            done.send(()).unwrap();
+        });
+        let mut peer = TcpStream::connect(address).unwrap();
+        peer.set_read_timeout(Some(timeout)).unwrap();
+        let EmbedderMsg::RequestDevtoolsConnection(first, _, first_approval) =
+            embedder.recv_timeout(timeout).unwrap()
+        else {
+            panic!("expected approval before the delayed token");
+        };
+        let payload = format!(r#"{{"auth_token":"{token}"}}"#);
+        let frame = format!("{}:{payload}", payload.len());
+        peer.write_all(frame.as_bytes()).unwrap();
+        let greeting = protocol::read_json_packet_from(&peer).unwrap().unwrap();
+        assert_eq!(greeting["from"], "root");
+        assert!(matches!(
+            embedder.recv_timeout(timeout).unwrap(),
+            EmbedderMsg::DismissDevtoolsConnection(id) if id == first
+        ));
+        assert!(first_approval.send(AllowOrDeny::Allow).is_err());
+        let mut pending = TcpStream::connect(address).unwrap();
+        pending.set_read_timeout(Some(timeout)).unwrap();
+        let EmbedderMsg::RequestDevtoolsConnection(second, _, approval) =
+            embedder.recv_timeout(timeout).unwrap()
+        else {
+            panic!("expected a pending approval");
+        };
+        assert_ne!(first, second);
+        control
+            .send(DevtoolsControlMsg::FromChrome(
+                ChromeToDevtoolsControlMsg::ServerExitMsg,
+            ))
+            .unwrap();
+        stopped.recv_timeout(timeout).unwrap();
+        assert!(TcpStream::connect(address).is_err());
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert_eq!(pending.read(&mut [0]).unwrap(), 0);
+        assert!(matches!(
+            embedder.recv_timeout(timeout).unwrap(),
+            EmbedderMsg::DismissDevtoolsConnection(id) if id == second
+        ));
+        assert!(approval.send(AllowOrDeny::Allow).is_err());
+    }
+
+    #[test]
+    fn token_client_can_connect_while_another_client_waits_for_approval() {
+        let (embedder_sender, embedder_receiver) = unbounded();
+        let (authorized_sender, authorized_receiver) = unbounded();
+        let token = "test-token".to_owned();
+        let pending = start_devtools_authorization(
+            EmbedderProxy {
+                sender: embedder_sender,
+                event_loop_waker: Box::new(NoopWaker),
+            },
+            token.clone(),
+            authorized_sender,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let timeout = Duration::from_secs(3);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let _first_client = TcpStream::connect(address).unwrap();
+        pending.send(listener.accept().unwrap().0).unwrap();
+        let EmbedderMsg::RequestDevtoolsConnection(first, peer, approval) =
+            embedder_receiver.recv_timeout(timeout).unwrap()
+        else {
+            panic!("expected an approval request");
+        };
+        assert!(peer.ip().is_loopback());
+
+        let mut second_client = TcpStream::connect(address).unwrap();
+        let second_client_address = second_client.local_addr().unwrap();
+        let payload = format!(r#"{{"auth_token":"{token}"}}"#);
+        let frame = format!("{}:{payload}", payload.len());
+        second_client.write_all(&frame.as_bytes()[..3]).unwrap();
+        pending.send(listener.accept().unwrap().0).unwrap();
+        thread::sleep(Duration::from_millis(30));
+        second_client.write_all(&frame.as_bytes()[3..]).unwrap();
+
+        let DevtoolsControlMsg::FromChrome(ChromeToDevtoolsControlMsg::AddClient(accepted)) =
+            authorized_receiver.recv_timeout(timeout).unwrap()
+        else {
+            panic!("expected an authenticated connection");
+        };
+        assert_eq!(accepted.peer_addr().unwrap(), second_client_address);
+        approval.send(AllowOrDeny::Deny).unwrap();
+        assert!(matches!(
+            embedder_receiver.recv_timeout(timeout).unwrap(),
+            EmbedderMsg::DismissDevtoolsConnection(id) if id == first
+        ));
+    }
+
+    #[test]
+    fn expired_devtools_decision_cannot_authorize_the_next_connection() {
+        let (sender, events) = unbounded();
+        let embedder = EmbedderProxy {
+            sender,
+            event_loop_waker: Box::new(NoopWaker),
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let timeout = Duration::from_secs(5);
+        let worker = thread::spawn(move || {
+            let approval = Mutex::new(());
+            let stopping = AtomicBool::new(false);
+            [Duration::from_millis(100), timeout].map(|limit| {
+                let (mut socket, _) = listener.accept().unwrap();
+                allow_devtools_client(
+                    &mut socket,
+                    &embedder,
+                    "test-token",
+                    &approval,
+                    &stopping,
+                    limit,
+                )
+            })
+        });
+        let _first = TcpStream::connect(address).unwrap();
+        let EmbedderMsg::RequestDevtoolsConnection(first, _, old_reply) =
+            events.recv_timeout(timeout).unwrap()
+        else {
+            panic!("missing first prompt");
+        };
+        assert!(
+            matches!(events.recv_timeout(timeout).unwrap(), EmbedderMsg::DismissDevtoolsConnection(id) if id == first)
+        );
+        let _second = TcpStream::connect(address).unwrap();
+        let EmbedderMsg::RequestDevtoolsConnection(second, _, live_reply) =
+            events.recv_timeout(timeout).unwrap()
+        else {
+            panic!("missing second prompt");
+        };
+        assert_ne!(first, second);
+        assert!(old_reply.send(AllowOrDeny::Allow).is_err());
+        live_reply.send(AllowOrDeny::Allow).unwrap();
+        assert!(
+            matches!(events.recv_timeout(timeout).unwrap(), EmbedderMsg::DismissDevtoolsConnection(id) if id == second)
+        );
+        assert_eq!(worker.join().unwrap(), [false, true]);
+    }
 }

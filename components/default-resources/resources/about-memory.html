@@ -6,16 +6,16 @@
       document.addEventListener("DOMContentLoaded", start);
 
       function insertNode(root, report) {
-        let currentNode = root;
+        let children = root;
         for (let path of report.path) {
-          if (!currentNode[path]) {
-            currentNode[path] = { total: 0, container: true };
+          let node = children.get(path);
+          if (!node) {
+            node = { total: 0, children: new Map() };
+            children.set(path, node);
           }
-          currentNode = currentNode[path];
-          currentNode.total += report.size;
+          node.total += report.size;
+          children = node.children;
         }
-        currentNode.size = report.size;
-        currentNode.container = false;
       }
 
       function formatBytes(bytes) {
@@ -38,7 +38,7 @@
       function convertNodeToDOM(node, name = null) {
         let result = document.createDocumentFragment();
 
-        if (node.container) {
+        if (node.children.size > 0) {
           let details = document.createElement("details");
           let summary = document.createElement("summary");
           summary.textContent = `${formattedSize(node.total)} -- ${name}`;
@@ -46,17 +46,14 @@
           result.append(details);
 
           // Add the children in descending order of total size.
-          let entries = Object.entries(node)
-            .filter((item) => {
-              return !["total", "size", "container"].includes(item[0]);
-            })
+          Array.from(node.children)
             .sort((a, b) => b[1].total - a[1].total)
             .forEach((item) =>
               details.append(convertNodeToDOM(item[1], item[0]))
             );
         } else {
           let inner = document.createElement("div");
-          inner.textContent = `${formattedSize(node.size)} -- ${name}`;
+          inner.textContent = `${formattedSize(node.total)} -- ${name}`;
           result.append(inner);
         }
 
@@ -64,8 +61,8 @@
       }
 
       function reportsForProcess(processReport) {
-        let explicitRoot = {};
-        let nonExplicitRoot = {};
+        let explicitRoot = new Map();
+        let nonExplicitRoot = new Map();
 
         let jemallocHeapReportedSize = 0;
         let systemHeapReportedSize = 0;
@@ -77,6 +74,7 @@
         let urls = new Set();
 
         processReport.reports.forEach((report) => {
+          if (report.path.length === 0) return;
           if (report.path[0].startsWith("url(")) {
             // This can be a list of urls.
             let path_urls = report.path[0].slice(4, -1).split(", ");
@@ -139,10 +137,12 @@
         reportNode.classList.add("report");
         container.append(reportNode);
 
-        reportNode.append(convertNodeToDOM(explicitRoot.explicit, "explicit"));
+        if (explicitRoot.has("explicit")) {
+          reportNode.append(convertNodeToDOM(explicitRoot.get("explicit"), "explicit"));
+        }
 
-        for (let prop in nonExplicitRoot) {
-          reportNode.append(convertNodeToDOM(nonExplicitRoot[prop], prop));
+        for (let [name, node] of nonExplicitRoot) {
+          reportNode.append(convertNodeToDOM(node, name));
         }
 
         // Make sure we always put the main process first.
@@ -154,6 +154,13 @@
       }
 
       function start() {
+        if (!navigator.servo) {
+          window.startButton.disabled = true;
+          window.gcButton.disabled = true;
+          document.getElementById("scope").textContent =
+            "Open about:memory from the browser to use memory diagnostics.";
+          return;
+        }
         window.gcButton.onclick = async () => {
           window.gcButton.disabled = true;
           navigator.servo.garbageCollectAllContexts();
@@ -223,6 +230,7 @@
   </head>
   <body>
     <h2>Memory Reports</h2>
+    <p id="scope">Measurements cover the current browsing profile.</p>
     <button id="startButton">Measure</button>
     <button id="gcButton">Force GC</button>
     <div id="reports" class="hidden"></div>

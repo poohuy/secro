@@ -80,7 +80,10 @@ int test_refresh_driver(void)
     }
 
     ServoWebViewBuilder* webview_builder = servo_webview_builder_create(servo, context);
-    ServoWebViewDelegate delegate = { &state, NULL, on_new_frame_ready };
+    ServoWebViewDelegate delegate = {
+        .user_data = &state,
+        .notify_new_frame_ready = on_new_frame_ready,
+    };
     servo_webview_builder_set_delegate(webview_builder, delegate);
     // A page whose animation never ends keeps asking for new frames.
     servo_webview_builder_set_url(webview_builder,

@@ -62,14 +62,12 @@ use script_bindings::reflector::{DomObject, MutDomObject, Reflector};
 use script_traits::WebViewState;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel;
-use servo_base::generic_channel::GenericSend;
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 use servo_constellation_traits::{
     AuxiliaryWebViewCreationRequest, LoadData, LoadOrigin, NavigationHistoryBehavior,
     ScriptToConstellationMessage,
 };
 use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
-use storage_traits::webstorage_thread::WebStorageThreadMsg;
 use style::attr::parse_integer;
 
 use crate::DomTypeHolder;
@@ -366,8 +364,7 @@ impl WindowProxy {
         load_data.is_initial_about_blank = true;
         let load_info = AuxiliaryWebViewCreationRequest {
             load_data,
-            opener_webview_id: window.webview_id(),
-            opener_pipeline_id: self.currently_active.get().unwrap(),
+            has_opener: !noopener,
             response_sender,
         };
         let constellation_msg = ScriptToConstellationMessage::CreateAuxiliaryWebView(load_info);
@@ -419,19 +416,7 @@ impl WindowProxy {
         // Step 9. Append initialHistoryEntry to traversable's session history entries.
         // Note: Handled by the earlier CreateAuxiliaryWebView message.
 
-        // Step 10. If opener is non-null, then legacy-clone a traversable storage shed given opener's top-level traversable and traversable.
-        if !noopener {
-            let (sender, receiver) = generic_channel::channel().unwrap();
-
-            let msg = WebStorageThreadMsg::Clone {
-                sender,
-                src: window.window_proxy().webview_id(),
-                dest: response.new_webview_id,
-            };
-
-            GenericSend::send(document.global().storage_threads(), msg).unwrap();
-            receiver.recv().unwrap();
-        }
+        // Step 10. Constellation enqueues the session storage clone before replying.
 
         // Step 11. Append traversable to the user agent's top-level traversable set.
         // Note: Handled by the earlier CreateAuxiliaryWebView message.
@@ -482,17 +467,22 @@ impl WindowProxy {
         let opener_proxy = match self.script_window_proxies.find_window_proxy(opener_id) {
             Some(window_proxy) => window_proxy,
             None => {
-                let sender_pipeline_id = self.currently_active().unwrap();
+                let Some(caller) = GlobalScope::incumbent() else {
+                    return retval.set(NullValue());
+                };
+                let Some(view) = caller.webview_id() else {
+                    return retval.set(NullValue());
+                };
                 match ScriptThread::get_top_level_for_browsing_context(
-                    self.webview_id(),
-                    sender_pipeline_id,
+                    view,
+                    caller.pipeline_id(),
                     opener_id,
                 ) {
                     Some(opener_top_id) => {
                         let global_to_clone_from = GlobalScope::from_current_realm(cx);
                         let creator =
                             CreatorBrowsingContextInfo::from(parent_browsing_context, None);
-                        WindowProxy::new_dissimilar_origin(
+                        let proxy = WindowProxy::new_dissimilar_origin(
                             cx,
                             &global_to_clone_from,
                             opener_id,
@@ -500,7 +490,9 @@ impl WindowProxy {
                             None,
                             None,
                             creator,
-                        )
+                        );
+                        self.script_window_proxies.insert(opener_id, &proxy);
+                        proxy
                     },
                     None => return retval.set(NullValue()),
                 }
@@ -711,13 +703,8 @@ impl WindowProxy {
             // set chosen to currentNavigable's traversable navigable.
             Some(DomRoot::from_ref(self.top()))
         } else if !name.eq_ignore_ascii_case("_blank") {
-            // Step 7. Otherwise, if name is not an ASCII case-insensitive match for
-            // "_blank" and noopener is false, then set chosen to the result of finding a
-            // navigable by target name given name and currentNavigable.
-            //
-            // Note: The noopener==false condition here seems to break WPT tests and
-            // is likely a specification bug.
-            // See <https://github.com/whatwg/html/issues/12839>
+            // Step 7. Look up an existing named navigable. The opener flag
+            // governs creation of a new window if that lookup fails.
             self.find_navigable_by_target_name(name)
         } else {
             // Step 1. Let chosen be null.
@@ -1009,10 +996,14 @@ impl WindowProxy {
 
     pub(crate) fn document_origin_and_internal_ancestor_origin_objects_list(
         &self,
+        requester: &GlobalScope,
     ) -> Option<(OriginSnapshot, Vec<ImmutableOrigin>)> {
         let pipeline_id = self.currently_active()?;
-        let (result_sender, result_receiver) = generic_channel::channel().unwrap();
-        self.global()
+        if let Some(document) = ScriptThread::find_document(pipeline_id) {
+            return document.active_origin_and_ancestors();
+        }
+        let (result_sender, result_receiver) = generic_channel::channel()?;
+        requester
             .script_to_constellation_chan()
             .send(ScriptToConstellationMessage::GetDocumentOriginDetails(
                 pipeline_id,
@@ -1027,23 +1018,11 @@ impl WindowProxy {
         &self,
     ) -> Option<(OriginSnapshot, Vec<ImmutableOrigin>)> {
         if let Some(frame_element) = self.frame_element() {
-            let parent_document = frame_element.owner_document();
             // Step 4. Assert: parentDoc is fully active.
-            // TODO(47417): Once "creating a new browsing context" properly exists, remove this check
-            if !parent_document.is_fully_active() {
-                return None;
-            }
-            Some((
-                parent_document.origin().snapshot(),
-                parent_document
-                    .internal_ancestor_origin_objects_list()
-                    .clone()
-                    .expect("Must always be fully active"),
-            ))
+            frame_element.owner_document().active_origin_and_ancestors()
         } else if let Some(parent_proxy) = self.parent() {
             // Step 4. Assert: parentDoc is fully active.
-            assert!(parent_proxy.currently_active().is_some());
-            parent_proxy.document_origin_and_internal_ancestor_origin_objects_list()
+            parent_proxy.document_origin_and_internal_ancestor_origin_objects_list(&self.global())
         } else {
             None
         }
@@ -1113,13 +1092,10 @@ impl WindowProxy {
         }
     }
 
-    pub(crate) fn set_pipeline_id(&self, pipeline_id: PipelineId) {
-        self.currently_active.set(Some(pipeline_id));
-    }
-
     pub(crate) fn set_currently_active(&self, cx: &mut JSContext, window: &Window) {
         if let Some(pipeline_id) = self.currently_active() &&
-            pipeline_id == window.pipeline_id()
+            pipeline_id == window.pipeline_id() &&
+            self.global().is::<Window>()
         {
             return debug!(
                 "Attempt to set the currently active window to the currently active window."
@@ -1131,16 +1107,18 @@ impl WindowProxy {
         self.currently_active.set(Some(global_scope.pipeline_id()));
     }
 
-    pub(crate) fn unset_currently_active(&self, cx: &mut JSContext) {
-        if self.currently_active().is_none() {
-            return debug!(
-                "Attempt to unset the currently active window on a windowproxy that does not have one."
-            );
+    /// Retarget a cached local Window when its browsing context moves to another
+    /// event loop. A confirmed remote pipeline may still be used for origin queries.
+    pub(crate) fn set_remote_pipeline(&self, cx: &mut JSContext, active: Option<PipelineId>) {
+        let global = self.global();
+        if global.is::<Window>() {
+            if active.is_some() && active == self.currently_active() {
+                return;
+            }
+            let remote = DissimilarOriginWindow::new(cx, &global, self);
+            self.set_window(cx, remote.upcast());
         }
-        let globalscope = self.global();
-        let window = DissimilarOriginWindow::new(cx, &globalscope, self);
-        self.set_window(cx, window.upcast());
-        self.currently_active.set(None);
+        self.currently_active.set(active);
     }
 
     pub(crate) fn currently_active(&self) -> Option<PipelineId> {

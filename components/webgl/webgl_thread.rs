@@ -73,6 +73,16 @@ fn native_uniform_location(location: i32) -> Option<NativeUniformLocation> {
 /// that all Surfman `Surface`s can be released properly on the [`WebGLThread`].
 pub type WebGLContextBusyMap = Arc<RwLock<HashMap<WebGLContextId, usize>>>;
 
+fn debug_renderer_parameter(param: webgl::ParameterString, allowed: bool) -> Option<u32> {
+    if !allowed {
+        return None;
+    }
+    Some(match param {
+        webgl::ParameterString::UnmaskedVendor => gl::VENDOR,
+        webgl::ParameterString::UnmaskedRenderer => gl::RENDERER,
+    })
+}
+
 pub(crate) struct GLContextData {
     pub(crate) ctx: Context,
     pub(crate) gl: Rc<glow::Context>,
@@ -1125,17 +1135,30 @@ impl WebGLImpl {
                     )
                 };
             },
-            WebGLCommand::GetBufferSubData(buffer_type, offset, length, ref sender) => unsafe {
-                let ptr = gl.map_buffer_range(
-                    buffer_type,
-                    offset as i32,
-                    length as i32,
-                    gl::MAP_READ_BIT,
-                );
-                let data: &[u8] = slice::from_raw_parts(ptr as _, length);
-                let buffer = GenericSharedMemory::from_bytes(data);
-                sender.send(buffer).unwrap();
-                gl.unmap_buffer(buffer_type);
+            WebGLCommand::GetBufferSubData(buffer_type, offset, length, ref sender) => {
+                let (Ok(gl_offset), Ok(gl_length)) = (i32::try_from(offset), i32::try_from(length))
+                else {
+                    let _ = sender.send(None);
+                    return;
+                };
+                if length == 0 {
+                    let _ = sender.send(None);
+                    return;
+                }
+                unsafe {
+                    let ptr =
+                        gl.map_buffer_range(buffer_type, gl_offset, gl_length, gl::MAP_READ_BIT);
+                    if ptr.is_null() {
+                        let _ = gl.get_error();
+                        let _ = sender.send(None);
+                        return;
+                    }
+                    // A successful read mapping is valid for the requested length until unmap.
+                    let data = slice::from_raw_parts(ptr.cast_const(), length);
+                    let buffer = GenericSharedMemory::from_bytes(data);
+                    gl.unmap_buffer(buffer_type);
+                    let _ = sender.send(Some(buffer));
+                }
             },
             WebGLCommand::Clear(mask) => {
                 unsafe { gl.clear(mask) };
@@ -2052,12 +2075,12 @@ impl WebGLImpl {
                 sender.send(value).unwrap()
             },
             WebGLCommand::GetParameterString(param, ref sender) => {
-                let gl_param = match param {
-                    webgl::ParameterString::UnmaskedVendor => gl::VENDOR,
-                    webgl::ParameterString::UnmaskedRenderer => gl::RENDERER,
-                };
-                let value = unsafe { gl.get_parameter_string(gl_param) };
-                sender.send(value).unwrap()
+                let value = debug_renderer_parameter(
+                    param,
+                    servo_config::pref!(gpu_renderer_diagnostics_enabled),
+                )
+                .map(|gl_param| unsafe { gl.get_parameter_string(gl_param) });
+                let _ = sender.send(value);
             },
             WebGLCommand::GetProgramValidateStatus(program, ref sender) => sender
                 .send(unsafe { gl.get_program_validate_status(program.glow()) })
@@ -3667,6 +3690,18 @@ mod tests {
     use servo_canvas_traits::webgl::{TexDataType, TexFormat};
 
     use super::*;
+
+    #[test]
+    fn native_gpu_strings_require_explicit_diagnostics() {
+        let default = servo_config::prefs::Preferences::default().gpu_renderer_diagnostics_enabled;
+        for (param, native_name) in [
+            (webgl::ParameterString::UnmaskedVendor, gl::VENDOR),
+            (webgl::ParameterString::UnmaskedRenderer, gl::RENDERER),
+        ] {
+            assert_eq!(debug_renderer_parameter(param, default), None);
+            assert_eq!(debug_renderer_parameter(param, true), Some(native_name));
+        }
+    }
 
     #[test]
     fn test_tex_bytes_per_pixel() {

@@ -7,7 +7,8 @@ use js::jsapi::{Heap, JSObject};
 use rustc_hash::FxHashMap;
 use servo_base::id::{
     BlobId, CryptoKeyId, DomExceptionId, DomMatrixId, DomPointId, DomQuadId, DomRectId, FileId,
-    FileListId, ImageBitmapId, ImageDataId, MessagePortId, OffscreenCanvasId, QuotaExceededErrorId,
+    FileListId, ImageBitmapId, ImageDataId, MessagePortDataId, OffscreenCanvasId,
+    QuotaExceededErrorId,
 };
 use servo_constellation_traits::{
     BlobImpl, DomException, DomMatrix, DomPoint, DomQuad, DomRect, MessagePortImpl,
@@ -34,9 +35,9 @@ pub struct StructuredDataReader<'a> {
     /// A map of port implementations,
     /// used as part of the "transfer-receiving" steps of ports,
     /// to produce the DOM ports stored in `message_ports` above.
-    pub port_impls: Option<FxHashMap<MessagePortId, MessagePortImpl>>,
+    pub port_impls: Option<FxHashMap<MessagePortDataId, MessagePortImpl>>,
     /// A map of transform stream implementations,
-    pub transform_streams_port_impls: Option<FxHashMap<MessagePortId, TransformStreamData>>,
+    pub transform_streams_port_impls: Option<FxHashMap<MessagePortDataId, TransformStreamData>>,
     /// A map of blob implementations,
     /// used as part of the "deserialize" steps of blobs,
     /// to produce the DOM blobs stored in `blobs` above.
@@ -77,9 +78,9 @@ pub struct StructuredDataWriter {
     /// Error record.
     pub error: Option<Error>,
     /// Transferred ports.
-    pub ports: Option<FxHashMap<MessagePortId, MessagePortImpl>>,
+    pub ports: Option<FxHashMap<MessagePortDataId, MessagePortImpl>>,
     /// Transferred transform streams.
-    pub transform_streams_port: Option<FxHashMap<MessagePortId, TransformStreamData>>,
+    pub transform_streams_port: Option<FxHashMap<MessagePortDataId, TransformStreamData>>,
     /// Serialized points.
     pub points: Option<FxHashMap<DomPointId, DomPoint>>,
     /// Serialized rects.

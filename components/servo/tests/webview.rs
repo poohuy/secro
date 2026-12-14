@@ -4,24 +4,26 @@
 
 //! WebView API unit tests.
 mod common;
+#[path = "common/fixture_view.rs"]
+mod fixture_view;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::net::TcpListener;
 use std::rc::Rc;
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use embedder_traits::{RefreshDriver, UrlRequest};
 use euclid::default::Size2D as UntypedSize2D;
 use euclid::{Point2D, Size2D};
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderValue, StatusCode};
 use http_body_util::combinators::BoxBody;
 use hyper::body::{Bytes, Incoming};
 use hyper::{Request as HyperRequest, Response as HyperResponse};
 use image::RgbaImage;
-use itertools::Itertools;
-use net::test_util::{make_body, make_server, replace_host_table};
+use net::test_util::{make_body, make_server, make_server_with_listener, replace_host_table};
 use servo::JSValue::Boolean;
 use servo::profile_traits::mem::MemoryReportResult;
 use servo::{
@@ -162,7 +164,7 @@ fn test_create_webview_without_surfman_connection() {
 fn test_create_webview_http() {
     let servo_test = ServoTest::new();
 
-    static MESSAGE: &'static [u8] = b"<!DOCTYPE html>\nHello";
+    static MESSAGE: &[u8] = b"<!DOCTYPE html>\nHello";
     let handler =
         move |_: HyperRequest<Incoming>,
               response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
@@ -179,7 +181,7 @@ fn test_create_webview_http() {
 
     servo_test.spin(move || !delegate.url_changed.get());
 
-    let _ = server.close();
+    server.close();
 
     let url = webview.url();
     assert!(url.is_some());
@@ -194,7 +196,7 @@ fn test_create_webview_http() {
 fn test_create_webview_http_custom_host() {
     let servo_test = ServoTest::new();
 
-    static MESSAGE: &'static [u8] = b"<!DOCTYPE html>\n<title>Hello</title>";
+    static MESSAGE: &[u8] = b"<!DOCTYPE html>\n<title>Hello</title>";
     let handler =
         move |_: HyperRequest<Incoming>,
               response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
@@ -220,7 +222,7 @@ fn test_create_webview_http_custom_host() {
 
     servo_test.spin(move || !delegate.load_status_changed.get() || !delegate.url_changed.get());
 
-    let _ = server.close();
+    server.close();
 
     let page_title = webview.page_title();
     assert!(page_title.is_some());
@@ -486,7 +488,7 @@ fn test_negative_resize_to_request() {
         .build();
 
     let load_webview = webview.clone();
-    let _ = servo_test.spin(move || load_webview.load_status() != LoadStatus::Complete);
+    servo_test.spin(move || load_webview.load_status() != LoadStatus::Complete);
 
     let popup = delegate
         .popup
@@ -495,7 +497,7 @@ fn test_negative_resize_to_request() {
         .expect("Should have created popup");
 
     let load_webview = popup.clone();
-    let _ = servo_test.spin(move || load_webview.load_status() != LoadStatus::Complete);
+    servo_test.spin(move || load_webview.load_status() != LoadStatus::Complete);
 
     // Resize requests should be floored to 1.
     assert_eq!(
@@ -520,7 +522,7 @@ fn test_resize_webview_zero() {
     webview.resize(PhysicalSize::new(0, 0));
 
     let load_webview = webview.clone();
-    let _ = servo_test.spin(move || load_webview.load_status() != LoadStatus::Complete);
+    servo_test.spin(move || load_webview.load_status() != LoadStatus::Complete);
 
     // Reset the WebView size for other tests.
     webview.resize(PhysicalSize::new(500, 500));
@@ -593,10 +595,11 @@ fn test_page_zoom() {
 #[test]
 fn test_viewport_meta_tag_initial_scale() {
     let servo_test = ServoTest::new_with_builder(|builder| {
-        let mut preferences = Preferences::default();
-        preferences.viewport_meta_enabled = true;
-        preferences.dom_visual_viewport_enabled = true;
-        builder.preferences(preferences)
+        builder.preferences(Preferences {
+            viewport_meta_enabled: true,
+            dom_visual_viewport_enabled: true,
+            ..Default::default()
+        })
     });
 
     let initial_scale: f64 = 2.0;
@@ -787,9 +790,10 @@ fn test_can_go_forward_and_can_go_back() {
 #[test]
 fn test_pinch_zoom_update_dom_visual_viewport() {
     let servo_test = ServoTest::new_with_builder(|builder| {
-        let mut preferences = Preferences::default();
-        preferences.dom_visual_viewport_enabled = true;
-        builder.preferences(preferences)
+        builder.preferences(Preferences {
+            dom_visual_viewport_enabled: true,
+            ..Default::default()
+        })
     });
 
     let delegate = Rc::new(WebViewDelegateImpl::default());
@@ -840,71 +844,81 @@ fn test_pinch_zoom_update_dom_visual_viewport() {
     assert_eq!(eval_visual_viewport("offsetTop"), Some(100.));
 }
 
+fn local_http_fixture() -> (ServoTest, TcpListener, Url) {
+    let servo = ServoTest::new_with_builder(|builder| {
+        builder.preferences(servo::Preferences {
+            network_http_proxy_uri: String::new(),
+            network_https_proxy_uri: String::new(),
+            network_connection_timeout: common::LOOPBACK_TIMEOUT.as_secs(),
+            ..Default::default()
+        })
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    (servo, listener, origin)
+}
+
 #[test]
 fn test_webview_load_with_headers() {
-    let servo_test = ServoTest::new();
-    let request_count = Arc::new(AtomicUsize::new(0));
-    let request_count_clone = request_count.clone();
-
-    let mut headers = HeaderMap::new();
-    headers.append(HeaderName::from_static("world"), "hello".parse().unwrap());
-    headers.append(HeaderName::from_static("second"), "header".parse().unwrap());
-    headers.append(
-        HeaderName::from_static("accept-encoding"),
-        "customzip".parse().unwrap(),
-    );
-    static MESSAGE: &'static [u8] = b"<!DOCTYPE html>\nHello";
-    let handler =
+    let (servo_test, listener, origin) = local_http_fixture();
+    let requests = Arc::new(Mutex::new(HashMap::new()));
+    let captured = requests.clone();
+    let (server, _) = make_server_with_listener(
+        listener,
         move |req: HyperRequest<Incoming>,
               response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
-            if req.uri().path() == "/favicon.ico" {
-                return;
+            if matches!(req.uri().path(), "/initial" | "/headers") {
+                captured
+                    .lock()
+                    .unwrap()
+                    .insert(req.uri().path().to_owned(), req.headers().clone());
             }
-            if request_count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
-                let headers = req.headers();
-                assert_eq!(
-                    headers.get("world"),
-                    Some(&HeaderValue::from_static("hello"))
-                );
-                assert_eq!(
-                    headers.get("second"),
-                    Some(&HeaderValue::from_static("header"))
-                );
+            response.headers_mut().insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html"),
+            );
+            *response.body_mut() =
+                make_body(b"<!doctype html><title>Header fixture</title>".to_vec());
+        },
+    );
+    let view = fixture_view::open_loopback_view(&servo_test, &origin);
+    let initial = origin.join("initial").unwrap();
+    view.load(initial.clone());
+    fixture_view::wait_for_document(&servo_test, &view, &initial);
 
-                // headers should be added if they already exist.
-                assert!(
-                    headers
-                        .get_all("accept-encoding")
-                        .iter()
-                        .contains(&HeaderValue::from_static("customzip"))
-                );
-                assert!(headers.get_all("accept-encoding").iter().count() > 1);
-            } else {
-                *response.body_mut() = make_body(MESSAGE.to_vec());
-            }
-        };
-    let (server, url) = make_server(handler);
-
-    let delegate = Rc::new(WebViewDelegateImpl::default());
-
-    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
-        .delegate(delegate.clone())
-        .url(url.url().into_url())
-        .build();
-
-    {
-        let delegate = delegate.clone();
-        servo_test.spin(move || !delegate.url_changed.get());
-    }
-
-    let urlrequest = UrlRequest::new(url.url().into_url()).headers(headers);
-    webview.load_request(urlrequest);
-    {
-        let request_count = request_count.clone();
-        servo_test.spin(move || request_count.load(std::sync::atomic::Ordering::SeqCst) < 2);
-    }
-    assert_eq!(request_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let mut headers = HeaderMap::new();
+    headers.insert("world", HeaderValue::from_static("hello"));
+    headers.insert("second", HeaderValue::from_static("header"));
+    headers.append(
+        http::header::ACCEPT_ENCODING,
+        HeaderValue::from_static("customzip"),
+    );
+    headers.append(
+        http::header::ACCEPT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
+    let target = origin.join("headers").unwrap();
+    view.load_request(UrlRequest::new(target.clone()).headers(headers));
+    fixture_view::wait_for_document(&servo_test, &view, &target);
     server.close();
+
+    let requests = requests.lock().unwrap();
+    let initial = requests
+        .get("/initial")
+        .expect("server received the initial navigation");
+    assert!(!initial.contains_key("world") && !initial.contains_key("second"));
+    assert!(initial.contains_key(http::header::ACCEPT_ENCODING));
+    let submitted = requests
+        .get("/headers")
+        .expect("server received the navigation with headers");
+    assert_eq!(submitted["world"], "hello");
+    assert_eq!(submitted["second"], "header");
+    let encodings: Vec<_> = submitted
+        .get_all(http::header::ACCEPT_ENCODING)
+        .iter()
+        .flat_map(|value| value.to_str().unwrap().split(',').map(str::trim))
+        .collect();
+    assert_eq!(encodings, ["customzip", "identity"]);
 }
 
 #[test]
@@ -1119,41 +1133,209 @@ fn test_webview_clear_history() {
         .delegate(delegate.clone())
         .url(url_1)
         .build();
-    {
-        let webview = webview.clone();
-        servo_test.spin(move || webview.page_title() != Some("Success".into()));
-    }
+    let wait_for_title = |expected: &str| {
+        let deadline = Instant::now() + Duration::from_secs(25);
+        servo_test.spin(|| {
+            webview.page_title().as_deref() != Some(expected) && Instant::now() < deadline
+        });
+        assert_eq!(
+            webview.page_title().as_deref(),
+            Some(expected),
+            "history navigation, {:?}, current {:?}, entries {:?}",
+            webview.load_status(),
+            webview.url(),
+            entries.borrow()
+        );
+    };
+    wait_for_title("Success");
     let second_url =
         Url::parse("data:text/html,<script>document.title='Success2';</script>").unwrap();
     webview.load(second_url.clone());
-    {
-        let webview = webview.clone();
-        servo_test.spin(move || webview.page_title() != Some("Success2".into()));
-    }
+    wait_for_title("Success2");
 
     webview.load(Url::parse("data:text/html,<script>document.title='Success3';</script>").unwrap());
-    {
-        let webview = webview.clone();
-        servo_test.spin(move || webview.page_title() != Some("Success3".into()));
-    }
+    wait_for_title("Success3");
 
     assert!(webview.can_go_back());
 
     webview.go_back(1);
-    {
-        let webview = webview.clone();
-        servo_test.spin(move || webview.page_title() != Some("Success2".into()));
-    }
+    wait_for_title("Success2");
 
     session_history_changed.set(false);
     entries.borrow_mut().clear();
     webview.clear_session_history();
 
-    servo_test.spin(move || !session_history_changed.get());
+    let deadline = Instant::now() + Duration::from_secs(25);
+    servo_test.spin(|| !session_history_changed.get() && Instant::now() < deadline);
+    assert!(
+        session_history_changed.get(),
+        "history cleared notification"
+    );
 
     assert!(!webview.can_go_back());
     assert!(!webview.can_go_forward());
     assert_eq!(&*entries.borrow(), &vec![second_url]);
+}
+
+#[test]
+fn local_directory_listing_preserves_names_and_links_only_to_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("catalog&amp;");
+    let child = directory.join("subfolder");
+    let document = directory.join("price 🧾 #1.txt");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::write(&document, "local listing fixture").unwrap();
+
+    let servo = ServoTest::new();
+    for directory_url in [
+        Url::from_directory_path(&directory).unwrap(),
+        Url::from_file_path(&directory).unwrap(),
+    ] {
+        let mut annotated_url = directory_url.clone();
+        annotated_url.set_query(Some("listing-private-view"));
+        annotated_url.set_fragment(Some("listing-private-position"));
+        let view = WebViewBuilder::new(servo.servo(), servo.rendering_context.clone())
+            .url(annotated_url.clone())
+            .build();
+        let wait_for_listing = |expected: &Url| {
+            let deadline = Instant::now() + Duration::from_secs(25);
+            servo.spin(|| {
+                Instant::now() < deadline &&
+                    (view.url().as_ref() != Some(expected) ||
+                        view.load_status() != LoadStatus::Complete)
+            });
+            assert_eq!(view.url().as_ref(), Some(expected));
+            assert_eq!(view.load_status(), LoadStatus::Complete);
+        };
+        wait_for_listing(&annotated_url);
+        let result = evaluate_javascript(
+            &servo,
+            view.clone(),
+            r#"
+            JSON.stringify([
+                document.title, document.querySelector("h1").textContent,
+                document.querySelector(".parent_link").hidden,
+                document.querySelector(".parent_link a").getAttribute("href"),
+                ...["file", "directory"].map(kind => {
+                    const a = document.querySelector(".entry." + kind + " .link");
+                    return [a.textContent, a.href];
+                })
+            ])
+        "#,
+        )
+        .unwrap();
+        let JSValue::String(json) = result else {
+            panic!("expected a directory listing")
+        };
+        let title = format!("Index of {directory_url}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            serde_json::json!([
+                title,
+                title,
+                true,
+                null,
+                [
+                    "price 🧾 #1.txt",
+                    Url::from_file_path(&document).unwrap().as_str()
+                ],
+                [
+                    "subfolder",
+                    Url::from_directory_path(&child).unwrap().as_str()
+                ],
+            ])
+        );
+
+        evaluate_javascript(
+            &servo,
+            view.clone(),
+            "setTimeout(() => document.querySelector('.entry.directory .link').click(), 0); true",
+        )
+        .unwrap();
+        wait_for_listing(&Url::from_directory_path(&child).unwrap());
+        let parent = Url::from_directory_path(&directory).unwrap();
+        let link = evaluate_javascript(
+            &servo,
+            view.clone(),
+            "document.querySelector('.parent_link:not([hidden]) a[href]').href",
+        )
+        .unwrap();
+        assert_eq!(link, JSValue::String(parent.to_string()));
+        evaluate_javascript(
+            &servo,
+            view.clone(),
+            "setTimeout(() => document.querySelector('.parent_link a').click(), 0); true",
+        )
+        .unwrap();
+        wait_for_listing(&parent);
+        assert_eq!(evaluate_javascript(&servo, view.clone(),
+            "document.querySelector('.parent_link').hidden && !document.querySelector('.parent_link a[href]')").unwrap(),
+            JSValue::Boolean(true));
+    }
+}
+
+#[test]
+fn local_directory_listing_pages_preserve_entries_and_directory_authority() {
+    let directory = tempfile::tempdir().unwrap();
+    for index in 0..130 {
+        std::fs::File::create(directory.path().join(format!("entry #{index:03}"))).unwrap();
+    }
+    let root = Url::from_directory_path(directory.path()).unwrap();
+    let servo = ServoTest::new();
+    let view = WebViewBuilder::new(servo.servo(), servo.rendering_context.clone())
+        .url(root.clone())
+        .build();
+    let mut expected_url = root.clone();
+    for (first, count, direction) in [(0, 128, "after"), (128, 2, "before"), (0, 128, "after")] {
+        let deadline = Instant::now() + Duration::from_secs(25);
+        servo.spin(|| {
+            Instant::now() < deadline &&
+                (view.url().as_ref() != Some(&expected_url) ||
+                    view.load_status() != LoadStatus::Complete)
+        });
+        assert_eq!(view.url().as_ref(), Some(&expected_url));
+        assert_eq!(view.load_status(), LoadStatus::Complete);
+        let boundary = if direction == "after" {
+            first + count - 1
+        } else {
+            first
+        };
+        let mut link = root.clone();
+        link.query_pairs_mut()
+            .append_pair(direction, &format!("entry #{boundary:03}"));
+        let expected_names: Vec<_> = (first..first + count)
+            .map(|i| format!("entry #{i:03}"))
+            .collect();
+        let page = evaluate_javascript(
+            &servo,
+            view.clone(),
+            r#"
+            JSON.stringify([
+                Array.from(document.querySelectorAll('.listing .entry .link'), a => a.textContent),
+                Array.from(document.querySelectorAll('nav a'), a => a.href),
+                document.querySelector('.parent_link').hidden
+            ])
+        "#,
+        )
+        .unwrap();
+        let JSValue::String(json) = page else {
+            panic!("expected a directory page")
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            serde_json::json!([expected_names, [link.as_str()], true])
+        );
+        if expected_url.query().is_some() && direction == "after" {
+            break;
+        }
+        evaluate_javascript(
+            &servo,
+            view.clone(),
+            "setTimeout(() => document.querySelector('nav a').click(), 0); true",
+        )
+        .unwrap();
+        expected_url = link;
+    }
 }
 
 #[test]
@@ -1195,53 +1377,134 @@ fn test_about_memory_page_loads() {
         .url(test_page.clone())
         .build();
 
-    // Wait for the page to load
-    servo_test.spin(|| webview.load_status() != LoadStatus::Complete);
-
-    let about_memory_page = Url::parse("about:memory").expect("about:memory URL failed to build");
-    let about_memory_webview =
-        WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
-            .delegate(delegate.clone())
-            .url(about_memory_page.clone())
-            .build();
-
-    // Wait for about:memory to load
-    servo_test.spin(|| about_memory_webview.load_status() != LoadStatus::Complete);
-
-    // Click the "Measure" button
-    assert!(
+    let wait_for_page = |view: &WebView, url: &Url| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        servo_test.spin(|| {
+            assert!(
+                Instant::now() < deadline,
+                "Timed out loading {url}. Last URL {:?}, status {:?}",
+                view.url(),
+                view.load_status()
+            );
+            view.load_status() != LoadStatus::Complete || view.url().as_ref() != Some(url)
+        });
+    };
+    let has_diagnostics = |view: &WebView| {
         evaluate_javascript(
             &servo_test,
-            about_memory_webview.clone(),
-            "document.querySelector('#startButton').click();"
+            view.clone(),
+            "typeof navigator.servo?.reportMemory === 'function'",
         )
-        .is_ok()
-    );
+        .unwrap()
+    };
+    wait_for_page(&webview, &test_page);
+    assert_eq!(has_diagnostics(&webview), Boolean(false));
 
-    // Spin until you find a report entry that contains the custom MARKER. Each report's heading
-    // contains the document's URL. Since we placed the MARKER in a data: URL, it will be embedded
-    // in the report's heading.
-    servo_test.spin(|| {
-        match evaluate_javascript(
+    let private_page = Url::parse("data:text/html,<h1>PRIVATE_ONLY</h1>").unwrap();
+    let private_view =
+        WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+            .private(true)
+            .url(private_page.clone())
+            .build();
+    wait_for_page(&private_view, &private_page);
+    assert_eq!(has_diagnostics(&private_view), Boolean(false));
+
+    let about_memory_page = Url::parse("about:memory").unwrap();
+    for (is_private, expected, excluded) in [
+        (false, "MARKER", "PRIVATE_ONLY"),
+        (true, "PRIVATE_ONLY", "MARKER"),
+    ] {
+        let diagnostics =
+            WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+                .delegate(delegate.clone())
+                .private(is_private)
+                .url(about_memory_page.clone())
+                .build();
+        wait_for_page(&diagnostics, &about_memory_page);
+        assert_eq!(has_diagnostics(&diagnostics), Boolean(true));
+        evaluate_javascript(
             &servo_test,
-            about_memory_webview.clone(),
-            r#"Array.from(document.querySelectorAll('#reports .process h4')).some(heading => heading.textContent.includes('MARKER'))"#
+            diagnostics.clone(),
+            "document.querySelector('#startButton').click()",
         )
-        .expect("failed to evaluate javascript")
-        {
-            Boolean(true) => false,
-            Boolean(false) => true,
-            value => panic!("unexpected JSValue: {value:?}"),
-        }
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        servo_test.spin(|| {
+            assert!(Instant::now() < deadline, "Report omitted its profile's test page");
+            let JSValue::String(headings) = evaluate_javascript(
+                &servo_test,
+                diagnostics.clone(),
+                "Array.from(document.querySelectorAll('#reports h4'), element => element.textContent).join(' ')",
+            ).unwrap() else {
+                panic!("Expected report headings");
+            };
+            assert!(!headings.contains(excluded), "Report included a page in the other profile");
+            !headings.contains(expected)
+        });
+
+        assert_eq!(
+            evaluate_javascript(
+                &servo_test,
+                diagnostics,
+                r#"
+            const tree = new Map();
+            insertNode(tree, {path: ['graphics', 'total'], size: 7});
+            insertNode(tree, {path: ['graphics'], size: 3});
+            const graphics = tree.get('graphics');
+            graphics.total === 10 && graphics.children.get('total').total === 7
+        "#
+            )
+            .unwrap(),
+            Boolean(true)
+        );
+    }
+
+    evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "location.assign('about:memory')",
+    )
+    .unwrap();
+    wait_for_page(&webview, &about_memory_page);
+    assert_eq!(has_diagnostics(&webview), Boolean(false));
+    assert_eq!(
+        evaluate_javascript(
+            &servo_test,
+            webview,
+            "startButton.disabled && gcButton.disabled"
+        )
+        .unwrap(),
+        Boolean(true)
+    );
+}
+
+fn wait_for_favicon(servo: &ServoTest, view: &WebView, url: &Url, present: bool, stage: &str) {
+    fixture_view::wait_for_document(servo, view, url);
+    assert_eq!(
+        evaluate_javascript(servo, view.clone(), "document.title").unwrap(),
+        JSValue::String("Favicon fixture".into()),
+        "{stage}"
+    );
+    let deadline = Instant::now() + common::LOOPBACK_TIMEOUT;
+    servo.spin(|| {
+        Instant::now() < deadline &&
+            (view.favicon().is_some() != present || view.url().as_ref() != Some(url))
     });
+    assert_eq!(view.url().as_ref(), Some(url), "{stage}");
+    assert_eq!(
+        view.favicon().is_some(),
+        present,
+        "{stage}, {:?}",
+        view.load_status()
+    );
 }
 
 #[test]
 fn test_favicon_cleared_and_restored_on_history_traversal() {
-    let servo_test = ServoTest::new();
-    static PAGE_WITHOUT_FAVICON: &'static [u8] = b"<!DOCTYPE html>\nPage without favicon";
-    static PAGE_WITH_FAVICON: &'static [u8] = b"<!DOCTYPE html>\
-        <!-- This is a 2x2 red square image -->
+    let (servo_test, listener, origin) = local_http_fixture();
+    static PAGE_WITHOUT_FAVICON: &[u8] = b"<!doctype html><title>Favicon fixture</title>";
+    static PAGE_WITH_FAVICON: &[u8] = b"<!DOCTYPE html>\
+        <title>Favicon fixture</title><!-- This is a 2x2 red square image -->
         <link rel=\"icon\" href=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVQIW2P8z8AARAwMjDAGACwBA/+8RVWvAAAAAElFTkSuQmCC\">
         Page with favicon";
     let handler =
@@ -1256,43 +1519,44 @@ fn test_favicon_cleared_and_restored_on_history_traversal() {
                 },
                 _ => unreachable!("Asked for unknown URL"),
             };
+            response.headers_mut().insert(
+                hyper::header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html"),
+            );
             *response.body_mut() = make_body(body.to_vec());
         };
-    let (server, url) = make_server(handler);
-
-    let with_icon_url = url.join("/with-icon").unwrap().into_url();
-    let without_icon_url = url.join("/without-icon").unwrap().into_url();
-
-    let delegate = Rc::new(WebViewDelegateImpl::default());
-    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
-        .delegate(delegate.clone())
-        .url(with_icon_url.clone())
-        .build();
-    servo_test
-        .spin(|| webview.favicon().is_none() || webview.url().as_ref() != Some(&with_icon_url));
+    let (server, _) = make_server_with_listener(listener, handler);
+    let with_icon_url = origin.join("/with-icon").unwrap();
+    let without_icon_url = origin.join("/without-icon").unwrap();
+    let webview = fixture_view::open_loopback_view(&servo_test, &origin);
+    webview.load(with_icon_url.clone());
+    wait_for_favicon(&servo_test, &webview, &with_icon_url, true, "first page");
 
     // Loading the page without a favicon should clear it.
     webview.load(without_icon_url.clone());
-    servo_test
-        .spin(|| webview.favicon().is_some() || webview.url().as_ref() != Some(&without_icon_url));
+    wait_for_favicon(
+        &servo_test,
+        &webview,
+        &without_icon_url,
+        false,
+        "second page",
+    );
 
     // Traversing history to the previous page should load the icon again.
     webview.go_back(1);
-    servo_test
-        .spin(|| webview.favicon().is_none() || webview.url().as_ref() != Some(&with_icon_url));
+    wait_for_favicon(&servo_test, &webview, &with_icon_url, true, "back");
 
     // Traversing history to the next page should clear the icon again.
     webview.go_forward(1);
-    servo_test
-        .spin(|| webview.favicon().is_some() || webview.url().as_ref() != Some(&without_icon_url));
+    wait_for_favicon(&servo_test, &webview, &without_icon_url, false, "forward");
 
-    let _ = server.close();
+    server.close();
 }
 
 #[test]
 fn test_favicon_fallback_to_favicon_ico() {
-    let servo_test = ServoTest::new();
-    static PAGE_WITHOUT_FAVICON: &'static [u8] = b"<!DOCTYPE html>\nPage without favicon";
+    let (servo_test, listener, origin) = local_http_fixture();
+    static PAGE_WITHOUT_FAVICON: &[u8] = b"<!doctype html><title>Favicon fixture</title>";
     static RED_SQUARE_PNG: &[u8] = &[
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
         0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00, 0x00, 0x72,
@@ -1304,7 +1568,13 @@ fn test_favicon_fallback_to_favicon_ico() {
         move |request: HyperRequest<Incoming>,
               response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
             let body = match request.uri().path() {
-                "/without-icon" => PAGE_WITHOUT_FAVICON,
+                "/without-icon" => {
+                    response.headers_mut().insert(
+                        hyper::header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/html"),
+                    );
+                    PAGE_WITHOUT_FAVICON
+                },
                 "/favicon.ico" => {
                     *response.status_mut() = StatusCode::OK;
                     response.headers_mut().insert(
@@ -1317,20 +1587,13 @@ fn test_favicon_fallback_to_favicon_ico() {
             };
             *response.body_mut() = make_body(body.to_vec());
         };
-    let (server, url) = make_server(handler);
-
-    let without_icon_url = url.join("/without-icon").unwrap().into_url();
-
-    let delegate = Rc::new(WebViewDelegateImpl::default());
-    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
-        .delegate(delegate.clone())
-        .url(without_icon_url.clone())
-        .build();
+    let (server, _) = make_server_with_listener(listener, handler);
+    let without_icon_url = origin.join("/without-icon").unwrap();
+    let webview = fixture_view::open_loopback_view(&servo_test, &origin);
+    webview.load(without_icon_url.clone());
 
     // The page has no <link rel="icon">, but /favicon.ico should be fetched as a fallback.
-    servo_test
-        .spin(|| webview.favicon().is_none() || webview.url().as_ref() != Some(&without_icon_url));
-    assert!(webview.favicon().is_some());
+    wait_for_favicon(&servo_test, &webview, &without_icon_url, true, "fallback");
 
-    let _ = server.close();
+    server.close();
 }

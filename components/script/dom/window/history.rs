@@ -10,14 +10,11 @@ use js::context::JSContext;
 use js::jsapi::Heap;
 use js::jsval::{JSVal, NullValue, UndefinedValue};
 use js::rust::{HandleValue, MutableHandleValue};
-use net_traits::CoreResourceMsg;
 use profile_traits::generic_channel;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
-use servo_base::generic_channel::GenericSend;
 use servo_base::id::HistoryStateId;
 use servo_constellation_traits::{
-    HistoryTraversalSource, ScriptToConstellationMessage, SessionHistoryTraversalRequest,
-    StructuredSerializedData, TraversalDirection,
+    ScriptToConstellationMessage, SerializedHistoryState, TraversalDirection,
 };
 use servo_url::ServoUrl;
 
@@ -78,13 +75,7 @@ impl History {
             .window
             .as_global_scope()
             .script_to_constellation_chan()
-            .send(ScriptToConstellationMessage::TraverseHistory(
-                SessionHistoryTraversalRequest::new(
-                    self.window.webview_id(),
-                    direction,
-                    HistoryTraversalSource::Script,
-                ),
-            ));
+            .send(ScriptToConstellationMessage::TraverseHistory(direction));
         Ok(())
     }
 
@@ -93,7 +84,7 @@ impl History {
     pub(crate) fn activate_state(
         &self,
         cx: &mut JSContext,
-        state_id: Option<HistoryStateId>,
+        stored: Option<Box<SerializedHistoryState>>,
         url: ServoUrl,
     ) {
         // Steps 5
@@ -110,45 +101,7 @@ impl History {
         }
 
         // Step 11
-        let state_changed = state_id != self.state_id.get();
-        self.state_id.set(state_id);
-        let serialized_data = match state_id {
-            Some(state_id) => {
-                let (tx, rx) =
-                    generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
-                let _ = self
-                    .window
-                    .as_global_scope()
-                    .resource_threads()
-                    .send(CoreResourceMsg::GetHistoryState(state_id, tx));
-                rx.recv().unwrap()
-            },
-            None => None,
-        };
-
-        match serialized_data {
-            Some(data) => {
-                let data = StructuredSerializedData {
-                    serialized: data,
-                    ..Default::default()
-                };
-                rooted!(&in(cx) let mut state = UndefinedValue());
-                if structuredclone::read(
-                    cx,
-                    self.window.as_global_scope(),
-                    data,
-                    state.handle_mut(),
-                )
-                .is_err()
-                {
-                    warn!("Error reading structuredclone data");
-                }
-                self.state.set(state.get());
-            },
-            None => {
-                self.state.set(NullValue());
-            },
-        }
+        let state_changed = self.restore_state(cx, stored) || old_url != url;
 
         // TODO: Queue events on DOM Manipulation task source if non-blocking flag is set.
         // Step 16.1
@@ -178,14 +131,6 @@ impl History {
         }
     }
 
-    pub(crate) fn remove_states(&self, states: Vec<HistoryStateId>) {
-        let _ = self
-            .window
-            .as_global_scope()
-            .resource_threads()
-            .send(CoreResourceMsg::RemoveHistoryStates(states));
-    }
-
     /// <https://html.spec.whatwg.org/multipage/#dom-history-pushstate>
     /// <https://html.spec.whatwg.org/multipage/#dom-history-replacestate>
     fn push_or_replace_state(
@@ -213,7 +158,7 @@ impl History {
         // Step 5. Let newURL be document's URL.
         let new_url: ServoUrl = match url {
             // Step 6. If url is not null or the empty string, then:
-            Some(urlstring) => {
+            Some(urlstring) if !urlstring.0.is_empty() => {
                 let document_url = document.url();
 
                 // Step 6.1 Set newURL to the result of encoding-parsing a URL given url,
@@ -225,7 +170,7 @@ impl History {
 
                 // Step 6.3 If document cannot have its URL rewritten to newURL,
                 // then throw a "SecurityError" DOMException.
-                if !Self::can_have_url_rewritten(&document_url, &url) {
+                if !document_url.can_rewrite_for_history(&url) {
                     return Err(Error::Security(Some(
                         "Document cannot have URL rewritten".into(),
                     )));
@@ -233,64 +178,44 @@ impl History {
 
                 url
             },
-            None => document.url(),
+            _ => document.url(),
         };
 
-        // Step 8
         let state_id = match push_or_replace {
+            PushOrReplace::Push => HistoryStateId::new(),
+            PushOrReplace::Replace => self.state_id.get().unwrap_or_else(HistoryStateId::new),
+        };
+        let stored = Box::new(SerializedHistoryState {
+            id: state_id,
+            data: serialized_data.clone_serializable_data(),
+        });
+        rooted!(&in(cx) let mut state = UndefinedValue());
+        structuredclone::read(
+            cx,
+            self.window.as_global_scope(),
+            serialized_data,
+            state.handle_mut(),
+        )?;
+        let msg = match push_or_replace {
             PushOrReplace::Push => {
-                let state_id = HistoryStateId::new();
-                self.state_id.set(Some(state_id));
-                let msg = ScriptToConstellationMessage::PushHistoryState(state_id, new_url.clone());
-                let _ = self
-                    .window
-                    .as_global_scope()
-                    .script_to_constellation_chan()
-                    .send(msg);
-                state_id
+                ScriptToConstellationMessage::PushHistoryState(stored, new_url.clone())
             },
             PushOrReplace::Replace => {
-                let state_id = match self.state_id.get() {
-                    Some(state_id) => state_id,
-                    None => {
-                        let state_id = HistoryStateId::new();
-                        self.state_id.set(Some(state_id));
-                        state_id
-                    },
-                };
-                let msg =
-                    ScriptToConstellationMessage::ReplaceHistoryState(state_id, new_url.clone());
-                let _ = self
-                    .window
-                    .as_global_scope()
-                    .script_to_constellation_chan()
-                    .send(msg);
-                state_id
+                ScriptToConstellationMessage::ReplaceHistoryState(stored, new_url.clone())
             },
         };
-
-        let _ = self.window.as_global_scope().resource_threads().send(
-            CoreResourceMsg::SetHistoryState(state_id, serialized_data.serialized.clone()),
-        );
+        self.window
+            .as_global_scope()
+            .script_to_constellation_chan()
+            .send(msg)
+            .map_err(|_| Error::InvalidState(Some("History channel is closed".into())))?;
+        self.state_id.set(Some(state_id));
 
         // TODO: Step 9 Update current entry to represent a GET request
         // https://github.com/servo/servo/issues/19156
 
         // Step 10
         document.set_url(new_url);
-
-        // Step 11
-        rooted!(&in(cx) let mut state = UndefinedValue());
-        if structuredclone::read(
-            cx,
-            self.window.as_global_scope(),
-            serialized_data,
-            state.handle_mut(),
-        )
-        .is_err()
-        {
-            warn!("Error reading structuredclone data");
-        }
 
         // Step 12
         self.state.set(state.get());
@@ -301,40 +226,46 @@ impl History {
         Ok(())
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#can-have-its-url-rewritten>
-    /// Step 2-6
-    fn can_have_url_rewritten(document_url: &ServoUrl, target_url: &ServoUrl) -> bool {
-        // Step 2. If targetURL and documentURL differ in their scheme, username,
-        // password, host, or port components, then return false.
-        if target_url.scheme() != document_url.scheme() ||
-            target_url.username() != document_url.username() ||
-            target_url.password() != document_url.password() ||
-            target_url.host() != document_url.host() ||
-            target_url.port() != document_url.port()
-        {
-            return false;
+    pub(crate) fn restore_state(
+        &self,
+        cx: &mut JSContext,
+        stored: Option<Box<SerializedHistoryState>>,
+    ) -> bool {
+        let state_id = stored.as_ref().map(|stored| stored.id);
+        let state_changed = state_id != self.state_id.replace(state_id);
+        match stored {
+            Some(stored) => {
+                let data = stored.data;
+                rooted!(&in(cx) let mut state = UndefinedValue());
+                if structuredclone::read(
+                    cx,
+                    self.window.as_global_scope(),
+                    data,
+                    state.handle_mut(),
+                )
+                .is_err()
+                {
+                    warn!("Error reading structuredclone data");
+                }
+                self.state.set(state.get());
+            },
+            None => {
+                self.state.set(NullValue());
+            },
         }
 
-        // Step 3. If targetURL's scheme is an HTTP(S) scheme, then return true.
-        if target_url.scheme() == "http" || target_url.scheme() == "https" {
-            return true;
-        }
+        state_changed
+    }
 
-        // Step 4. If targetURL's scheme is "file", then:
-        if target_url.scheme() == "file" {
-            // Step 4.1 If targetURL and documentURL differ in their path component, then return false.
-            // Step 4.2 Return true.
-            return target_url.path() == document_url.path();
-        }
-
-        // Step 5. If targetURL and documentURL differ in their path component
-        // or query components, then return false.
-        if target_url.path() != document_url.path() || target_url.query() != document_url.query() {
-            return false;
-        }
-
-        // Step 6. Return true.
-        true
+    pub(crate) fn clear_state_for_fragment(&self, cx: &mut JSContext) {
+        self.state_id.set(None);
+        self.state.set(NullValue());
+        PopStateEvent::dispatch_jsval(
+            cx,
+            self.window.upcast::<EventTarget>(),
+            &self.window,
+            self.state.as_handle_value(),
+        );
     }
 }
 

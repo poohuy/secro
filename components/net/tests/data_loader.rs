@@ -2,8 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::ops::Deref;
-
 use headers::{ContentType, HeaderMapExt};
 use hyper_serde::Serde;
 use mime::{self, Mime};
@@ -51,7 +49,7 @@ fn assert_parse(
             };
             let metadata = response.metadata().unwrap().metadata().clone();
             assert_eq!(metadata.content_type.map(Serde::into_inner), content_type);
-            assert_eq!(metadata.charset.as_ref().map(String::deref), charset);
+            assert_eq!(metadata.charset.as_deref(), charset);
 
             let resp_body = response.body.lock();
             match *resp_body {

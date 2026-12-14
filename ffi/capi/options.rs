@@ -601,7 +601,7 @@ pub unsafe extern "C" fn servo_options_set_debug_option(
     // for `options` documented above.
     unsafe { &mut *options }
         .debug
-        .toggle_option(diagnostics_option.into(), enabled);
+        .toggle_option(diagnostics_option, enabled);
 }
 
 /// Destroys `servo_options` and frees its memory.

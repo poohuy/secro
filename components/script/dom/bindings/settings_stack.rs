@@ -13,9 +13,17 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::trace::JSTraceable;
 use crate::dom::globalscope::GlobalScope;
 
-thread_local!(pub(super) static STACK: RefCell<Vec<StackEntry<crate::DomTypeHolder>>> = const {
-    RefCell::new(Vec::new())
-});
+thread_local!(
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "Android std uses a lazy TLS key even for this const initializer"
+        )
+    )]
+    pub(super) static STACK: RefCell<Vec<StackEntry<crate::DomTypeHolder>>> =
+        const { RefCell::new(Vec::new()) };
+);
 
 /// Traces the script settings stack.
 pub(crate) unsafe fn trace(tracer: *mut JSTracer) {

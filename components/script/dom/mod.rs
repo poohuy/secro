@@ -205,7 +205,10 @@
 #[macro_use]
 pub(crate) mod macros;
 
-#[expect(unused)]
+#[allow(
+    unused_imports,
+    reason = "Generated aliases cover all enabled DOM interfaces"
+)]
 pub(crate) mod types {
     include!(concat!(env!("OUT_DIR"), "/InterfaceTypes.rs"));
 }

@@ -20,7 +20,6 @@ use atomic_refcell::{AtomicRef, AtomicRefCell};
 use bitflags::bitflags;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use content_security_policy::{CspList, Policy as CspPolicy, PolicyDisposition};
-use cookie::Cookie;
 use data_url::mime::Mime;
 #[cfg(feature = "devtools")]
 use devtools_traits::ScriptToDevtoolsControlMsg;
@@ -31,7 +30,6 @@ use embedder_traits::{
 };
 use encoding_rs::{Encoding, UTF_8};
 use html5ever::{LocalName, QualName, local_name, ns};
-use hyper_serde::Serde;
 use indexmap::IndexSet;
 use jiff::ZonedDateTime;
 use js::context::{JSContext, NoGC};
@@ -44,8 +42,6 @@ use layout_api::{
 };
 use malloc_size_of::MallocSizeOfOps;
 use metrics::{InteractiveFlag, InteractiveWindow, ProgressiveWebMetrics};
-use net_traits::CookieSource::NonHTTP;
-use net_traits::CoreResourceMsg::{GetCookieStringForUrl, SetCookiesForUrl};
 use net_traits::image_cache::ImageCache;
 use net_traits::policy_container::PolicyContainer;
 use net_traits::pub_domains::{Site, is_pub_domain};
@@ -53,7 +49,7 @@ use net_traits::request::{
     InsecureRequestsPolicy, PreloadId, PreloadKey, PreloadedResources, RequestBuilder,
     UpgradeInsecureNavigations,
 };
-use net_traits::{ReferrerPolicy, ResourceFetchTiming};
+use net_traits::{DocumentCookieRequest, ReferrerPolicy, ResourceFetchTiming};
 use paint_api::display_list::PaintTimingInfo;
 use percent_encoding::percent_decode;
 use profile_traits::mem::{Report, ReportKind};
@@ -71,7 +67,6 @@ use script_bindings::trace::CustomTraceable;
 use script_traits::{DocumentActivity, ProgressiveWebMetricType};
 use servo_arc::Arc;
 use servo_base::cross_process_instant::CrossProcessInstant;
-use servo_base::generic_channel::GenericSend;
 use servo_base::id::{ContainerTimingID, LCPCandidateID, PipelineId, WebViewId};
 use servo_base::{Epoch, generic_channel};
 use servo_config::pref;
@@ -79,7 +74,7 @@ use servo_constellation_traits::{
     NavigationHistoryBehavior, PaintMetricEvent, ScriptToConstellationMessage,
 };
 use servo_media::{ClientContextId, ServoMedia};
-use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot, ServoUrl};
 use style::attr::AttrValue;
 use style::context::QuirksMode;
 use style::dom::OpaqueNode;
@@ -91,6 +86,7 @@ use style::stylesheet_set::DocumentStylesheetSet;
 use style::stylesheets::{Origin, OriginSet, Stylesheet};
 use style::stylist::Stylist;
 use stylo_atoms::Atom;
+#[cfg(feature = "testbinding")]
 use time::Duration as TimeDuration;
 use url::{Host, Position};
 
@@ -338,8 +334,8 @@ impl RefreshRedirectDue {
         // automatic features browsing context flag set,
         // then navigate document's node navigable to urlRecord using document,
         // with historyHandling set to "replace".
-        if self.from_meta_element &&
-            window.Document().has_active_sandboxing_flag(
+        if self.from_meta_element
+            && window.Document().has_active_sandboxing_flag(
                 SandboxingFlagSet::SANDBOXED_AUTOMATIC_FEATURES_BROWSING_CONTEXT_FLAG,
             )
         {
@@ -662,6 +658,11 @@ pub(crate) struct Document {
     status_code: Option<u16>,
     /// <https://html.spec.whatwg.org/multipage/#is-initial-about:blank>
     is_initial_about_blank: Cell<bool>,
+    #[no_trace]
+    document_grant: Cell<Option<net_traits::request::DocumentGrant>>,
+    /// Opaque identity used when a Service Worker addresses this document.
+    #[no_trace]
+    service_worker_client_id: OnceCell<uuid::Uuid>,
     /// <https://dom.spec.whatwg.org/#document-allow-declarative-shadow-roots>
     allow_declarative_shadow_roots: Cell<bool>,
     /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#insecure-requests-policy>
@@ -844,6 +845,22 @@ pub(crate) struct Document {
 }
 
 impl Document {
+    pub(crate) fn network_document_token(
+        &self,
+    ) -> Option<net_traits::request::NetworkDocumentToken> {
+        self.document_grant.get().and_then(|grant| grant.token)
+    }
+
+    pub(crate) fn set_document_grant(&self, grant: net_traits::request::DocumentGrant) {
+        self.document_grant.set(Some(grant));
+    }
+
+    pub(crate) fn allows_browser_internals(&self) -> bool {
+        self.document_grant
+            .get()
+            .is_some_and(|grant| grant.allows_browser_internals)
+    }
+
     pub(crate) fn module_map(
         &self,
     ) -> &DomRefCell<HashMapTracedValues<ModuleRequest, ModuleStatus>> {
@@ -1166,8 +1183,8 @@ impl Document {
         // > A Document d is said to be fully active when d is the active document of a
         // > navigable navigable, and either navigable is a top-level traversable or
         // > navigable's container document is fully active.
-        self.is_active() &&
-            (self.window.is_top_level() || self.activity.get() == DocumentActivity::FullyActive)
+        self.is_active()
+            && (self.window.is_top_level() || self.activity.get() == DocumentActivity::FullyActive)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#nav-document>
@@ -1177,9 +1194,9 @@ impl Document {
         // The first two checks stand in for when the document is not the active session history
         // entry's document, as when that happens they will be false. The session history entry
         // is not really implemented in script in the same way the specification says.
-        self.browsing_context().is_some() &&
-            !self.window_detached() &&
-            self.activity.get() != DocumentActivity::Inactive
+        self.browsing_context().is_some()
+            && !self.window_detached()
+            && self.activity.get() != DocumentActivity::Inactive
     }
 
     #[inline]
@@ -1319,8 +1336,8 @@ impl Document {
         // Step 1. If document's URL matches about:blank or matches about:srcdoc,
         // and document's about base URL is non-null, then return document's about base URL.
         let document_url = self.url();
-        if (document_url.matches_about_blank() || document_url.matches_about_srcdoc()) &&
-            let Some(about_base_url) = self.about_base_url()
+        if (document_url.matches_about_blank() || document_url.matches_about_srcdoc())
+            && let Some(about_base_url) = self.about_base_url()
         {
             return about_base_url;
         }
@@ -1360,8 +1377,8 @@ impl Document {
         // FIXME: This should check the dirty bit on the document,
         // not the document element. Needs some layout changes to make
         // that workable.
-        if let Some(root) = self.get_document_element_unrooted(no_gc) &&
-            root.has_dirty_descendants()
+        if let Some(root) = self.get_document_element_unrooted(no_gc)
+            && root.has_dirty_descendants()
         {
             condition.insert(RestyleReason::DOMChanged);
         }
@@ -1651,7 +1668,6 @@ impl Document {
                 LoadStatus::Started,
             ));
             self.send_to_embedder(EmbedderMsg::Status(webview_id, None));
-            self.send_to_embedder(EmbedderMsg::SetFavicon(webview_id, None));
         }
 
         self.ready_state.set(DocumentReadyState::Loading);
@@ -1719,18 +1735,12 @@ impl Document {
     /// Handles any updates when the document's title has changed.
     pub(crate) fn title_changed(&self) {
         if self.browsing_context().is_some() {
-            self.send_title_to_embedder();
-            let title = String::from(self.Title());
-            self.window
-                .send_to_constellation(ScriptToConstellationMessage::TitleChanged(
-                    self.window.pipeline_id(),
-                    title.clone(),
-                ));
+            self.send_title_to_constellation();
             #[cfg(feature = "devtools")]
             if let Some(chan) = self.window.as_global_scope().devtools_chan() {
                 let _ = chan.send(ScriptToDevtoolsControlMsg::TitleChanged(
                     self.window.pipeline_id(),
-                    title,
+                    String::from(self.Title()),
                 ));
             }
         }
@@ -1765,12 +1775,15 @@ impl Document {
     }
 
     /// Sends this document's title to the constellation.
-    pub(crate) fn send_title_to_embedder(&self) {
-        let window = self.window();
-        if window.is_top_level() {
-            let title = self.title().map(String::from);
-            self.send_to_embedder(EmbedderMsg::ChangePageTitle(self.webview_id(), title));
-        }
+    pub(crate) fn send_title_to_constellation(&self) {
+        let Some(grant) = self.document_grant.get() else {
+            return;
+        };
+        self.window()
+            .send_to_constellation(ScriptToConstellationMessage::TitleChanged(
+                grant.page_metadata_token,
+                self.title().map(String::from),
+            ));
     }
 
     pub(crate) fn send_to_embedder(&self, msg: EmbedderMsg) {
@@ -2137,8 +2150,8 @@ impl Document {
     fn update_upgrade_insecure_navigations_set(&self) {
         if let Some(csp_list) = self.get_csp_list().as_ref() {
             for policy in &csp_list.0 {
-                if policy.contains_a_directive_whose_name_is("upgrade-insecure-requests") &&
-                    policy.disposition == PolicyDisposition::Enforce
+                if policy.contains_a_directive_whose_name_is("upgrade-insecure-requests")
+                    && policy.disposition == PolicyDisposition::Enforce
                 {
                     if let ImmutableOrigin::Tuple(_, host, port) = self.url.borrow().origin() {
                         let tuple = UpgradeInsecureNavigations {
@@ -2347,8 +2360,8 @@ impl Document {
         // to fire an event named hashchange at document's relevant global object, using HashChangeEvent,
         // with the oldURL attribute initialized to the serialization of oldURL
         // and the newURL attribute initialized to the serialization of entry's URL.
-        if old_url.as_url()[Position::BeforeFragment..] !=
-            new_url.as_url()[Position::BeforeFragment..]
+        if old_url.as_url()[Position::BeforeFragment..]
+            != new_url.as_url()[Position::BeforeFragment..]
         {
             let window = Trusted::new(self.owner_window().deref());
             let old_url = old_url.to_string();
@@ -2559,6 +2572,14 @@ impl Document {
         }
 
         // Step 18. Run any unloading document cleanup steps for oldDocument that are defined by this specification and other applicable specifications.
+        if self
+            .window
+            .as_global_scope()
+            .fetch_group_mut()
+            .cancel_non_keepalive()
+        {
+            self.salvageable.set(false);
+        }
         self.unloading_cleanup_steps(cx);
 
         // https://w3c.github.io/FileAPI/#lifeTime
@@ -2613,7 +2634,7 @@ impl Document {
     }
 
     /// Step 9 of <https://html.spec.whatwg.org/multipage/#the-end>
-    fn queue_document_completion(&self, cx: &mut JSContext) {
+    fn queue_document_completion(&self, _cx: &mut JSContext) {
         // The initial about:blank document passes through
         // https://html.spec.whatwg.org/multipage/#creating-a-new-browsing-context
         // instead of the steps used by other documents.
@@ -2730,7 +2751,10 @@ impl Document {
         // https://github.com/immersive-web/navigation/issues/10
         #[cfg(feature = "webxr")]
         if pref!(dom_webxr_sessionavailable) && self.window.is_top_level() {
-            self.window.Navigator(cx).Xr(cx).dispatch_sessionavailable();
+            self.window
+                .Navigator(_cx)
+                .Xr(_cx)
+                .dispatch_sessionavailable();
         }
     }
 
@@ -2960,8 +2984,8 @@ impl Document {
 
     /// Step 7 of <https://html.spec.whatwg.org/multipage/#the-end>
     fn wait_until_asap_scripts_have_executed(&self) {
-        if self.current_the_end_loading_phase.get() !=
-            TheEndLoadingPhase::ProcessingAsSoonAsPossibleScripts
+        if self.current_the_end_loading_phase.get()
+            != TheEndLoadingPhase::ProcessingAsSoonAsPossibleScripts
         {
             return;
         }
@@ -2994,8 +3018,8 @@ impl Document {
 
     /// Step 8 of <https://html.spec.whatwg.org/multipage/#the-end>
     pub(crate) fn wait_until_load_blockers_have_resolved(&self, cx: &mut JSContext) {
-        if self.current_the_end_loading_phase.get() !=
-            TheEndLoadingPhase::WaitingForLoadEventBlockers
+        if self.current_the_end_loading_phase.get()
+            != TheEndLoadingPhase::WaitingForLoadEventBlockers
         {
             return;
         }
@@ -3008,8 +3032,8 @@ impl Document {
                 .navigation_timing
                 .top_level_dom_complete
                 .get()
-                .is_none() &&
-                loader.is_only_blocked_by_iframes()
+                .is_none()
+                && loader.is_only_blocked_by_iframes()
             {
                 update_with_current_instant(&self.navigation_timing.top_level_dom_complete);
             }
@@ -3283,6 +3307,18 @@ impl Document {
         self.internal_ancestor_origin_objects_list.borrow()
     }
 
+    pub(crate) fn active_origin_and_ancestors(
+        &self,
+    ) -> Option<(OriginSnapshot, Vec<ImmutableOrigin>)> {
+        if !self.is_fully_active() {
+            return None;
+        }
+        Some((
+            self.origin().snapshot(),
+            self.internal_ancestor_origin_objects_list().clone()?,
+        ))
+    }
+
     /// A reference to the [`IFrameCollection`] of this [`Document`], holding information about
     /// `<iframe>`s found within it.
     pub(crate) fn iframes(&self) -> &IFrameCollection {
@@ -3433,10 +3469,10 @@ impl Document {
         if !self.is_fully_active() {
             return false;
         }
-        if !self.window().layout_blocked() &&
-            (!self.restyle_reason(no_gc).is_empty() ||
-                self.window().layout().needs_new_display_list() ||
-                self.window().layout().needs_accessibility_update())
+        if !self.window().layout_blocked()
+            && (!self.restyle_reason(no_gc).is_empty()
+                || self.window().layout().needs_new_display_list()
+                || self.window().layout().needs_accessibility_update())
         {
             return true;
         }
@@ -4114,8 +4150,8 @@ impl Document {
             _ => {
                 // Step 9.1: If document's unload counter is greater than 0 or
                 // document's ignore-destructive-writes counter is greater than 0, then return.
-                if self.is_prompting_or_unloading() ||
-                    self.ignore_destructive_writes_counter.get() > 0
+                if self.is_prompting_or_unloading()
+                    || self.ignore_destructive_writes_counter.get() > 0
                 {
                     return Ok(());
                 }
@@ -4540,6 +4576,8 @@ impl Document {
             visibility_state: Cell::new(DocumentVisibilityState::Visible),
             status_code,
             is_initial_about_blank: Cell::new(is_initial_about_blank),
+            document_grant: Cell::new(None),
+            service_worker_client_id: OnceCell::new(),
             allow_declarative_shadow_roots: Cell::new(allow_declarative_shadow_roots),
             inherited_insecure_requests_policy: Cell::new(inherited_insecure_requests_policy),
             has_trustworthy_ancestor_origin: Cell::new(has_trustworthy_ancestor_origin),
@@ -4612,8 +4650,8 @@ impl Document {
     pub(crate) fn insecure_requests_policy(&self) -> InsecureRequestsPolicy {
         if let Some(csp_list) = self.get_csp_list().as_ref() {
             for policy in &csp_list.0 {
-                if policy.contains_a_directive_whose_name_is("upgrade-insecure-requests") &&
-                    policy.disposition == PolicyDisposition::Enforce
+                if policy.contains_a_directive_whose_name_is("upgrade-insecure-requests")
+                    && policy.disposition == PolicyDisposition::Enforce
                 {
                     return InsecureRequestsPolicy::Upgrade;
                 }
@@ -5051,8 +5089,8 @@ impl Document {
         if affects_presentational_hints {
             el.dirty_presentational_hints();
         }
-        if affects_presentational_hints ||
-            el.check_style_on_self_or_eager_pseudos(|style| {
+        if affects_presentational_hints
+            || el.check_style_on_self_or_eager_pseudos(|style| {
                 if let Some(ref attribute_references) = style.attribute_references {
                     return attribute_references.contains_key(attr.local_name());
                 }
@@ -5329,6 +5367,7 @@ impl Document {
             .collect()
     }
 
+    #[cfg(feature = "testbinding")]
     pub(crate) fn advance_animation_timeline_for_testing(&self, delta: TimeDuration) {
         self.timeline.advance_specific(delta);
         let current_timeline_value = self.current_animation_timeline_value();
@@ -5581,6 +5620,12 @@ impl Document {
             .fire_bubbling_event(cx, atom!("visibilitychange"));
     }
 
+    pub(crate) fn service_worker_client_id(&self) -> uuid::Uuid {
+        *self
+            .service_worker_client_id
+            .get_or_init(uuid::Uuid::new_v4)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#is-initial-about:blank>
     pub(crate) fn is_initial_about_blank(&self) -> bool {
         self.is_initial_about_blank.get()
@@ -5596,8 +5641,8 @@ impl Document {
     }
 
     pub(crate) fn has_trustworthy_ancestor_or_current_origin(&self) -> bool {
-        self.has_trustworthy_ancestor_origin.get() ||
-            self.origin().immutable().is_potentially_trustworthy()
+        self.has_trustworthy_ancestor_origin.get()
+            || self.origin().immutable().is_potentially_trustworthy()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-environment-top-level-origin>
@@ -5630,18 +5675,7 @@ impl Document {
                 .map(|url| url.origin())
         });
 
-        // Step 3. Assert: topLevelOrigin is an origin.
-        let top_level_origin = top_level_origin.expect("topLevelOrigin must be an origin");
-
-        // Step 4. Let topLevelSite be the result of obtaining a site, given topLevelOrigin.
-        let top_level_site = Site::from_origin(&top_level_origin);
-
-        // Step 5. Let secondKey be null or an implementation-defined value.
-        //
-        // We choose to do nothing here
-
-        // Step 6. Return (topLevelSite, secondKey).
-        Some(top_level_site)
+        top_level_origin.as_ref().map(Site::from_origin)
     }
 
     #[cfg(feature = "devtools")]
@@ -5699,10 +5733,14 @@ impl Document {
         if !self.window.is_top_level() {
             return;
         }
-        self.send_to_embedder(EmbedderMsg::SetFavicon(
-            self.webview_id(),
-            self.favicon.borrow().clone(),
-        ));
+        let Some(grant) = self.document_grant.get() else {
+            return;
+        };
+        self.window()
+            .send_to_constellation(ScriptToConstellationMessage::FaviconChanged(
+                grant.page_metadata_token,
+                self.favicon.borrow().clone(),
+            ));
     }
 
     pub(crate) fn set_favicon(&self, favicon: Image) {
@@ -6800,8 +6838,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
         let node = new_body.upcast::<Node>();
         match node.type_id() {
-            NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLBodyElement)) |
-            NodeTypeId::Element(ElementTypeId::HTMLElement(
+            NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLBodyElement))
+            | NodeTypeId::Element(ElementTypeId::HTMLElement(
                 HTMLElementTypeId::HTMLFrameSetElement,
             )) => {},
             _ => {
@@ -6872,8 +6910,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     fn Links(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
         self.links.or_init(|| {
             HTMLCollection::new_with_filter_fn(cx, &self.window, self.upcast(), |element, _| {
-                (element.is::<HTMLAnchorElement>() || element.is::<HTMLAreaElement>()) &&
-                    element.has_attribute(&local_name!("href"))
+                (element.is::<HTMLAnchorElement>() || element.is::<HTMLAreaElement>())
+                    && element.has_attribute(&local_name!("href"))
             })
         })
     }
@@ -7005,16 +7043,22 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             return Err(Error::Security(Some("Document's origin is opaque".into())));
         }
 
-        let url = self.url();
-        let (tx, rx) =
-            profile_generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
-        let _ = self
-            .window
-            .as_global_scope()
-            .resource_threads()
-            .send(GetCookieStringForUrl(url, tx, NonHTTP));
-        let cookies = rx.recv().unwrap();
-        Ok(cookies.map_or(DOMString::new(), DOMString::from))
+        let Some(token) = self.network_document_token() else {
+            return Ok(DOMString::new());
+        };
+        let global = self.global();
+        let Some((tx, rx)) = profile_generic_channel::channel(global.time_profiler_chan().clone())
+        else {
+            return Ok(DOMString::new());
+        };
+        let _ = global.script_to_constellation_chan().send(
+            ScriptToConstellationMessage::DocumentCookie(token, DocumentCookieRequest::Get(tx)),
+        );
+        Ok(rx
+            .recv()
+            .ok()
+            .flatten()
+            .map_or_else(DOMString::new, DOMString::from))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-cookie>
@@ -7031,17 +7075,22 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             return Ok(());
         }
 
-        let cookies = if let Some(cookie) = Cookie::parse(cookie.to_string()).ok().map(Serde) {
-            vec![cookie]
-        } else {
-            vec![]
+        let Some(token) = self.network_document_token() else {
+            return Ok(());
         };
-
-        let _ = self
-            .window
-            .as_global_scope()
-            .resource_threads()
-            .send(SetCookiesForUrl(self.url(), cookies, NonHTTP));
+        let global = self.global();
+        if let Some((tx, rx)) =
+            profile_generic_channel::channel(global.time_profiler_chan().clone())
+        {
+            let _ = global.script_to_constellation_chan().send(
+                ScriptToConstellationMessage::DocumentCookie(
+                    token,
+                    DocumentCookieRequest::Set(cookie.to_string(), tx),
+                ),
+            );
+            // A fetch issued by the next statement must see the completed write.
+            let _ = rx.recv();
+        }
         Ok(())
     }
 
@@ -7121,8 +7170,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
                         elem.get_name().as_ref() == Some(&self.name)
                     },
                     HTMLElementTypeId::HTMLImageElement => elem.get_name().is_some_and(|name| {
-                        name == *self.name ||
-                            !name.is_empty() && elem.get_id().as_ref() == Some(&self.name)
+                        name == *self.name
+                            || !name.is_empty() && elem.get_id().as_ref() == Some(&self.name)
                     }),
                     // TODO handle <embed> and <object>; these depend on whether the element is
                     // “exposed”, a concept that doesn’t fully make sense until embed/object
@@ -7559,8 +7608,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     fn FullscreenEnabled(&self) -> bool {
         // > The fullscreenEnabled getter steps are to return true if this is allowed to use the
         // > "fullscreen" feature and fullscreen is supported, and false otherwise.
-        self.overlay_handler().is_allowed_to_use_fullscreen() &&
-            self.overlay_handler().fullscreen_is_supported()
+        self.overlay_handler().is_allowed_to_use_fullscreen()
+            && self.overlay_handler().fullscreen_is_supported()
     }
 
     /// <https://fullscreen.spec.whatwg.org/#dom-document-fullscreen>
@@ -7726,12 +7775,16 @@ pub(crate) enum AnimationFrameCallback {
 impl js::gc::Rootable for AnimationFrameCallback {}
 
 impl AnimationFrameCallback {
-    fn call(&self, cx: &mut JSContext, document: &Document, now: f64) {
+    fn call(&self, cx: &mut JSContext, _document: &Document, now: f64) {
         match *self {
             #[cfg(feature = "devtools")]
             AnimationFrameCallback::DevtoolsFramerateTick { ref actor_name } => {
                 let msg = ScriptToDevtoolsControlMsg::FramerateTick(actor_name.clone(), now);
-                let devtools_sender = document.window().as_global_scope().devtools_chan().unwrap();
+                let devtools_sender = _document
+                    .window()
+                    .as_global_scope()
+                    .devtools_chan()
+                    .unwrap();
                 devtools_sender.send(msg).unwrap();
             },
             AnimationFrameCallback::FrameRequestCallback { ref callback } => {
@@ -7821,9 +7874,9 @@ fn is_named_element_with_name_attribute(elem: &Element) -> bool {
         _ => return false,
     };
     match type_ {
-        HTMLElementTypeId::HTMLFormElement |
-        HTMLElementTypeId::HTMLIFrameElement |
-        HTMLElementTypeId::HTMLImageElement => true,
+        HTMLElementTypeId::HTMLFormElement
+        | HTMLElementTypeId::HTMLIFrameElement
+        | HTMLElementTypeId::HTMLImageElement => true,
         // TODO handle <embed> and <object>; these depend on whether the element is
         // “exposed”, a concept that doesn’t fully make sense until embed/object
         // behaviour is actually implemented

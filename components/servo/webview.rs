@@ -5,6 +5,8 @@
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::hash::Hash;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use accesskit::{
     Affine as AccesskitAffine, Node as AccesskitNode, NodeId, Rect as AccesskitRect, Role, TreeId,
@@ -135,6 +137,8 @@ pub(crate) struct WebViewInner {
     page_title: Option<String>,
     favicon: Option<Image>,
     focused: bool,
+    hidden: bool,
+    pending_document_permission: Option<Arc<AtomicBool>>,
     animating: bool,
     cursor: Cursor,
 
@@ -148,8 +152,17 @@ pub(crate) struct WebViewInner {
     open_context_menu: Cell<Option<EmbedderControlId>>,
 }
 
+impl WebViewInner {
+    fn cancel_document_permission(&mut self) {
+        if let Some(pending) = self.pending_document_permission.take() {
+            pending.store(false, Ordering::Release);
+        }
+    }
+}
+
 impl Drop for WebViewInner {
     fn drop(&mut self) {
+        self.cancel_document_permission();
         self.servo
             .constellation_proxy()
             .send(EmbedderToConstellationMessage::CloseWebView(self.id));
@@ -190,6 +203,8 @@ impl WebView {
             page_title: None,
             favicon: None,
             focused: true,
+            hidden: false,
+            pending_document_permission: None,
             animating: false,
             cursor: Cursor::Pointer,
             back_forward_list: Default::default(),
@@ -242,6 +257,7 @@ impl WebView {
                     .send(EmbedderToConstellationMessage::NewWebView(
                         url.into(),
                         new_webview_details,
+                        builder.private,
                     ));
             },
         }
@@ -435,6 +451,9 @@ impl WebView {
     /// expected to explicitly set this to false when the containing view loses
     /// focus.
     pub fn set_focused(&self, focused: bool) {
+        if !focused {
+            self.inner_mut().cancel_document_permission();
+        }
         let old_focused = std::mem::replace(&mut self.inner_mut().focused, focused);
         if old_focused != focused {
             self.servo().constellation_proxy().send(
@@ -504,8 +523,18 @@ impl WebView {
             .set_hidpi_scale_factor(self.id(), new_scale_factor);
     }
 
+    pub(crate) fn track_document_permission(&self, pending: &Arc<AtomicBool>) -> bool {
+        let mut inner = self.inner_mut();
+        if !inner.focused || inner.hidden || !pending.load(Ordering::Acquire) {
+            return false;
+        }
+        inner.pending_document_permission = Some(pending.clone());
+        true
+    }
+
     /// Make this [`WebView`] visible within its [`RenderingContext`].
     pub fn show(&self) {
+        self.inner_mut().hidden = false;
         self.servo()
             .paint()
             .show_webview(self.id())
@@ -514,6 +543,11 @@ impl WebView {
 
     /// Hide this [`WebView`] within its [`RenderingContext`].
     pub fn hide(&self) {
+        {
+            let mut inner = self.inner_mut();
+            inner.hidden = true;
+            inner.cancel_document_permission();
+        }
         self.servo()
             .paint()
             .hide_webview(self.id())
@@ -836,11 +870,18 @@ impl WebView {
                 })
             },
             EmbedderControlRequest::InputMethod(input_method_request) => {
+                let (text, insertion_point) =
+                    input_method_request.input_method_type.editing_context(|| {
+                        (
+                            input_method_request.text,
+                            input_method_request.insertion_point,
+                        )
+                    });
                 EmbedderControl::InputMethod(InputMethodControl {
                     id: control_id,
                     input_method_type: input_method_request.input_method_type,
-                    text: input_method_request.text,
-                    insertion_point: input_method_request.insertion_point,
+                    text,
+                    insertion_point,
                     position,
                     multiline: input_method_request.multiline,
                     allow_virtual_keyboard: input_method_request.allow_virtual_keyboard,
@@ -878,9 +919,7 @@ impl WebView {
                     response_sent: false,
                 })
             },
-            EmbedderControlRequest::FilePicker { .. } => {
-                unreachable!("This message should be routed through the FileManagerThread")
-            },
+            EmbedderControlRequest::FilePicker { .. } => return,
             EmbedderControlRequest::Tooltip(tooltip_request) => {
                 EmbedderControl::Tooltip(TooltipControl {
                     id: control_id,
@@ -1134,6 +1173,7 @@ pub struct WebViewBuilder {
     rendering_context: Rc<dyn RenderingContext>,
     delegate: Rc<dyn WebViewDelegate>,
     url: Option<Url>,
+    private: bool,
     hidpi_scale_factor: Scale<f32, DeviceIndependentPixel, DevicePixel>,
     create_new_webview_responder: Option<AutomaticResponder<Option<NewWebViewDetails>>>,
     user_content_manager: Option<Rc<UserContentManager>>,
@@ -1153,6 +1193,7 @@ impl WebViewBuilder {
             servo: servo.clone(),
             rendering_context,
             url: None,
+            private: false,
             hidpi_scale_factor: Scale::new(1.0),
             delegate: Rc::new(DefaultWebViewDelegate),
             create_new_webview_responder: None,
@@ -1178,6 +1219,13 @@ impl WebViewBuilder {
     /// in the [`WebView`] being created.
     pub fn delegate(mut self, delegate: Rc<dyn WebViewDelegate>) -> Self {
         self.delegate = delegate;
+        self
+    }
+
+    /// Use the engine's private storage and network state for a new independent WebView.
+    /// Auxiliary windows inherit their opener's mode.
+    pub fn private(mut self, private: bool) -> Self {
+        self.private = private;
         self
     }
 

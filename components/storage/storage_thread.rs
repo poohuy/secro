@@ -7,7 +7,7 @@ use servo_base::generic_channel::GenericSender;
 use storage_traits::StorageThreads;
 use storage_traits::cache_storage::CacheStorageThreadHandle;
 use storage_traits::client_storage::ClientStorageThreadHandle;
-use storage_traits::indexeddb::IndexedDBThreadMsg;
+use storage_traits::indexeddb::IndexedDBCommand;
 use storage_traits::webstorage_thread::WebStorageThreadMsg;
 
 use crate::{
@@ -39,7 +39,8 @@ fn new_storage_thread_group(
     // `DataDirectory` is passed here when creating a private storage thread group.
     let client_storage: ClientStorageThreadHandle =
         ClientStorageThreadFactory::new(storage_directory);
-    let idb: GenericSender<IndexedDBThreadMsg> = IndexedDBThreadFactory::new(
+    let idb: GenericSender<IndexedDBCommand> = IndexedDBThreadFactory::new(
+        client_storage.clone(),
         mem_profiler_chan.clone(),
         format!("indexedDB-reporter-{label}"),
     );
@@ -53,7 +54,8 @@ fn new_storage_thread_group(
         mem_profiler_chan,
         format!("storage-reporter-{label}"),
     );
-    let cache_storage: CacheStorageThreadHandle = CacheStorageThreadFactory::new();
+    let cache_storage: CacheStorageThreadHandle =
+        CacheStorageThreadFactory::new(client_storage.clone());
 
     StorageThreads::new(
         client_storage.into(),

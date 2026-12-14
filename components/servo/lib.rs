@@ -74,6 +74,8 @@ pub use media::{
     GlApi as MediaGlApi, GlContext as MediaGlContext, NativeDisplay as MediaNativeDisplay,
 };
 pub use net::image_cache::should_panic_hook_suppress_termination;
+#[cfg(not(target_env = "ohos"))]
+pub use net::system_resolver;
 pub use net_traits::CookieSource;
 // This API should probably not be exposed in this way. Instead there should be a fully
 // fleshed out public domains API if we want to expose it.
@@ -112,12 +114,15 @@ pub use crate::gamepad_delegate::{
     GamepadDelegate, GamepadHapticEffectRequest, GamepadHapticEffectRequestType,
 };
 pub use crate::geolocation_delegate::{GeolocationDelegate, PositionRequest, PositionWatch};
-pub use crate::network_manager::{CacheEntry, NetworkManager};
+pub use crate::network_manager::{CacheClearError, CacheEntry, NetworkManager};
 #[cfg(feature = "multiprocess")]
 pub use crate::servo::run_content_process;
 pub use crate::servo::{Servo, ServoBuilder};
 pub use crate::servo_delegate::{ServoDelegate, ServoError};
-pub use crate::site_data_manager::{SiteData, SiteDataManager, StorageType};
+pub use crate::site_data_manager::{
+    SiteData, SiteDataError, SiteDataFailure, SiteDataListing, SiteDataManager, SiteDataProfile,
+    StorageType,
+};
 pub use crate::user_content_manager::UserContentManager;
 pub use crate::webview::{WebView, WebViewBuilder};
 pub use crate::webview_delegate::{
@@ -145,7 +150,7 @@ pub mod protocol_handler {
     pub use net::protocols::{ProtocolHandler, ProtocolRegistry};
     pub use net_traits::filemanager_thread::RelativePos;
     pub use net_traits::http_status::HttpStatus;
-    pub use net_traits::request::Request;
+    pub use net_traits::request::{Destination, Request, RequestMode};
     pub use net_traits::response::{Response, ResponseBody};
     pub use net_traits::{NetworkError, ResourceFetchTiming};
 

@@ -95,6 +95,53 @@ impl Request {
         )
     }
 
+    pub(crate) fn for_worker_fetch(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        fetch: &net_traits::service_worker::WorkerFetch,
+    ) -> Fallible<DomRoot<Self>> {
+        let result = Self::new(cx, global, None, fetch.url.clone(), None);
+        {
+            let mut request = result.request.borrow_mut();
+            request.method = fetch.method.clone();
+            request.destination = fetch.destination;
+            request.credentials_mode = fetch.credentials;
+            request.cache_mode = fetch.cache;
+            request.redirect_mode = fetch.redirect;
+            request.mode = fetch.mode.clone();
+            request.integrity_metadata = fetch.integrity.clone();
+            request.headers = fetch.headers.clone();
+            request.referrer = Referrer::NoReferrer;
+        }
+        if let Some(bytes) = &fetch.body {
+            let stream = ReadableStream::new_from_bytes_with_byte_reading_support(
+                cx,
+                global,
+                bytes.to_vec(),
+            )?;
+            let (body, stream) = crate::fetch::body::ExtractedBody {
+                stream,
+                source: crate::fetch::body::BodySource::Object,
+                total_bytes: Some(bytes.len()),
+                content_type: None,
+            }
+            .into_net_request_body(cx);
+            result.body_stream.set(Some(&stream));
+            result.request.borrow_mut().body = Some(body);
+        }
+        let headers = result.Headers(cx);
+        headers.set_headers(fetch.headers.clone());
+        headers.set_guard(Guard::Immutable);
+        result
+            .signal
+            .set(Some(&AbortSignal::create_dependent_abort_signal(
+                cx,
+                vec![],
+                global,
+            )));
+        Ok(result)
+    }
+
     fn from_net_request(
         cx: &mut JSContext,
         global: &GlobalScope,

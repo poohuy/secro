@@ -21,52 +21,86 @@ use headers::{
     Authorization, Connection, HeaderMapExt, SecWebsocketKey, SecWebsocketVersion, Upgrade,
 };
 use http::HeaderMap;
-use http::header::{self, HeaderName, HeaderValue};
+use http::header::{self, HeaderValue};
 use log::{debug, trace, warn};
-use net_traits::request::{RequestBuilder, RequestMode};
-use net_traits::{CookieSource, MessageData, WebSocketDomAction, WebSocketNetworkEvent};
+use net_traits::request::{Origin, Request, RequestBuilder, RequestMode};
+use net_traits::{MessageData, WebSocketDomAction, WebSocketNetworkEvent};
 use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
 use servo_base::generic_channel::CallbackSetter;
-use servo_url::ServoUrl;
-use tokio::net::TcpStream;
 use tokio::select;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio_rustls::TlsConnector;
+use tungstenite::Message;
 use tungstenite::error::{Error, ProtocolError, UrlError};
 use tungstenite::handshake::client::Response;
 use tungstenite::protocol::CloseFrame;
-use tungstenite::{ClientRequestBuilder, Message};
 
 use crate::async_runtime::spawn_task;
 use crate::connector::TlsConfig;
-use crate::cookie::ServoCookie;
-use crate::hosts::replace_host;
-use crate::http_loader::HttpState;
+use crate::http_loader::apply_response_credentials_and_hsts;
 
 /// Create a Request object for the initial HTTP request.
 /// This request contains `Origin`, `Sec-WebSocket-Protocol`, `Authorization`,
-/// and `Cookie` headers as appropriate.
+/// and related handshake headers. HTTP Fetch selects cookies before sending the request.
 /// Returns an error if any header values are invalid or tungstenite cannot create
 /// the desired request.
 pub fn create_handshake_request(
-    request: RequestBuilder,
-    http_state: Arc<HttpState>,
+    mut request: RequestBuilder,
 ) -> Result<net_traits::request::Request, Error> {
-    let origin = request.url.origin();
-
+    let RequestMode::WebSocket {
+        protocols,
+        original_url,
+    } = &request.mode
+    else {
+        return Err(Error::Url(UrlError::UnsupportedUrlScheme));
+    };
+    if request.method != http::Method::GET || request.body.is_some() {
+        return Err(Error::Protocol(ProtocolError::WrongHttpMethod));
+    }
+    if &*request.url != original_url || original_url.fragment().is_some() {
+        return Err(Error::Url(UrlError::UnsupportedUrlScheme));
+    }
+    net_traits::request::validate_websocket_protocols(protocols).map_err(|_| {
+        Error::Protocol(ProtocolError::InvalidHeader(Box::new(
+            header::SEC_WEBSOCKET_PROTOCOL,
+        )))
+    })?;
+    let scheme = match request.url.scheme() {
+        "ws" => "http",
+        "wss" => "https",
+        _ => return Err(Error::Url(UrlError::UnsupportedUrlScheme)),
+    };
+    request
+        .url
+        .as_mut_url()
+        .set_scheme(scheme)
+        .map_err(|_| Error::Url(UrlError::UnsupportedUrlScheme))?;
+    request.redirect_mode = net_traits::request::RedirectMode::Error;
+    request.cache_mode = net_traits::request::CacheMode::NoStore;
+    request.credentials_mode = net_traits::request::CredentialsMode::Include;
+    request.service_workers_mode = net_traits::request::ServiceWorkersMode::None;
+    let origin = match &request.origin {
+        Origin::Origin(origin) => Some(origin),
+        Origin::Client => request.client.as_ref().and_then(|client| {
+            if let Origin::Origin(origin) = &client.origin {
+                Some(origin)
+            } else {
+                None
+            }
+        }),
+    };
     let mut headers = HeaderMap::new();
-    headers.insert(
-        "Origin",
-        HeaderValue::from_str(request.url.origin().ascii_serialization().as_ref())?,
-    );
-
-    let host = format!(
-        "{}",
+    headers.typed_insert(
         origin
-            .host()
-            .ok_or_else(|| Error::Url(UrlError::NoHostName))?
+            .map(crate::http_loader::serialize_origin)
+            .unwrap_or(headers::Origin::NULL),
     );
-    headers.insert("Host", HeaderValue::from_str(&host)?);
+    headers.insert(
+        header::HOST,
+        HeaderValue::from_str(
+            &request.url.as_url()[url::Position::BeforeHost..url::Position::AfterPort],
+        )?,
+    );
 
     // https://websockets.spec.whatwg.org/#concept-websocket-establish
     // 3. Append (`Upgrade`, `websocket`) to request’s header list.
@@ -89,22 +123,9 @@ pub fn create_handshake_request(
 
     // 8. For each protocol in protocols, combine (`Sec-WebSocket-Protocol`, protocol) in request’s
     // header list.
-    let protocols = match request.mode {
-        RequestMode::WebSocket {
-            ref protocols,
-            original_url: _,
-        } => protocols,
-        _ => unreachable!("How did we get here?"),
-    };
     if !protocols.is_empty() {
         let protocols = protocols.join(",");
         headers.insert("Sec-WebSocket-Protocol", HeaderValue::from_str(&protocols)?);
-    }
-
-    let mut cookie_jar = http_state.cookie_jar.write();
-    cookie_jar.remove_expired_cookies_for_url(&request.url);
-    if let Some(cookie_list) = cookie_jar.cookies_for_url(&request.url, CookieSource::HTTP) {
-        headers.insert("Cookie", HeaderValue::from_str(&cookie_list)?);
     }
 
     if request.url.password().is_some() || request.url.username() != "" {
@@ -116,49 +137,23 @@ pub fn create_handshake_request(
     Ok(request.headers(headers).build())
 }
 
-/// Process an HTTP response resulting from a WS handshake.
-/// This ensures that any `Cookie` or HSTS headers are recognized.
-/// Returns an error if the protocol selected by the handshake doesn't
-/// match the list of provided protocols in the original request.
-fn process_ws_response(
-    http_state: &HttpState,
-    response: &Response,
-    resource_url: &ServoUrl,
-    protocols: &[String],
-) -> Result<Option<String>, Error> {
-    trace!("processing websocket http response for {}", resource_url);
-    let mut protocol_in_use = None;
-    if let Some(protocol_name) = response.headers().get("Sec-WebSocket-Protocol") {
-        let protocol_name = protocol_name.to_str().unwrap_or("");
-        if !protocols.is_empty() && !protocols.iter().any(|p| protocol_name == (*p)) {
-            return Err(Error::Protocol(ProtocolError::InvalidHeader(Box::new(
-                HeaderName::from_static("sec-websocket-protocol"),
-            ))));
-        }
-        protocol_in_use = Some(protocol_name.to_string());
-    }
-
-    let mut jar = http_state.cookie_jar.write();
-    // TODO(eijebong): Replace thise once typed headers settled on a cookie impl
-    for cookie in response.headers().get_all(header::SET_COOKIE) {
-        let cookie_bytes = cookie.as_bytes();
-        if !ServoCookie::is_valid_name_or_value(cookie_bytes) {
-            continue;
-        }
-        if let Ok(s) = std::str::from_utf8(cookie_bytes) &&
-            let Some(cookie) =
-                ServoCookie::from_cookie_string(s, resource_url, CookieSource::HTTP)
+/// Validate the protocol selected by the server before committing handshake state.
+fn selected_protocol(response: &Response, protocols: &[String]) -> Result<Option<String>, Error> {
+    let selected = response.headers().get_all(header::SEC_WEBSOCKET_PROTOCOL);
+    let mut values = selected.iter();
+    match (values.next(), values.next()) {
+        (None, None) if protocols.is_empty() => Ok(None),
+        (Some(value), None)
+            if value
+                .to_str()
+                .is_ok_and(|value| protocols.iter().any(|offered| offered == value)) =>
         {
-            jar.push(cookie, resource_url, CookieSource::HTTP);
-        }
+            Ok(Some(value.to_str()?.to_owned()))
+        },
+        _ => Err(Error::Protocol(ProtocolError::InvalidHeader(Box::new(
+            header::SEC_WEBSOCKET_PROTOCOL,
+        )))),
     }
-
-    http_state
-        .hsts_list
-        .write()
-        .update_hsts_list_from_response(resource_url, response.headers());
-
-    Ok(protocol_in_use)
 }
 
 #[derive(Debug)]
@@ -178,20 +173,25 @@ fn setup_dom_listener(
 
     dom_action_receiver.set_callback(move |message| {
         let dom_action = message.expect("Ws dom_action message to deserialize");
-        trace!("handling WS DOM action: {:?}", dom_action);
         match dom_action {
             WebSocketDomAction::Abort => {
                 initiated_close.store(true, Ordering::SeqCst);
                 let _ = sender.send(DomMsg::Abort);
             },
             WebSocketDomAction::SendMessage(MessageData::Text(data)) => {
-                if let Err(e) = sender.send(DomMsg::Send(Message::Text(data.into()))) {
-                    warn!("Error sending websocket message: {:?}", e);
+                if sender
+                    .send(DomMsg::Send(Message::Text(data.into())))
+                    .is_err()
+                {
+                    warn!("Could not forward WebSocket message to the network task");
                 }
             },
             WebSocketDomAction::SendMessage(MessageData::Binary(data)) => {
-                if let Err(e) = sender.send(DomMsg::Send(Message::Binary(data.into()))) {
-                    warn!("Error sending websocket message: {:?}", e);
+                if sender
+                    .send(DomMsg::Send(Message::Binary(data.into())))
+                    .is_err()
+                {
+                    warn!("Could not forward WebSocket message to the network task");
                 }
             },
             WebSocketDomAction::Close(code, reason) => {
@@ -199,8 +199,8 @@ fn setup_dom_listener(
                     return;
                 }
                 let frame = code.map(move |c| (c, reason.unwrap_or_default()));
-                if let Err(e) = sender.send(DomMsg::Close(frame)) {
-                    warn!("Error closing websocket: {:?}", e);
+                if sender.send(DomMsg::Close(frame)).is_err() {
+                    warn!("Could not forward WebSocket close to the network task");
                 }
             },
         }
@@ -221,7 +221,6 @@ async fn run_ws_loop(
     loop {
         select! {
             dom_msg = dom_receiver.recv() => {
-                trace!("processing dom msg: {:?}", dom_msg);
                 let dom_msg = match dom_msg {
                     Some(msg) => msg,
                     None => break,
@@ -229,28 +228,27 @@ async fn run_ws_loop(
                 match dom_msg {
                     DomMsg::Abort => break,
                     DomMsg::Send(m) => {
-                        if let Err(e) = stream.send(m).await {
-                            warn!("error sending websocket message: {:?}", e);
+                        if stream.send(m).await.is_err() {
+                            warn!("Could not send WebSocket message");
                         }
                     },
                     DomMsg::Close(frame) => {
-                        if let Err(e) = stream.close(frame.map(|(code, reason)| {
+                        if stream.close(frame.map(|(code, reason)| {
                             CloseFrame {
                                 code: code.into(),
                                 reason: reason.into(),
                             }
-                        })).await {
-                            warn!("error closing websocket: {:?}", e);
+                        })).await.is_err() {
+                            warn!("Could not close WebSocket");
                         }
                     },
                 }
             }
             ws_msg = stream.next() => {
-                trace!("processing WS stream: {:?}", ws_msg);
                 let msg = match ws_msg {
                     Some(Ok(msg)) => msg,
-                    Some(Err(e)) => {
-                        warn!("Error in WebSocket communication: {:?}", e);
+                    Some(Err(_)) => {
+                        warn!("Error in WebSocket communication");
                         let _ = resource_event_sender.send(WebSocketNetworkEvent::Fail);
                         break;
                     },
@@ -263,20 +261,22 @@ async fn run_ws_loop(
                 match msg {
                     Message::Text(s) => {
                         let message = MessageData::Text(s.as_str().to_owned());
-                        if let Err(e) = resource_event_sender
+                        if resource_event_sender
                             .send(WebSocketNetworkEvent::MessageReceived(message))
+                            .is_err()
                         {
-                            warn!("Error sending websocket notification: {:?}", e);
+                            warn!("Could not forward WebSocket message to the document");
                             break;
                         }
                     }
 
                     Message::Binary(v) => {
                         let message = MessageData::Binary(v.to_vec());
-                        if let Err(e) = resource_event_sender
+                        if resource_event_sender
                             .send(WebSocketNetworkEvent::MessageReceived(message))
+                            .is_err()
                         {
-                            warn!("Error sending websocket notification: {:?}", e);
+                            warn!("Could not forward WebSocket message to the document");
                             break;
                         }
                     }
@@ -288,7 +288,7 @@ async fn run_ws_loop(
                             Some(frame) => (frame.reason, Some(frame.code.into())),
                             None => ("".into(), None),
                         };
-                        debug!("Websocket connection closing due to ({:?}) {}", code, reason);
+                        debug!("WebSocket connection closing with status {code:?}");
                         let _ = resource_event_sender.send(WebSocketNetworkEvent::Close(
                             code,
                             reason.to_string(),
@@ -305,60 +305,68 @@ async fn run_ws_loop(
     }
 }
 
+fn wire_request(client: &Request) -> Result<http::Request<()>, Error> {
+    let mut url = client.current_url();
+    let scheme = match url.scheme() {
+        "http" | "ws" => "ws",
+        "https" | "wss" => "wss",
+        _ => return Err(Error::Url(UrlError::UnsupportedUrlScheme)),
+    };
+    let url = url.as_mut_url();
+    url.set_scheme(scheme)
+        .map_err(|_| Error::Url(UrlError::UnsupportedUrlScheme))?;
+    url.set_username("")
+        .map_err(|_| Error::Url(UrlError::NoHostName))?;
+    url.set_password(None)
+        .map_err(|_| Error::Url(UrlError::NoHostName))?;
+    let mut request = http::Request::builder().uri(url.as_str()).body(())?;
+    *request.headers_mut() = client.headers.clone();
+    request.headers_mut().insert(
+        header::HOST,
+        HeaderValue::from_str(&url[url::Position::BeforeHost..url::Position::AfterPort])?,
+    );
+    Ok(request)
+}
+
 /// Initiate a new async WS connection. Returns an error if the connection fails
 /// for any reason, or if the response isn't valid. Otherwise, the endless WS
 /// listening loop will be started.
 pub(crate) async fn start_websocket(
-    http_state: Arc<HttpState>,
+    context: &crate::fetch::methods::FetchContext,
+    route: Option<crate::local_network::NetworkRoute>,
     resource_event_sender: ProfileGenericCallback<WebSocketNetworkEvent>,
-    protocols: &[String],
     client: &net_traits::request::Request,
     tls_config: TlsConfig,
     dom_action_receiver: CallbackSetter<WebSocketDomAction>,
+    strict_tls: bool,
 ) -> Result<Response, Error> {
-    trace!("starting WS connection to {}", client.url());
+    let http_state = &context.state;
+    let mut connector = http_state.connection_pools.connector().with_route(route);
+    let net_traits::request::RequestMode::WebSocket { protocols, .. } = &client.mode else {
+        return Err(Error::Io(std::io::Error::other(
+            "expected WebSocket request",
+        )));
+    };
+    trace!("Starting WebSocket connection");
 
     let initiated_close = Arc::new(AtomicBool::new(false));
     let mut dom_receiver = setup_dom_listener(dom_action_receiver, initiated_close.clone());
 
-    let url = client.url();
-    let host = replace_host(url.host_str().expect("URL has no host"));
-    let mut net_url = client.url().into_url();
-    net_url
-        .set_host(Some(&host))
-        .map_err(|e| Error::Url(UrlError::UnableToConnect(e.to_string())))?;
-
-    let domain = net_url
-        .host()
-        .ok_or_else(|| Error::Url(UrlError::NoHostName))?;
-    let port = net_url
-        .port_or_known_default()
-        .ok_or_else(|| Error::Url(UrlError::UnableToConnect("Unknown port".into())))?;
+    let url = client.current_url();
 
     // Race the entire connection attempt (including DNS, TCP and TLS) against
     // cancellation, so a stalled handshake cannot retain the DOM callback.
     let connection = async {
-        let try_socket = TcpStream::connect((&*domain.to_string(), port)).await;
-        let socket = try_socket.map_err(Error::Io)?;
+        let socket = connector.connect_websocket(&url).await?;
         let connector = TlsConnector::from(Arc::new(tls_config));
 
-        // TODO(pylbrecht): move request conversion to a separate function
-        let mut original_url = client.original_url();
-        if original_url.scheme() == "ws" && url.scheme() == "https" {
-            original_url.as_mut_url().set_scheme("wss").unwrap();
-        }
-        let mut builder =
-            ClientRequestBuilder::new(original_url.as_str().parse().expect("unable to parse URI"));
-        for (key, value) in client.headers.iter() {
-            builder = builder.with_header(
-                key.as_str(),
-                value
-                    .to_str()
-                    .expect("unable to convert header value to string"),
-            );
-        }
-
-        client_async_tls_with_connector_and_config(builder, socket, Some(connector), None).await
+        client_async_tls_with_connector_and_config(
+            wire_request(client)?,
+            socket,
+            Some(connector),
+            None,
+        )
+        .await
     };
     let (stream, response) = select! {
         biased;
@@ -368,7 +376,8 @@ pub(crate) async fn start_websocket(
         result = connection => result?,
     };
 
-    let protocol_in_use = process_ws_response(&http_state, &response, &url, protocols)?;
+    let protocol_in_use = selected_protocol(&response, protocols)?;
+    apply_response_credentials_and_hsts(context, client, response.headers(), true, strict_tls);
 
     if !initiated_close.load(Ordering::SeqCst) {
         if resource_event_sender
@@ -378,10 +387,10 @@ pub(crate) async fn start_websocket(
             return Ok(response);
         }
 
-        trace!("about to start ws loop for {}", url);
+        trace!("Starting WebSocket message loop");
         spawn_task(run_ws_loop(dom_receiver, resource_event_sender, stream));
     } else {
-        trace!("client closed connection for {}, not running loop", url);
+        trace!("Client closed WebSocket before the message loop started");
     }
     Ok(response)
 }

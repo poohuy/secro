@@ -1,7 +1,7 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
-use embedder_traits::{ConsoleLogLevel, Notification};
+use embedder_traits::{ConsoleLogLevel, DevtoolsConnectionId, Notification};
 use servo_base::generic_channel;
 
 use crate::webview_delegate::{AllowOrDenyRequest, WebResourceLoad};
@@ -16,6 +16,8 @@ pub enum ServoError {
     DevtoolsFailedToStart,
     /// Failed to send response to delegate request.
     ResponseFailedToSend(generic_channel::SendError),
+    /// A bounded intercepted resource failed or was cancelled during delivery.
+    WebResourceResponseFailed(std::io::Error),
 }
 
 pub trait ServoDelegate {
@@ -27,6 +29,24 @@ pub trait ServoDelegate {
     /// Request a DevTools connection from a DevTools client. Typically an embedder application
     /// will show a permissions prompt when this happens to confirm a connection is allowed.
     fn request_devtools_connection(&self, _request: AllowOrDenyRequest) {}
+    /// Request a DevTools connection carrying the client's TCP peer address.
+    fn request_devtools_connection_from(
+        &self,
+        _peer: std::net::SocketAddr,
+        request: AllowOrDenyRequest,
+    ) {
+        self.request_devtools_connection(request);
+    }
+    /// Show a prompt for this connection. The server dismisses it when the decision expires.
+    fn show_devtools_connection_prompt(
+        &self,
+        _id: DevtoolsConnectionId,
+        peer: std::net::SocketAddr,
+        request: AllowOrDenyRequest,
+    ) {
+        self.request_devtools_connection_from(peer, request);
+    }
+    fn dismiss_devtools_connection_prompt(&self, _id: DevtoolsConnectionId) {}
     /// Triggered when Servo will load a web (HTTP/HTTPS) resource. The load may be
     /// intercepted and alternate contents can be loaded by the client by calling
     /// [`WebResourceLoad::intercept`]. If not handled, the load will continue as normal.

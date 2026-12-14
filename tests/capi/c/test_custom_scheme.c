@@ -153,9 +153,8 @@ int test_webview_custom_scheme(void)
     }
 
     ServoWebViewDelegate delegate = {
-        &state,
-        on_load_status_changed,
-        NULL,
+        .user_data = &state,
+        .notify_load_status_changed = on_load_status_changed,
     };
     servo_webview_builder_set_delegate(webview_builder, delegate);
 

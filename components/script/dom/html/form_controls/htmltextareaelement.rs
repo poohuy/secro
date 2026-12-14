@@ -114,11 +114,10 @@ impl HTMLTextAreaElement {
         prefix: Option<Prefix>,
         document: &Document,
     ) -> HTMLTextAreaElement {
-        let embedder_sender = document
+        let sender = document
             .window()
             .as_global_scope()
-            .script_to_embedder_chan()
-            .clone();
+            .script_to_constellation_chan();
         HTMLTextAreaElement {
             htmlelement: HTMLElement::new_inherited_with_state(
                 ElementState::ENABLED | ElementState::READWRITE | ElementState::OPTIONAL_,
@@ -130,10 +129,7 @@ impl HTMLTextAreaElement {
             text_input: AtomicRefCell::new(TextInput::new(
                 Lines::Multiple,
                 DOMString::new(),
-                EmbedderClipboardProvider {
-                    embedder_sender,
-                    webview_id: document.webview_id(),
-                },
+                EmbedderClipboardProvider { sender },
             )),
             value_dirty: Cell::new(false),
             user_validity: Cell::new(false),

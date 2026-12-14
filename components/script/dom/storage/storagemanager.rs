@@ -7,11 +7,9 @@ use js::context::JSContext;
 use js::realm::CurrentRealm;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_base::generic_channel::GenericCallback;
+use servo_constellation_traits::{ScriptToConstellationMessage, StorageRequest};
 
 use crate::dom::RootedPromise;
-use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
-    PermissionName, PermissionState,
-};
 use crate::dom::bindings::codegen::Bindings::StorageManagerBinding::{
     StorageEstimate, StorageManagerMethods,
 };
@@ -20,7 +18,6 @@ use crate::dom::bindings::refcounted::TrustedPromise;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::permissions::request_permission_to_use;
 use crate::dom::promise::Promise;
 use crate::tasks::task_source::SendableTaskSource;
 
@@ -152,8 +149,10 @@ impl StorageManagerMethods<crate::DomTypeHolder> for StorageManager {
         .expect("Could not create StorageManager persisted callback");
 
         if global
-            .storage_threads()
-            .persisted(global.origin().immutable().clone(), callback.clone())
+            .script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::Storage(Box::new(
+                StorageRequest::Persisted(global.origin().immutable().clone(), callback.clone()),
+            )))
             .is_err() &&
             let Err(error) = callback.send(Err("Failed to queue storage task".to_owned()))
         {
@@ -185,7 +184,6 @@ impl StorageManagerMethods<crate::DomTypeHolder> for StorageManager {
         // Step 5. Otherwise, run these steps in parallel:
         // Step 5.1. Let permission be the result of requesting permission to use
         // "persistent-storage".
-        let permission = request_permission_to_use(PermissionName::Persistent_storage, &global);
 
         // Step 5.2. Let bucket be shelf’s bucket map["default"].
         // Step 5.3. Let persisted be true if bucket’s mode is "persistent"; otherwise false.
@@ -204,12 +202,10 @@ impl StorageManagerMethods<crate::DomTypeHolder> for StorageManager {
         .expect("Could not create StorageManager persist callback");
 
         if global
-            .storage_threads()
-            .persist(
-                global.origin().immutable().clone(),
-                permission == PermissionState::Granted,
-                callback.clone(),
-            )
+            .script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::Storage(Box::new(
+                StorageRequest::Persist(global.origin().immutable().clone(), callback.clone()),
+            )))
             .is_err() &&
             let Err(error) = callback.send(Err("Failed to queue storage task".to_owned()))
         {
@@ -256,8 +252,10 @@ impl StorageManagerMethods<crate::DomTypeHolder> for StorageManager {
         .expect("Could not create StorageManager estimate callback");
 
         if global
-            .storage_threads()
-            .estimate(global.origin().immutable().clone(), callback.clone())
+            .script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::Storage(Box::new(
+                StorageRequest::Estimate(global.origin().immutable().clone(), callback.clone()),
+            )))
             .is_err() &&
             let Err(error) = callback.send(Err("Failed to queue storage task".to_owned()))
         {

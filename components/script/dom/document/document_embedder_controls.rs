@@ -14,8 +14,6 @@ use embedder_traits::{
 };
 use euclid::{Point2D, Rect, Size2D};
 use js::context::JSContext;
-use net_traits::CoreResourceMsg;
-use net_traits::filemanager_thread::FileManagerThreadMsg;
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::HTMLAnchorElementBinding::HTMLAnchorElementMethods;
@@ -25,7 +23,6 @@ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::inheritance::Castable;
 use script_bindings::root::{Dom, DomRoot};
 use servo_base::Epoch;
-use servo_base::generic_channel::GenericSend;
 use servo_url::ServoUrl;
 use style_traits::CSSPixel;
 
@@ -152,29 +149,29 @@ impl DocumentEmbedderControls {
                 .send_to_embedder(EmbedderMsg::ShowEmbedderControl(id, rect, request)),
             EmbedderControlRequest::FilePicker(file_picker_request) => {
                 let main_thread_sender = self.window.main_thread_script_chan().clone();
-                let callback =
-                    profile_traits::generic_callback::GenericCallback::new(move |result| {
-                        let Ok(embedder_control_response) = result else {
-                            return;
-                        };
-                        if let Err(error) = main_thread_sender.send(
+                let Ok(callback) =
+                    profile_traits::generic_callback::GenericCallback::new_once(move |result| {
+                        let response = result.unwrap_or(EmbedderControlResponse::FilePicker(None));
+                        let _ = main_thread_sender.send(
                             MainThreadScriptMsg::ForwardEmbedderControlResponseFromFileManager(
-                                id,
-                                embedder_control_response,
+                                id, response,
                             ),
-                        ) {
-                            warn!("Could not send FileManager response to main thread: {error}")
-                        }
+                        );
                     })
-                    .expect("Could not create callback");
-                self.window
+                else {
+                    return;
+                };
+                let _ = self
+                    .window
                     .as_global_scope()
-                    .resource_threads()
-                    .sender()
-                    .send(CoreResourceMsg::ToFileManager(
-                        FileManagerThreadMsg::SelectFiles(id, file_picker_request, callback),
-                    ))
-                    .unwrap();
+                    .script_to_constellation_chan()
+                    .send(
+                        servo_constellation_traits::ScriptToConstellationMessage::RequestFilePicker(
+                            id,
+                            file_picker_request,
+                            callback,
+                        ),
+                    );
             },
         }
     }
@@ -478,7 +475,7 @@ impl ContextMenuNodes {
             if string.is_empty() {
                 return;
             }
-            window.send_to_embedder(EmbedderMsg::SetClipboardText(window.webview_id(), string));
+            document.clipboard_edit(embedder_traits::ClipboardEdit::Write(string));
         };
 
         match action {

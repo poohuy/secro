@@ -41,8 +41,8 @@ use net_traits::filemanager_thread::{
 use net_traits::image_cache::ImageCache;
 use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
-    InsecureRequestsPolicy, Origin as RequestOrigin, Referrer, RequestBuilder, RequestClient,
-    UpgradeInsecureNavigations,
+    InsecureRequestsPolicy, NetworkPartitionKey, Origin as RequestOrigin, Referrer, RequestBuilder,
+    RequestClient, UpgradeInsecureNavigations,
 };
 use net_traits::{CoreResourceMsg, CoreResourceThread, ReferrerPolicy, ResourceThreads};
 use profile_traits::{
@@ -64,14 +64,13 @@ use servo_base::id::{
 };
 #[cfg(feature = "webgl")]
 use servo_canvas_traits::webgl::WebGLChan;
-use servo_config::pref;
 use servo_constellation_traits::{
     BlobData, BlobImpl, BroadcastChannelMsg, ConstellationInterest, FileBlob, MessagePortImpl,
-    PortMessageTask, ScriptToConstellationChan, ScriptToConstellationMessage,
-    ScriptToConstellationSender, ServiceWorkerState,
+    PortMessageTask, PortPost, PortToken, ScriptToConstellationChan, ScriptToConstellationMessage,
+    ScriptToConstellationSender, ServiceWorkerInfo, ServiceWorkerRegistrationInfo,
+    ServiceWorkerState, StructuredSerializedData,
 };
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
-use storage_traits::StorageThreads;
 use strum::VariantArray;
 use timers::{TimerEventRequest, TimerId};
 use uuid::Uuid;
@@ -83,7 +82,6 @@ use crate::dom::bindings::codegen::Bindings::BroadcastChannelBinding::BroadcastC
 use crate::dom::bindings::codegen::Bindings::EventSourceBinding::EventSource_Binding::EventSourceMethods;
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
 use crate::dom::bindings::codegen::Bindings::MessagePortBinding::StructuredSerializeOptions;
-use crate::dom::bindings::codegen::Bindings::NotificationBinding::NotificationPermissionCallback;
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
     PermissionName, PermissionState,
 };
@@ -125,6 +123,7 @@ use crate::dom::globalscope::listeners::{
 };
 use crate::dom::idbfactory::IDBFactory;
 use crate::dom::messageport::MessagePort;
+use crate::dom::notification::NotificationPermissionRequests;
 use crate::dom::paintworkletglobalscope::PaintWorkletGlobalScope;
 use crate::dom::performance::performance::Performance;
 use crate::dom::performance::performanceentry::EntryType;
@@ -233,11 +232,6 @@ pub(crate) struct GlobalScope {
     #[no_trace]
     resource_threads: ResourceThreads,
 
-    /// Associated resource threads for use by DOM objects like XMLHttpRequest,
-    /// including indexeddb thread and storage_thread
-    #[no_trace]
-    storage_threads: StorageThreads,
-
     /// <https://html.spec.whatwg.org/multipage/#concept-environment-creation-url>
     #[no_trace]
     creation_url: DomRefCell<ServoUrl>,
@@ -323,8 +317,7 @@ pub(crate) struct GlobalScope {
     /// <https://streams.spec.whatwg.org/#count-queuing-strategy-size-function>
     count_queuing_strategy_size_function: OnceCell<TracedCallback<Function>>,
 
-    notification_permission_request_callback_map:
-        DomRefCell<HashMap<String, TracedCallback<NotificationPermissionCallback>>>,
+    notification_permission_requests: NotificationPermissionRequests,
 
     /// An import map allows control over module specifier resolution.
     /// For now, only Window global objects have their import map modified from the initial empty one.
@@ -348,8 +341,8 @@ impl GlobalScope {
     pub(crate) fn tear_down(&self) {
         self.fetch_group_mut().terminate(self);
         self.close_event_sources();
-        if let Some(window) = self.downcast::<Window>() &&
-            let Some(cookie_store) = window.cookie_store()
+        if let Some(window) = self.downcast::<Window>()
+            && let Some(cookie_store) = window.cookie_store()
         {
             cookie_store.clean_up();
         }
@@ -357,8 +350,8 @@ impl GlobalScope {
 
         // Dedicated and shared workers have their own font context (service workers share one),
         // so free the WebRender font resources it created.
-        if (self.is::<DedicatedWorkerGlobalScope>() || self.is::<SharedWorkerGlobalScope>()) &&
-            let Some(webview_id) = self.webview_id()
+        if (self.is::<DedicatedWorkerGlobalScope>() || self.is::<SharedWorkerGlobalScope>())
+            && let Some(webview_id) = self.webview_id()
         {
             self.font_context()
                 .remove_all_webrender_resources(webview_id.into());
@@ -373,7 +366,7 @@ impl GlobalScope {
     }
 
     /// <https://storage.spec.whatwg.org/#obtain-a-storage-key>
-    pub(crate) fn obtain_storage_key(&self) -> Option<ImmutableOrigin> {
+    pub(crate) fn obtain_storage_key(&self, storage_api_enabled: bool) -> Option<ImmutableOrigin> {
         // Step 1: Let key be the result of running obtain a storage key for non-storage purposes
         // with environment.
         let key = self.obtain_storage_key_for_non_storage_purposes();
@@ -384,7 +377,7 @@ impl GlobalScope {
         }
 
         // Step 3: If the user has disabled storage, then return failure.
-        if !pref!(dom_indexeddb_enabled) {
+        if !storage_api_enabled {
             return None;
         }
 
@@ -402,7 +395,9 @@ impl GlobalScope {
         if let Some(worker) = self.downcast::<SharedWorkerGlobalScope>() {
             return Some(worker.webview_id());
         }
-        // TODO: This should only return None for ServiceWorkerGlobalScope.
+        if let Some(worklet) = self.downcast::<WorkletGlobalScope>() {
+            return Some(worklet.webview_id());
+        }
         None
     }
 
@@ -428,7 +423,6 @@ impl GlobalScope {
         script_to_constellation_sender: ScriptToConstellationSender,
         script_to_embedder_chan: ScriptToEmbedderChan,
         resource_threads: ResourceThreads,
-        storage_threads: StorageThreads,
         creation_url: ServoUrl,
         top_level_creation_url: Option<ServoUrl>,
         #[cfg(feature = "webgpu")] gpu_id_hub: Arc<IdentityHub>,
@@ -455,7 +449,6 @@ impl GlobalScope {
             script_to_embedder_chan,
             in_error_reporting_mode: Default::default(),
             resource_threads,
-            storage_threads,
             creation_url: DomRefCell::new(creation_url),
             top_level_creation_url: DomRefCell::new(top_level_creation_url),
             permission_state_invocation_results: Default::default(),
@@ -475,7 +468,7 @@ impl GlobalScope {
             unminify_javascript,
             byte_length_queuing_strategy_size_function: OnceCell::new(),
             count_queuing_strategy_size_function: OnceCell::new(),
-            notification_permission_request_callback_map: Default::default(),
+            notification_permission_requests: Default::default(),
             import_map: Default::default(),
             resolved_module_set: Default::default(),
             fetch_group: DomRefCell::new(FetchGroup::new(resource_threads_sender)),
@@ -483,25 +476,6 @@ impl GlobalScope {
                 inherited_upgrade_insecure_navigations_set,
             ),
         }
-    }
-
-    /// The message-port router Id of the global, if any
-    pub(super) fn port_router_id(&self) -> Option<MessagePortRouterId> {
-        if let MessagePortState::Managed(id, _message_ports) = &*self.message_port_state.borrow() {
-            Some(*id)
-        } else {
-            None
-        }
-    }
-
-    /// Is this global managing a given port?
-    pub(super) fn is_managing_port(&self, port_id: &MessagePortId) -> bool {
-        if let MessagePortState::Managed(_router_id, message_ports) =
-            &*self.message_port_state.borrow()
-        {
-            return message_ports.contains_key(port_id);
-        }
-        false
     }
 
     fn with_timers<T>(&self, f: impl FnOnce(&OneshotTimers) -> T) -> T {
@@ -521,6 +495,7 @@ impl GlobalScope {
             .dom_manipulation_task_source()
             .to_sendable();
         WebFontDocumentContext {
+            pipeline_id: self.pipeline_id(),
             policy_container: self.policy_container(),
             request_client: self.request_client(Some(no_gc)),
             document_url: self.api_base_url(),
@@ -542,56 +517,52 @@ impl GlobalScope {
     }
 
     /// <https://w3c.github.io/ServiceWorker/#get-the-service-worker-registration-object>
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn get_serviceworker_registration(
         &self,
         cx: &mut JSContext,
-        script_url: &ServoUrl,
+        info: ServiceWorkerRegistrationInfo,
+    ) -> DomRoot<ServiceWorkerRegistration> {
+        let registration = self.ensure_serviceworker_registration(cx, &info.scope_url, info.id);
+        registration.set_update_via_cache(info.update_via_cache);
+        let mut resolve = |slot: Option<ServiceWorkerInfo>| {
+            slot.map(|slot| {
+                let worker = self.get_serviceworker(cx, &slot.script_url, &info.scope_url, slot.id);
+                worker.set_state(slot.state);
+                worker
+            })
+        };
+        registration.set_workers(
+            resolve(info.installing_worker).as_deref(),
+            resolve(info.waiting_worker).as_deref(),
+            resolve(info.active_worker).as_deref(),
+        );
+        registration
+    }
+
+    pub(crate) fn ensure_serviceworker_registration(
+        &self,
+        cx: &mut JSContext,
         scope: &ServoUrl,
         registration_id: ServiceWorkerRegistrationId,
-        installing_worker: Option<ServiceWorkerId>,
-        _waiting_worker: Option<ServiceWorkerId>,
-        _active_worker: Option<ServiceWorkerId>,
     ) -> DomRoot<ServiceWorkerRegistration> {
-        // Step 1
-        {
-            let registrations = self.registration_map.borrow_mut();
-
-            if let Some(registration) = registrations.get(&registration_id) {
-                // Step 3
-                return DomRoot::from_ref(&**registration);
-            }
-        }
-
-        // Step 2.1 -> 2.5
-        let new_registration =
-            ServiceWorkerRegistration::new(cx, self, scope.clone(), registration_id);
-
-        // Step 2.6
-        if let Some(worker_id) = installing_worker {
-            let worker = self.get_serviceworker(cx, script_url, scope, worker_id);
-            new_registration.set_installing(&worker);
-        }
-
-        // TODO: 2.7 (waiting worker)
-
-        // TODO: 2.8 (active worker)
-
-        // Step 2.9
-        self.registration_map
-            .borrow_mut()
-            .insert(registration_id, Dom::from_ref(&*new_registration));
-
-        // Step 3
-        new_registration
+        let existing = self
+            .registration_map
+            .borrow()
+            .get(&registration_id)
+            .map(Dom::as_rooted);
+        existing.unwrap_or_else(|| {
+            let registration =
+                ServiceWorkerRegistration::new(cx, self, scope.clone(), registration_id);
+            self.registration_map
+                .borrow_mut()
+                .insert(registration_id, Dom::from_ref(&registration));
+            registration
+        })
     }
 
     fn send_service_worker_state_update_done(&self, worker_id: ServiceWorkerId) {
         let res = self.script_to_constellation_chan().send(
-            ScriptToConstellationMessage::ServiceWorkerStateUpdateDone(
-                worker_id,
-                self.pipeline_id(),
-            ),
+            ScriptToConstellationMessage::ServiceWorkerStateUpdateDone(worker_id),
         );
         if res.is_err() {
             error!("Sending ServiceWorkerStateUpdateDone failed");
@@ -606,16 +577,20 @@ impl GlobalScope {
         worker_id: ServiceWorkerId,
     ) {
         // Step 4.1: Let objectMap be settingsObject’s service worker object map.
-        let object_map = self.worker_map.borrow();
+        // Root the worker and release the map borrow before dispatching a script-visible event.
+        let worker = self.worker_map.borrow().get(&worker_id).map(Dom::as_rooted);
 
         // Step 4.3: Let workerObj be objectMap[worker].
-        let Some(worker) = object_map.get(&worker_id) else {
+        let Some(worker) = worker else {
             // Step 4.2: If objectMap[worker] does not exist, then abort these steps.
             self.send_service_worker_state_update_done(worker_id);
             return;
         };
 
         // Step 4.4: Set workerObj’s state to state.
+        for registration in self.registration_map.borrow().values() {
+            registration.update_worker_slot(&worker, &state);
+        }
         worker.set_state(state);
 
         // Step 4.5: Fire an event named statechange at workerObj.
@@ -655,45 +630,6 @@ impl GlobalScope {
         new_worker
     }
 
-    /// Complete the transfer of a message-port.
-    pub(super) fn complete_port_transfer(
-        &self,
-        cx: &mut JSContext,
-        port_id: MessagePortId,
-        tasks: VecDeque<PortMessageTask>,
-        disentangled: bool,
-    ) {
-        let should_start = if let MessagePortState::Managed(_id, message_ports) =
-            &mut *self.message_port_state.borrow_mut()
-        {
-            match message_ports.get_mut(&port_id) {
-                None => {
-                    panic!("complete_port_transfer called for an unknown port.");
-                },
-                Some(managed_port) => {
-                    if managed_port.pending {
-                        panic!("CompleteTransfer msg received for a pending port.");
-                    }
-                    if let Some(port_impl) = managed_port.port_impl.as_mut() {
-                        port_impl.complete_transfer(tasks);
-                        if disentangled {
-                            port_impl.disentangle();
-                            managed_port.dom_port.disentangle();
-                        }
-                        port_impl.enabled()
-                    } else {
-                        panic!("managed-port has no port-impl.");
-                    }
-                },
-            }
-        } else {
-            panic!("complete_port_transfer called for an unknown port.");
-        };
-        if should_start {
-            self.start_message_port(cx, &port_id);
-        }
-    }
-
     /// The closing of `otherPort`, if it is in a different global.
     /// <https://html.spec.whatwg.org/multipage/#disentangle>
     pub(super) fn try_complete_disentanglement(&self, cx: &mut JSContext, port_id: MessagePortId) {
@@ -702,7 +638,7 @@ impl GlobalScope {
         {
             if let Some(managed_port) = message_ports.get_mut(&port_id) {
                 if managed_port.pending {
-                    unreachable!("CompleteDisentanglement msg received for a pending port.");
+                    return;
                 }
                 let port_impl = managed_port
                     .port_impl
@@ -720,14 +656,9 @@ impl GlobalScope {
             return;
         };
 
-        // Fire an event named close at otherPort.
-        dom_port.upcast().fire_event(cx, atom!("close"));
-
-        let res = self.script_to_constellation_chan().send(
-            ScriptToConstellationMessage::DisentanglePorts(port_id, None),
-        );
-        if res.is_err() {
-            warn!("Sending DisentanglePorts failed");
+        if !dom_port.is_detached() {
+            dom_port.disentangle();
+            dom_port.upcast().fire_event(cx, atom!("close"));
         }
     }
 
@@ -784,52 +715,33 @@ impl GlobalScope {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#disentangle>
-    pub(crate) fn disentangle_port(&self, cx: &mut JSContext, port: &MessagePort) {
+    pub(crate) fn disentangle_port(&self, _cx: &mut JSContext, port: &MessagePort) {
         let initiator_port = port.message_port_id();
         // Let otherPort be the MessagePort which initiatorPort was entangled with.
-        let Some(other_port) = port.disentangle() else {
-            // Assert: otherPort exists.
-            // Note: ignoring the assert,
-            // because the streams spec seems to disentangle ports that are disentangled already.
+        let other_port = port.disentangle();
+        if other_port.is_none() && !port.is_detached() {
             return;
-        };
-
-        // Disentangle initiatorPort and otherPort, so that they are no longer entangled or associated with each other.
-        // Note: this is done in part here, and in part at the constellation(if otherPort is in another global).
-        let dom_port = if let MessagePortState::Managed(_id, message_ports) =
-            &mut *self.message_port_state.borrow_mut()
-        {
-            let mut dom_port = None;
-            for port_id in &[initiator_port, &other_port] {
-                match message_ports.get_mut(port_id) {
-                    None => {
-                        continue;
-                    },
-                    Some(managed_port) => {
-                        let port_impl = managed_port
-                            .port_impl
-                            .as_mut()
-                            .expect("managed-port has no port-impl.");
-                        managed_port.dom_port.disentangle();
-                        port_impl.disentangle();
-
-                        if **port_id == other_port {
-                            dom_port = Some(managed_port.dom_port.as_rooted())
-                        }
-                    },
-                }
-            }
-            dom_port
-        } else {
-            panic!("disentangle_port called on a global not managing any ports.");
-        };
-
-        // Fire an event named close at `otherPort`.
-        // Note: done here if the port is managed by the same global as `initialPort`.
-        if let Some(dom_port) = dom_port {
-            dom_port.upcast().fire_event(cx, atom!("close"));
         }
 
+        let transfer_token = {
+            let mut state = self.message_port_state.borrow_mut();
+            let MessagePortState::Managed(_, ports) = &mut *state else {
+                return;
+            };
+            // Make both local endpoints observe disconnection immediately. The broker
+            // delivers the peer's close event after already queued messages.
+            if let Some(peer) = other_port.and_then(|id| ports.get_mut(&id)) {
+                peer.dom_port.disentangle();
+                if let Some(port) = peer.port_impl.as_mut() {
+                    port.disentangle();
+                }
+            }
+            ports.get_mut(initiator_port).and_then(|p| {
+                let port = p.port_impl.as_mut()?;
+                port.disentangle();
+                port.transfer_token
+            })
+        };
         let chan = self.script_to_constellation_chan();
         let initiator_port = *initiator_port;
         self.task_manager()
@@ -837,7 +749,7 @@ impl GlobalScope {
             .queue(task!(post_message: move || {
                 // Note: we do this in a task to ensure it doesn't affect messages that are still to be routed,
                 // see the task queueing in `post_messageport_msg`.
-                let res = chan.send(ScriptToConstellationMessage::DisentanglePorts(initiator_port, Some(other_port)));
+                let res = chan.send(ScriptToConstellationMessage::DisentanglePorts(initiator_port, other_port, transfer_token));
                 if res.is_err() {
                     warn!("Sending DisentanglePorts failed");
                 }
@@ -849,7 +761,17 @@ impl GlobalScope {
         if let MessagePortState::Managed(_id, message_ports) =
             &mut *self.message_port_state.borrow_mut()
         {
-            for (port_id, entangled_id) in &[(port1, port2), (port2, port1)] {
+            let token = |id: &MessagePortId| {
+                message_ports
+                    .get(id)?
+                    .port_impl
+                    .as_ref()
+                    .map(|p| p.delivery_token)
+            };
+            let (Some(first), Some(second)) = (token(&port1), token(&port2)) else {
+                return;
+            };
+            for (port_id, entangled_id, token) in &[(port1, port2, second), (port2, port1, first)] {
                 match message_ports.get_mut(port_id) {
                     None => {
                         return warn!("entangled_ports called on a global not managing the port.");
@@ -857,7 +779,7 @@ impl GlobalScope {
                     Some(managed_port) => {
                         if let Some(port_impl) = managed_port.port_impl.as_mut() {
                             managed_port.dom_port.entangle(*entangled_id);
-                            port_impl.entangle(*entangled_id);
+                            port_impl.entangle(*entangled_id, *token);
                         } else {
                             panic!("managed-port has no port-impl.");
                         }
@@ -874,72 +796,48 @@ impl GlobalScope {
     }
 
     /// Handle the transfer of a port in the current task.
-    pub(crate) fn mark_port_as_transferred(&self, port_id: &MessagePortId) -> MessagePortImpl {
-        if let MessagePortState::Managed(_id, message_ports) =
-            &mut *self.message_port_state.borrow_mut()
-        {
-            let mut port_impl = message_ports
-                .remove(port_id)
-                .map(|ref mut managed_port| {
-                    managed_port
-                        .port_impl
-                        .take()
-                        .expect("Managed port doesn't have a port-impl.")
-                })
-                .expect("mark_port_as_transferred called on a global not managing the port.");
-            port_impl.set_has_been_shipped();
-            let _ = self
-                .script_to_constellation_chan()
-                .send(ScriptToConstellationMessage::MessagePortShipped(*port_id));
-            port_impl
-        } else {
-            panic!("mark_port_as_transferred called on a global not managing any ports.");
-        }
+    pub(crate) fn mark_port_as_transferred(
+        &self,
+        port_id: &MessagePortId,
+        ongoing: Vec<PortToken>,
+    ) -> Option<MessagePortImpl> {
+        let mut ports = self.message_port_state.borrow_mut();
+        let MessagePortState::Managed(router, ports) = &mut *ports else {
+            return None;
+        };
+        let previous = ports.get(port_id)?.port_impl.as_ref()?.transfer_token;
+        let (reply, result) = generic_channel::oneshot()?;
+        self.script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::MessagePortShipped(
+                *router, *port_id, ongoing, previous, reply,
+            ))
+            .ok()?;
+        // The destination can run on another process before our next task.
+        let token = result.recv().ok()??;
+        let mut port = ports.remove(port_id)?.port_impl.take()?;
+        port.transfer_token = Some(token);
+        port.set_has_been_shipped();
+        Some(port)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-messageport-start>
-    pub(crate) fn start_message_port(&self, cx: &mut JSContext, port_id: &MessagePortId) {
-        let (message_buffer, dom_port) = if let MessagePortState::Managed(_id, message_ports) =
-            &mut *self.message_port_state.borrow_mut()
+    pub(crate) fn start_message_port(&self, _cx: &mut JSContext, port_id: &MessagePortId) {
+        let mut state = self.message_port_state.borrow_mut();
+        if let MessagePortState::Managed(router, ports) = &mut *state
+            && let Some(port) = ports.get_mut(port_id).and_then(|p| p.port_impl.as_mut())
+            && port.start()
         {
-            let (message_buffer, dom_port) = match message_ports.get_mut(port_id) {
-                None => panic!("start_message_port called on a unknown port."),
-                Some(managed_port) => {
-                    if let Some(port_impl) = managed_port.port_impl.as_mut() {
-                        (port_impl.start(), managed_port.dom_port.as_rooted())
-                    } else {
-                        panic!("managed-port has no port-impl.");
-                    }
-                },
-            };
-            (message_buffer, dom_port)
-        } else {
-            return warn!("start_message_port called on a global not managing any ports.");
-        };
-        if let Some(message_buffer) = message_buffer {
-            for task in message_buffer {
-                self.route_task_to_port(cx, *port_id, task);
-            }
-            if dom_port.disentangled() {
-                // <https://html.spec.whatwg.org/multipage/#disentangle>
-                // Fire an event named close at otherPort.
-                dom_port.upcast().fire_event(cx, atom!("close"));
-
-                let res = self.script_to_constellation_chan().send(
-                    ScriptToConstellationMessage::DisentanglePorts(*port_id, None),
-                );
-                if res.is_err() {
-                    warn!("Sending DisentanglePorts failed");
-                }
-            }
+            let _ = self.script_to_constellation_chan().send(
+                ScriptToConstellationMessage::EnablePortQueue(*router, *port_id),
+            );
         }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-messageport-close>
     pub(crate) fn close_message_port(&self, port_id: &MessagePortId) {
         if let MessagePortState::Managed(_id, message_ports) =
-            &mut *self.message_port_state.borrow_mut() &&
-            let Some(managed_port) = message_ports.get_mut(port_id)
+            &mut *self.message_port_state.borrow_mut()
+            && let Some(managed_port) = message_ports.get_mut(port_id)
         {
             if let Some(port_impl) = managed_port.port_impl.as_mut() {
                 port_impl.close();
@@ -952,45 +850,80 @@ impl GlobalScope {
         }
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#message-port-post-message-steps>
-    // Steps 6 and 7
-    pub(crate) fn post_messageport_msg(&self, port_id: MessagePortId, task: PortMessageTask) {
-        if let MessagePortState::Managed(_id, message_ports) =
-            &mut *self.message_port_state.borrow_mut()
-        {
-            let entangled_port = match message_ports.get_mut(&port_id) {
-                None => panic!("post_messageport_msg called on an unknown port."),
-                Some(managed_port) => {
-                    if let Some(port_impl) = managed_port.port_impl.as_mut() {
-                        port_impl.entangled_port_id()
-                    } else {
-                        panic!("managed-port has no port-impl.");
-                    }
-                },
-            };
-            if let Some(entangled_id) = entangled_port {
-                // Step 7
-                let this = Trusted::new(self);
-                self.task_manager()
-                    .port_message_queue()
-                    .queue(task!(post_message: move |cx| {
-                        let global = this.root();
-                        // Note: we do this in a task, as this will ensure the global and constellation
-                        // are aware of any transfer that might still take place in the current task.
-                        global.route_task_to_port(cx, entangled_id, task);
-                    }));
-            }
-        } else {
-            warn!("post_messageport_msg called on a global not managing any ports.");
+    pub(crate) fn port_post_address(
+        &self,
+        source: MessagePortId,
+    ) -> Option<(MessagePortRouterId, PortPost)> {
+        let state = self.message_port_state.borrow();
+        let MessagePortState::Managed(router, ports) = &*state else {
+            return None;
+        };
+        let port = ports.get(&source)?.port_impl.as_ref()?;
+        let (target, destination) = port.entangled_address()?;
+        Some((
+            *router,
+            PortPost {
+                source,
+                target,
+                destination,
+                transfer: port.transfer_token,
+                operation: PortToken::issue(),
+            },
+        ))
+    }
+
+    pub(crate) fn discard_port_transfers(&self, data: &StructuredSerializedData) {
+        let held: Vec<_> = data.port_transfers().collect();
+        if !held.is_empty() {
+            let _ = self
+                .script_to_constellation_chan()
+                .send(ScriptToConstellationMessage::DiscardPortTransfers(held));
         }
     }
 
-    /// If we don't know about the port,
-    /// send the message to the constellation for routing.
-    fn re_route_port_task(&self, port_id: MessagePortId, task: PortMessageTask) {
+    pub(crate) fn post_port_message(
+        &self,
+        router: MessagePortRouterId,
+        post: PortPost,
+        data: Option<StructuredSerializedData>,
+    ) {
         let _ = self.script_to_constellation_chan().send(
-            ScriptToConstellationMessage::RerouteMessagePort(port_id, task),
+            ScriptToConstellationMessage::PostPortMessage(router, post, data),
         );
+    }
+
+    pub(super) fn receive_port_message(&self, cx: &mut JSContext, id: MessagePortId) {
+        let router = {
+            let state = self.message_port_state.borrow();
+            let MessagePortState::Managed(router, ports) = &*state else {
+                return;
+            };
+            let Some(port) = ports.get(&id) else {
+                return;
+            };
+            if port.pending
+                || !port
+                    .port_impl
+                    .as_ref()
+                    .is_some_and(MessagePortImpl::enabled)
+            {
+                return;
+            }
+            *router
+        };
+        let Some((reply, result)) = generic_channel::oneshot() else {
+            return;
+        };
+        if self
+            .script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::TakePortMessage(
+                router, id, reply,
+            ))
+            .is_ok()
+            && let Ok(Some(task)) = result.recv()
+        {
+            self.route_task_to_port(cx, id, task);
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-broadcastchannel-postmessage>
@@ -1035,15 +968,15 @@ impl GlobalScope {
         // Step 7, a few preliminary steps.
 
         // - Check the worker is not closing.
-        if let Some(worker) = self.downcast::<WorkerGlobalScope>() &&
-            worker.is_closing()
+        if let Some(worker) = self.downcast::<WorkerGlobalScope>()
+            && worker.is_closing()
         {
             return;
         }
 
         // - Check the associated document is fully-active.
-        if let Some(window) = self.downcast::<Window>() &&
-            !window.Document().is_fully_active()
+        if let Some(window) = self.downcast::<Window>()
+            && !window.Document().is_fully_active()
         {
             return;
         }
@@ -1178,150 +1111,163 @@ impl GlobalScope {
     ) {
         rooted!(&in(cx) let mut cross_realm_transform = None);
 
-        let should_dispatch = if let MessagePortState::Managed(_id, message_ports) =
-            &mut *self.message_port_state.borrow_mut()
-        {
-            if !message_ports.contains_key(&port_id) {
-                self.re_route_port_task(port_id, task);
+        let dom_port = {
+            let state = self.message_port_state.borrow();
+            let MessagePortState::Managed(_, ports) = &*state else {
+                return;
+            };
+            let Some(managed) = ports.get(&port_id) else {
+                return;
+            };
+            if !managed
+                .port_impl
+                .as_ref()
+                .is_some_and(|port| port.enabled() && port.delivery_token == task.destination)
+            {
                 return;
             }
-            match message_ports.get_mut(&port_id) {
-                None => panic!("route_task_to_port called for an unknown port."),
-                Some(managed_port) => {
-                    // If the port is not enabled yet, or if is awaiting the completion of it's transfer,
-                    // the task will be buffered and dispatched upon enablement or completion of the transfer.
-                    if let Some(port_impl) = managed_port.port_impl.as_mut() {
-                        let to_dispatch = port_impl.handle_incoming(task).map(|to_dispatch| {
-                            (DomRoot::from_ref(&*managed_port.dom_port), to_dispatch)
-                        });
-                        cross_realm_transform.set(managed_port.cross_realm_transform.clone());
-                        to_dispatch
-                    } else {
-                        panic!("managed-port has no port-impl.");
-                    }
-                },
-            }
-        } else {
-            self.re_route_port_task(port_id, task);
-            return;
+            cross_realm_transform.set(managed.cross_realm_transform.clone());
+            managed.dom_port.as_rooted()
         };
+        let data = task.data;
+        // Let messageEventTarget be finalTargetPort's message event target.
+        let message_event_target = dom_port.upcast();
 
-        // Add a task that runs the following steps to the port message queue of targetPort:
-        // Note: we are in the task, and running the relevant steps.
+        // Let targetRealm be finalTargetPort's relevant realm.
+        // Done via the routing logic here and in the constellation: `self` is the target realm.
 
-        // Let finalTargetPort be the MessagePort in whose port message queue the task now finds itself.
-        if let Some((dom_port, PortMessageTask { origin, data })) = should_dispatch {
-            // Let messageEventTarget be finalTargetPort's message event target.
-            let message_event_target = dom_port.upcast();
+        // Let messageClone be deserializeRecord.[[Deserialized]].
+        // Re-ordered because we need to pass it to `structuredclone::read`.
+        rooted!(&in(cx) let mut message_clone = UndefinedValue());
 
-            // Let targetRealm be finalTargetPort's relevant realm.
-            // Done via the routing logic here and in the constellation: `self` is the target realm.
+        let mut realm = enter_auto_realm(cx, self);
+        let cx = &mut realm.current_realm();
 
-            // Let messageClone be deserializeRecord.[[Deserialized]].
-            // Re-ordered because we need to pass it to `structuredclone::read`.
-            rooted!(&in(cx) let mut message_clone = UndefinedValue());
-
-            let mut realm = enter_auto_realm(cx, self);
-            let cx = &mut realm.current_realm();
-
-            // Note: this is necessary, on top of entering the realm above,
-            // for the call to `GlobalScope::incumbent`,
-            // in `MessagePort::post_message_impl` to succeed.
-            run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
-                // Let deserializeRecord be StructuredDeserializeWithTransfer(serializeWithTransferResult, targetRealm).
-                // Let newPorts be a new frozen array
-                // consisting of all MessagePort objects in deserializeRecord.[[TransferredValues]],
-                // if any, maintaining their relative order.
-                // Note: both done in `structuredclone::read`.
-                if let Ok(ports) = structuredclone::read(cx, self, data, message_clone.handle_mut())
-                {
-                    // Note: if this port is used to transfer a stream, we handle the events in Rust.
-                    if let Some(transform) = cross_realm_transform.deref().as_ref() {
-                        match transform {
-                            // Add a handler for port’s message event with the following steps:
-                            // from <https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformreadable>
-                            CrossRealmTransform::Readable(readable) => {
-                                readable.handle_message(
-                                    cx,
-                                    self,
-                                    &dom_port,
-                                    message_clone.handle(),
-                                );
-                            },
-                            // Add a handler for port’s message event with the following steps:
-                            // from <https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformwritable>
-                            CrossRealmTransform::Writable(writable) => {
-                                writable.handle_message(cx, self, message_clone.handle());
-                            },
-                        }
-                    } else {
-                        // Fire an event named message at messageEventTarget,
-                        // using MessageEvent,
-                        // with the data attribute initialized to messageClone
-                        // and the ports attribute initialized to newPorts.
-                        MessageEvent::dispatch_jsval(
-                            cx,
-                            message_event_target,
-                            self,
-                            message_clone.handle(),
-                            Some(origin.ascii_serialization().as_ref()),
-                            None,
-                            ports,
-                        );
-                    }
-                } else if let Some(transform) = cross_realm_transform.deref().as_ref() {
+        // Note: this is necessary, on top of entering the realm above,
+        // for the call to `GlobalScope::incumbent`,
+        // in `MessagePort::post_message_impl` to succeed.
+        run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
+            // Let deserializeRecord be StructuredDeserializeWithTransfer(serializeWithTransferResult, targetRealm).
+            // Let newPorts be a new frozen array
+            // consisting of all MessagePort objects in deserializeRecord.[[TransferredValues]],
+            // if any, maintaining their relative order.
+            // Note: both done in `structuredclone::read`.
+            if let Ok(ports) = structuredclone::read(cx, self, data, message_clone.handle_mut()) {
+                // Note: if this port is used to transfer a stream, we handle the events in Rust.
+                if let Some(transform) = cross_realm_transform.deref().as_ref() {
                     match transform {
-                        // Add a handler for port’s messageerror event with the following steps:
+                        // Add a handler for port’s message event with the following steps:
                         // from <https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformreadable>
                         CrossRealmTransform::Readable(readable) => {
-                            readable.handle_error(cx, self, &dom_port);
+                            readable.handle_message(cx, self, &dom_port, message_clone.handle());
                         },
-                        // Add a handler for port’s messageerror event with the following steps:
+                        // Add a handler for port’s message event with the following steps:
                         // from <https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformwritable>
                         CrossRealmTransform::Writable(writable) => {
-                            writable.handle_error(cx, self, &dom_port);
+                            writable.handle_message(cx, self, message_clone.handle());
                         },
                     }
                 } else {
-                    // If this throws an exception, catch it,
-                    // fire an event named messageerror at messageEventTarget,
-                    // using MessageEvent, and then return.
-                    MessageEvent::dispatch_error(cx, message_event_target, self);
+                    // Fire an event named message at messageEventTarget,
+                    // using MessageEvent,
+                    // with the data attribute initialized to messageClone
+                    // and the ports attribute initialized to newPorts.
+                    MessageEvent::dispatch_jsval(
+                        cx,
+                        message_event_target,
+                        self,
+                        message_clone.handle(),
+                        None,
+                        None,
+                        ports,
+                    );
                 }
-            });
-        }
+            } else if let Some(transform) = cross_realm_transform.deref().as_ref() {
+                match transform {
+                    // Add a handler for port’s messageerror event with the following steps:
+                    // from <https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformreadable>
+                    CrossRealmTransform::Readable(readable) => {
+                        readable.handle_error(cx, self, &dom_port);
+                    },
+                    // Add a handler for port’s messageerror event with the following steps:
+                    // from <https://streams.spec.whatwg.org/#abstract-opdef-setupcrossrealmtransformwritable>
+                    CrossRealmTransform::Writable(writable) => {
+                        writable.handle_error(cx, self, &dom_port);
+                    },
+                }
+            } else {
+                // If this throws an exception, catch it,
+                // fire an event named messageerror at messageEventTarget,
+                // using MessageEvent, and then return.
+                MessageEvent::dispatch_error(cx, message_event_target, self);
+            }
+        });
     }
 
     /// Check all ports that have been transfer-received in the previous task,
     /// and complete their transfer if they haven't been re-transferred.
-    pub(crate) fn maybe_add_pending_ports(&self) {
-        if let MessagePortState::Managed(router_id, message_ports) =
-            &mut *self.message_port_state.borrow_mut()
-        {
-            let to_be_added: Vec<MessagePortId> = message_ports
+    fn maybe_add_pending_ports(&self) {
+        let (router, claims) = {
+            let state = self.message_port_state.borrow();
+            let MessagePortState::Managed(router, ports) = &*state else {
+                return;
+            };
+            let claims: Vec<_> = ports
                 .iter()
-                .filter_map(|(id, managed_port)| {
-                    if managed_port.pending {
-                        Some(*id)
-                    } else {
-                        None
+                .filter_map(|(id, p)| {
+                    if !p.pending {
+                        return None;
                     }
+                    Some((*id, p.port_impl.as_ref()?.transfer_token?))
                 })
                 .collect();
-            for id in to_be_added.iter() {
-                let managed_port = message_ports
-                    .get_mut(id)
-                    .expect("Collected port-id to match an entry");
-                if !managed_port.pending {
-                    panic!("Only pending ports should be found in to_be_added")
-                }
-                managed_port.pending = false;
+            (*router, claims)
+        };
+        if claims.is_empty() {
+            return;
+        }
+        let deliveries = generic_channel::oneshot()
+            .and_then(|(reply, result)| {
+                self.script_to_constellation_chan()
+                    .send(ScriptToConstellationMessage::CompleteMessagePortTransfer(
+                        router,
+                        claims.clone(),
+                        reply,
+                    ))
+                    .ok()?;
+                result.recv().ok()
+            })
+            .unwrap_or_default();
+        let mut state = self.message_port_state.borrow_mut();
+        let MessagePortState::Managed(_, ports) = &mut *state else {
+            return;
+        };
+        for (id, token) in claims {
+            let Some(managed) = ports.get_mut(&id) else {
+                continue;
+            };
+            let Some(port) = managed.port_impl.as_mut() else {
+                continue;
+            };
+            if !managed.pending || port.transfer_token != Some(token) {
+                continue;
             }
-            let _ = self.script_to_constellation_chan().send(
-                ScriptToConstellationMessage::CompleteMessagePortTransfer(*router_id, to_be_added),
-            );
-        } else {
-            warn!("maybe_add_pending_ports called on a global not managing any ports.");
+            let Some(info) = deliveries.get(&id).filter(|info| info.claim == token) else {
+                managed.dom_port.detach_after_rejected_claim();
+                ports.remove(&id);
+                continue;
+            };
+            managed.pending = false;
+            port.complete_transfer();
+            if info.disentangled {
+                port.disentangle();
+                managed.dom_port.disentangle();
+            }
+            if port.enabled() {
+                let _ = self
+                    .script_to_constellation_chan()
+                    .send(ScriptToConstellationMessage::EnablePortQueue(router, id));
+            }
         }
     }
 
@@ -1451,12 +1397,13 @@ impl GlobalScope {
         &self,
         dom_port: &MessagePort,
         port_impl: Option<MessagePortImpl>,
-    ) {
+    ) -> bool {
         let mut current_state = self.message_port_state.borrow_mut();
 
         if let MessagePortState::UnManaged = &*current_state {
             // Setup a route for IPC, for messages from the constellation to our ports.
             let context = Trusted::new(self);
+            let router_id = MessagePortRouterId::allocate();
             let listener = MessageListener {
                 task_source: self.task_manager().port_message_queue().into(),
                 context,
@@ -1467,7 +1414,6 @@ impl GlobalScope {
                 Err(err) => warn!("Error receiving a MessagePortMsg: {:?}", err),
             })
             .expect("Could not create callback");
-            let router_id = MessagePortRouterId::new();
             *current_state = MessagePortState::Managed(router_id, HashMapTracedValues::new_fx());
             let _ = self.script_to_constellation_chan().send(
                 ScriptToConstellationMessage::NewMessagePortRouter(
@@ -1478,6 +1424,9 @@ impl GlobalScope {
         }
 
         if let MessagePortState::Managed(router_id, message_ports) = &mut *current_state {
+            if message_ports.contains_key(dom_port.message_port_id()) {
+                return false;
+            }
             if let Some(port_impl) = port_impl {
                 // We keep transfer-received ports as "pending",
                 // and only ask the constellation to complete the transfer
@@ -1505,6 +1454,7 @@ impl GlobalScope {
             } else {
                 // If this is a newly-created port, let the constellation immediately know.
                 let port_impl = MessagePortImpl::new(*dom_port.message_port_id());
+                let delivery_token = port_impl.delivery_token;
                 message_ports.insert(
                     *dom_port.message_port_id(),
                     ManagedMessagePort {
@@ -1519,12 +1469,14 @@ impl GlobalScope {
                     ScriptToConstellationMessage::NewMessagePort(
                         *router_id,
                         *dom_port.message_port_id(),
+                        delivery_token,
                     ),
                 );
             };
         } else {
             panic!("track_message_port should have first switched the state to managed.");
         }
+        true
     }
 
     /// <https://html.spec.whatwg.org/multipage/#serialization-steps>
@@ -1902,9 +1854,17 @@ impl GlobalScope {
         id
     }
 
-    fn send_to_file_manager(&self, msg: FileManagerThreadMsg) {
-        let resource_threads = self.resource_threads();
-        let _ = resource_threads.send(CoreResourceMsg::ToFileManager(msg));
+    pub(crate) fn blob_client(&self) -> net_traits::filemanager_thread::BlobClient {
+        net_traits::filemanager_thread::BlobClient::from_tokens(
+            self.network_document_token(),
+            self.resource_threads().worker_token,
+        )
+    }
+
+    pub(crate) fn send_to_file_manager(&self, msg: FileManagerThreadMsg) {
+        let _ = self
+            .resource_threads()
+            .send(CoreResourceMsg::ClientFileManager(self.blob_client(), msg));
     }
 
     fn read_file(&self, id: Uuid) -> Result<Vec<u8>, ()> {
@@ -1987,7 +1947,7 @@ impl GlobalScope {
         let resource_threads = self.resource_threads();
         let origin = self.origin().immutable().clone();
         let msg = FileManagerThreadMsg::ReadFile(chan, id, origin);
-        let _ = resource_threads.send(CoreResourceMsg::ToFileManager(msg));
+        let _ = resource_threads.send(CoreResourceMsg::ClientFileManager(self.blob_client(), msg));
     }
 
     fn read_msg(
@@ -1996,7 +1956,7 @@ impl GlobalScope {
         let mut bytes = vec![];
 
         loop {
-            match receiver.recv().unwrap() {
+            match receiver.recv().map_err(|_| ())? {
                 Ok(ReadFileProgress::Meta(mut blob_buf)) => {
                     bytes.append(&mut blob_buf.bytes);
                 },
@@ -2009,6 +1969,10 @@ impl GlobalScope {
                 Err(_) => return Err(()),
             }
         }
+    }
+
+    pub(crate) fn notification_permission_requests(&self) -> &NotificationPermissionRequests {
+        &self.notification_permission_requests
     }
 
     pub(crate) fn permission_state_invocation_results(
@@ -2227,7 +2191,11 @@ impl GlobalScope {
     pub(crate) fn script_to_constellation_chan(&self) -> ScriptToConstellationChan {
         ScriptToConstellationChan {
             sender: self.script_to_constellation_sender.clone(),
-            webview_id: self.webview_id().unwrap_or(TEST_WEBVIEW_ID),
+            webview_id: self
+                .downcast::<ServiceWorkerGlobalScope>()
+                .map(ServiceWorkerGlobalScope::ipc_owner_view)
+                .or_else(|| self.webview_id())
+                .unwrap_or(TEST_WEBVIEW_ID),
             pipeline_id: self.pipeline_id(),
         }
     }
@@ -2361,24 +2329,27 @@ impl GlobalScope {
             .is_some_and(|window| !window.is_top_level())
     }
 
-    /// Obtain the size of in flight keep alive records from the resource thread.
-    /// If we can't communicate with the thread, we return u64::MAX to ensure
-    /// the limit is higher than what is allowed. This ensures that whenever
-    /// we want to initiate a keep alive request and the thread doesn't communicate,
-    /// we block additional keep alive requests.
-    pub(crate) fn total_size_of_in_flight_keep_alive_records(&self) -> u64 {
-        let (sender, receiver) = generic_channel::channel().unwrap();
-        if self
-            .core_resource_thread()
+    /// Bytes reserved by active HTTP keepalive requests in this fetch group.
+    pub(crate) fn total_size_of_in_flight_keep_alive_records(&self) -> Option<u64> {
+        let (sender, receiver) = generic_channel::channel()?;
+        self.core_resource_thread()
             .send(CoreResourceMsg::TotalSizeOfInFlightKeepAliveRecords(
                 self.pipeline_id(),
                 sender,
             ))
-            .is_err()
-        {
-            return u64::MAX;
+            .ok()?;
+        receiver.recv().ok()
+    }
+
+    pub(crate) fn network_partition_key(&self) -> NetworkPartitionKey {
+        if let Some(window) = self.downcast::<Window>() {
+            window.Document().determine_the_network_partition_key()
+        } else if let Some(worklet) = self.downcast::<WorkletGlobalScope>() {
+            worklet.network_partition_key()
+        } else {
+            self.downcast::<WorkerGlobalScope>()
+                .and_then(WorkerGlobalScope::network_partition_key)
         }
-        receiver.recv().unwrap_or(u64::MAX)
     }
 
     /// Part of <https://fetch.spec.whatwg.org/#populate-request-from-client>
@@ -2387,6 +2358,8 @@ impl GlobalScope {
             return window.request_client(no_gc);
         }
         RequestClient {
+            network_worker_token: self.resource_threads().worker_token,
+            network_document_token: self.network_document_token(),
             preloaded_resources: Default::default(),
             policy_container: self.policy_container(),
             origin: RequestOrigin::Origin(self.origin().immutable().clone()),
@@ -2394,8 +2367,18 @@ impl GlobalScope {
             insecure_requests_policy: self.insecure_requests_policy(),
             upgrade_insecure_navigations_set: self.upgrade_insecure_navigations_set().clone(),
             has_trustworthy_ancestor_origin: false,
-            network_partition_key: None,
+            network_partition_key: self.network_partition_key(),
         }
+    }
+
+    pub(crate) fn network_document_token(
+        &self,
+    ) -> Option<net_traits::request::NetworkDocumentToken> {
+        if let Some(window) = self.downcast::<Window>() {
+            return window.Document().network_document_token();
+        }
+        self.downcast::<WorkerGlobalScope>()
+            .and_then(WorkerGlobalScope::network_document_token)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-policy-container>
@@ -2658,11 +2641,6 @@ impl GlobalScope {
     /// Get the `CoreResourceThread` for this global scope.
     pub(crate) fn core_resource_thread(&self) -> CoreResourceThread {
         self.resource_threads().sender()
-    }
-
-    /// Get a reference to the [`StorageThreads`] for this [`GlobalScope`].
-    pub(crate) fn storage_threads(&self) -> &StorageThreads {
-        &self.storage_threads
     }
 
     /// A sender to the event loop of this global scope. This either sends to the Worker event loop
@@ -2996,8 +2974,8 @@ impl GlobalScope {
                 // Step 2. If the result of Is url potentially trustworthy?
                 // given environment's top-level creation URL is "Potentially Trustworthy", then return true.
                 // Step 3. Return false.
-                if top_level_creation_url.scheme() == "blob" &&
-                    Some(true) == self.inherited_secure_context
+                if top_level_creation_url.scheme() == "blob"
+                    && Some(true) == self.inherited_secure_context
                 {
                     return true;
                 }
@@ -3215,25 +3193,6 @@ impl GlobalScope {
             .get()
             .cloned()
             .map(|f| f.root(cx))
-    }
-
-    pub(crate) fn add_notification_permission_request_callback(
-        &self,
-        callback_id: String,
-        callback: RootedCallback<NotificationPermissionCallback>,
-    ) {
-        self.notification_permission_request_callback_map
-            .borrow_mut()
-            .insert(callback_id, callback.to_traced());
-    }
-
-    pub(crate) fn remove_notification_permission_request_callback(
-        &self,
-        callback_id: String,
-    ) -> Option<TracedCallback<NotificationPermissionCallback>> {
-        self.notification_permission_request_callback_map
-            .borrow_mut()
-            .remove(&callback_id)
     }
 
     pub(crate) fn fetch_group(&self) -> Ref<'_, FetchGroup> {

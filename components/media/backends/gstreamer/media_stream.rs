@@ -50,6 +50,13 @@ impl MediaStream for GStreamerMediaStream {
         self.id = Some(id);
     }
 
+    fn stop_capture(&mut self) {
+        if let Some(source) = self.elements.first() {
+            source.set_locked_state(true);
+            let _ = source.set_state(gstreamer::State::Null);
+        }
+    }
+
     fn ty(&self) -> MediaStreamType {
         self.type_
     }
@@ -247,7 +254,9 @@ pub struct MediaSink {
 
 impl MediaOutput for MediaSink {
     fn add_stream(&mut self, stream: &MediaStreamId) {
-        let stream = get_stream(stream).expect("Media streams registry does not contain such ID");
+        let Some(stream) = get_stream(stream) else {
+            return;
+        };
         {
             let mut stream = stream.lock().unwrap();
             let stream = stream

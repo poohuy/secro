@@ -52,10 +52,10 @@ static APPEND_LARGER_IMAGE_SCRIPT: &str = r#"
 "#;
 
 fn lcp_entry_count(servo_test: &ServoTest, webview: &WebView) -> usize {
-    match evaluate_javascript(&servo_test, webview.clone(), "window.lcpEntries.length;")
+    match evaluate_javascript(servo_test, webview.clone(), "window.lcpEntries.length;")
         .expect("Should always be able to get LCP count")
     {
-        JSValue::Number(number) => return number as usize,
+        JSValue::Number(number) => number as usize,
         value => unreachable!("Got an unexpected lcpEntries value: {value:?}"),
     }
 }
@@ -63,8 +63,10 @@ fn lcp_entry_count(servo_test: &ServoTest, webview: &WebView) -> usize {
 #[test]
 fn test_largest_contentful_paint_js_api() {
     let servo_test = ServoTest::new_with_builder(|builder| {
-        let mut preferences = Preferences::default();
-        preferences.largest_contentful_paint_enabled = true;
+        let preferences = Preferences {
+            largest_contentful_paint_enabled: true,
+            ..Default::default()
+        };
         builder.preferences(preferences)
     });
 
@@ -104,8 +106,8 @@ fn test_largest_contentful_paint_js_api() {
             Some(JSValue::String("largest-contentful-paint".into())).as_ref()
         );
         assert_eq!(obj.get("size"), Some(JSValue::Number(4.0)).as_ref());
-        assert!(obj.get("renderTime").is_some());
-        assert!(obj.get("loadTime").is_some());
+        assert!(obj.contains_key("renderTime"));
+        assert!(obj.contains_key("loadTime"));
         // The entry's element should be present while the image is attached.
         assert!(obj.get("element") != Some(JSValue::Null).as_ref());
     } else {
@@ -134,8 +136,10 @@ fn test_largest_contentful_paint_js_api() {
 #[test]
 fn test_largest_contentful_paint_js_api_with_mouse_move() {
     let servo_test = ServoTest::new_with_builder(|builder| {
-        let mut preferences = Preferences::default();
-        preferences.largest_contentful_paint_enabled = true;
+        let preferences = Preferences {
+            largest_contentful_paint_enabled: true,
+            ..Default::default()
+        };
         builder.preferences(preferences)
     });
 
@@ -188,8 +192,10 @@ fn test_largest_contentful_paint_js_api_with_mouse_move() {
 #[test]
 fn test_largest_contentful_paint_js_api_with_mouse_click_and_reload() {
     let servo_test = ServoTest::new_with_builder(|builder| {
-        let mut preferences = Preferences::default();
-        preferences.largest_contentful_paint_enabled = true;
+        let preferences = Preferences {
+            largest_contentful_paint_enabled: true,
+            ..Default::default()
+        };
         builder.preferences(preferences)
     });
 

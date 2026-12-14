@@ -4,13 +4,12 @@
 
 use content_security_policy::Destination;
 use embedder_traits::{GenericEmbedderProxy, WebResourceRequest, WebResourceResponseMsg};
-use log::error;
 use net_traits::http_status::HttpStatus;
 use net_traits::request::Request;
 use net_traits::response::{Response, ResponseBody};
 use net_traits::{NetworkError, ResourceFetchTimingContainer};
 
-use crate::embedder::NetToEmbedderMsg;
+use crate::embedder::{MAX_INTERCEPTED_BODY, NetToEmbedderMsg, ResourceResponseSender};
 
 #[derive(Clone)]
 pub struct RequestInterceptor {
@@ -24,15 +23,14 @@ impl RequestInterceptor {
 
     pub(crate) async fn intercept_request(
         &self,
-        request: &mut Request,
-        response: &mut Option<Response>,
+        request: &Request,
         timing_info: &ResourceFetchTimingContainer,
-    ) {
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    ) -> Option<Response> {
+        let (sender, mut receiver) = ResourceResponseSender::channel();
         let is_for_main_frame = matches!(request.destination, Destination::Document);
         let web_resource_request = WebResourceRequest {
             method: request.method.clone(),
-            url: request.url(),
+            url: request.current_url(),
             headers: request.headers.clone(),
             destination: request.destination,
             referrer_url: request.referrer.to_url().cloned(),
@@ -47,42 +45,44 @@ impl RequestInterceptor {
                 sender,
             ));
 
-        // TODO: use done_chan and run in CoreResourceThreadPool.
-        let mut accumulated_body = Vec::new();
+        let mut response = None;
+        let mut body = Vec::new();
         while let Some(message) = receiver.recv().await {
             match message {
-                WebResourceResponseMsg::Start(webresource_response) => {
-                    let timing = timing_info.inner().clone();
-                    let mut response_override =
-                        Response::new(webresource_response.url.into(), timing);
-                    response_override.headers = webresource_response.headers;
-                    response_override.status = HttpStatus::new(
-                        webresource_response.status_code,
-                        webresource_response.status_message,
-                    );
-                    *response = Some(response_override);
+                WebResourceResponseMsg::Start(head) if response.is_none() => {
+                    let mut result = Response::new(head.url.into(), timing_info.inner().clone());
+                    result.headers = head.headers;
+                    result.status = HttpStatus::new(head.status_code, head.status_message);
+                    response = Some(result);
                 },
-                WebResourceResponseMsg::SendBodyData(data) => {
-                    accumulated_body.push(data);
+                WebResourceResponseMsg::SendBodyData(chunk) if response.is_some() => {
+                    let needed = body.len().saturating_add(chunk.len());
+                    if needed > MAX_INTERCEPTED_BODY ||
+                        (needed > body.capacity() &&
+                            body.try_reserve_exact(
+                                needed
+                                    .max(body.capacity().saturating_mul(2))
+                                    .min(MAX_INTERCEPTED_BODY) -
+                                    body.len(),
+                            )
+                            .is_err())
+                    {
+                        return Some(Response::network_error(NetworkError::LoadCancelled));
+                    }
+                    body.extend_from_slice(&chunk);
                 },
                 WebResourceResponseMsg::FinishLoad => {
-                    if accumulated_body.is_empty() {
-                        break;
-                    }
-                    let Some(response) = response.as_mut() else {
-                        error!("Received unexpected FinishLoad message");
-                        break;
+                    let Some(result) = response else {
+                        return Some(Response::network_error(NetworkError::LoadCancelled));
                     };
-                    *response.body.lock() =
-                        ResponseBody::Done(accumulated_body.into_iter().flatten().collect());
-                    break;
+                    *result.body.lock() = ResponseBody::Done(body);
+                    return Some(result);
                 },
-                WebResourceResponseMsg::CancelLoad => {
-                    *response = Some(Response::network_error(NetworkError::LoadCancelled));
-                    break;
-                },
-                WebResourceResponseMsg::DoNotIntercept => break,
+                WebResourceResponseMsg::DoNotIntercept if response.is_none() => return None,
+                _ => return Some(Response::network_error(NetworkError::LoadCancelled)),
             }
         }
+        // An unused responder may close normally. A started response must finish explicitly.
+        response.map(|_| Response::network_error(NetworkError::LoadCancelled))
     }
 }

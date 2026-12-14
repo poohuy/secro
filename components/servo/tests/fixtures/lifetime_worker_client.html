@@ -1,0 +1,51 @@
+<!doctype html><meta charset=utf-8><script>
+const shared = new SharedWorker("/shared.js", "lifetime");
+shared.port.start();
+async function pingShared() {
+    return await new Promise((resolve, reject) => {
+        shared.onerror = () => reject(Error("shared worker error"));
+        shared.port.onmessage = event => resolve(event.data);
+        shared.port.postMessage("ping");
+    });
+}
+async function pingService(worker, action) {
+    if (action === "hold") {
+        const channel = new MessageChannel();
+        return new Promise(resolve => {
+            channel.port1.onmessage = event => {
+                channel.port1.close();
+                resolve(event.data);
+            };
+            worker.postMessage(action, [channel.port2]);
+        });
+    }
+    return new Promise(resolve => {
+        navigator.serviceWorker.onmessage = event => resolve(event.data);
+        worker.postMessage(action);
+    });
+}
+async function active(register) {
+    // Look up the current registration, including after its creator has gone away.
+    let reg = register ? await navigator.serviceWorker.register("/service.js")
+                       : await navigator.serviceWorker.getRegistration(location.href);
+    if (!reg) throw Error("missing registration");
+    const until = performance.now() + 15000;
+    while (performance.now() < until) {
+        reg = await navigator.serviceWorker.getRegistration(location.href);
+        if (reg?.active?.state === "activated") return reg;
+        await new Promise(resolve => setTimeout(resolve, 30));
+    }
+    throw Error("activation timeout");
+}
+async function inspect(register, action) {
+    self.stage = "shared";
+    const sh = await pingShared();
+    self.stage = "activation";
+    const reg = await active(register);
+    self.stage = "service " + action + " " + reg.active.state;
+    const sw = await pingService(reg.active, action);
+    document.title = "SW " + sh + "/" + sw;
+}
+window.probe = (register, action="ping") => inspect(register, action).catch(e => document.title = "SW FAIL " + e);
+probe(location.search === "?creator");
+</script>

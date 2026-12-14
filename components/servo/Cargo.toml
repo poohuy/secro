@@ -6,7 +6,6 @@ license.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
-repository.workspace = true
 description.workspace = true
 readme = "../../README.md"
 
@@ -16,8 +15,6 @@ path = "lib.rs"
 crate-type = ["rlib"]
 
 [features]
-# Note: Servoshell does not use the default features of servo, so you also
-# need to add feature-groups that should be default to ports/servoshell/Cargo.toml
 default = ["aws-lc-rs", "bundled", "clipboard", "default_tooling", "js_jit", "multiprocess", "harfrust"]
 
 ## Convenience feature groups, to select multiple related features for a sensible
@@ -54,8 +51,6 @@ brotli-compression-stream = ["script/brotli-compression-stream"]
 harfrust = ["fonts/harfrust"]
 harfbuzz = ["fonts/harfbuzz"]
 
-# This is slightly magical, but this will also work on ohos, where `servo-default-resource` is not added,
-# which makes `baked-in-resources a no-op (as intended) on ohos (and perhaps other platforms in the future).
 baked-in-resources = ["dep:servo-default-resources"]
 bluetooth = [
     "servo-bluetooth-traits",
@@ -66,7 +61,7 @@ bluetooth = [
     "script_traits/bluetooth",
 ]
 bundled_freetype = ["fonts/bundled_freetype"]
-clipboard = ["dep:arboard", "dep:ohos-pasteboard"]
+clipboard = ["dep:arboard"]
 crown = ["script/crown"]
 debugmozjs = ["script/debugmozjs"]
 devtools = [
@@ -86,8 +81,6 @@ geolocation = ["dep:futures", "dep:zbus"]
 jitspew = ["script/jitspew"]
 js_backtrace = ["script/js_backtrace"]
 js_jit = ["script/js_jit"]
-# The `dep:` prefixes here mean that these do nothing on Android and OHOS, where these
-# dependencies aren't declared.
 media-gstreamer = ["dep:servo-media-gstreamer", "dep:gstreamer"]
 
 # Allows multiprocess and ipc mode. If enabled this still needs the correct preference flags to use multi process mode.
@@ -201,22 +194,14 @@ webrender = { workspace = true }
 webrender_api = { workspace = true }
 webxr-api = { workspace = true, optional = true }
 
-# On most platforms we bake in the resources for simplicity. On ohos we load resources via the filesystem.
-# In the future we might want to use this approach also for the other platforms.
-# If the feature is turned off, a resource reader must be injected into the build via `inventory::submit!()`.
-[target.'cfg(not(target_env = "ohos"))'.dependencies]
+# Embedders can supply a resource reader when baked-in resources are disabled.
 servo-default-resources = { workspace = true, optional = true }
-
-[target.'cfg(any(target_os = "android", target_env = "ohos"))'.dependencies]
-webxr = { workspace = true, optional = true }
-
-[target.'cfg(not(any(target_os = "android", target_env = "ohos")))'.dependencies]
 arboard = { workspace = true, optional = true }
 gstreamer = { workspace = true, optional = true }
 servo-media-gstreamer = { workspace = true, optional = true }
 webxr = { workspace = true, optional = true, features = ["glwindow", "headless"] }
 
-[target.'cfg(all(not(target_os = "windows"), not(target_os = "ios"), not(target_os = "android"), not(target_env = "ohos"), not(target_arch = "arm"), not(target_arch = "aarch64"), not(target_arch="riscv32"), not(target_arch="riscv64")))'.dependencies]
+[target.'cfg(any(target_os = "macos", all(not(target_os = "windows"), not(target_os = "ios"), not(target_os = "android"), not(target_env = "ohos"), not(target_arch = "arm"), not(target_arch = "aarch64"), not(target_arch="riscv32"), not(target_arch="riscv64"))))'.dependencies]
 gaol = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -227,11 +212,8 @@ webxr = { workspace = true, optional = true, features = ["glwindow", "headless",
 zbus = { workspace = true, optional = true }
 futures = { workspace = true, features = ["async-await", "std"], optional = true }
 
-[target.'cfg(target_env = "ohos")'.dependencies]
-servo-media-ohos = { workspace = true }
-ohos-pasteboard = { workspace = true, optional = true }
-
 [dev-dependencies]
+serde_json = { workspace = true }
 accesskit_consumer = { workspace = true }
 content-security-policy = { workspace = true }
 gleam = { workspace = true }

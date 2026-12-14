@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 use dom_struct::dom_struct;
 use js::context::JSContext;
+use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
 use script_bindings::codegen::GenericBindings::CredentialsContainerBinding::{
     CredentialCreationOptions, CredentialRequestOptions,
@@ -11,6 +12,8 @@ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::error::{Error, Fallible};
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 
+use crate::dom::abort::abortsignal::AbortSignal;
+use crate::dom::bindings::codegen::Bindings::AbortSignalBinding::AbortSignalMethods;
 use crate::dom::bindings::codegen::Bindings::CredentialsContainerBinding::CredentialsContainerMethods;
 use crate::dom::bindings::codegen::DomTypeHolder::DomTypeHolder;
 use crate::dom::bindings::root::DomRoot;
@@ -24,6 +27,22 @@ pub(crate) struct CredentialsContainer {
 }
 
 impl CredentialsContainer {
+    // When there is no credential provider, a signal already aborted at entry still
+    // takes precedence. Preserve its reason, including objects from another realm.
+    fn reject_unsupported_or_aborted(
+        cx: &mut CurrentRealm,
+        promise: &Promise,
+        signal: Option<&AbortSignal>,
+    ) {
+        if let Some(signal) = signal.filter(|signal| signal.aborted()) {
+            rooted!(&in(cx) let mut reason = UndefinedValue());
+            signal.Reason(reason.handle_mut());
+            promise.reject_native(cx, &reason.handle());
+        } else {
+            promise.reject_error(cx, Error::NotSupported(None));
+        }
+    }
+
     pub(crate) fn new_inherited() -> CredentialsContainer {
         CredentialsContainer {
             reflector_: Reflector::new(),
@@ -54,11 +73,7 @@ impl CredentialsContainer {
             return Ok(promise);
         }
         // Step 5. If options.signal is aborted, then return a promise rejected with options.signal’s abort reason.
-        if options.signal.as_ref().is_some_and(|s| s.aborted()) {
-            promise.reject_error(cx, Error::Abort(None));
-            return Ok(promise);
-        }
-        promise.reject_error(cx, Error::NotSupported(None));
+        Self::reject_unsupported_or_aborted(cx, &promise, options.signal.as_deref());
         Ok(promise)
     }
 
@@ -87,7 +102,7 @@ impl CredentialsContainer {
     fn create_credential(
         &self,
         cx: &mut CurrentRealm,
-        _options: &CredentialCreationOptions<DomTypeHolder>,
+        options: &CredentialCreationOptions<DomTypeHolder>,
     ) -> Fallible<RootedPromise> {
         // Step 1. Let settings be the current settings object.
         let global = GlobalScope::from_current_realm(cx);
@@ -103,7 +118,7 @@ impl CredentialsContainer {
             promise.reject_error(cx, Error::InvalidState(None));
             return Ok(promise);
         }
-        promise.reject_error(cx, Error::NotSupported(None));
+        Self::reject_unsupported_or_aborted(cx, &promise, options.signal.as_deref());
         Ok(promise)
     }
 }

@@ -69,16 +69,20 @@ pub fn async_runtime_initialized() -> bool {
     ASYNC_RUNTIME_HANDLE.get().is_some()
 }
 
+/// Executor for background network work and embedder response deadlines.
+pub fn runtime_handle() -> &'static Handle {
+    ASYNC_RUNTIME_HANDLE
+        .get()
+        .expect("Runtime handle should be initialized on start-up")
+}
+
 /// Spawn a task using the handle to the runtime.
 pub fn spawn_task<F>(task: F)
 where
     F: Future + 'static + std::marker::Send,
     F::Output: Send + 'static,
 {
-    ASYNC_RUNTIME_HANDLE
-        .get()
-        .expect("Runtime handle should be initialized on start-up")
-        .spawn(task);
+    runtime_handle().spawn(task);
 }
 
 /// Spawn a blocking task using the handle to the runtime.
@@ -86,8 +90,5 @@ pub fn spawn_blocking_task<F>(task: F) -> F::Output
 where
     F: Future,
 {
-    ASYNC_RUNTIME_HANDLE
-        .get()
-        .expect("Runtime handle should be initialized on start-up")
-        .block_on(task)
+    runtime_handle().block_on(task)
 }

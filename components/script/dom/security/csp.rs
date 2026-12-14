@@ -10,11 +10,8 @@ pub use content_security_policy::InlineCheckType;
 pub use content_security_policy::Violation;
 use content_security_policy::{
     CheckResult, CspList, Destination, Element as CspElement, Initiator, NavigationCheckType,
-    Origin, ParserMetadata, PolicyDisposition, PolicySource, Request, Response as CspResponse,
-    ViolationResource,
+    Origin, ParserMetadata, PolicyDisposition, Request, ViolationResource,
 };
-use http::header::{HeaderMap, HeaderValue, ValueIter};
-use hyper_serde::Serde;
 use js::context::JSContext;
 use js::realm::CurrentRealm;
 use js::rust::describe_scripted_caller;
@@ -58,7 +55,6 @@ pub(crate) trait CspReporting {
         cx: &mut JSContext,
         window: &Window,
         url: Url,
-        self_origin: &url::Origin,
     ) -> bool;
     fn should_elements_inline_type_behavior_be_blocked(
         &self,
@@ -96,7 +92,6 @@ pub(crate) trait CspReporting {
         base: &url::Url,
         self_origin: &url::Origin,
     ) -> bool;
-    fn concatenate(self, new_csp_list: Option<CspList>) -> Option<CspList>;
 }
 
 impl CspReporting for Option<CspList> {
@@ -191,41 +186,39 @@ impl CspReporting for Option<CspList> {
         cx: &mut JSContext,
         window: &Window,
         url: Url,
-        self_origin: &url::Origin,
     ) -> bool {
         let Some(csp_list) = self else {
             return false;
         };
 
+        if !csp_list
+            .0
+            .iter()
+            .any(|p| p.contains_a_directive_whose_name_is("frame-ancestors"))
+        {
+            return false;
+        }
         let mut window_proxy = window.window_proxy();
         let mut parent_navigable_origins = vec![];
         loop {
             // Same-origin parents can go via their own script-thread (fast-path)
             if let Some(container_element) = window_proxy.frame_element() {
                 let container_document = container_element.owner_document();
-                let parent_origin = Url::parse(
-                    container_document
-                        .origin()
-                        .immutable()
-                        .ascii_serialization()
-                        .as_ref(),
-                )
-                .expect("Must always be able to parse document origin");
-                parent_navigable_origins.push(parent_origin);
+                parent_navigable_origins.push(container_document.origin().immutable().clone());
                 window_proxy = container_document.window().window_proxy();
                 continue;
             }
             // Cross-origin parents go via the constellation (slower)
             if let Some(parent_proxy) = window_proxy.parent() {
-                let Some((parent_origin, _)) =
-                    parent_proxy.document_origin_and_internal_ancestor_origin_objects_list()
+                let Some((parent_origin, _)) = parent_proxy
+                    .document_origin_and_internal_ancestor_origin_objects_list(
+                        window.as_global_scope(),
+                    )
                 else {
+                    parent_navigable_origins.push(servo_url::ImmutableOrigin::new_opaque());
                     break;
                 };
-                let parent_origin = parent_origin.immutable().ascii_serialization();
-                let parent_origin = Url::parse(&parent_origin)
-                    .expect("Must always be able to parse document origin");
-                parent_navigable_origins.push(parent_origin);
+                parent_navigable_origins.push(parent_origin.immutable().clone());
                 window_proxy = DomRoot::from_ref(parent_proxy);
                 continue;
             }
@@ -233,21 +226,17 @@ impl CspReporting for Option<CspList> {
             break;
         }
 
-        let (is_navigation_response_blocked, violations) = csp_list
-            .should_navigation_response_to_navigation_request_be_blocked(
-                &CspResponse {
-                    url,
-                    redirect_count: 0,
-                },
-                self_origin,
-                &parent_navigable_origins,
-            );
+        let (allowed, violations) = net_traits::policy_container::check_frame_ancestors(
+            csp_list,
+            &url,
+            &parent_navigable_origins,
+        );
 
         window
             .as_global_scope()
             .report_csp_violations(cx, violations, None, None);
 
-        is_navigation_response_blocked == CheckResult::Blocked
+        !allowed
     }
 
     /// <https://www.w3.org/TR/CSP/#should-block-inline>
@@ -352,20 +341,6 @@ impl CspReporting for Option<CspList> {
         global.report_csp_violations(cx, violations, None, None);
 
         is_base_allowed == CheckResult::Allowed
-    }
-
-    fn concatenate(self, new_csp_list: Option<CspList>) -> Option<CspList> {
-        let Some(new_csp_list) = new_csp_list else {
-            return self;
-        };
-
-        match self {
-            None => Some(new_csp_list),
-            Some(mut old_csp_list) => {
-                old_csp_list.append(new_csp_list);
-                Some(old_csp_list)
-            },
-        }
     }
 }
 
@@ -520,40 +495,4 @@ impl GlobalCspReporting for GlobalScope {
                 .queue(task);
         }
     }
-}
-
-fn parse_and_potentially_append_to_csp_list(
-    old_csp_list: Option<CspList>,
-    csp_header_iter: ValueIter<HeaderValue>,
-    disposition: PolicyDisposition,
-) -> Option<CspList> {
-    let mut csp_list = old_csp_list;
-    for header in csp_header_iter {
-        // This silently ignores the CSP if it contains invalid Unicode.
-        // We should probably report an error somewhere.
-        let new_csp_list = header
-            .to_str()
-            .ok()
-            .map(|value| CspList::parse(value, PolicySource::Header, disposition));
-        csp_list = csp_list.concatenate(new_csp_list);
-    }
-    csp_list
-}
-
-/// <https://www.w3.org/TR/CSP/#parse-response-csp>
-pub(crate) fn parse_csp_list_from_metadata(headers: &Option<Serde<HeaderMap>>) -> Option<CspList> {
-    let headers = headers.as_ref()?;
-    let csp_enforce_list = parse_and_potentially_append_to_csp_list(
-        None,
-        headers.get_all("content-security-policy").iter(),
-        PolicyDisposition::Enforce,
-    );
-
-    parse_and_potentially_append_to_csp_list(
-        csp_enforce_list,
-        headers
-            .get_all("content-security-policy-report-only")
-            .iter(),
-        PolicyDisposition::Report,
-    )
 }

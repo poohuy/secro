@@ -39,6 +39,7 @@ use uuid::Uuid;
 
 use crate::dom::TracedPromise;
 use crate::dom::abortsignal::AbortAlgorithm;
+use crate::dom::abstractworkerglobalscope::WorkerEventLoopMethods;
 use crate::dom::bindings::codegen::Bindings::AbortSignalBinding::AbortSignalMethods;
 use crate::dom::bindings::codegen::Bindings::RequestBinding::{
     RequestInfo, RequestInit, RequestMethods,
@@ -62,6 +63,7 @@ use crate::dom::request::Request;
 use crate::dom::response::Response;
 use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::window::Window;
+use crate::dom::workerglobalscope::WorkerGlobalScope;
 use crate::fetch::body::BodyMixin;
 use crate::fetch::network_listener::{
     self, FetchResponseListener, NetworkListener, ResourceTimingListener, submit_timing_data,
@@ -150,7 +152,6 @@ impl FetchGroup {
         fetch_async(
             &self.core_resource_thread,
             request,
-            None,
             listener.into_callback(),
         );
     }
@@ -206,6 +207,16 @@ impl FetchGroup {
         // Fetches that are done are removed from our set of fetch records as soon as they finish,
         // so they do not need to be skipped here. This approach differs from the specification
         // text, but is behaviorally identical.
+        let cancelled_any = self.cancel_non_keepalive();
+
+        // Step 2. Process deferred fetches for fetchGroup.
+        self.process_deferred_fetches(global);
+
+        cancelled_any
+    }
+
+    /// Detach ordinary loads when their document leaves the active history entry.
+    pub(crate) fn cancel_non_keepalive(&mut self) -> bool {
         let mut cancelled_any = false;
         self.fetch_records.retain(|_, fetch_record| {
             let Some(controller) = fetch_record.controller.as_mut() else {
@@ -220,9 +231,6 @@ impl FetchGroup {
             }
             true
         });
-
-        // Step 2. Process deferred fetches for fetchGroup.
-        self.process_deferred_fetches(global);
 
         cancelled_any
     }
@@ -280,6 +288,7 @@ fn request_init_from_request(request: NetTraitsRequest, global: &GlobalScope) ->
     .body(request.body)
     .destination(request.destination)
     .synchronous(request.synchronous)
+    .keep_alive(request.keep_alive)
     .mode(request.mode)
     .cache_mode(request.cache_mode)
     .use_cors_preflight(request.use_cors_preflight)
@@ -870,28 +879,64 @@ pub(crate) fn load_whole_resource(
     csp_violations_processor: &dyn CspViolationsProcessor,
     cx: &mut JSContext,
 ) -> Result<(Metadata, Vec<u8>, bool), NetworkError> {
-    let (action_sender, action_receiver) = GenericCallback::new_blocking().unwrap();
+    let service_worker = global.downcast::<ServiceWorkerGlobalScope>();
+    if service_worker.is_some_and(|scope| scope.upcast::<WorkerGlobalScope>().is_closing()) {
+        return Err(NetworkError::LoadCancelled);
+    }
+    let request_id = request.id;
+    let (action_sender, action_receiver) =
+        GenericCallback::new_blocking().map_err(|_| NetworkError::ConnectionFailure)?;
     let url = request.url.url();
     core_resource_thread
         .send(CoreResourceMsg::Fetch(
-            request,
-            FetchChannels::ResponseMsg(action_sender),
+            Box::new(request),
+            FetchChannels::ResponseMsg(action_sender, None),
         ))
-        .unwrap();
+        .map_err(|_| NetworkError::ConnectionFailure)?;
 
+    if let Some(scope) = service_worker {
+        let responses = action_receiver.route_preserving_errors();
+        return collect_worker_script(global, cx, url, csp_violations_processor, || {
+            FetchResponseMsg::recv_or_cancel(
+                &responses,
+                scope.control_receiver(),
+                core_resource_thread,
+                request_id,
+            )
+        });
+    }
+    collect_worker_script(global, cx, url, csp_violations_processor, || {
+        action_receiver
+            .recv()
+            .map_err(|_| NetworkError::ConnectionFailure)
+    })
+}
+
+fn collect_worker_script(
+    global: &GlobalScope,
+    cx: &mut JSContext,
+    url: ServoUrl,
+    csp_violations_processor: &dyn CspViolationsProcessor,
+    mut receive: impl FnMut() -> Result<FetchResponseMsg, NetworkError>,
+) -> Result<(Metadata, Vec<u8>, bool), NetworkError> {
     let mut buf = vec![];
     let mut metadata = None;
     let mut muted_errors = false;
     loop {
-        match action_receiver.recv().unwrap() {
+        match receive()? {
             FetchResponseMsg::ProcessRequestBody(..) => {},
             FetchResponseMsg::ProcessResponse(_, Ok(m)) => {
                 muted_errors = m.cors_status() == CorsStatus::Unsafe;
                 metadata = Some(m.into());
             },
-            FetchResponseMsg::ProcessResponseChunk(_, data) => buf.extend_from_slice(&data),
+            FetchResponseMsg::ProcessResponseChunk(_, data) => {
+                buf.try_reserve(data.len()).map_err(|_| {
+                    NetworkError::ResourceLoadError("Unable to buffer worker script".to_owned())
+                })?;
+                buf.extend_from_slice(&data);
+            },
             FetchResponseMsg::ProcessResponseEOF(_, Ok(_), _) => {
-                let metadata: Metadata = metadata.unwrap();
+                let metadata: Metadata = metadata.ok_or(NetworkError::ConnectionFailure)?;
                 if let Some(timing) = &metadata.timing {
                     submit_timing_data(cx, global, url, InitiatorType::Other, timing);
                 }
@@ -902,9 +947,8 @@ pub(crate) fn load_whole_resource(
             FetchResponseMsg::ProcessCspViolations(_, violations) => {
                 csp_violations_processor.process_csp_violations(cx, violations);
             },
-            FetchResponseMsg::ProcessContentLength(_request_id, size) => {
-                buf.reserve(size.saturating_sub(buf.len()))
-            },
+            // The server can declare a size unrelated to the bytes it sends.
+            FetchResponseMsg::ProcessContentLength(..) => {},
         }
     }
 }

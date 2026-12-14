@@ -312,6 +312,16 @@ pub enum AllowOrDeny {
     Deny,
 }
 
+/// Identifies one pending user decision, including when a TCP peer address is reused.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct DevtoolsConnectionId(Uuid);
+
+impl DevtoolsConnectionId {
+    pub fn issue() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 /// Whether a protocol handler is requested to be registered or unregistered.
 pub enum RegisterOrUnregister {
@@ -428,6 +438,27 @@ impl Image {
     pub fn data(&self) -> &[u8] {
         &self.data[self.range.clone()]
     }
+
+    /// Check the frame and backing allocation before retaining a page icon in browser history.
+    pub fn valid_for_favicon(&self) -> bool {
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
+        let channels = match self.format {
+            PixelFormat::K8 => 1,
+            PixelFormat::KA8 => 2,
+            PixelFormat::RGB8 => 3,
+            PixelFormat::RGBA8 | PixelFormat::BGRA8 => 4,
+        };
+        let bytes = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|n| n.checked_mul(channels));
+        self.width > 0
+            && self.height > 0
+            && self.data.len() <= MAX_BYTES
+            && self
+                .data
+                .get(self.range.clone())
+                .is_some_and(|frame| Some(frame.len()) == bytes)
+    }
 }
 
 /// The severity level of a message logged by page content.
@@ -476,13 +507,60 @@ pub struct PipelineRect {
     pub pipeline_id: PipelineId,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub enum ClipboardAccessError {
+    NotAllowed,
+    Unavailable,
+}
+
+/// Clipboard operations requested while handling a native editing gesture.
+#[derive(Deserialize, Serialize)]
+pub enum ClipboardEdit {
+    Read(GenericCallback<Result<String, String>>),
+    Write(String),
+    Clear,
+}
+
+impl ClipboardEdit {
+    pub fn deny(self) {
+        if let Self::Read(reply) = self {
+            let _ = reply.send(Err("Clipboard access denied".into()));
+        }
+    }
+}
+
+/// Text-only system clipboard operations for the asynchronous web API.
+#[derive(Deserialize, Serialize)]
+pub enum ClipboardTextRequest {
+    Read(GenericCallback<Result<String, ClipboardAccessError>>),
+    Write(String, GenericCallback<Result<(), ClipboardAccessError>>),
+}
+
+impl ClipboardTextRequest {
+    pub fn feature(&self) -> PermissionFeature {
+        match self {
+            Self::Read(_) => PermissionFeature::ClipboardRead,
+            Self::Write(..) => PermissionFeature::ClipboardWrite,
+        }
+    }
+
+    pub fn deny(self) {
+        match self {
+            Self::Read(callback) => {
+                let _ = callback.send(Err(ClipboardAccessError::NotAllowed));
+            },
+            Self::Write(_, callback) => {
+                let _ = callback.send(Err(ClipboardAccessError::NotAllowed));
+            },
+        }
+    }
+}
+
 /// Messages towards the embedder.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum EmbedderMsg {
     /// A status message to be displayed by the browser chrome.
     Status(WebViewId, Option<String>),
-    /// Alerts the embedder that the current page has changed its title.
-    ChangePageTitle(WebViewId, Option<String>),
     /// Move the window to a point
     MoveTo(WebViewId, DeviceIntPoint),
     /// Resize the window to size
@@ -499,17 +577,8 @@ pub enum EmbedderMsg {
     ),
     /// Wether or not to unload a document
     AllowUnload(WebViewId, GenericSender<AllowOrDeny>),
-    /// Inform embedder to clear the clipboard
-    ClearClipboard(WebViewId),
-    /// Gets system clipboard contents
-    GetClipboardText(WebViewId, GenericCallback<Result<String, String>>),
-    /// Sets system clipboard contents
-    SetClipboardText(WebViewId, String),
     /// Changes the cursor.
     SetCursor(WebViewId, Cursor),
-    /// Inform the embedder that a new favicon was set for the current top-level frame. In the case
-    /// that there is no favicon, `None` is sent.
-    SetFavicon(WebViewId, Option<Image>),
     /// Get the device independent window rectangle.
     GetWindowRect(WebViewId, GenericSender<DeviceIndependentIntRect>),
     /// Get the device independent screen size and available size.
@@ -546,7 +615,13 @@ pub enum EmbedderMsg {
     /// Report the status of Devtools Server with a token that can be used to bypass the permission prompt.
     OnDevtoolsStarted(Result<u16, ()>, String),
     /// Ask the user to allow a devtools client to connect.
-    RequestDevtoolsConnection(GenericSender<AllowOrDeny>),
+    RequestDevtoolsConnection(
+        DevtoolsConnectionId,
+        std::net::SocketAddr,
+        GenericSender<AllowOrDeny>,
+    ),
+    /// The server stopped waiting for this decision.
+    DismissDevtoolsConnection(DevtoolsConnectionId),
     /// Request to play a haptic effect on a connected gamepad.
     #[cfg(feature = "gamepad")]
     PlayGamepadHapticEffect(
@@ -646,12 +721,14 @@ pub enum MediaSessionEvent {
 /// Enum with variants that match the DOM PermissionName enum
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum PermissionFeature {
+    LocalNetwork,
     Geolocation,
     Notifications,
     Push,
     Midi,
     Camera,
     Microphone,
+    CameraAndMicrophone,
     Speaker,
     DeviceInfo,
     BackgroundSync,
@@ -659,6 +736,34 @@ pub enum PermissionFeature {
     PersistentStorage,
     ScreenWakeLock(WakeLockType),
     Gamepad,
+    ClipboardRead,
+    ClipboardWrite,
+}
+
+/// Exactly the physical inputs requested by one getUserMedia operation.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub enum CaptureInputs {
+    Audio,
+    Video,
+    AudioVideo,
+}
+
+impl CaptureInputs {
+    pub fn from_requested(audio: bool, video: bool) -> Option<Self> {
+        match (audio, video) {
+            (true, true) => Some(Self::AudioVideo),
+            (true, false) => Some(Self::Audio),
+            (false, true) => Some(Self::Video),
+            (false, false) => None,
+        }
+    }
+    pub fn feature(self) -> PermissionFeature {
+        match self {
+            Self::Audio => PermissionFeature::Microphone,
+            Self::Video => PermissionFeature::Camera,
+            Self::AudioVideo => PermissionFeature::CameraAndMicrophone,
+        }
+    }
 }
 
 /// Used to specify the kind of input method editor appropriate to edit a field.
@@ -1186,10 +1291,15 @@ pub struct NewWebViewDetails {
 /// A request to load a URL. This can be used to trigger a configurable load in a `WebView`.
 ///
 /// ```
-///  let mut headers = http::HeaderMap::new();
-///  headers.append(HeaderName::from_static("CustomHeader"), "Value".parse().unwrap());
-///  let url_request = URLRequest::new(url).headers(headers);
-///  webview.load_request(url_request);
+/// use embedder_traits::UrlRequest;
+/// use http::HeaderMap;
+/// use url::Url;
+///
+/// let mut headers = HeaderMap::new();
+/// headers.insert("x-example", "value".parse().unwrap());
+/// let url = Url::parse("https://example.org/").unwrap();
+/// let request = UrlRequest::new(url).headers(headers);
+/// assert_eq!(request.headers["x-example"], "value");
 /// ```
 pub struct UrlRequest {
     pub url: ServoUrl,
@@ -1235,4 +1345,29 @@ pub trait WakeLockDelegate: Send + Sync {
     /// the resource to sleep. Called when the aggregate lock count transitions
     /// from N to 0.
     fn release(&self, type_: WakeLockType) -> Result<(), Box<dyn std::error::Error>>;
+}
+
+#[cfg(test)]
+mod favicon_tests {
+    use super::{Arc, GenericSharedMemory, Image, PixelFormat};
+
+    #[test]
+    fn validates_the_frame_dimensions_range_and_retained_bytes() {
+        let data = Arc::new(GenericSharedMemory::from_bytes(&[0; 24]));
+        for (width, height, range, valid) in [
+            (2, 2, 4..20, true),
+            (2, 2, 0..2, false),
+            (2, 2, 16..32, false),
+            (0, 1, 0..0, false),
+            (u32::MAX, u32::MAX, 0..4, false),
+        ] {
+            assert_eq!(
+                Image::new(width, height, data.clone(), range, PixelFormat::RGBA8)
+                    .valid_for_favicon(),
+                valid
+            );
+        }
+        let large = Arc::new(GenericSharedMemory::from_byte(0, 16 * 1024 * 1024 + 1));
+        assert!(!Image::new(1, 1, large, 0..1, PixelFormat::K8).valid_for_favicon());
+    }
 }

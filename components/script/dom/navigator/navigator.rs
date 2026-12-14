@@ -17,8 +17,8 @@ use js::context::JSContext;
 use js::rust::MutableHandleValue;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::request::{
-    CredentialsMode, Destination, RequestBuilder, RequestId, RequestMode,
-    is_cors_safelisted_request_content_type,
+    CredentialsMode, Destination, MAX_KEEPALIVE_BYTES, RequestBuilder, RequestId, RequestMode,
+    is_cors_safelisted_request_header,
 };
 use net_traits::{FetchMetadata, NetworkError, ResourceFetchTiming};
 use regex::Regex;
@@ -184,6 +184,12 @@ impl Navigator {
     }
 
     /// The `Geolocation` object, if `navigator.geolocation` was ever accessed.
+    pub(crate) fn stop_media_capture(&self) {
+        if let Some(devices) = self.mediadevices.get() {
+            devices.stop_capture();
+        }
+    }
+
     pub(crate) fn maybe_geolocation(&self) -> Option<DomRoot<Geolocation>> {
         self.geolocation.get()
     }
@@ -569,9 +575,14 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
             // is exceeded by the size of transmittedData (as defined in HTTP-network-or-cache fetch),
             // set the return value to false and terminate these steps.
             if let Some(total_bytes) = extracted_body.total_bytes {
-                let in_flight_keep_alive_bytes =
-                    global.total_size_of_in_flight_keep_alive_records();
-                if total_bytes as u64 + in_flight_keep_alive_bytes > 64 * 1024 {
+                let Some(in_flight_keep_alive_bytes) =
+                    global.total_size_of_in_flight_keep_alive_records()
+                else {
+                    return Ok(false);
+                };
+                if total_bytes as u64 >
+                    MAX_KEEPALIVE_BYTES.saturating_sub(in_flight_keep_alive_bytes)
+                {
                     return Ok(false);
                 }
             }
@@ -581,7 +592,8 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
                 cors_mode = RequestMode::CorsMode;
                 // If contentType value is a CORS-safelisted request-header value for the Content-Type header,
                 // set corsMode to "no-cors".
-                if is_cors_safelisted_request_content_type(
+                if is_cors_safelisted_request_header(
+                    "content-type",
                     content_type.as_bytes(cx.no_gc()).deref(),
                 ) {
                     cors_mode = RequestMode::NoCors;
@@ -598,11 +610,12 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
         }
         // Step 7.1. Let req be a new request, initialized as follows:
         let request = RequestBuilder::new(
-            None,
+            global.webview_id(),
             UrlWithBlobClaim::for_url(url.clone()).expect("blob URLs were checked earlier"),
             global.get_referrer(),
         )
         .mode(cors_mode)
+        .unsafe_request(true)
         .destination(Destination::None)
         .with_global_scope(&global)
         .method(http::Method::POST)

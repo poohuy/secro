@@ -12,5 +12,4 @@ pub trait WebStorageEngine {
     fn clear(&mut self) -> Result<(), Self::Error>;
     fn delete(&mut self, key: &str) -> Result<(), Self::Error>;
     fn set(&mut self, key: &str, value: &str) -> Result<(), Self::Error>;
-    fn save(&mut self, data: &OriginEntry);
 }

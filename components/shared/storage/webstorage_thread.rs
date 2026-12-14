@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use malloc_size_of_derive::MallocSizeOf;
+use net_traits::pub_domains::Site;
 use profile_traits::mem::ReportsChan;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::GenericSender;
@@ -26,85 +27,70 @@ impl OriginDescriptor {
     }
 }
 
-/// Request operations on the storage data associated with a particular url
+/// The browser derives the optional partition from the committed document's ancestor chain.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct WebStorageArea {
+    pub origin: ImmutableOrigin,
+    pub top_level_site: Option<Site>,
+}
+
+impl From<WebStorageArea> for ImmutableOrigin {
+    fn from(area: WebStorageArea) -> Self {
+        area.origin
+    }
+}
+
+impl From<ImmutableOrigin> for WebStorageArea {
+    fn from(origin: ImmutableOrigin) -> Self {
+        Self {
+            origin,
+            top_level_site: None,
+        }
+    }
+}
+
+/// A document can request operations, but cannot select their storage area.
 #[derive(Debug, Deserialize, Serialize)]
-pub enum WebStorageThreadMsg {
-    /// gets the number of key/value pairs present in the associated storage data
-    Length(
-        GenericSender<usize>,
-        WebStorageType,
-        WebViewId,
-        ImmutableOrigin,
-    ),
-
-    /// gets the name of the key at the specified index in the associated storage data
-    Key(
-        GenericSender<Option<String>>,
-        WebStorageType,
-        WebViewId,
-        ImmutableOrigin,
-        u32,
-    ),
-
-    /// Gets the available keys in the associated storage data
-    Keys(
-        GenericSender<Vec<String>>,
-        WebStorageType,
-        WebViewId,
-        ImmutableOrigin,
-    ),
-
-    /// gets the value associated with the given key in the associated storage data
-    GetItem(
-        GenericSender<Option<String>>,
-        WebStorageType,
-        WebViewId,
-        ImmutableOrigin,
-        String,
-    ),
-
-    /// sets the value of the given key in the associated storage data
+pub enum WebStorageOperation {
+    Length(GenericSender<usize>),
+    Key(GenericSender<Option<String>>, u32),
+    Keys(GenericSender<Vec<String>>),
+    GetItem(GenericSender<Option<String>>, String),
     SetItem(
         GenericSender<Result<(bool, Option<String>), ()>>,
-        WebStorageType,
-        WebViewId,
-        ImmutableOrigin,
         String,
         String,
     ),
+    RemoveItem(GenericSender<Option<String>>, String),
+    Clear(GenericSender<bool>),
+}
 
-    /// removes the key/value pair for the given key in the associated storage data
-    RemoveItem(
-        GenericSender<Option<String>>,
+#[derive(Debug, Deserialize, Serialize)]
+pub enum WebStorageThreadMsg {
+    Access(
         WebStorageType,
         WebViewId,
-        ImmutableOrigin,
-        String,
+        WebStorageArea,
+        WebStorageOperation,
     ),
-
-    /// clears the associated storage data by removing all the key/value pairs
-    Clear(
-        GenericSender<bool>,
-        WebStorageType,
-        WebViewId,
-        ImmutableOrigin,
-    ),
-
     /// clones all storage data of the given top-level browsing context for a new browsing context.
     /// should only be used for sessionStorage.
-    Clone {
-        sender: GenericSender<()>,
-        src: WebViewId,
-        dest: WebViewId,
-    },
+    Clone { src: WebViewId, dest: WebViewId },
 
     /// gets the list of origin descriptors for given storage type
     ///
     /// TODO: Consider returning `Vec<SiteDescriptor>`
-    ListOrigins(GenericSender<Vec<OriginDescriptor>>, WebStorageType),
+    ListOrigins(
+        GenericSender<Result<Vec<OriginDescriptor>, net_traits::SiteDataError>>,
+        WebStorageType,
+    ),
 
     /// clears storage data for given storage type and sites, affecting all matching origins
-    ClearDataForSites(GenericSender<()>, WebStorageType, Vec<String>),
+    ClearDataForSites(
+        GenericSender<Result<(), net_traits::SiteDataError>>,
+        WebStorageType,
+        Vec<String>,
+    ),
 
     /// send a reply when done cleaning up thread resources and then shut it down
     Exit(GenericSender<()>),

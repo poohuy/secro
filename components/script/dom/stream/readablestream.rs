@@ -22,7 +22,7 @@ use js::rust::{
 use js::typedarray::{ArrayBufferViewU8, Uint8};
 use rustc_hash::FxHashMap;
 use servo_base::generic_channel::GenericSharedMemory;
-use servo_base::id::{MessagePortId, MessagePortIndex};
+use servo_base::id::{MessagePortDataId, MessagePortIndex};
 use servo_constellation_traits::MessagePortImpl;
 
 use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategy;
@@ -1302,7 +1302,7 @@ impl ReadableStream {
     }
 
     /// Acquires a reader and locks the stream,
-    /// must be done before `read_a_chunk`.
+    /// used by native consumers for subsequent reads.
     /// Native call to
     /// <https://streams.spec.whatwg.org/#acquire-readable-stream-reader>
     pub(crate) fn acquire_default_reader(
@@ -1362,49 +1362,6 @@ impl ReadableStream {
             Some(ReaderType::Default(reader)) => reader.get().expect("Stream should have reader."),
             _ => {
                 unreachable!("Getting default reader for a stream with a non-default reader")
-            },
-        }
-    }
-
-    /// Read a chunk from the stream,
-    /// must be called after `start_reading`,
-    /// and before `stop_reading`.
-    /// Native call to
-    /// <https://streams.spec.whatwg.org/#readable-stream-default-reader-read>
-    pub(crate) fn read_a_chunk(&self, cx: &mut JSContext) -> RootedPromise {
-        match self.reader.borrow().as_ref() {
-            Some(ReaderType::Default(reader)) => {
-                let Some(reader) = reader.get() else {
-                    unreachable!(
-                        "Attempt to read stream chunk without having first acquired a reader."
-                    );
-                };
-                reader.Read(cx)
-            },
-            _ => {
-                unreachable!("Native reading of a chunk can only be done with a default reader.")
-            },
-        }
-    }
-
-    /// Releases the lock on the reader,
-    /// must be done after `start_reading`.
-    /// Native call to
-    /// <https://streams.spec.whatwg.org/#abstract-opdef-readablestreamdefaultreaderrelease>
-    pub(crate) fn stop_reading(&self, cx: &mut JSContext) {
-        let reader_ref = self.reader.borrow();
-
-        match reader_ref.as_ref() {
-            Some(ReaderType::Default(reader)) => {
-                let Some(reader) = reader.get() else {
-                    unreachable!("Attempt to stop reading without having first acquired a reader.");
-                };
-
-                drop(reader_ref);
-                reader.release(cx).expect("Reader release cannot fail.");
-            },
-            _ => {
-                unreachable!("Native stop reading can only be done with a default reader.")
             },
         }
     }
@@ -2477,7 +2434,7 @@ impl Transferable for ReadableStream {
     type Data = MessagePortImpl;
 
     /// <https://streams.spec.whatwg.org/#ref-for-transfer-steps>
-    fn transfer(&self, cx: &mut JSContext) -> Fallible<(MessagePortId, MessagePortImpl)> {
+    fn transfer(&self, cx: &mut JSContext) -> Fallible<(MessagePortDataId, MessagePortImpl)> {
         // Step 1. If ! IsReadableStreamLocked(value) is true, throw a
         // "DataCloneError" DOMException.
         if self.is_locked() {
@@ -2520,7 +2477,7 @@ impl Transferable for ReadableStream {
     fn transfer_receive(
         cx: &mut JSContext,
         owner: &GlobalScope,
-        id: MessagePortId,
+        id: MessagePortDataId,
         port_impl: MessagePortImpl,
     ) -> Result<DomRoot<Self>, ()> {
         // Their transfer-receiving steps, given dataHolder and value, are:
@@ -2543,7 +2500,7 @@ impl Transferable for ReadableStream {
     /// Note: we are relying on the port transfer, so the data returned here are related to the port.
     fn serialized_storage<'a>(
         data: StructuredData<'a, '_>,
-    ) -> &'a mut Option<FxHashMap<MessagePortId, Self::Data>> {
+    ) -> &'a mut Option<FxHashMap<MessagePortDataId, Self::Data>> {
         match data {
             StructuredData::Reader(r) => &mut r.port_impls,
             StructuredData::Writer(w) => &mut w.ports,

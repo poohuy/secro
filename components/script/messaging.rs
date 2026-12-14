@@ -19,11 +19,13 @@ use profile_traits::mem::{self as profile_mem, OpaqueSender, ReportsChan};
 use profile_traits::time::{self as profile_time};
 use rustc_hash::FxHashSet;
 use script_traits::{Painter, ScriptThreadMessage};
-use servo_base::generic_channel::{GenericCallback, GenericSender, RoutedReceiver};
-use servo_base::id::{PipelineId, WebViewId};
+#[cfg(feature = "devtools")]
+use servo_base::generic_channel::GenericCallback;
+use servo_base::generic_channel::{GenericSender, RoutedReceiver};
+use servo_base::id::PipelineId;
 #[cfg(feature = "bluetooth")]
 use servo_bluetooth_traits::BluetoothRequest;
-use servo_constellation_traits::ScriptToConstellationMessage;
+use servo_constellation_traits::ScriptToConstellationSender;
 use stylo_atoms::Atom;
 use timers::TimerScheduler;
 #[cfg(feature = "webgpu")]
@@ -60,6 +62,7 @@ impl MixedMessage {
     pub(crate) fn pipeline_id(&self) -> Option<PipelineId> {
         match self {
             MixedMessage::FromConstellation(inner_msg) => match inner_msg {
+                ScriptThreadMessage::ClearWorkerController(id, _) => Some(*id),
                 ScriptThreadMessage::UpdateServiceWorkerState { pipeline_id, .. } => {
                     Some(*pipeline_id)
                 },
@@ -72,11 +75,11 @@ impl MixedMessage {
                 ScriptThreadMessage::ResizeInactive(id, ..) => Some(*id),
                 ScriptThreadMessage::UnloadDocument(id) => Some(*id),
                 ScriptThreadMessage::ExitPipeline(_webview_id, id, ..) => Some(*id),
-                ScriptThreadMessage::ExitScriptThread => None,
+                ScriptThreadMessage::ExitScriptThread |
+                ScriptThreadMessage::DiscardWindowProxies(_) => None,
                 ScriptThreadMessage::SendInputEvent(_, id, _) => Some(*id),
                 ScriptThreadMessage::RefreshCursor(id, ..) => Some(*id),
                 ScriptThreadMessage::GetTitle(id) => Some(*id),
-                ScriptThreadMessage::GetDocumentOrigin(id, _) => Some(*id),
                 ScriptThreadMessage::GetDocumentOriginDetails(id, _) => Some(*id),
                 ScriptThreadMessage::SetDocumentActivity(id, ..) => Some(*id),
                 ScriptThreadMessage::SetThrottled(id, ..) => Some(*id),
@@ -84,7 +87,6 @@ impl MixedMessage {
                 ScriptThreadMessage::PostMessage { target: id, .. } => Some(*id),
                 ScriptThreadMessage::UpdatePipelineId(_, _, _, id, _) => Some(*id),
                 ScriptThreadMessage::UpdateHistoryState(id, ..) => Some(*id),
-                ScriptThreadMessage::RemoveHistoryStates(id, ..) => Some(*id),
 
                 ScriptThreadMessage::FocusDocumentAsPartOfFocusingSteps(id, ..) => Some(*id),
                 ScriptThreadMessage::UnfocusDocumentAsPartOfFocusingSteps(id, ..) => Some(*id),
@@ -247,9 +249,7 @@ impl ScriptEventLoopSender {
                 ))
                 .map_err(|_| SendError(())),
             Self::ServiceWorker(sender) => sender
-                .send(ServiceWorkerScriptMsg::CommonWorker(
-                    WorkerScriptMsg::Common(message),
-                ))
+                .send(ServiceWorkerScriptMsg::Common(message))
                 .map_err(|_| SendError(())),
             Self::DedicatedWorker {
                 sender,
@@ -412,8 +412,7 @@ pub(crate) struct ScriptThreadSenders {
     /// A [`Sender`] that sends messages to the `Constellation` associated with
     /// particular pipelines.
     #[no_trace]
-    pub(crate) pipeline_to_constellation_sender:
-        GenericSender<(WebViewId, PipelineId, ScriptToConstellationMessage)>,
+    pub(crate) pipeline_to_constellation_sender: ScriptToConstellationSender,
 
     /// A channel to send messages to the Embedder.
     #[no_trace]

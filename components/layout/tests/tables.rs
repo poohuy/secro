@@ -14,17 +14,11 @@ mod tables {
     }
 
     fn slot_is_cell_with_id(slot: &TableSlot, id: usize) -> bool {
-        match slot {
-            TableSlot::Cell(cell) if cell.borrow().node_id() == id => true,
-            _ => false,
-        }
+        matches!(slot, TableSlot::Cell(cell) if cell.borrow().node_id() == id)
     }
 
     fn slot_is_empty(slot: &TableSlot) -> bool {
-        match slot {
-            TableSlot::Empty => true,
-            _ => false,
-        }
+        matches!(slot, TableSlot::Empty)
     }
 
     fn slot_is_spanned_with_offsets(slot: &TableSlot, offsets: Vec<(usize, usize)>) -> bool {

@@ -25,7 +25,7 @@ use crate::dom::document::Document;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::node::NodeTraits;
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
-use crate::fetch::fetch::create_a_potential_cors_request_with_claim;
+use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
 use crate::fetch::network_listener::{
     FetchResponseListener, ResourceTimingListener, submit_timing,
 };
@@ -293,7 +293,7 @@ impl Document {
                 )
                 .policy_container((*self.policy_container()).clone())
                 .origin(window.origin().immutable().to_owned())
-                .pipeline_id(Some(window.pipeline_id()))
+                .with_global_scope(window.as_global_scope())
                 .synchronous(true);
 
                 self.register_favicon_image_cache_callback(id, true);

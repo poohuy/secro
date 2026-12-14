@@ -13,7 +13,7 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericUnionTypes::StringOrStringSequence;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::reflect_dom_object;
-use servo_base::generic_channel::{GenericSend, GenericSender, SendError};
+use servo_base::generic_channel::SendError;
 use servo_base::id::ScriptEventLoopId;
 use storage_traits::indexeddb::{
     BackendError, IndexedDBIndex, IndexedDBThreadMsg, IndexedDBTxnMode, KeyPath, SyncOperation,
@@ -141,10 +141,9 @@ impl IDBTransaction {
         mode: IDBTransactionMode,
         durability: IDBTransactionDurability,
         scope: &DOMStringList,
-    ) -> DomRoot<IDBTransaction> {
-        let serial_number =
-            IDBTransaction::create_transaction(global, connection.get_name(), mode, scope);
-        IDBTransaction::new_with_serial(
+    ) -> Fallible<DomRoot<IDBTransaction>> {
+        let serial_number = IDBTransaction::create_transaction(global, connection, mode, scope)?;
+        Ok(IDBTransaction::new_with_serial(
             cx,
             global,
             connection,
@@ -152,7 +151,7 @@ impl IDBTransaction {
             durability,
             scope,
             serial_number,
-        )
+        ))
     }
 
     pub(crate) fn new_with_serial(
@@ -179,10 +178,10 @@ impl IDBTransaction {
 
     fn create_transaction(
         global: &GlobalScope,
-        db_name: DOMString,
+        connection: &IDBDatabase,
         mode: IDBTransactionMode,
         scope: &DOMStringList,
-    ) -> u64 {
+    ) -> Fallible<u64> {
         let backend_mode = match mode {
             IDBTransactionMode::Readonly => IndexedDBTxnMode::Readonly,
             IDBTransactionMode::Readwrite => IndexedDBTxnMode::Readwrite,
@@ -192,20 +191,26 @@ impl IDBTransaction {
             .filter_map(|i| scope.Item(i))
             .map(String::from)
             .collect();
-        let (sender, receiver) = channel(global.time_profiler_chan().clone()).unwrap();
+        let (sender, receiver) =
+            channel(global.time_profiler_chan().clone()).ok_or(Error::Operation(None))?;
 
         global
-            .storage_threads()
-            .send(IndexedDBThreadMsg::Sync(SyncOperation::CreateTransaction {
+            .script_to_constellation_chan()
+            .send_indexeddb(IndexedDBThreadMsg::Sync(SyncOperation::CreateTransaction {
                 sender,
                 origin: global.origin().immutable().clone(),
-                db_name: String::from(db_name),
+                connection: connection.connection_id(),
+                db_name: String::from(connection.get_name()),
                 mode: backend_mode,
                 scope,
             }))
-            .expect("Failed to send IndexedDBThreadMsg::Sync");
+            .map_err(|_| Error::Operation(None))?;
 
-        receiver.recv().unwrap().expect("CreateTransaction failed")
+        receiver
+            .recv()
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(Error::Abort(None))
     }
 
     /// <https://w3c.github.io/IndexedDB/#transaction-lifecycle>
@@ -355,8 +360,9 @@ impl IDBTransaction {
         // https://w3c.github.io/IndexedDB/#transaction-lifecycle
         // When committing, the transaction state is set to committing.
         let send_result = self
-            .get_idb_thread()
-            .send(IndexedDBThreadMsg::Sync(commit_operation));
+            .global()
+            .script_to_constellation_chan()
+            .send_indexeddb(IndexedDBThreadMsg::Sync(commit_operation));
         if send_result.is_err() {
             return false;
         }
@@ -546,19 +552,23 @@ impl IDBTransaction {
             self.serial_number,
         );
         let _ = self
-            .get_idb_thread()
-            .send(IndexedDBThreadMsg::Sync(operation));
+            .global()
+            .script_to_constellation_chan()
+            .send_indexeddb(IndexedDBThreadMsg::Sync(operation));
     }
 
     fn notify_backend_transaction_finished(&self) {
         let global = self.global();
-        let _ = self.get_idb_thread().send(IndexedDBThreadMsg::Sync(
-            SyncOperation::TransactionFinished {
-                origin: global.origin().immutable().clone(),
-                db_name: String::from(self.db.get_name()),
-                txn: self.serial_number,
-            },
-        ));
+        let _ =
+            self.global()
+                .script_to_constellation_chan()
+                .send_indexeddb(IndexedDBThreadMsg::Sync(
+                    SyncOperation::TransactionFinished {
+                        origin: global.origin().immutable().clone(),
+                        db_name: String::from(self.db.get_name()),
+                        txn: self.serial_number,
+                    },
+                ));
     }
 
     pub(crate) fn finalize_abort(&self) {
@@ -600,7 +610,7 @@ impl IDBTransaction {
                     let origin = this.global().origin().immutable().clone();
                     let db_name = String::from(this.db.get_name());
                     let txn = this.serial_number;
-                    let _ = this.get_idb_thread().send(IndexedDBThreadMsg::Sync(
+                    let _ = this.global().script_to_constellation_chan().send_indexeddb(IndexedDBThreadMsg::Sync(
                         SyncOperation::UpgradeTransactionFinished {
                             origin,
                             db_name,
@@ -670,7 +680,7 @@ impl IDBTransaction {
                     let origin = this.global().origin().immutable().clone();
                     let db_name = String::from(this.db.get_name());
                     let txn = this.serial_number;
-                    let _ = this.get_idb_thread().send(IndexedDBThreadMsg::Sync(
+                    let _ = this.global().script_to_constellation_chan().send_indexeddb(IndexedDBThreadMsg::Sync(
                         SyncOperation::UpgradeTransactionFinished {
                             origin,
                             db_name,
@@ -687,16 +697,12 @@ impl IDBTransaction {
         );
     }
 
-    fn get_idb_thread(&self) -> GenericSender<IndexedDBThreadMsg> {
-        self.global().storage_threads().sender()
-    }
-
     fn object_store_parameters(
         &self,
         object_store_name: &DOMString,
     ) -> Option<(IDBObjectStoreParameters, Vec<IndexedDBIndex>, Option<i64>)> {
         let global = self.global();
-        let idb_sender = global.storage_threads().sender();
+        let idb_sender = global.script_to_constellation_chan();
         let (sender, receiver) =
             channel(global.time_profiler_chan().clone()).expect("failed to create channel");
 
@@ -706,7 +712,7 @@ impl IDBTransaction {
 
         let operation = SyncOperation::GetObjectStore(sender, origin, db_name, object_store_name);
 
-        let _ = idb_sender.send(IndexedDBThreadMsg::Sync(operation));
+        let _ = idb_sender.send_indexeddb(IndexedDBThreadMsg::Sync(operation));
 
         // First unwrap for ipc
         // Second unwrap will never happen unless this db gets manually deleted somehow

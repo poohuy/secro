@@ -11,29 +11,60 @@ pub use inventory as _inventory;
 use malloc_size_of::MallocSizeOf;
 use serde::{Deserialize, Serialize};
 
+/// Fill a text placeholder in an internal HTML error page after substituting trusted fields.
+pub fn render_error_text(template: &str, placeholder: &str, message: &str) -> String {
+    let mut escaped = String::with_capacity(message.len());
+    for ch in message.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(ch),
+        }
+    }
+    template.replace(placeholder, &escaped)
+}
+
+#[test]
+fn error_page_displays_diagnostic_as_text() {
+    assert_eq!(
+        render_error_text(
+            "<p>${reason}</p>",
+            "${reason}",
+            r#"<tag> & "' ${secret} Sample 🧪"#
+        ),
+        "<p>&lt;tag&gt; &amp; &quot;&#39; ${secret} Sample 🧪</p>",
+    );
+}
+
 /// A static reference to a ResourceReader
 ///
 /// If you need to initialize the resource reader at runtime, use interior mutability.
 ///
 /// # Examples
 ///
-/// ```
-/// pub(crate) struct ResourceReaderImpl {
-///     resource_dir: OnceLock<PathBuf>,
-/// }
-/// static RESOURCE_READER: ResourceReaderImpl = ResourceReaderImpl {
-///     resource_dir: OnceLock::new(),
-/// };
+/// ```standalone_crate
+/// use embedder_traits::resources::{Resource, ResourceBytes, ResourceReaderMethods};
+/// use std::{path::PathBuf, sync::OnceLock};
 ///
-/// servo::submit_resource_reader!(&RESOURCE_READER);
+/// struct Reader(OnceLock<PathBuf>);
+/// static READER: Reader = Reader(OnceLock::new());
+/// embedder_traits::submit_resource_reader!(&READER);
 ///
-/// /// This can be called during initialization, e.g. after parsing commandline flags.
-/// pub(crate) fn set_resource_dir(resource_dir: PathBuf) {
-///     RESOURCE_READER.resource_dir.set(resource_dir).expect("Already initialized.")
+/// impl ResourceReaderMethods for Reader {
+///     fn read(&self, resource: Resource) -> ResourceBytes {
+///         let path = self.0.get().expect("initialize resources first").join(resource.filename());
+///         ResourceBytes::from_vec(std::fs::read(path).expect("packaged resource"))
+///     }
+///     fn sandbox_access_files(&self) -> Vec<PathBuf> { Vec::new() }
+///     fn sandbox_access_files_dirs(&self) -> Vec<PathBuf> {
+///         self.0.get().iter().map(|dir| (*dir).clone()).collect()
+///     }
 /// }
-/// impl ResourceReaderMethods for ResourceReaderImpl {
-///  //
-/// }
+/// READER.0.set(PathBuf::from("resources")).unwrap();
+/// assert_eq!(READER.sandbox_access_files_dirs(), [PathBuf::from("resources")]);
 /// ```
 pub type ResourceReader = &'static (dyn ResourceReaderMethods + Sync + Send);
 
@@ -46,8 +77,19 @@ pub type ResourceReader = &'static (dyn ResourceReaderMethods + Sync + Send);
 /// # Examples
 ///
 /// Put `submit_resource_reader` invocations **outside** any function body:
-/// ```
-/// servo_embedder_traits::submit_resource_reader!(my_resource_reader);
+/// ```standalone_crate
+/// # use embedder_traits::resources::{Resource, ResourceBytes, ResourceReaderMethods};
+/// # use std::path::PathBuf;
+/// # struct Reader;
+/// # impl ResourceReaderMethods for Reader {
+/// #     fn read(&self, _: Resource) -> ResourceBytes { ResourceBytes::from_static(b"example") }
+/// #     fn sandbox_access_files(&self) -> Vec<PathBuf> { Vec::new() }
+/// #     fn sandbox_access_files_dirs(&self) -> Vec<PathBuf> { Vec::new() }
+/// # }
+/// embedder_traits::submit_resource_reader!(&Reader);
+/// # fn main() {
+/// # assert_eq!(embedder_traits::resources::read_bytes(Resource::DomainList).into_vec(), b"example");
+/// # }
 /// ```
 #[macro_export]
 macro_rules! submit_resource_reader {
@@ -115,7 +157,7 @@ pub enum Resource {
     /// A HTML page to display when `net_traits::NetworkError::SslValidation` network error is
     /// reported.
     /// The page contains placeholder `${reason}` for the error code and `${bytes}` for the certificate bytes,
-    /// and also `${secret}` for the privileged secret.
+    /// and can include a disabled button with id `allow` for native approval.
     /// It can be empty but then nothing will be displayed when a certificate error occurs.
     BadCertHTML,
     /// A HTML page to display when any network error occurs that is not related to SSL validation.

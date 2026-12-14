@@ -118,6 +118,21 @@ pub enum ClipboardAction {
     Paste,
 }
 
+impl ClipboardAction {
+    pub fn from_keyboard(event: &keyboard_types::KeyboardEvent) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        let modifier = Modifiers::META;
+        #[cfg(not(target_os = "macos"))]
+        let modifier = Modifiers::CONTROL;
+        keyboard_types::ShortcutMatcher::new(event.state, event.key.clone(), event.modifiers)
+            .shortcut(modifier, 'C', || Some(Self::Copy))
+            .shortcut(modifier, 'X', || Some(Self::Cut))
+            .shortcut(modifier, 'V', || Some(Self::Paste))
+            .otherwise(|| None)
+            .flatten()
+    }
+}
+
 /// An action to perform in an [`EditingContext`].
 ///
 /// This is public because it is used in external unit tests.

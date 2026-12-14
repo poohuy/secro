@@ -61,3 +61,82 @@ pub fn start_webgpu_thread(
     }
     Some((WebGPU(sender), script_recv))
 }
+
+#[test]
+fn adapter_identity_is_filtered_before_the_script_reply() {
+    use webgpu_traits::WebGPUAdapterInfo;
+    use wgpu_types::{AdapterInfo, Backend, DeviceType};
+
+    let mut native = AdapterInfo::new(DeviceType::Cpu, Backend::Vulkan);
+    native.name = "sample adapter".into();
+    native.vendor = 17;
+    native.device = 23;
+    native.subgroup_min_size = 8;
+    native.subgroup_max_size = 32;
+    let defaults = servo_config::prefs::Preferences::default();
+    let private =
+        WebGPUAdapterInfo::for_script(native.clone(), defaults.gpu_renderer_diagnostics_enabled);
+    assert!(private.name.is_empty());
+    assert_eq!((private.vendor, private.device), (0, 0));
+    assert!(private.is_fallback_adapter);
+    assert_eq!(
+        (private.subgroup_min_size, private.subgroup_max_size),
+        (8, 32)
+    );
+    let diagnostics = WebGPUAdapterInfo::for_script(native, true);
+    assert_eq!(diagnostics.name, "sample adapter");
+    assert_eq!((diagnostics.vendor, diagnostics.device), (17, 23));
+}
+
+#[test]
+fn shutting_down_one_backend_preserves_other_event_loops() {
+    use std::time::Duration;
+
+    use servo_base::generic_channel::{ReceiveError, TryReceiveError};
+    use servo_config::prefs;
+
+    let previous = prefs::get().clone();
+    let mut enabled = previous.clone();
+    enabled.dom_webgpu_enabled = true;
+    prefs::set(enabled);
+    let start = || {
+        start_webgpu_thread(
+            CrossProcessPaintApi::dummy(),
+            Default::default(),
+            Default::default(),
+        )
+    };
+    let first = start();
+    let second = start();
+    prefs::set(previous);
+    let (first, first_events) = first.expect("first backend");
+    let (second, second_events) = second.expect("second backend");
+
+    let (exit, unused_reply) = generic_channel::oneshot().unwrap();
+    drop(unused_reply);
+    first.exit(exit).unwrap();
+    assert!(matches!(
+        first_events.try_recv_timeout(Duration::from_secs(15)),
+        Ok(WebGPUMsg::Exit)
+    ));
+    assert!(matches!(
+        first_events.try_recv_timeout(Duration::from_secs(15)),
+        Err(TryReceiveError::ReceiveError(ReceiveError::Disconnected))
+    ));
+    assert!(matches!(
+        second_events.try_recv(),
+        Err(TryReceiveError::Empty)
+    ));
+
+    let (exit, reply) = generic_channel::oneshot().unwrap();
+    second.exit(exit).unwrap();
+    assert!(matches!(
+        second_events.try_recv_timeout(Duration::from_secs(15)),
+        Ok(WebGPUMsg::Exit)
+    ));
+    assert!(matches!(
+        second_events.try_recv_timeout(Duration::from_secs(15)),
+        Err(TryReceiveError::ReceiveError(ReceiveError::Disconnected))
+    ));
+    reply.recv().unwrap();
+}

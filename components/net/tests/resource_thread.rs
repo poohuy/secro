@@ -13,7 +13,7 @@ use http::Method;
 use net::async_runtime::spawn_task;
 use net::connector::CACertificates;
 use net::protocols::ProtocolRegistry;
-use net::resource_thread::new_core_resource_thread;
+use net::resource_thread::{new_core_resource_channels, new_core_resource_thread};
 use net::test::parse_hostsfile;
 use net::test_util::{make_frame_body, make_server};
 use net_traits::CoreResourceMsg::{self, Fetch};
@@ -27,17 +27,198 @@ use tempfile::TempDir;
 
 use crate::create_generic_embedder_proxy;
 
+fn permission_for_test_listener(
+    before_reply: impl Fn(&net_traits::request::LocalNetworkAccess) + Send + 'static,
+) -> embedder_traits::GenericEmbedderProxy<net::embedder::NetToEmbedderMsg> {
+    net::test_util::ensure_async_runtime();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let (proxy, events) = crate::create_generic_embedder_proxy_and_receiver();
+    std::thread::spawn(move || {
+        for event in events {
+            if let net::embedder::NetToEmbedderMsg::LocalNetworkAccess(query, reply) = event {
+                let local = match query.destination.host() {
+                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                    Some(url::Host::Domain(name)) => name == "localhost",
+                    None => false,
+                };
+                let allowed = local
+                    && query.pipeline == TEST_PIPELINE_ID
+                    && query.webview == servo_base::id::TEST_WEBVIEW_ID;
+                before_reply(&query);
+                let _ = reply.send(allowed);
+            }
+        }
+    });
+    proxy
+}
+
 fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
 }
 
 #[test]
-fn test_exit() {
+fn confirmed_cookie_deletion_survives_process_kill() {
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::Instant;
+
+    const CHILD_PROFILE: &str = "SECRO_COOKIE_CRASH_TEST_DIRECTORY";
+    let child_directory = std::env::var_os(CHILD_PROFILE).map(PathBuf::from);
+    let directory;
+    let profile = if let Some(child_profile) = &child_directory {
+        child_profile.as_path()
+    } else {
+        directory = TempDir::new().unwrap();
+        directory.path()
+    };
+    let acknowledged = profile.join("deletion-confirmed");
+
+    if child_directory.is_none() {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "resource_thread::confirmed_cookie_deletion_survives_process_kill",
+            ])
+            .env(CHILD_PROFILE, profile)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !acknowledged.exists()
+            && Instant::now() < deadline
+            && child.try_wait().unwrap().is_none()
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ready = acknowledged.exists();
+        let killed = child.kill();
+        let status = child.wait().unwrap();
+        assert!(
+            ready && killed.is_ok() && !status.success(),
+            "child did not reach the acknowledged deletion: {status}"
+        );
+    }
+
+    net::test_util::ensure_async_runtime();
+    let (time_profiler, _time_rx) = generic_channel::channel().unwrap();
+    let (mem_profiler, _mem_rx) = generic_channel::channel().unwrap();
+    let (public, _private) = new_core_resource_channels(
+        None,
+        ProfilerChan(Some(time_profiler)),
+        MemProfilerChan(mem_profiler),
+        create_generic_embedder_proxy(),
+        profile.into(),
+        profile.into(),
+        CACertificates::Default,
+        false,
+        Arc::new(ProtocolRegistry::default()),
+    );
+    let erase = servo_url::ServoUrl::parse("https://erase.example/").unwrap();
+    let keep = servo_url::ServoUrl::parse("https://keep.example/").unwrap();
+    let source = net_traits::CookieSource::HTTP;
+    if child_directory.is_some() {
+        for (url, value) in [(&erase, "erase-marker"), (&keep, "keep-marker")] {
+            public.browser.set_cookie_for_url_sync(
+                url.clone(),
+                cookie::Cookie::build(("stored", value)).permanent().build(),
+                source,
+            );
+        }
+        public
+            .browser
+            .clear_cookies_for_sites(&["unrelated.example"])
+            .unwrap();
+        let saved = std::fs::read_to_string(profile.join("cookie_jar.json")).unwrap();
+        assert!(saved.contains("erase-marker") && saved.contains("keep-marker"));
+        public
+            .browser
+            .clear_cookies_for_sites(&["erase.example"])
+            .unwrap();
+        std::fs::write(acknowledged, b"").unwrap();
+        std::thread::park_timeout(Duration::from_secs(60));
+        panic!("parent did not terminate the network process");
+    }
+    assert!(public.browser.cookies_for_url(erase, source).is_empty());
+    let cookies = public.browser.cookies_for_url(keep, source);
+    assert_eq!(cookies.len(), 1);
+    assert_eq!(cookies[0].value(), "keep-marker");
+    let (reply, closed) = generic_channel::oneshot().unwrap();
+    public
+        .browser
+        .core_thread
+        .send(CoreResourceMsg::Exit(reply))
+        .unwrap();
+    closed.recv().unwrap();
+}
+
+#[test]
+fn content_and_browser_network_ports_keep_profile_boundaries_and_browser_shutdown() {
+    net::test_util::ensure_async_runtime();
     let (tx, _rx) = generic_channel::channel().unwrap();
     let (mtx, _mrx) = generic_channel::channel().unwrap();
     let (sender, receiver) = generic_channel::oneshot().unwrap();
     let temporary_directory = TempDir::new().unwrap();
-    let (resource_thread, _private_resource_thread) = new_core_resource_thread(
+    let url = servo_url::ServoUrl::parse("https://shop.example/").unwrap();
+    let legacy = servo_url::ServoUrl::parse("https://legacy.example/").unwrap();
+    // This fixture follows the version 1 on-disk format written by older builds.
+    let future = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let oversized = format!("oversized={}", "z".repeat(4096));
+    let records = [
+        (oversized.as_str(), true, Some(future)),
+        ("keep=v; Secure", true, Some(future)),
+        ("__SeCuRe-old=v", true, Some(future)),
+        ("__Http-old=v; Secure", true, Some(future)),
+        ("partition=v; Partitioned; Secure", true, Some(future)),
+        ("insecure=v; SameSite=None", true, Some(future)),
+        ("oldsession=v", false, None),
+        ("expired=v", true, Some(1)),
+        ("missing_expiry=v", true, None),
+    ]
+    .map(|(attributes, persistent, expiry)| {
+        let expiry = expiry.map_or_else(
+            || "null".to_owned(),
+            |secs| format!(r#"{{"secs_since_epoch":{secs},"nanos_since_epoch":0}}"#),
+        );
+        format!(
+            r#"{{
+            "cookie":"{attributes}; Domain=legacy.example; Path=/",
+            "host_only":true,
+            "persistent":{persistent},
+            "creation_time":{{"secs_since_epoch":1,"nanos_since_epoch":0}},
+            "last_access":{{"secs_since_epoch":1,"nanos_since_epoch":0}},
+            "expiry_time":{expiry}
+        }}"#
+        )
+    })
+    .join(",");
+    let scope_record = |cookie: &str, host_only: bool| {
+        format!(
+            r#"{{"cookie":"{cookie}; Path=/","host_only":{host_only},"persistent":true,
+        "creation_time":{{"secs_since_epoch":1,"nanos_since_epoch":0}},
+        "last_access":{{"secs_since_epoch":1,"nanos_since_epoch":0}},
+        "expiry_time":{{"secs_since_epoch":{future},"nanos_since_epoch":0}}}}"#
+        )
+    };
+    let old_bucket = [
+        scope_record("scoped=ok; Domain=Example.CO.UK", false),
+        scope_record("__Host-old=v; Secure; Domain=Example.CO.UK", false),
+        scope_record("suffix=invalid; Domain=CO.UK", false),
+        scope_record("clash=old; Domain=Example.CO.UK", false),
+    ]
+    .join(",");
+    let canonical_bucket = scope_record("clash=other; Domain=example.co.uk", false);
+    std::fs::write(
+        temporary_directory.path().join("cookie_jar.json"),
+        format!(
+            r#"{{"version":1,"max_per_host":150,"cookies_map":{{"legacy.example":[{records}],"co.uk":[{old_bucket}],"example.co.uk":[{canonical_bucket}]}}}}"#
+        ),
+    )
+    .unwrap();
+    let (public, private) = new_core_resource_channels(
         None,
         ProfilerChan(Some(tx)),
         MemProfilerChan(mtx),
@@ -48,8 +229,348 @@ fn test_exit() {
         false, /* ignore_certificate_errors */
         std::sync::Arc::new(ProtocolRegistry::default()),
     );
-    resource_thread.send(CoreResourceMsg::Exit(sender)).unwrap();
+    {
+        use net_traits::blob_url_store::BlobBuf;
+        use net_traits::filemanager_thread::{BlobClient, FileManagerThreadMsg};
+        use net_traits::request::{NetworkClientContext, NetworkWorkerToken};
+        let origin = legacy.origin();
+        let bind = |group: &net_traits::BrowserResourceThreads, site: &str| {
+            let token = NetworkWorkerToken::issue();
+            let (reply, ready) = generic_channel::channel().unwrap();
+            let owner = NetworkClientContext {
+                origin: origin.clone(),
+                top_level_site: net_traits::pub_domains::Site::from_origin(
+                    &servo_url::ServoUrl::parse(site).unwrap().origin(),
+                ),
+                cross_site: true,
+            };
+            group
+                .browser
+                .core_thread
+                .send(CoreResourceMsg::SetNetworkWorkerContext(
+                    token,
+                    Some(owner),
+                    Some(reply),
+                ))
+                .unwrap();
+            ready.recv().unwrap();
+            token
+        };
+        let a = bind(&public, "https://first.example");
+        let same_partition = bind(&public, "https://first.example");
+        let b = bind(&public, "https://second.example");
+        let isolated = bind(&private, "https://first.example");
+        let blob = uuid::Uuid::new_v4();
+        public
+            .content
+            .core_thread
+            .send(CoreResourceMsg::ClientFileManager(
+                BlobClient::Worker(a),
+                FileManagerThreadMsg::PromoteMemory(
+                    blob,
+                    BlobBuf {
+                        filename: None,
+                        type_string: "text/plain".into(),
+                        size: 1,
+                        bytes: vec![1],
+                    },
+                    true,
+                    origin.clone(),
+                ),
+            ))
+            .unwrap();
+        let claim = |group: &net_traits::BrowserResourceThreads, token, claimed_origin| {
+            let (reply, received) = generic_channel::channel().unwrap();
+            group
+                .content
+                .core_thread
+                .send(CoreResourceMsg::ClientFileManager(
+                    BlobClient::Worker(token),
+                    FileManagerThreadMsg::GetTokenForFile(blob, claimed_origin, reply),
+                ))
+                .unwrap();
+            received.recv().unwrap()
+        };
+        for (group, source, claimed_origin, available) in [
+            (&public, a, origin.clone(), true),
+            (&public, same_partition, origin.clone(), true),
+            (&public, b, origin.clone(), false),
+            (&private, isolated, origin.clone(), false),
+            (&public, a, servo_url::ImmutableOrigin::new_opaque(), false),
+        ] {
+            let result = claim(group, source, claimed_origin);
+            assert_eq!(result.token.is_some(), available);
+            if let Some(token) = result.token {
+                result
+                    .revoke_sender
+                    .send(CoreResourceMsg::RevokeTokenForFile(
+                        net_traits::BlobTokenRevocationRequest {
+                            blob_id: blob,
+                            token,
+                        },
+                    ))
+                    .unwrap();
+            }
+        }
+        let (reply, ready) = generic_channel::channel().unwrap();
+        public
+            .browser
+            .core_thread
+            .send(CoreResourceMsg::SetNetworkWorkerContext(
+                a,
+                None,
+                Some(reply),
+            ))
+            .unwrap();
+        ready.recv().unwrap();
+        assert!(
+            claim(&public, same_partition, origin.clone())
+                .token
+                .is_none()
+        );
+        assert!(claim(&public, a, origin).token.is_none());
+    }
+    let (reply, stored) = generic_channel::channel().unwrap();
+    let metadata_token = net_traits::request::PageMetadataToken::issue();
+    let (ready, granted) = generic_channel::channel().unwrap();
+    public
+        .browser
+        .core_thread
+        .send(CoreResourceMsg::SetNetworkDocumentContext(
+            net_traits::request::NetworkDocumentToken::issue(),
+            None,
+            Some((metadata_token, ready)),
+        ))
+        .unwrap();
+    let grant = granted.recv().unwrap().unwrap();
+    assert_eq!(grant.page_metadata_token, metadata_token);
+    assert!(grant.token.is_none());
+    assert!(!grant.allows_browser_internals);
+    public
+        .browser
+        .core_thread
+        .send(CoreResourceMsg::GetCookieStringForUrl(
+            legacy.clone(),
+            reply,
+            net_traits::CookieSource::HTTP,
+        ))
+        .unwrap();
+    assert_eq!(stored.recv().unwrap().as_deref(), Some("keep=v"));
+    let child = servo_url::ServoUrl::parse("https://shop.example.co.uk/").unwrap();
+    let (reply, stored) = generic_channel::channel().unwrap();
+    public
+        .browser
+        .core_thread
+        .send(CoreResourceMsg::GetCookieStringForUrl(
+            child.clone(),
+            reply,
+            net_traits::CookieSource::HTTP,
+        ))
+        .unwrap();
+    assert_eq!(stored.recv().unwrap().as_deref(), Some("scoped=ok"));
+    // HTTP navigation is started by the browser. An ordinary Fetch listener must still
+    // receive both terminal notifications when it supplies this mode.
+    let request = RequestBuilder::new(
+        None,
+        net_traits::blob_url_store::UrlWithBlobClaim::from_url_without_having_claimed_blob(
+            url.clone(),
+        ),
+        Referrer::NoReferrer,
+    )
+    .mode(net_traits::request::RequestMode::Navigate);
+    let id = request.id;
+    let (reply, responses) = GenericCallback::new_blocking().unwrap();
+    let responses = responses.route_preserving_errors();
+    public
+        .content
+        .core_thread
+        .send(Fetch(
+            Box::new(request),
+            FetchChannels::ResponseMsg(reply, None),
+        ))
+        .unwrap();
+    assert!(
+        matches!(responses.recv_timeout(Duration::from_secs(5)), Ok(Ok(FetchResponseMsg::ProcessResponse(actual, Err(_)))) if actual == id)
+    );
+    assert!(
+        matches!(responses.recv_timeout(Duration::from_secs(5)), Ok(Ok(FetchResponseMsg::ProcessResponseEOF(actual, Err(_), _))) if actual == id)
+    );
+    for (group, value) in [(&public, "regular"), (&private, "private")] {
+        let cookie = cookie::Cookie::build(("profile", value))
+            .permanent()
+            .build();
+        group.browser.set_cookie_for_url_sync(
+            url.clone(),
+            cookie,
+            net_traits::CookieSource::NonHTTP,
+        );
+    }
+    for (group, expected) in [(&public, "profile=regular"), (&private, "profile=private")] {
+        let (reply, denied) = generic_channel::channel().unwrap();
+        group
+            .content
+            .core_thread
+            .send(CoreResourceMsg::GetCacheEntries(reply))
+            .unwrap();
+        assert!(matches!(
+            denied.try_recv_timeout(Duration::from_secs(5)),
+            Err(generic_channel::TryReceiveError::ReceiveError(
+                generic_channel::ReceiveError::Disconnected
+            ))
+        ));
+        assert!(group.browser.cache_entries().is_empty());
+        let (reply, denied) = generic_channel::channel().unwrap();
+        group
+            .content
+            .core_thread
+            .send(CoreResourceMsg::GetCookieStringForUrl(
+                url.clone(),
+                reply,
+                net_traits::CookieSource::NonHTTP,
+            ))
+            .unwrap();
+        assert!(matches!(
+            denied.try_recv_timeout(Duration::from_secs(5)),
+            Err(generic_channel::TryReceiveError::ReceiveError(
+                generic_channel::ReceiveError::Disconnected
+            ))
+        ));
+        let (reply, allowed) = generic_channel::channel().unwrap();
+        group
+            .browser
+            .core_thread
+            .send(CoreResourceMsg::GetCookieStringForUrl(
+                url.clone(),
+                reply,
+                net_traits::CookieSource::NonHTTP,
+            ))
+            .unwrap();
+        assert_eq!(allowed.recv().unwrap().as_deref(), Some(expected));
+    }
+    let session_url = servo_url::ServoUrl::parse("https://session-only.example/").unwrap();
+    public.browser.set_cookie_for_url_sync(
+        session_url.clone(),
+        cookie::Cookie::new("transient", "session-marker"),
+        net_traits::CookieSource::HTTP,
+    );
+    let (reply, stored) = generic_channel::channel().unwrap();
+    public
+        .browser
+        .core_thread
+        .send(CoreResourceMsg::GetCookieStringForUrl(
+            session_url,
+            reply,
+            net_traits::CookieSource::HTTP,
+        ))
+        .unwrap();
+    assert_eq!(
+        stored.recv().unwrap().as_deref(),
+        Some("transient=session-marker")
+    );
+    let cookie_file = temporary_directory.path().join("cookie_jar.json");
+    let before = std::fs::read(&cookie_file).unwrap();
+    private.browser.clear_cookies().unwrap();
+    assert_eq!(std::fs::read(&cookie_file).unwrap(), before);
+
+    let erase = servo_url::ServoUrl::parse("https://erase.example/").unwrap();
+    public.browser.set_cookie_for_url_sync(
+        erase.clone(),
+        cookie::Cookie::build(("target", "delete-marker"))
+            .permanent()
+            .build(),
+        net_traits::CookieSource::HTTP,
+    );
+    public
+        .browser
+        .clear_cookies_for_sites(&["unrelated.example"])
+        .unwrap();
+    let saved = std::fs::read_to_string(&cookie_file).unwrap();
+    assert!(saved.contains("delete-marker") && !saved.contains("session-marker"));
+    let previous = temporary_directory.path().join("previous.json");
+    std::fs::rename(&cookie_file, &previous).unwrap();
+    std::fs::create_dir(&cookie_file).unwrap();
+    assert_eq!(
+        public.browser.clear_cookies_for_sites(&["erase.example"]),
+        Err(net_traits::SiteDataError::Storage)
+    );
+    std::fs::remove_dir(&cookie_file).unwrap();
+    std::fs::rename(previous, &cookie_file).unwrap();
+    public
+        .browser
+        .clear_cookies_for_sites(&["erase.example"])
+        .unwrap();
+    let mut reopened: net::cookie_storage::CookieStorage =
+        servo_base::read_bounded_json(std::fs::File::open(&cookie_file).unwrap(), u64::MAX)
+            .unwrap();
+    assert!(
+        reopened
+            .cookies_for_url(&erase, net_traits::CookieSource::HTTP)
+            .is_none()
+    );
+    assert_eq!(
+        reopened
+            .cookies_for_url(&url, net_traits::CookieSource::HTTP)
+            .as_deref(),
+        Some("profile=regular")
+    );
+    let session = servo_url::ServoUrl::parse("https://session-only.example/").unwrap();
+    assert!(
+        public
+            .browser
+            .cookies_for_url(session, net_traits::CookieSource::HTTP)
+            .iter()
+            .any(|cookie| cookie.value() == "session-marker")
+    );
+    private
+        .browser
+        .core_thread
+        .send(CoreResourceMsg::Exit(sender))
+        .unwrap();
     receiver.recv().unwrap();
+    let saved =
+        std::fs::read_to_string(temporary_directory.path().join("cookie_jar.json")).unwrap();
+    for absent in [
+        "session-marker",
+        "session-only.example",
+        "oldsession",
+        "missing_expiry",
+        "expired=v",
+        "oversized=",
+        "clash=",
+        "suffix=invalid",
+        "__SeCuRe-old",
+        "__Http-old",
+        "__Host-old",
+    ] {
+        assert!(
+            !saved.contains(absent),
+            "unexpected cookie data in the saved profile"
+        );
+    }
+    let Ok(mut persisted) = servo_base::read_json_from_file::<net::cookie_storage::CookieStorage>(
+        temporary_directory.path(),
+        "cookie_jar.json",
+    ) else {
+        panic!("expected the ordinary profile cookie jar after shutdown");
+    };
+    assert_eq!(
+        persisted
+            .cookies_for_url(&child, net_traits::CookieSource::HTTP)
+            .as_deref(),
+        Some("scoped=ok")
+    );
+    assert_eq!(
+        persisted
+            .cookies_for_url(&url, net_traits::CookieSource::NonHTTP)
+            .as_deref(),
+        Some("profile=regular")
+    );
+    assert_eq!(
+        persisted
+            .cookies_for_url(&legacy, net_traits::CookieSource::HTTP)
+            .as_deref(),
+        Some("keep=v")
+    );
     // Workaround for https://github.com/servo/servo/issues/32912
     #[cfg(windows)]
     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -190,7 +711,7 @@ fn test_parse_hostsfile_with_end_of_line_whitespace() {
 fn test_backpressure_end_to_end() {
     let frames: Vec<Bytes> = vec!["foo", "bar", "baz", "qux"]
         .into_iter()
-        .map(|s| Bytes::from(s))
+        .map(Bytes::from)
         .collect();
     let (_server, url) =
         make_server(move |_, res| *res.body_mut() = make_frame_body(frames.clone()));
@@ -206,7 +727,7 @@ fn test_backpressure_end_to_end() {
         None,
         ProfilerChan(Some(tx)),
         MemProfilerChan(mtx),
-        create_generic_embedder_proxy(),
+        permission_for_test_listener(|_| {}),
         temporary_directory_path.clone(),
         temporary_directory_path,
         CACertificates::Default,
@@ -214,17 +735,24 @@ fn test_backpressure_end_to_end() {
         std::sync::Arc::new(ProtocolRegistry::default()),
     );
 
-    let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
-        .method(Method::GET)
-        .destination(Destination::Document)
-        .origin(url.clone().origin())
-        .pipeline_id(Some(TEST_PIPELINE_ID))
-        .policy_container(Default::default())
-        .backpressure_mode(BackpressureMode::Controlled { initial_bytes });
+    let request = RequestBuilder::new(
+        Some(servo_base::id::TEST_WEBVIEW_ID),
+        url.clone(),
+        Referrer::NoReferrer,
+    )
+    .method(Method::GET)
+    .destination(Destination::Document)
+    .origin(url.clone().origin())
+    .pipeline_id(Some(TEST_PIPELINE_ID))
+    .policy_container(Default::default())
+    .backpressure_mode(BackpressureMode::Controlled { initial_bytes });
 
     let (cbtx, cbrx) = GenericCallback::new_blocking().unwrap();
     resource_thread
-        .send(Fetch(request, FetchChannels::ResponseMsg(cbtx)))
+        .send(Fetch(
+            Box::new(request),
+            FetchChannels::ResponseMsg(cbtx, None),
+        ))
         .unwrap();
 
     let mut bytes_received = 0;
@@ -269,4 +797,627 @@ fn test_backpressure_end_to_end() {
             _ => {},
         }
     }
+}
+
+#[test]
+fn ordinary_content_fetch_requires_a_live_client_before_contacting_the_server() {
+    use net_traits::CookieSource;
+    use net_traits::pub_domains::Site;
+    use net_traits::request::{
+        CacheMode, CredentialsMode, InsecureRequestsPolicy, NetworkClientContext,
+        NetworkWorkerToken, Origin, RequestClient,
+    };
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let (written, observed) = crossbeam_channel::unbounded();
+    let (redirect_seen, pause) = crossbeam_channel::bounded(1);
+    let (resume, revoked) = crossbeam_channel::bounded(1);
+    let (server, base) = net::test_util::make_server_with_listener(listener, move |req, res| {
+        let phase = req.uri().query().unwrap().to_owned();
+        let cookie = req
+            .headers()
+            .get(http::header::COOKIE)
+            .map(|value| value.to_str().unwrap().to_owned());
+        let header = |name: http::HeaderName| {
+            req.headers()
+                .get(name)
+                .map(|v| v.to_str().unwrap().to_owned())
+        };
+        written
+            .send((
+                phase.clone(),
+                cookie,
+                header(http::header::ORIGIN),
+                header(http::header::REFERER),
+            ))
+            .unwrap();
+        if phase == "redirect" {
+            redirect_seen.send(()).unwrap();
+            revoked.recv_timeout(Duration::from_secs(15)).unwrap();
+            *res.status_mut() = http::StatusCode::FOUND;
+            res.headers_mut()
+                .insert(http::header::LOCATION, "/observe?next".parse().unwrap());
+        }
+        res.headers_mut().insert(
+            http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            "*".parse().unwrap(),
+        );
+        res.headers_mut().insert(
+            http::header::SET_COOKIE,
+            format!("received={phase}; Path=/status; SameSite=Strict")
+                .parse()
+                .unwrap(),
+        );
+    });
+    let profile = TempDir::new().unwrap();
+    let (tx, _rx) = generic_channel::channel().unwrap();
+    let (mtx, _mrx) = generic_channel::channel().unwrap();
+    let delayed = Arc::new(std::sync::Mutex::new(None));
+    let await_permission = delayed.clone();
+    let (permission_seen, pending_permission) = crossbeam_channel::bounded(1);
+    let (allow, permission_resumed) = crossbeam_channel::bounded(1);
+    let (net, _private) = new_core_resource_channels(
+        None,
+        ProfilerChan(Some(tx)),
+        MemProfilerChan(mtx),
+        permission_for_test_listener(move |query| {
+            if *await_permission.lock().unwrap() == Some(query.request) {
+                permission_seen.send(()).unwrap();
+                permission_resumed
+                    .recv_timeout(Duration::from_secs(15))
+                    .unwrap();
+            }
+        }),
+        profile.path().into(),
+        profile.path().into(),
+        CACertificates::Default,
+        false,
+        Arc::new(ProtocolRegistry::default()),
+    );
+    let base = base.url();
+    let origin = base.origin();
+    let site = Site::from_origin(&origin);
+    let owner = NetworkWorkerToken::issue();
+    net.browser.set_cookie_for_url_sync(
+        base.clone(),
+        cookie::Cookie::parse("session=fixture; Path=/observe; HttpOnly; SameSite=Strict").unwrap(),
+        CookieSource::HTTP,
+    );
+    let client = RequestClient {
+        network_worker_token: Some(owner),
+        network_document_token: None,
+        preloaded_resources: Default::default(),
+        policy_container: Default::default(),
+        origin: Origin::Origin(origin.clone()),
+        is_nested_browsing_context: false,
+        insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+        upgrade_insecure_navigations_set: Default::default(),
+        has_trustworthy_ancestor_origin: true,
+        network_partition_key: Some(site.clone()),
+    };
+    let mut opaque_worker = client.clone();
+    opaque_worker.origin = Origin::Origin(servo_url::ImmutableOrigin::new_opaque());
+    for (phase, provided, expected) in [
+        ("missing", None, None),
+        ("abandoned", Some(client.clone()), None),
+        ("active", Some(client.clone()), Some("active")),
+        ("opaque", Some(opaque_worker), Some("active")),
+        ("permission", Some(client.clone()), Some("active")),
+        ("redirect", Some(client.clone()), Some("active")),
+        ("revoked", Some(client), Some("active")),
+    ] {
+        let (ready, received) = generic_channel::channel().unwrap();
+        let received = (phase != "abandoned").then_some(received);
+        let context = (phase != "missing" && phase != "revoked").then(|| NetworkClientContext {
+            origin: origin.clone(),
+            top_level_site: site.clone(),
+            cross_site: false,
+        });
+        net.browser
+            .core_thread
+            .send(CoreResourceMsg::SetNetworkWorkerContext(
+                owner,
+                context,
+                Some(ready),
+            ))
+            .unwrap();
+        if let Some(received) = received {
+            received.recv().unwrap();
+        } else {
+            // Wait for the network thread to finish processing the abandoned registration.
+            let _ = net.browser.cache_entries();
+        }
+        let url = base.join(&format!("/observe?{phase}")).unwrap();
+        let mut request = RequestBuilder::new(
+            Some(servo_base::id::TEST_WEBVIEW_ID),
+            net_traits::blob_url_store::UrlWithBlobClaim::new(url, None),
+            Referrer::NoReferrer,
+        )
+        .origin(origin.clone())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .credentials_mode(CredentialsMode::Include)
+        .cache_mode(CacheMode::NoStore);
+        if phase == "opaque" {
+            request.mode = net_traits::request::RequestMode::CorsMode;
+            request.origin = provided.as_ref().unwrap().origin.clone();
+            request.referrer = Referrer::ReferrerUrl(base.clone());
+        }
+        if phase == "permission" {
+            *delayed.lock().unwrap() = Some(request.id);
+        }
+        request.client = provided;
+        let (notify, events) = GenericCallback::new_blocking().unwrap();
+        let events = events.route_preserving_errors();
+        net.content
+            .core_thread
+            .send(Fetch(
+                Box::new(request),
+                FetchChannels::ResponseMsg(notify, None),
+            ))
+            .unwrap();
+        if matches!(phase, "redirect" | "permission") {
+            let pending = if phase == "redirect" {
+                &pause
+            } else {
+                &pending_permission
+            };
+            pending.recv_timeout(Duration::from_secs(15)).unwrap();
+            let (ready, received) = generic_channel::channel().unwrap();
+            net.browser
+                .core_thread
+                .send(CoreResourceMsg::SetNetworkWorkerContext(
+                    owner,
+                    None,
+                    Some(ready),
+                ))
+                .unwrap();
+            received.recv().unwrap();
+            let proceed = if phase == "redirect" { &resume } else { &allow };
+            proceed.send(()).unwrap();
+        }
+        let success = matches!(phase, "active" | "opaque");
+        let mut received_headers = false;
+        loop {
+            match events
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap()
+                .unwrap()
+            {
+                FetchResponseMsg::ProcessResponse(_, result) => {
+                    assert_eq!(result.is_ok(), success, "{phase}");
+                    received_headers = true;
+                },
+                FetchResponseMsg::ProcessResponseChunk(..) => assert!(success),
+                FetchResponseMsg::ProcessResponseEOF(_, result, _) => {
+                    assert!(received_headers);
+                    assert_eq!(result.is_ok(), success, "{phase}");
+                    break;
+                },
+                _ => {},
+            }
+        }
+        if success || phase == "redirect" {
+            let (seen, cookie, wire_origin, referrer) =
+                observed.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(seen, phase);
+            if phase == "opaque" {
+                assert!(cookie.is_none());
+                assert_eq!(wire_origin.as_deref(), Some("null"));
+                assert!(referrer.is_none());
+            } else {
+                assert_eq!(cookie.as_deref(), Some("session=fixture"));
+            }
+        }
+        assert!(observed.is_empty(), "{phase}");
+        let stored = net
+            .browser
+            .cookies_for_url(base.join("/status").unwrap(), CookieSource::HTTP);
+        assert_eq!(
+            stored
+                .iter()
+                .find(|cookie| cookie.name() == "received")
+                .map(|cookie| cookie.value()),
+            expected
+        );
+    }
+    server.close();
+    let (done, reply) = generic_channel::oneshot().unwrap();
+    net.browser
+        .core_thread
+        .send(CoreResourceMsg::Exit(done))
+        .unwrap();
+    reply.recv().unwrap();
+}
+
+#[test]
+fn tls_response_and_request_use_only_the_workers_current_cookie_partition() {
+    use net_traits::pub_domains::Site;
+    use net_traits::request::{
+        CacheMode, CredentialsMode, InsecureRequestsPolicy, NetworkClientContext,
+        NetworkWorkerToken, Origin, RequestClient,
+    };
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let (capture, wire) = crossbeam_channel::unbounded();
+    let (server, base) =
+        net::test_util::make_ssl_server_with_listener(listener, move |req, res| {
+            capture
+                .send(
+                    req.headers()
+                        .get(http::header::COOKIE)
+                        .map(|v| v.to_str().unwrap().to_owned()),
+                )
+                .unwrap();
+            if let Some(value) = req.uri().query() {
+                res.headers_mut().append(
+                    http::header::SET_COOKIE,
+                    format!("id={value}; Secure; HttpOnly; SameSite=None; Partitioned; Path=/")
+                        .parse()
+                        .unwrap(),
+                );
+            }
+        });
+    let mut url = base.url();
+    url.as_mut_url().set_scheme("https").unwrap();
+    let origin = url.origin();
+    let profile = TempDir::new().unwrap();
+    let (tx, _rx) = generic_channel::channel().unwrap();
+    let (mtx, _mrx) = generic_channel::channel().unwrap();
+    let (net, _) = new_core_resource_channels(
+        None,
+        ProfilerChan(Some(tx)),
+        MemProfilerChan(mtx),
+        permission_for_test_listener(|_| {}),
+        profile.path().into(),
+        profile.path().into(),
+        CACertificates::Default,
+        true,
+        Arc::new(ProtocolRegistry::default()),
+    );
+    let first = Site::from_origin(
+        &servo_url::ServoUrl::parse("https://first.test")
+            .unwrap()
+            .origin(),
+    );
+    let second = Site::from_origin(
+        &servo_url::ServoUrl::parse("https://second.test")
+            .unwrap()
+            .origin(),
+    );
+    let workers = [
+        (NetworkWorkerToken::issue(), first),
+        (NetworkWorkerToken::issue(), second),
+    ];
+    for (token, site) in &workers {
+        let (ready, done) = generic_channel::channel().unwrap();
+        net.browser
+            .core_thread
+            .send(CoreResourceMsg::SetNetworkWorkerContext(
+                *token,
+                Some(NetworkClientContext {
+                    origin: origin.clone(),
+                    top_level_site: site.clone(),
+                    cross_site: true,
+                }),
+                Some(ready),
+            ))
+            .unwrap();
+        done.recv().unwrap();
+    }
+    for (which, query, expected) in [
+        (0, Some("one"), None),
+        (1, Some("two"), None),
+        (0, None, Some("id=one")),
+        (1, None, Some("id=two")),
+    ] {
+        let (token, site) = &workers[which];
+        let mut target = url.clone();
+        target.as_mut_url().set_query(query);
+        let client = RequestClient {
+            network_worker_token: Some(*token),
+            network_document_token: None,
+            preloaded_resources: Default::default(),
+            policy_container: Default::default(),
+            origin: Origin::Origin(origin.clone()),
+            is_nested_browsing_context: false,
+            insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+            upgrade_insecure_navigations_set: Default::default(),
+            has_trustworthy_ancestor_origin: true,
+            network_partition_key: Some(site.clone()),
+        };
+        let request = RequestBuilder::new(
+            Some(servo_base::id::TEST_WEBVIEW_ID),
+            net_traits::blob_url_store::UrlWithBlobClaim::new(target, None),
+            Referrer::NoReferrer,
+        )
+        .client(client)
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .credentials_mode(CredentialsMode::Include)
+        .cache_mode(CacheMode::NoStore);
+        let (notify, events) = GenericCallback::new_blocking().unwrap();
+        let events = events.route_preserving_errors();
+        net.content
+            .core_thread
+            .send(Fetch(
+                Box::new(request),
+                FetchChannels::ResponseMsg(notify, None),
+            ))
+            .unwrap();
+        loop {
+            if let FetchResponseMsg::ProcessResponseEOF(_, result, _) = events
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap()
+                .unwrap()
+            {
+                result.unwrap();
+                break;
+            }
+        }
+        assert_eq!(
+            wire.recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .as_deref(),
+            expected
+        );
+    }
+    assert!(
+        net.browser
+            .cookies_for_url(url, net_traits::CookieSource::HTTP)
+            .is_empty()
+    );
+    server.close();
+    let (done, received) = generic_channel::oneshot().unwrap();
+    net.browser
+        .core_thread
+        .send(CoreResourceMsg::Exit(done))
+        .unwrap();
+    received.recv().unwrap();
+}
+
+#[test]
+fn websocket_handshake_uses_client_origin_and_one_host_with_port() {
+    check_websocket_cookies(false, false);
+}
+
+#[test]
+fn websocket_handshake_observes_the_registered_cross_site_ancestor() {
+    check_websocket_cookies(true, false);
+}
+
+#[test]
+fn websocket_cookies_follow_the_worker_manager_after_its_document_is_revoked() {
+    check_websocket_cookies(false, true);
+    check_websocket_cookies(true, true);
+}
+
+fn check_websocket_cookies(cross_site: bool, worker: bool) {
+    use std::net::TcpListener;
+
+    use net_traits::blob_url_store::UrlWithBlobClaim;
+    use net_traits::request::{
+        CredentialsMode, InsecureRequestsPolicy, Origin, RequestClient, RequestMode,
+    };
+    use net_traits::{
+        CookieAsyncResponse, CookieData, CookieSource, CookieStoreContext, WebSocketDomAction,
+        WebSocketNetworkEvent,
+    };
+    use servo_url::ServoUrl;
+    use tungstenite::handshake::server::{
+        Callback, ErrorResponse, Request as Handshake, Response as Reply,
+    };
+
+    struct CheckHeaders {
+        host: String,
+        cross_site: bool,
+    }
+
+    impl Callback for CheckHeaders {
+        fn on_request(
+            self,
+            request: &Handshake,
+            mut response: Reply,
+        ) -> Result<Reply, ErrorResponse> {
+            let headers = request.headers();
+            assert_eq!(headers["origin"], "http://127.0.0.1:8080");
+            assert_eq!(headers["host"], self.host);
+            for name in [
+                "host",
+                "origin",
+                "connection",
+                "upgrade",
+                "sec-websocket-key",
+                "sec-websocket-version",
+            ] {
+                assert_eq!(headers.get_all(name).iter().count(), 1, "{name}");
+            }
+            assert_eq!(headers["sec-websocket-protocol"], "chat,Chat");
+            if self.cross_site {
+                assert!(!headers.contains_key(http::header::COOKIE));
+            } else {
+                assert_eq!(headers.get_all(http::header::COOKIE).iter().count(), 1);
+                assert_eq!(headers[http::header::COOKIE], "initial=from-jar");
+            }
+            for value in ["handshake=one; Path=/", "handshake=two; Path=/"] {
+                response
+                    .headers_mut()
+                    .append(http::header::SET_COOKIE, value.parse().unwrap());
+            }
+            response
+                .headers_mut()
+                .insert("sec-websocket-protocol", "chat".parse().unwrap());
+            Ok(response)
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let url = ServoUrl::parse(&format!("ws://{host}/updates")).unwrap();
+    let origin = ServoUrl::parse("http://127.0.0.1:8080").unwrap().origin();
+    let http_url = ServoUrl::parse(&format!("http://{host}/updates")).unwrap();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let _socket = tungstenite::accept_hdr(stream, CheckHeaders { host, cross_site }).unwrap();
+    });
+    let profile = TempDir::new().unwrap();
+    let (tx, _rx) = generic_channel::channel().unwrap();
+    let (mtx, _mrx) = generic_channel::channel().unwrap();
+    let (net, _private) = new_core_resource_channels(
+        None,
+        ProfilerChan(Some(tx)),
+        MemProfilerChan(mtx),
+        permission_for_test_listener(|_| {}),
+        profile.path().into(),
+        profile.path().into(),
+        CACertificates::Default,
+        false,
+        Arc::new(ProtocolRegistry::default()),
+    );
+    let token = net_traits::request::NetworkDocumentToken::issue();
+    let site = net_traits::pub_domains::Site::from_origin(&origin);
+    let context = net_traits::request::NetworkClientContext {
+        origin: origin.clone(),
+        top_level_site: site.clone(),
+        cross_site,
+    };
+    let worker_token = worker.then(net_traits::request::NetworkWorkerToken::issue);
+    net.browser
+        .core_thread
+        .send(CoreResourceMsg::SetNetworkDocumentContext(
+            token,
+            Some(net_traits::request::NetworkDocumentContext {
+                file_navigation: None,
+                internal_document_url: None,
+                allows_browser_internals: false,
+                webview: servo_base::id::TEST_WEBVIEW_ID,
+                pipeline: TEST_PIPELINE_ID,
+                client: context.clone(),
+            }),
+            None,
+        ))
+        .unwrap();
+    if let Some(worker_token) = worker_token {
+        net.browser
+            .core_thread
+            .send(CoreResourceMsg::SetNetworkWorkerContext(
+                worker_token,
+                Some(context),
+                None,
+            ))
+            .unwrap();
+        net.browser
+            .core_thread
+            .send(CoreResourceMsg::RevokeDocumentResources(token))
+            .unwrap();
+    }
+    net.browser.set_cookie_for_url_sync(
+        http_url.clone(),
+        cookie::Cookie::new("initial", "from-jar"),
+        CookieSource::HTTP,
+    );
+    let (changes_tx, changes_rx) = crossbeam_channel::unbounded();
+    let listener = GenericCallback::new(move |reply| {
+        if let Ok(CookieAsyncResponse {
+            data: CookieData::Change(updates),
+        }) = reply
+        {
+            for update in updates {
+                let _ = changes_tx.send((update.name, update.value));
+            }
+        }
+    })
+    .unwrap();
+    let (registered, confirmed) = generic_channel::channel().unwrap();
+    net.browser
+        .core_thread
+        .send(CoreResourceMsg::NewCookieListener(
+            CookieStoreContext {
+                top_level_site: site.clone(),
+                creation_url: http_url.clone(),
+                change_url: http_url.clone(),
+                document: Some(net_traits::request::NetworkDocumentToken::issue()),
+                cross_site: false,
+            },
+            listener,
+            registered,
+        ))
+        .unwrap();
+    let _subscription = confirmed.recv().unwrap();
+    let request = RequestBuilder::new(
+        Some(servo_base::id::TEST_WEBVIEW_ID),
+        UrlWithBlobClaim::new(url.clone(), None),
+        Referrer::NoReferrer,
+    )
+    .pipeline_id(Some(TEST_PIPELINE_ID))
+    .client(RequestClient {
+        network_worker_token: worker_token,
+        network_document_token: (!worker).then_some(token),
+        preloaded_resources: Default::default(),
+        policy_container: Default::default(),
+        origin: Origin::Origin(origin),
+        is_nested_browsing_context: false,
+        insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+        upgrade_insecure_navigations_set: Default::default(),
+        has_trustworthy_ancestor_origin: false,
+        network_partition_key: Some(site),
+    })
+    .mode(RequestMode::WebSocket {
+        protocols: vec!["chat".into(), "Chat".into()],
+        original_url: url.clone(),
+    })
+    // Only Net supplies the opening HTTP URL and its response tainting.
+    .url_list(vec![UrlWithBlobClaim::new(url, None)])
+    .response_tainting(net_traits::request::ResponseTainting::Opaque)
+    .credentials_mode(CredentialsMode::Include)
+    .policy_container(Default::default());
+    let (events, received) = crossbeam_channel::unbounded();
+    let event_sender = profile_traits::generic_callback::GenericCallback::new(move |event| {
+        let _ = events.send(event.unwrap());
+    })
+    .unwrap();
+    let (action, action_receiver) = generic_channel::lazy_callback::<WebSocketDomAction>();
+    net.content
+        .core_thread
+        .send(Fetch(
+            Box::new(request),
+            FetchChannels::WebSocket {
+                event_sender,
+                action_receiver,
+            },
+        ))
+        .unwrap();
+    assert!(
+        matches!(received.recv_timeout(Duration::from_secs(30)).unwrap(), WebSocketNetworkEvent::ConnectionEstablished { protocol_in_use: Some(protocol) } if protocol == "chat")
+    );
+    assert_eq!(
+        net.browser
+            .cookies_for_url(http_url, CookieSource::HTTP)
+            .iter()
+            .any(|c| c.name() == "handshake" && c.value() == "two"),
+        !cross_site,
+    );
+    if cross_site {
+        assert!(changes_rx.try_recv().is_err());
+    } else {
+        for expected in ["one", "two"] {
+            let (name, value) = changes_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(name, "handshake");
+            assert_eq!(value.as_deref(), Some(expected));
+        }
+    }
+    drop(action);
+    server.join().unwrap();
+    let (finished, done) = generic_channel::oneshot().unwrap();
+    net.browser
+        .core_thread
+        .send(CoreResourceMsg::Exit(finished))
+        .unwrap();
+    done.recv().unwrap();
+    assert!(matches!(
+        changes_rx.recv_timeout(Duration::from_millis(500)),
+        Err(crossbeam_channel::RecvTimeoutError::Timeout
+            | crossbeam_channel::RecvTimeoutError::Disconnected)
+    ));
 }

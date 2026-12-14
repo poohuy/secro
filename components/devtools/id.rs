@@ -168,12 +168,12 @@ mod test {
         );
         test_sequential_id_assignment!(
             DevtoolsBrowsingContextId,
-            || BrowsingContextId::new(),
+            BrowsingContextId::new,
             |id_map: &mut IdMap, id| id_map.browsing_context_id(id)
         );
         test_sequential_id_assignment!(
             DevtoolsOuterWindowId,
-            || PipelineId::new(),
+            PipelineId::new,
             |id_map: &mut IdMap, id| id_map.outer_window_id(id)
         );
     }

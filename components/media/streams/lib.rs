@@ -17,6 +17,8 @@ pub trait MediaStream: Any + Send {
     fn as_mut_any(&mut self) -> &mut dyn Any;
     fn set_id(&mut self, id: registry::MediaStreamId);
     fn ty(&self) -> MediaStreamType;
+    /// Releases the physical input owned by a capture source.
+    fn stop_capture(&mut self) {}
 }
 
 /// A MediaSocket is a way for a backend to represent a

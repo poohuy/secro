@@ -12,7 +12,7 @@ use embedder_traits::resources::{self, Resource, ResourceBytes};
 use fst::{Map, MapBuilder};
 use headers::{HeaderMapExt, StrictTransportSecurity};
 use http::HeaderMap;
-use log::{debug, error, info};
+use log::{debug, error};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::IncludeSubdomains;
@@ -166,7 +166,6 @@ impl HstsPreloadList {
 impl HstsList {
     pub fn is_host_secure(&self, host: &str) -> bool {
         if PRELOAD_LIST_ENTRIES.is_host_secure(host) {
-            info!("{host} is in the preload list");
             return true;
         }
 
@@ -271,12 +270,6 @@ impl HstsList {
             if let Some(entry) =
                 HstsEntry::new(host.to_owned(), include_subdomains, Some(header.max_age()))
             {
-                info!("adding host {} to the strict transport security list", host);
-                info!("- max-age {}", header.max_age().as_secs());
-                if header.include_subdomains() {
-                    info!("- includeSubdomains");
-                }
-
                 self.push(entry);
             }
         }

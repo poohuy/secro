@@ -8,7 +8,6 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
 use log::warn;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericCallback, GenericSender, SendError, SendResult};
-use tokio::sync::mpsc::UnboundedSender as TokioSender;
 use tokio::sync::oneshot::Sender as TokioOneshotSender;
 
 use crate::ServoError;
@@ -21,6 +20,15 @@ pub(crate) struct ServoErrorSender {
 }
 
 impl ServoErrorSender {
+    pub(crate) fn raise_resource_response_error(&self, error: std::io::Error) {
+        if let Err(error) = self
+            .sender
+            .send(ServoError::WebResourceResponseFailed(error))
+        {
+            warn!("Failed to send Servo error: {error:?}");
+        }
+    }
+
     pub(crate) fn raise_response_send_error(&self, error: SendError) {
         if let Err(error) = self.sender.send(ServoError::ResponseFailedToSend(error)) {
             warn!("Failed to send Servo error: {error:?}");
@@ -79,13 +87,6 @@ impl<T: for<'de> Deserialize<'de> + Serialize + Send + 'static> AbstractSender
     type Message = T;
     fn send(&self, value: T) -> SendResult {
         GenericCallback::send(self, value)
-    }
-}
-
-impl<T> AbstractSender for TokioSender<T> {
-    type Message = T;
-    fn send(&self, value: T) -> SendResult {
-        TokioSender::send(self, value).map_err(|_| SendError::Disconnected)
     }
 }
 

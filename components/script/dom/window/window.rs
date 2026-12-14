@@ -4,7 +4,6 @@
 
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
-use std::borrow::ToOwned;
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
@@ -35,12 +34,14 @@ use html5ever::LocalName;
 use js::context::{JSContext, NoGC};
 use js::conversions::ToJSValConvertible;
 use js::glue::DumpJSStack;
-use js::jsapi::{
-    GCReason, GetObjectRealmOrNull, JSContext as RawJSContext, JSObject, SetRealmPrincipals,
-};
+#[cfg(feature = "testbinding")]
+use js::jsapi::GCReason;
+use js::jsapi::{GetObjectRealmOrNull, JSContext as RawJSContext, JSObject, SetRealmPrincipals};
 use js::jsval::{NullValue, UndefinedValue};
 use js::realm::{AutoRealm, CurrentRealm};
-use js::rust::wrappers2::{JS_GC, JS_MaybeGC};
+#[cfg(feature = "testbinding")]
+use js::rust::wrappers2::JS_GC;
+use js::rust::wrappers2::JS_MaybeGC;
 use js::rust::{
     CustomAutoRooterGuard, HandleObject, HandleValue, MutableHandleObject, MutableHandleValue,
 };
@@ -66,7 +67,9 @@ use paint_api::{CrossProcessPaintApi, PinchZoomInfos};
 use profile_traits::generic_channel as ProfiledGenericChannel;
 use profile_traits::mem::ProfilerChan as MemProfilerChan;
 use profile_traits::time::ProfilerChan as TimeProfilerChan;
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+#[cfg(feature = "devtools")]
+use rustc_hash::FxHashSet;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use script_bindings::cell::{DomRefCell, Ref};
 use script_bindings::codegen::GenericBindings::ElementBinding::ScrollLogicalPosition;
 use script_bindings::dom::UnrootedDom;
@@ -83,7 +86,9 @@ use selectors::parser::is_css2_pseudo_element;
 use servo_arc::Arc as ServoArc;
 use servo_base::Epoch;
 use servo_base::cross_process_instant::CrossProcessInstant;
-use servo_base::generic_channel::{self, GenericCallback, GenericSender};
+#[cfg(feature = "devtools")]
+use servo_base::generic_channel::GenericCallback;
+use servo_base::generic_channel::{self, GenericSender};
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 use servo_base::text::{Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
 #[cfg(feature = "bluetooth")]
@@ -97,7 +102,6 @@ use servo_constellation_traits::{
 };
 use servo_geometry::DeviceIndependentIntRect;
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
-use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::WebStorageType;
 use style::dom::OpaqueNode;
 use style::error_reporting::{ContextualParseError, ParseErrorReporter};
@@ -108,6 +112,7 @@ use style::str::HTML_SPACE_CHARACTERS;
 use style::stylesheets::{Origin as StyleOrigin, UrlExtraData};
 use style_traits::CSSPixel;
 use stylo_atoms::Atom;
+#[cfg(feature = "testbinding")]
 use time::Duration as TimeDuration;
 use webrender_api::ExternalScrollId;
 use webrender_api::units::{
@@ -579,6 +584,9 @@ impl Window {
 
     fn clear_js_runtime_common(&self) {
         self.stop_geolocation_watches();
+        if let Some(navigator) = self.navigator.get() {
+            navigator.stop_media_capture();
+        }
         self.as_global_scope()
             .remove_web_messaging_and_dedicated_workers_infra();
         self.current_state.set(WindowState::Zombie);
@@ -1072,50 +1080,51 @@ impl Window {
     pub(crate) fn request_client(&self, no_gc: Option<&NoGC>) -> RequestClient {
         // Step 1.2.2. If global is a Window object and global’s navigable is not null,
         // then set request’s traversable for user prompts to global’s navigable’s traversable navigable.
-        let (
-            preloaded_resources,
-            insecure_requests_policy,
-            has_trustworthy_ancestor_origin,
-            policy_container,
-            origin,
-            network_partition_key,
-        ) = if let Some(no_gc) = no_gc {
-            let document = self.document_unrooted(no_gc);
+        if let Some(no_gc) = no_gc {
+            self.document_request_client(&self.document_unrooted(no_gc), true)
+        } else {
+            self.document_request_client(&self.Document(), true)
+        }
+    }
+
+    /// A worker's script fetch inherits the creator's settings without borrowing its preloads.
+    pub(crate) fn worker_script_request_client(&self) -> RequestClient {
+        self.document_request_client(&self.Document(), false)
+    }
+
+    fn document_request_client(
+        &self,
+        document: &Document,
+        include_page_resources: bool,
+    ) -> RequestClient {
+        let (preloaded_resources, network_partition_key) = if include_page_resources {
             (
                 document.preloaded_resources().clone(),
-                document.insecure_requests_policy(),
-                document.has_trustworthy_ancestor_or_current_origin(),
-                document.policy_container().clone(),
-                document.origin().clone(),
                 document.determine_the_network_partition_key(),
             )
         } else {
-            let document = self.Document();
-            (
-                document.preloaded_resources().clone(),
-                document.insecure_requests_policy(),
-                document.has_trustworthy_ancestor_or_current_origin(),
-                document.policy_container().clone(),
-                document.origin().clone(),
-                document.determine_the_network_partition_key(),
-            )
+            // The constellation supplies the worker partition after validating the client.
+            (Default::default(), None)
         };
         RequestClient {
+            network_worker_token: None,
+            network_document_token: document.network_document_token(),
             preloaded_resources,
-            policy_container,
-            origin: Origin::Origin(origin.immutable().clone()),
+            policy_container: document.policy_container().clone(),
+            origin: Origin::Origin(document.origin().immutable().clone()),
             is_nested_browsing_context: !self.is_top_level(),
-            insecure_requests_policy,
+            insecure_requests_policy: document.insecure_requests_policy(),
             upgrade_insecure_navigations_set: self
                 .as_global_scope()
                 .upgrade_insecure_navigations_set()
                 .clone(),
-            has_trustworthy_ancestor_origin,
+            has_trustworthy_ancestor_origin: document.has_trustworthy_ancestor_or_current_origin(),
             network_partition_key,
         }
     }
 
     #[expect(unsafe_code)]
+    #[cfg(feature = "testbinding")]
     pub(crate) fn gc(&self, cx: &mut JSContext) {
         unsafe { JS_GC(cx, GCReason::API) };
     }
@@ -1612,9 +1621,9 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
             let is_auxiliary = window_proxy.is_auxiliary();
 
             // https://html.spec.whatwg.org/multipage/#script-closable
-            let is_script_closable = (self.is_top_level() && history_length == 1) ||
-                is_auxiliary ||
-                pref!(dom_allow_scripts_to_close_windows);
+            let is_script_closable = (self.is_top_level() && history_length == 1)
+                || is_auxiliary
+                || pref!(dom_allow_scripts_to_close_windows);
 
             // TODO: rest of Step 3:
             // Is the incumbent settings object's responsible browsing context familiar with current?
@@ -2069,8 +2078,8 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
                 iframe
                     .browsing_context_id()
                     .as_ref()
-                    .map(BrowsingContextId::to_string) ==
-                    Some(browsing_context_id.to_string())
+                    .map(BrowsingContextId::to_string)
+                    == Some(browsing_context_id.to_string())
             })
             .and_then(|iframe| iframe.GetContentWindow())
     }
@@ -2515,10 +2524,10 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
                     return true;
                 }
                 match type_ {
-                    HTMLElementTypeId::HTMLEmbedElement |
-                    HTMLElementTypeId::HTMLFormElement |
-                    HTMLElementTypeId::HTMLImageElement |
-                    HTMLElementTypeId::HTMLObjectElement => {
+                    HTMLElementTypeId::HTMLEmbedElement
+                    | HTMLElementTypeId::HTMLFormElement
+                    | HTMLElementTypeId::HTMLImageElement
+                    | HTMLElementTypeId::HTMLObjectElement => {
                         elem.get_name().as_ref() == Some(&self.name)
                     },
                     _ => false,
@@ -2783,6 +2792,7 @@ impl Window {
 
     /// Prepares to tick animations and then does a reflow which also advances the
     /// layout animation clock.
+    #[cfg(feature = "testbinding")]
     pub(crate) fn advance_animation_clock(&self, no_gc: &NoGC, delta: TimeDuration) {
         self.Document()
             .advance_animation_timeline_for_testing(delta);
@@ -2825,8 +2835,8 @@ impl Window {
         // layouts (for queries and scrolling) are not blocked, as they do not display
         // anything and script expects the layout to be up-to-date after they run.
         let pipeline_id = self.pipeline_id();
-        if reflow_goal == ReflowGoal::UpdateTheRendering &&
-            self.layout_blocker.get().layout_blocked()
+        if reflow_goal == ReflowGoal::UpdateTheRendering
+            && self.layout_blocker.get().layout_blocked()
         {
             debug!("Suppressing pre-load-event reflow pipeline {pipeline_id}");
             return Default::default();
@@ -2857,8 +2867,8 @@ impl Window {
             // If the viewport changed and viewport units were used, all nodes need
             // to be restyled, because we currently do not track which ones rely on
             // viewport units.
-            if restyle_reason.contains(RestyleReason::ViewportChanged) &&
-                self.layout().device().used_viewport_size()
+            if restyle_reason.contains(RestyleReason::ViewportChanged)
+                && self.layout().device().used_viewport_size()
             {
                 document.dirty_all_nodes(cx.no_gc());
             }
@@ -2923,10 +2933,10 @@ impl Window {
             animations: document.animation_manager().sets(),
             animating_images: document.animation_manager().animating_images(),
             highlighted_dom_node: document.highlighted_dom_node().map(|node| node.to_opaque()),
-            frame_focused: self.webview_state().has_system_focus.get() &&
-                document.focus_handler().has_focus(),
-            halt_lcp: self.has_dispatched_scroll_event.get() ||
-                self.has_dispatched_input_event.get(),
+            frame_focused: self.webview_state().has_system_focus.get()
+                && document.focus_handler().has_focus(),
+            halt_lcp: self.has_dispatched_scroll_event.get()
+                || self.has_dispatched_input_event.get(),
             paint_timing_eligible: document.paint_timing_eligible(),
             paint_timing_info: document.paint_timing_info(),
             document_context,
@@ -3004,8 +3014,8 @@ impl Window {
         // See http://testthewebforward.org/docs/reftests.html
         // and https://web-platform-tests.org/writing-tests/crashtest.html
         if document.GetDocumentElement().is_some_and(|elem| {
-            elem.has_class(&atom!("reftest-wait"), CaseSensitivity::CaseSensitive) ||
-                elem.has_class(&Atom::from("test-wait"), CaseSensitivity::CaseSensitive)
+            elem.has_class(&atom!("reftest-wait"), CaseSensitivity::CaseSensitive)
+                || elem.has_class(&Atom::from("test-wait"), CaseSensitivity::CaseSensitive)
         }) {
             return;
         }
@@ -3018,8 +3028,8 @@ impl Window {
             return;
         }
 
-        if !self.pending_layout_images.borrow().is_empty() ||
-            !self.pending_images_for_rasterization.borrow().is_empty()
+        if !self.pending_layout_images.borrow().is_empty()
+            || !self.pending_images_for_rasterization.borrow().is_empty()
         {
             return;
         }
@@ -3578,6 +3588,12 @@ impl Window {
         self.window_proxy.set(Some(window_proxy));
     }
 
+    pub(crate) fn allows_browser_internals(&self) -> bool {
+        self.document
+            .get()
+            .is_some_and(|document| document.allows_browser_internals())
+    }
+
     pub(crate) fn init_document(&self, document: &Document) {
         assert!(
             self.document
@@ -3667,8 +3683,8 @@ impl Window {
     ) {
         // We doesn't need to do anything if the following condition is fulfilled. Since there are no JS listener
         // to fire and we could reconstruct visual viewport from layout viewport in case JS access it.
-        if pinch_zoom_infos.rect == Rect::from_size(self.viewport_details().size) &&
-            self.visual_viewport.get().is_none()
+        if pinch_zoom_infos.rect == Rect::from_size(self.viewport_details().size)
+            && self.visual_viewport.get().is_none()
         {
             return;
         }
@@ -3748,12 +3764,15 @@ impl Window {
     }
 
     pub(crate) fn suspend(&self, cx: &mut JSContext) {
+        if let Some(navigator) = self.navigator.get() {
+            navigator.stop_media_capture();
+        }
         // Suspend timer events.
         self.as_global_scope().suspend();
 
         // Set the window proxy to be a cross-origin window.
         if self.window_proxy().currently_active() == Some(self.global().pipeline_id()) {
-            self.window_proxy().unset_currently_active(cx);
+            self.window_proxy().set_remote_pipeline(cx, None);
         }
 
         // A hint to the JS runtime that now would be a good time to
@@ -3966,8 +3985,8 @@ impl Window {
             fonts.notify_font_face_rules_removed(cx, &changed_web_fonts.removed_font_faces);
         }
 
-        if !changed_web_fonts.removed_font_faces.is_empty() ||
-            changed_web_fonts.cascade_index_of_any_rule_changed
+        if !changed_web_fonts.removed_font_faces.is_empty()
+            || changed_web_fonts.cascade_index_of_any_rule_changed
         {
             // TODO: This should only dirty nodes that are rendered using any of the removed
             // web fonts!
@@ -4162,8 +4181,8 @@ impl Window {
     /// <https://html.spec.whatwg.org/multipage/#sticky-activation>
     pub(crate) fn has_sticky_activation(&self) -> bool {
         // > When the current high resolution time given W is greater than or equal to the last activation timestamp in W, W is said to have sticky activation.
-        UserActivationTimestamp::TimeStamp(CrossProcessInstant::now()) >=
-            self.last_activation_timestamp.get()
+        UserActivationTimestamp::TimeStamp(CrossProcessInstant::now())
+            >= self.last_activation_timestamp.get()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#history-action-activation>
@@ -4179,10 +4198,9 @@ impl Window {
         // > When the current high resolution time given W is greater than or equal to the last activation timestamp in W, and less than the last activation
         // > timestamp in W plus the transient activation duration, then W is said to have transient activation.
         let current_time = CrossProcessInstant::now();
-        UserActivationTimestamp::TimeStamp(current_time) >= self.last_activation_timestamp.get() &&
-            UserActivationTimestamp::TimeStamp(current_time) <
-                self.last_activation_timestamp.get() +
-                    pref!(dom_transient_activation_duration_ms)
+        UserActivationTimestamp::TimeStamp(current_time) >= self.last_activation_timestamp.get()
+            && UserActivationTimestamp::TimeStamp(current_time)
+                < self.last_activation_timestamp.get() + pref!(dom_transient_activation_duration_ms)
     }
 
     pub(crate) fn consume_last_activation_timestamp(&self) {
@@ -4263,7 +4281,6 @@ impl Window {
         layout: Box<dyn Layout>,
         image_cache_sender: Sender<ImageCacheResponseMessage>,
         resource_threads: ResourceThreads,
-        storage_threads: StorageThreads,
         #[cfg(feature = "bluetooth")] bluetooth_thread: GenericSender<BluetoothRequest>,
         mem_profiler_chan: MemProfilerChan,
         time_profiler_chan: TimeProfilerChan,
@@ -4308,7 +4325,6 @@ impl Window {
                 script_to_constellation_sender,
                 embedder_chan,
                 resource_threads,
-                storage_threads,
                 creation_url,
                 Some(top_level_creation_url),
                 #[cfg(feature = "webgpu")]
@@ -4626,10 +4642,10 @@ fn is_named_element_with_name_attribute(elem: &Element) -> bool {
     };
     matches!(
         type_,
-        HTMLElementTypeId::HTMLEmbedElement |
-            HTMLElementTypeId::HTMLFormElement |
-            HTMLElementTypeId::HTMLImageElement |
-            HTMLElementTypeId::HTMLObjectElement
+        HTMLElementTypeId::HTMLEmbedElement
+            | HTMLElementTypeId::HTMLFormElement
+            | HTMLElementTypeId::HTMLImageElement
+            | HTMLElementTypeId::HTMLObjectElement
     )
 }
 

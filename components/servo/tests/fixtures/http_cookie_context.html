@@ -1,0 +1,50 @@
+<!doctype html><meta charset=utf-8><body><script>
+const a = location.protocol + "//127.0.0.1:" + location.port;
+const b = location.protocol + "//localhost:" + location.port;
+function frame(url) {
+    const element = document.createElement("iframe");
+    element.src = url;
+    document.body.append(element);
+    return element;
+}
+async function run() {
+    switch (location.pathname) {
+    case "/root": {
+        await fetch("/first");
+        const blank = document.createElement("iframe");
+        document.body.append(blank);
+        const res = await blank.contentWindow.fetch(a + "/blank");
+        if (!res.ok) throw Error("initial about:blank fetch returned " + res.status);
+        blank.remove();
+        if (!navigator.sendBeacon("/beacon", "fixture")) throw Error("beacon rejected");
+        const middle = frame(b + "/middle");
+        addEventListener("message", async event => {
+            if (event.origin === b && event.source === middle.contentWindow && event.data === "inner done") {
+                await fetch("/last");
+                document.title = "WPT PASS";
+            }
+        });
+        break;
+    }
+    case "/middle": {
+        const inner = frame(a + "/embedded");
+        addEventListener("message", event => {
+            if (event.origin === a && event.source === inner.contentWindow && event.data === "inner done")
+                parent.postMessage(event.data, a);
+        });
+        break;
+    }
+    case "/embedded":
+        await fetch("/inside");
+        parent.postMessage("inner done", b);
+        break;
+    case "/jump":
+        location.replace(a + "/arrived");
+        break;
+    case "/arrived":
+        document.title = "WPT PASS";
+        break;
+    }
+}
+run().catch(error => { document.title = "WPT FAIL " + error; });
+</script>

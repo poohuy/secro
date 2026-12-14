@@ -53,14 +53,62 @@ fn test_path_match() {
 }
 
 #[test]
+fn cookie_domains_are_canonical_and_host_only_identity_is_distinct() {
+    let root = ServoUrl::parse("https://example.co.uk/").unwrap();
+    let child = ServoUrl::parse("https://shop.example.co.uk/").unwrap();
+    let mut jar = CookieStorage::new(10);
+    for source in [CookieSource::HTTP, CookieSource::NonHTTP] {
+        assert!(ServoCookie::from_cookie_string("x=1; Domain=CO.UK", &child, source).is_none());
+        assert!(ServoCookie::from_cookie_string("x=1; Domain=é.co.uk", &child, source).is_none());
+    }
+    let suffix = ServoUrl::parse("https://co.uk/").unwrap();
+    assert!(
+        ServoCookie::from_cookie_string("x=1; Domain=CO.UK", &suffix, CookieSource::HTTP)
+            .unwrap()
+            .host_only
+    );
+    add_cookie_to_storage(&mut jar, &root, "id=root; Path=/; HttpOnly");
+    add_cookie_to_storage(&mut jar, &child, "id=shared; Domain=.EXAMPLE.Co.UK; Path=/");
+    assert_eq!(
+        jar.cookies_for_url(&root, CookieSource::NonHTTP).as_deref(),
+        Some("id=shared")
+    );
+    assert_eq!(
+        jar.cookies_for_url(&child, CookieSource::HTTP).as_deref(),
+        Some("id=shared")
+    );
+    let replacement = ServoCookie::from_cookie_string(
+        "id=updated; Domain=Example.Co.Uk; Path=/",
+        &child,
+        CookieSource::NonHTTP,
+    )
+    .unwrap();
+    assert!(jar.push(replacement, &child, CookieSource::NonHTTP));
+    assert_eq!(
+        jar.cookies_for_url(&root, CookieSource::HTTP).as_deref(),
+        Some("id=root; id=updated")
+    );
+    add_cookie_to_storage(
+        &mut jar,
+        &child,
+        "id=; Domain=example.co.uk; Path=/; Max-Age=0",
+    );
+    assert_eq!(
+        jar.cookies_for_url(&root, CookieSource::HTTP).as_deref(),
+        Some("id=root")
+    );
+    assert_eq!(jar.cookies_for_url(&child, CookieSource::HTTP), None);
+}
+
+#[test]
 fn test_default_path() {
-    assert_eq!(&*ServoCookie::default_path("/foo/bar/baz/"), "/foo/bar/baz");
-    assert_eq!(&*ServoCookie::default_path("/foo/bar/baz"), "/foo/bar");
-    assert_eq!(&*ServoCookie::default_path("/foo/"), "/foo");
-    assert_eq!(&*ServoCookie::default_path("/foo"), "/");
-    assert_eq!(&*ServoCookie::default_path("/"), "/");
-    assert_eq!(&*ServoCookie::default_path(""), "/");
-    assert_eq!(&*ServoCookie::default_path("foo"), "/");
+    assert_eq!(ServoCookie::default_path("/foo/bar/baz/"), "/foo/bar/baz");
+    assert_eq!(ServoCookie::default_path("/foo/bar/baz"), "/foo/bar");
+    assert_eq!(ServoCookie::default_path("/foo/"), "/foo");
+    assert_eq!(ServoCookie::default_path("/foo"), "/");
+    assert_eq!(ServoCookie::default_path("/"), "/");
+    assert_eq!(ServoCookie::default_path(""), "/");
+    assert_eq!(ServoCookie::default_path("foo"), "/");
 }
 
 #[test]
@@ -120,6 +168,121 @@ fn fn_cookie_constructor() {
             .expiry_time
             .is_some_and(|exp| exp < SystemTime::now() + Duration::from_secs(401 * 24 * 60 * 60))
     );
+}
+
+#[test]
+fn cookies_require_their_declared_security_context() {
+    let https = ServoUrl::parse("https://example.com/").unwrap();
+    let http = ServoUrl::parse("http://example.com/").unwrap();
+    for source in [CookieSource::HTTP, CookieSource::NonHTTP] {
+        for (value, url, accepted) in [
+            ("a=b; SameSite=None", &https, false),
+            ("a=b; SameSite=None; Secure", &https, true),
+            ("a=b; SameSite=None; Secure", &http, false),
+            ("a=b; SameSite=Lax", &http, true),
+            ("a=b; Partitioned; Secure", &https, false),
+            ("a=b; Partitioned", &http, false),
+        ] {
+            assert_eq!(
+                ServoCookie::from_cookie_string(value, url, source).is_some(),
+                accepted
+            );
+        }
+        let hostless = ServoUrl::parse("file:///example").unwrap();
+        assert!(ServoCookie::from_cookie_string("a=b", &hostless, source).is_none());
+    }
+}
+
+#[test]
+fn stored_cookies_respect_octet_limits_and_control_character_rules() {
+    let url = ServoUrl::parse("https://example.com/").expect("cookie origin");
+    for source in [CookieSource::HTTP, CookieSource::NonHTTP] {
+        // A two-byte UTF-8 name leaves exactly 4094 octets for the value.
+        for (size, valid) in [(4094, true), (4095, false)] {
+            let value = "x".repeat(size);
+            let text = format!("ñ={value}; Path=/; Secure");
+            assert_eq!(
+                ServoCookie::from_cookie_string(&text, &url, source).is_some(),
+                valid
+            );
+            let structured = cookie::Cookie::new("ñ", value);
+            assert_eq!(
+                ServoCookie::new_wrapped(structured, &url, source).is_some(),
+                valid
+            );
+        }
+        assert!(ServoCookie::from_cookie_string("id=v; note=x\u{7f}", &url, source).is_none());
+        assert!(ServoCookie::from_cookie_string("id=v;\tPath=/", &url, source).is_some());
+        let structured = cookie::Cookie::new("id", "a\u{1f}b");
+        assert!(ServoCookie::new_wrapped(structured, &url, source).is_none());
+        let expired = cookie::Cookie::build(("id", "expired"))
+            .max_age(time::Duration::MIN)
+            .build();
+        let mut jar = CookieStorage::new(3);
+        let expired = ServoCookie::new_wrapped(expired, &url, source).expect("expired cookie");
+        assert!(jar.push(expired, &url, source));
+        assert!(jar.cookie_site_descriptors().is_empty());
+    }
+}
+
+#[test]
+fn cookie_attributes_use_octet_limits_and_keep_the_name_separate_from_expiry() {
+    let url = ServoUrl::parse("https://sub.example.com/dir/page").unwrap();
+    let parse =
+        |value: &str| ServoCookie::from_cookie_string(value, &url, CookieSource::HTTP).unwrap();
+    assert!(!parse("expires=Wed, 09 Jun 2038 10:18:14 GMT").persistent);
+    let expires = parse("n=v; Expires=Wed, 09 Jun 2021 10:18:14 GMT; Expires=invalid");
+    assert!(expires.expiry_time.unwrap() < SystemTime::now());
+    let boundary = format!("/a{}", "é".repeat(511));
+    assert_eq!(boundary.len(), 1024);
+    assert_eq!(
+        parse(&format!("n=v; Path={boundary}")).cookie.path(),
+        Some(boundary.as_str())
+    );
+    let longer = format!("{boundary}x");
+    for attrs in [
+        format!("Path=/ok; Path={longer}"),
+        format!("Path={longer}; Path=/ok"),
+    ] {
+        assert_eq!(parse(&format!("n=v; {attrs}")).cookie.path(), Some("/ok"));
+    }
+    assert_eq!(
+        parse(&format!("n=v; Path={longer}")).cookie.path(),
+        Some("/dir")
+    );
+    let long_domain = "z".repeat(1025);
+    let cookie = parse(&format!("n=v; Domain=example.com; Domain={long_domain}"));
+    assert!(!cookie.host_only);
+    assert_eq!(cookie.cookie.domain(), Some("example.com"));
+}
+
+#[test]
+fn protected_cookie_prefixes_require_their_original_attributes() {
+    let https = ServoUrl::parse("https://example.com/").unwrap();
+    for (header, accepted_http) in [
+        ("__Http-id=v; Secure; HttpOnly", true),
+        ("__Http-id=v; HttpOnly", false),
+        ("__hTtP-id=v; Secure", false),
+        ("__Host-Http-id=v; Secure; HttpOnly; Path=/", true),
+        ("__Host-Http-id=v; Secure; Path=/", false),
+        (
+            "__Host-Http-id=v; HttpOnly; Secure; Domain=example.com; Path=/",
+            false,
+        ),
+        ("__Host-Http-id=v; HttpOnly; Secure; Path=/nested", false),
+        ("__Host-id=v; Secure; Path=", false),
+        ("__Host-id=v; Secure; Path=relative", false),
+    ] {
+        assert_eq!(
+            ServoCookie::from_cookie_string(header, &https, CookieSource::HTTP).is_some(),
+            accepted_http,
+            "{header}"
+        );
+        assert!(
+            ServoCookie::from_cookie_string(header, &https, CookieSource::NonHTTP).is_none(),
+            "{header}"
+        );
+    }
 }
 
 #[test]
@@ -266,14 +429,13 @@ fn test_insecure_cookies_cannot_evict_secure_cookie() {
     let mut storage = CookieStorage::new(5);
     let secure_url = ServoUrl::parse("https://home.example.org:8888/cookie-parser?0001").unwrap();
     let source = CookieSource::HTTP;
-    let mut cookies = Vec::new();
-
-    cookies.push(cookie::Cookie::parse("foo=bar; Secure; Domain=home.example.org").unwrap());
-    cookies.push(cookie::Cookie::parse("foo2=bar; Secure; Domain=.example.org").unwrap());
-    cookies.push(cookie::Cookie::parse("foo3=bar; Secure; Path=/foo").unwrap());
-    cookies.push(cookie::Cookie::parse("foo4=bar; Secure; Path=/foo/bar").unwrap());
-
-    for bare_cookie in cookies {
+    for header in [
+        "foo=bar; Secure; Domain=home.example.org",
+        "foo2=bar; Secure; Domain=.example.org",
+        "foo3=bar; Secure; Path=/foo",
+        "foo4=bar; Secure; Path=/foo/bar",
+    ] {
+        let bare_cookie = cookie::Cookie::parse(header).unwrap();
         let cookie = ServoCookie::new_wrapped(bare_cookie, &secure_url, source).unwrap();
         storage.push(cookie, &secure_url, source);
     }
@@ -321,14 +483,13 @@ fn test_secure_cookies_eviction() {
     let mut storage = CookieStorage::new(5);
     let url = ServoUrl::parse("https://home.example.org:8888/cookie-parser?0001").unwrap();
     let source = CookieSource::HTTP;
-    let mut cookies = Vec::new();
-
-    cookies.push(cookie::Cookie::parse("foo=bar; Secure; Domain=home.example.org").unwrap());
-    cookies.push(cookie::Cookie::parse("foo2=bar; Secure; Domain=.example.org").unwrap());
-    cookies.push(cookie::Cookie::parse("foo3=bar; Secure; Path=/foo").unwrap());
-    cookies.push(cookie::Cookie::parse("foo4=bar; Secure; Path=/foo/bar").unwrap());
-
-    for bare_cookie in cookies {
+    for header in [
+        "foo=bar; Secure; Domain=home.example.org",
+        "foo2=bar; Secure; Domain=.example.org",
+        "foo3=bar; Secure; Path=/foo",
+        "foo4=bar; Secure; Path=/foo/bar",
+    ] {
+        let bare_cookie = cookie::Cookie::parse(header).unwrap();
         let cookie = ServoCookie::new_wrapped(bare_cookie, &url, source).unwrap();
         storage.push(cookie, &url, source);
     }
@@ -363,14 +524,13 @@ fn test_secure_cookies_eviction_non_http_source() {
     let mut storage = CookieStorage::new(5);
     let url = ServoUrl::parse("https://home.example.org:8888/cookie-parser?0001").unwrap();
     let source = CookieSource::NonHTTP;
-    let mut cookies = Vec::new();
-
-    cookies.push(cookie::Cookie::parse("foo=bar; Secure; Domain=home.example.org").unwrap());
-    cookies.push(cookie::Cookie::parse("foo2=bar; Secure; Domain=.example.org").unwrap());
-    cookies.push(cookie::Cookie::parse("foo3=bar; Secure; Path=/foo").unwrap());
-    cookies.push(cookie::Cookie::parse("foo4=bar; Secure; Path=/foo/bar").unwrap());
-
-    for bare_cookie in cookies {
+    for header in [
+        "foo=bar; Secure; Domain=home.example.org",
+        "foo2=bar; Secure; Domain=.example.org",
+        "foo3=bar; Secure; Path=/foo",
+        "foo4=bar; Secure; Path=/foo/bar",
+    ] {
+        let bare_cookie = cookie::Cookie::parse(header).unwrap();
         let cookie = ServoCookie::new_wrapped(bare_cookie, &url, source).unwrap();
         storage.push(cookie, &url, source);
     }
@@ -417,9 +577,7 @@ fn add_retrieve_cookies(
 
     // Get cookies for the test location
     let url = ServoUrl::parse(final_location).unwrap();
-    storage
-        .cookies_for_url(&url, source)
-        .unwrap_or(String::new())
+    storage.cookies_for_url(&url, source).unwrap_or_default()
 }
 
 #[test]
@@ -567,6 +725,21 @@ fn test_clear_storage_for_url_expires_matching_cookies() {
 }
 
 #[test]
+fn empty_cookie_lookups_and_deletions_leave_no_site_record() {
+    let mut storage = CookieStorage::new(5);
+    let url = ServoUrl::parse("https://unused.example/").unwrap();
+    assert_eq!(storage.cookies_for_url(&url, CookieSource::HTTP), None);
+    assert!(storage.query_cookies(&url, None, false).is_empty());
+    assert!(storage.cookie_site_descriptors().is_empty());
+    add_cookie_to_storage(&mut storage, &url, "cart=; Max-Age=0");
+    assert!(storage.cookie_site_descriptors().is_empty());
+    add_cookie_to_storage(&mut storage, &url, "cart=item");
+    assert_eq!(storage.cookie_site_descriptors().len(), 1);
+    add_cookie_to_storage(&mut storage, &url, "cart=; Max-Age=0");
+    assert!(storage.cookie_site_descriptors().is_empty());
+}
+
+#[test]
 fn test_clear_storage_without_url_clears_everything() {
     let mut storage = CookieStorage::new(5);
     let source = CookieSource::HTTP;
@@ -592,7 +765,7 @@ fn test_delete_cookie_with_name_expires_only_matching_cookie() {
     add_cookie_to_storage(&mut storage, &url, "foo=bar");
     add_cookie_to_storage(&mut storage, &url, "baz=qux");
 
-    storage.delete_cookie_with_name(&url, "foo".to_owned());
+    storage.delete_cookies_for_url(&url, Some("foo"));
 
     storage.remove_expired_cookies_for_url(&url);
     assert_eq!(
@@ -611,7 +784,7 @@ fn test_delete_cookie_with_name_does_not_affect_other_domains() {
     add_cookie_to_storage(&mut storage, &url, "foo=bar");
     add_cookie_to_storage(&mut storage, &other_url, "foo=bar");
 
-    storage.delete_cookie_with_name(&url, "foo".to_owned());
+    storage.delete_cookies_for_url(&url, Some("foo"));
 
     storage.remove_all_expired_cookies();
     assert_eq!(storage.cookies_for_url(&url, source), None);
@@ -619,6 +792,100 @@ fn test_delete_cookie_with_name_does_not_affect_other_domains() {
         storage.cookies_for_url(&other_url, source).as_deref(),
         Some("foo=bar")
     );
+}
+
+#[test]
+fn closing_a_document_revokes_only_its_cookie_store() {
+    use net_traits::request::NetworkDocumentToken;
+    use net_traits::{CookieAsyncResponse, CookieData, CookieStoreContext};
+    use servo_base::generic_channel::GenericCallback;
+    let mut jar = CookieStorage::new(10);
+    let url = ServoUrl::parse("https://shop.example.com/account").unwrap();
+    let first = NetworkDocumentToken::issue();
+    let second = NetworkDocumentToken::issue();
+    let register = |jar: &mut CookieStorage, document| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let listener = GenericCallback::new(move |message| {
+            if let Ok(CookieAsyncResponse {
+                data: CookieData::Closed,
+            }) = message
+            {
+                let _ = tx.send(());
+            }
+        })
+        .unwrap();
+        let token = jar.add_listener(
+            CookieStoreContext {
+                top_level_site: net_traits::pub_domains::Site::from_origin(&url.origin()),
+                creation_url: url.clone(),
+                change_url: url.clone(),
+                document,
+                cross_site: document.is_none(),
+            },
+            listener,
+        );
+        (token, rx)
+    };
+    let (one, closed) = register(&mut jar, Some(first));
+    let (two, _other) = register(&mut jar, Some(second));
+    let (worker, _worker) = register(&mut jar, None);
+    let site = net_traits::pub_domains::Site::from_origin(&url.origin());
+    assert_eq!(
+        jar.query_target(one),
+        Some((
+            url.clone(),
+            net::cookie::CookieAccess::for_script(&site, false)
+        ))
+    );
+    jar.revoke_document(first);
+    closed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(jar.query_target(one), None);
+    assert_eq!(
+        jar.query_target(two),
+        Some((
+            url.clone(),
+            net::cookie::CookieAccess::for_script(&site, false)
+        ))
+    );
+    assert_eq!(
+        jar.query_target(worker),
+        Some((url, net::cookie::CookieAccess::for_script(&site, true)))
+    );
+}
+
+#[test]
+fn webdriver_cookie_deletion_observes_host_path_and_transport() {
+    let item = ServoUrl::parse("http://shop.example.com/items/one").unwrap();
+    let secure = ServoUrl::parse("https://shop.example.com/items/one").unwrap();
+    let sibling = ServoUrl::parse("https://account.example.com/items/one").unwrap();
+    let other_path = ServoUrl::parse("https://shop.example.com/settings").unwrap();
+    for name in [None, Some("session")] {
+        let mut jar = CookieStorage::new(20);
+        add_cookie_to_storage(&mut jar, &item, "session=item; Path=/items; HttpOnly");
+        add_cookie_to_storage(
+            &mut jar,
+            &item,
+            "session=common; Domain=example.com; Path=/",
+        );
+        add_cookie_to_storage(&mut jar, &secure, "secure=test; Path=/; Secure");
+        add_cookie_to_storage(&mut jar, &sibling, "session=sibling; Path=/");
+        add_cookie_to_storage(&mut jar, &other_path, "session=settings; Path=/settings");
+        add_cookie_to_storage(&mut jar, &item, "visible=test; Path=/");
+        jar.delete_cookies_for_url(&item, name);
+        assert_eq!(
+            jar.cookies_for_url(&sibling, CookieSource::HTTP).as_deref(),
+            Some("session=sibling")
+        );
+        let path_cookies = jar
+            .cookies_for_url(&other_path, CookieSource::HTTP)
+            .unwrap();
+        assert!(path_cookies.contains("session=settings"));
+        assert!(path_cookies.contains("secure=test"));
+        assert_eq!(
+            jar.cookies_for_url(&item, CookieSource::HTTP).as_deref(),
+            name.map(|_| "visible=test")
+        );
+    }
 }
 
 #[test]

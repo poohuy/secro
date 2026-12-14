@@ -6,12 +6,10 @@ use std::fs::File;
 use std::io::Read;
 use std::path::PathBuf;
 
-use embedder_traits::{
-    EmbedderControlId, EmbedderControlResponse, FilePickerRequest, FilterPattern,
-};
-use net::async_runtime::init_async_runtime;
+use embedder_traits::{EmbedderControlId, EmbedderControlResponse};
 use net::embedder::NetToEmbedderMsg;
 use net::filemanager_thread::FileManager;
+use net::test_util::ensure_async_runtime;
 use net_traits::blob_url_store::{BlobTokenCommunicator, BlobURLStoreError};
 use net_traits::filemanager_thread::{
     FileManagerThreadError, FileManagerThreadMsg, ReadFileProgress,
@@ -19,17 +17,13 @@ use net_traits::filemanager_thread::{
 use profile_traits::generic_callback::GenericCallback;
 use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
 use servo_base::{Epoch, generic_channel};
-use servo_config::prefs::Preferences;
 use servo_url::ServoUrl;
 
 use crate::create_generic_embedder_proxy_and_receiver;
 
 #[test]
 fn test_filemanager() {
-    let _runtime = init_async_runtime();
-    let mut preferences = Preferences::default();
-    preferences.dom_testing_html_input_element_select_files_enabled = true;
-    servo_config::prefs::set(preferences);
+    ensure_async_runtime();
 
     let (embedder_proxy, embedder_receiver) = create_generic_embedder_proxy_and_receiver();
     let filemanager = FileManager::new(embedder_proxy, BlobTokenCommunicator::stub_for_testing());
@@ -56,17 +50,11 @@ fn test_filemanager() {
             pipeline_id: TEST_PIPELINE_ID,
             index: Epoch(0),
         };
-        let file_picker_request = FilePickerRequest {
-            origin: origin.clone(),
-            current_paths: vec!["tests/test.jpeg".into()],
-            filter_patterns: vec![FilterPattern(".txt".to_string())],
-            allow_select_multiple: false,
-            accept_current_paths_for_testing: true,
-            select_directory: false,
-        };
+        let token = embedder_traits::FileSelectionToken::new_v4();
         filemanager.handle(FileManagerThreadMsg::SelectFiles(
             control_id,
-            file_picker_request,
+            token,
+            origin.clone(),
             callback,
         ));
 
@@ -74,12 +62,13 @@ fn test_filemanager() {
             let message = embedder_receiver
                 .recv()
                 .expect("Should always read message properly");
-            match message {
-                NetToEmbedderMsg::SelectFiles(_, file_picker_request, response_sender) => {
-                    let _ = response_sender.send(Some(file_picker_request.current_paths));
-                    break;
-                },
-                _ => {},
+            if let NetToEmbedderMsg::SelectFiles(_, received, _, response_sender) = message {
+                assert_eq!(received, token);
+                let _ = response_sender.send(Some(embedder_traits::ApprovedFileSelection {
+                    paths: vec!["tests/test.jpeg".into()],
+                    active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                }));
+                break;
             }
         }
 
@@ -103,7 +92,7 @@ fn test_filemanager() {
                 GenericCallback::new_blocking(profile_traits::time::ProfilerChan(None)).unwrap();
             filemanager.handle(FileManagerThreadMsg::ReadFile(
                 tx2,
-                selected.id.clone(),
+                selected.id,
                 origin.clone(),
             ));
 
@@ -142,7 +131,7 @@ fn test_filemanager() {
         {
             let (tx2, rx2) = generic_channel::channel().unwrap();
             filemanager.handle(FileManagerThreadMsg::DecRef(
-                selected.id.clone(),
+                selected.id,
                 origin.clone(),
                 tx2,
             ));
@@ -156,7 +145,7 @@ fn test_filemanager() {
                 GenericCallback::new_blocking(profile_traits::time::ProfilerChan(None)).unwrap();
             filemanager.handle(FileManagerThreadMsg::ReadFile(
                 tx2,
-                selected.id.clone(),
+                selected.id,
                 origin.clone(),
             ));
 
@@ -167,11 +156,7 @@ fn test_filemanager() {
                     BlobURLStoreError::InvalidFileID,
                 )) => {},
                 other => {
-                    assert!(
-                        false,
-                        "Get unexpected response after deleting the id: {:?}",
-                        other
-                    );
+                    panic!("Unexpected response after deleting the file id: {other:?}");
                 },
             }
         }

@@ -23,7 +23,7 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::MessagePortBinding::MessagePortMethods;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use script_bindings::structuredclone::StructuredData;
-use servo_base::id::{MessagePortId, MessagePortIndex};
+use servo_base::id::{MessagePortDataId, MessagePortIndex};
 use servo_constellation_traits::MessagePortImpl;
 
 use crate::dom::bindings::callback::RootedCallback;
@@ -1188,7 +1188,7 @@ impl Transferable for WritableStream {
     type Data = MessagePortImpl;
 
     /// <https://streams.spec.whatwg.org/#ref-for-transfer-steps①>
-    fn transfer(&self, cx: &mut JSContext) -> Fallible<(MessagePortId, MessagePortImpl)> {
+    fn transfer(&self, cx: &mut JSContext) -> Fallible<(MessagePortDataId, MessagePortImpl)> {
         // Step 1. If ! IsWritableStreamLocked(value) is true, throw a
         // "DataCloneError" DOMException.
         if self.is_locked() {
@@ -1231,7 +1231,7 @@ impl Transferable for WritableStream {
     fn transfer_receive(
         cx: &mut JSContext,
         owner: &GlobalScope,
-        id: MessagePortId,
+        id: MessagePortDataId,
         port_impl: MessagePortImpl,
     ) -> Result<DomRoot<Self>, ()> {
         // Their transfer-receiving steps, given dataHolder and value, are:
@@ -1254,7 +1254,7 @@ impl Transferable for WritableStream {
     /// Note: we are relying on the port transfer, so the data returned here are related to the port.
     fn serialized_storage<'a>(
         data: StructuredData<'a, '_>,
-    ) -> &'a mut Option<FxHashMap<MessagePortId, Self::Data>> {
+    ) -> &'a mut Option<FxHashMap<MessagePortDataId, Self::Data>> {
         match data {
             StructuredData::Reader(r) => &mut r.port_impls,
             StructuredData::Writer(w) => &mut w.ports,

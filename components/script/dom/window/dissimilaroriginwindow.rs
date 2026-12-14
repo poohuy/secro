@@ -75,7 +75,6 @@ impl DissimilarOriginWindow {
                 global_to_clone_from.script_to_constellation_sender(),
                 global_to_clone_from.script_to_embedder_chan().clone(),
                 global_to_clone_from.resource_threads().clone(),
-                global_to_clone_from.storage_threads().clone(),
                 global_to_clone_from.creation_url(),
                 global_to_clone_from.top_level_creation_url(),
                 #[cfg(feature = "webgpu")]
@@ -173,8 +172,7 @@ impl DissimilarOriginWindowMethods<crate::DomTypeHolder> for DissimilarOriginWin
 
     /// <https://html.spec.whatwg.org/multipage/#dom-window-closed>
     fn Closed(&self) -> bool {
-        // TODO: Implement x-origin close
-        false
+        self.window_proxy.is_browsing_context_discarded() || self.window_proxy.is_closing()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-window-postmessage>
@@ -264,6 +262,9 @@ impl DissimilarOriginWindow {
         data: StructuredSerializedData,
     ) -> ErrorResult {
         // Step 1.
+        if self.window_proxy.is_browsing_context_discarded() {
+            return Ok(());
+        }
         let target = self.window_proxy.browsing_context_id();
         // Step 2.
         let incumbent = match GlobalScope::incumbent() {
@@ -284,8 +285,6 @@ impl DissimilarOriginWindow {
         };
         let msg = ScriptToConstellationMessage::PostMessage {
             target,
-            source: incumbent.pipeline_id(),
-            source_origin,
             target_origin,
             data,
         };

@@ -2,42 +2,85 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use embedder_traits::ClipboardAccessError;
 use servo_base::generic_channel::GenericCallback;
 
 use crate::WebView;
 
+enum TextReply {
+    Editing(GenericCallback<Result<String, String>>),
+    Async(GenericCallback<Result<String, ClipboardAccessError>>),
+}
+
 pub struct StringRequest {
-    pub(crate) result_sender: GenericCallback<Result<String, String>>,
-    response_sent: bool,
+    result_sender: Option<TextReply>,
+    epoch: Arc<AtomicBool>,
 }
 
 impl StringRequest {
+    pub(crate) fn editing(
+        sender: GenericCallback<Result<String, String>>,
+        epoch: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            result_sender: Some(TextReply::Editing(sender)),
+            epoch,
+        }
+    }
+
+    pub(crate) fn asynchronous(
+        sender: GenericCallback<Result<String, ClipboardAccessError>>,
+        epoch: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            result_sender: Some(TextReply::Async(sender)),
+            epoch,
+        }
+    }
+
+    fn respond(&mut self, result: Result<String, String>) {
+        let current = self.epoch.load(Ordering::Acquire);
+        match self.result_sender.take() {
+            Some(TextReply::Editing(sender)) => {
+                let _ = sender.send(if current {
+                    result
+                } else {
+                    Err("Clipboard access revoked".into())
+                });
+            },
+            Some(TextReply::Async(sender)) => {
+                let _ = sender.send(if current {
+                    result.map_err(|_| ClipboardAccessError::Unavailable)
+                } else {
+                    Err(ClipboardAccessError::NotAllowed)
+                });
+            },
+            None => {},
+        }
+    }
+
     pub fn success(mut self, string: String) {
-        let _ = self.result_sender.send(Ok(string));
-        self.response_sent = true;
+        self.respond(Ok(string));
     }
 
     pub fn failure(mut self, message: String) {
-        let _ = self.result_sender.send(Err(message));
-        self.response_sent = true;
+        self.respond(Err(message));
     }
 }
 
 impl From<GenericCallback<Result<String, String>>> for StringRequest {
-    fn from(result_sender: GenericCallback<Result<String, String>>) -> Self {
-        Self {
-            result_sender,
-            response_sent: false,
-        }
+    fn from(sender: GenericCallback<Result<String, String>>) -> Self {
+        Self::editing(sender, Arc::new(AtomicBool::new(true)))
     }
 }
 
 impl Drop for StringRequest {
     fn drop(&mut self) {
-        if !self.response_sent {
-            let _ = self
-                .result_sender
-                .send(Err("No response sent to request.".into()));
+        if self.result_sender.is_some() {
+            self.respond(Err("No response sent to request.".into()));
         }
     }
 }
@@ -57,6 +100,19 @@ pub trait ClipboardDelegate {
 
     /// A request to set the text contents of the system clipboard to `new_contents`.
     fn set_text(&self, _webview: WebView, _new_contents: String) {}
+
+    /// Read the clipboard for an approved web API request. Embedders can report
+    /// success or failure asynchronously through the request.
+    fn read_text(&self, webview: WebView, request: StringRequest) {
+        self.get_text(webview, request);
+    }
+
+    /// Write text for an approved web API request, reporting whether the
+    /// clipboard accepted the write. An embedder can implement this separately
+    /// from fire-and-forget editing commands.
+    fn write_text(&self, _webview: WebView, _text: String) -> Result<(), String> {
+        Err("Acknowledged clipboard writes are unavailable".into())
+    }
 }
 
 pub(crate) struct DefaultClipboardDelegate;
@@ -72,6 +128,17 @@ impl ClipboardDelegate for DefaultClipboardDelegate {
 
     fn set_text(&self, _webview: WebView, new_contents: String) {
         clipboard::set_text(new_contents);
+    }
+
+    fn read_text(&self, _webview: WebView, request: StringRequest) {
+        match clipboard::read_text() {
+            Ok(text) => request.success(text),
+            Err(error) => request.failure(error),
+        }
+    }
+
+    fn write_text(&self, _webview: WebView, text: String) -> Result<(), String> {
+        clipboard::write_text(&text)
     }
 }
 
@@ -109,10 +176,7 @@ mod fallback_clipboard {
     }
 }
 
-#[cfg(all(
-    feature = "clipboard",
-    not(any(target_os = "android", target_env = "ohos"))
-))]
+#[cfg(feature = "clipboard")]
 mod clipboard {
     use std::sync::OnceLock;
 
@@ -137,6 +201,18 @@ mod clipboard {
         }
     }
 
+    pub(super) fn read_text() -> Result<String, String> {
+        with_shared_clipboard(|clipboard| clipboard.get_text()).or_else(|e| match e {
+            arboard::Error::ContentNotAvailable => Ok(String::new()),
+            _ => Err("System clipboard read failed".into()),
+        })
+    }
+
+    pub(super) fn write_text(text: &str) -> Result<(), String> {
+        with_shared_clipboard(|clipboard| clipboard.set_text(text))
+            .map_err(|_| "System clipboard write failed".into())
+    }
+
     pub(super) fn clear() {
         if with_shared_clipboard(|clipboard| clipboard.clear()).is_err() {
             fallback_clipboard::clear();
@@ -158,50 +234,18 @@ mod clipboard {
     }
 }
 
-#[cfg(all(feature = "clipboard", target_env = "ohos"))]
+#[cfg(not(feature = "clipboard"))]
 mod clipboard {
     use super::StringRequest;
     use crate::clipboard_delegate::fallback_clipboard;
 
-    pub(super) fn clear() {
-        if let Err(error) = ohos_pasteboard::clear() {
-            log::warn!(
-                "OHOS pasteboard clear failed ({error}); using in-memory fallback_clipboard"
-            );
-            fallback_clipboard::clear();
-        }
+    pub(super) fn read_text() -> Result<String, String> {
+        Err("System clipboard unavailable".into())
     }
 
-    pub(super) fn get_text(request: StringRequest) {
-        match ohos_pasteboard::get_text() {
-            Ok(text) => request.success(text),
-            Err(ohos_pasteboard::Error::NoText) => request.success(String::new()),
-            Err(error) => {
-                log::warn!(
-                    "OHOS pasteboard get_text failed ({error}); using in-memory fallback_clipboard"
-                );
-                fallback_clipboard::get_text(request);
-            },
-        }
+    pub(super) fn write_text(_text: &str) -> Result<(), String> {
+        Err("System clipboard unavailable".into())
     }
-
-    pub(super) fn set_text(new_contents: String) {
-        if let Err(error) = ohos_pasteboard::set_text(&new_contents) {
-            log::warn!(
-                "OHOS pasteboard set_text failed ({error}); using in-memory fallback_clipboard"
-            );
-            fallback_clipboard::set_text(new_contents);
-        }
-    }
-}
-
-#[cfg(any(
-    not(feature = "clipboard"),
-    all(feature = "clipboard", target_os = "android")
-))]
-mod clipboard {
-    use super::StringRequest;
-    use crate::clipboard_delegate::fallback_clipboard;
 
     pub(super) fn clear() {
         fallback_clipboard::clear();

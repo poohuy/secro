@@ -1769,12 +1769,15 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
             return self.base.webgl_error(InvalidOperation);
         };
 
-        let dst_elem_size = dst_buffer.get_array_type().byte_size().unwrap();
+        let Some(dst_elem_size) = dst_buffer.get_array_type().byte_size() else {
+            return self.base.webgl_error(InvalidOperation);
+        };
         let dst_elem_count = dst_buffer.len() / dst_elem_size;
         let dst_elem_offset = dst_elem_offset as usize;
-        let dst_byte_offset = dst_elem_offset * dst_elem_size;
-
-        if src_byte_offset < 0 || dst_byte_offset > dst_buffer.len() {
+        let Ok(src_byte_offset) = usize::try_from(src_byte_offset) else {
+            return self.base.webgl_error(InvalidValue);
+        };
+        if dst_elem_offset > dst_elem_count {
             return self.base.webgl_error(InvalidValue);
         }
 
@@ -1786,13 +1789,18 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         if copy_count == 0 {
             return;
         }
+        if copy_count > dst_elem_count - dst_elem_offset {
+            return self.base.webgl_error(InvalidValue);
+        }
+        let dst_byte_offset = dst_elem_offset * dst_elem_size;
         let copy_bytes = copy_count * dst_elem_size;
 
         // TODO(mmatyas): Transform Feedback
 
-        let src_byte_offset = src_byte_offset as usize;
-        if src_byte_offset + copy_bytes > bound_buffer.capacity() ||
-            dst_byte_offset + copy_bytes > dst_buffer.len()
+        if src_byte_offset > bound_buffer.capacity() ||
+            copy_bytes > bound_buffer.capacity() - src_byte_offset ||
+            i32::try_from(src_byte_offset).is_err() ||
+            i32::try_from(copy_bytes).is_err()
         {
             return self.base.webgl_error(InvalidValue);
         }
@@ -1804,10 +1812,20 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
             copy_bytes,
             sender,
         ));
-        let data = receiver.recv().unwrap();
+        let Ok(Some(data)) = receiver.recv() else {
+            return self.base.webgl_error(InvalidOperation);
+        };
         let dst_end = dst_byte_offset + copy_bytes;
-        let dst_buffer = dst_buffer.as_mut_slice_safe(cx.no_gc()).unwrap_or(&mut []);
-        dst_buffer[dst_byte_offset..dst_end].copy_from_slice(&data);
+        let Some(destination) = dst_buffer
+            .as_mut_slice_safe(cx.no_gc())
+            .and_then(|slice| slice.get_mut(dst_byte_offset..dst_end))
+        else {
+            return self.base.webgl_error(InvalidOperation);
+        };
+        if data.len() != destination.len() {
+            return self.base.webgl_error(InvalidOperation);
+        }
+        destination.copy_from_slice(&data);
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.6>

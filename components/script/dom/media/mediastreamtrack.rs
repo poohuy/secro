@@ -18,6 +18,11 @@ use crate::dom::globalscope::GlobalScope;
 pub(crate) struct MediaStreamTrack {
     eventtarget: EventTarget,
     #[no_trace]
+    #[ignore_malloc_size_of = "Shared backend capture source"]
+    capture: std::cell::RefCell<Option<servo_media::streams::CaptureTrack>>,
+    stopped: std::cell::Cell<bool>,
+    track_id: [u8; 16],
+    #[no_trace]
     id: MediaStreamId,
     #[no_trace]
     ty: MediaStreamType,
@@ -28,6 +33,9 @@ impl MediaStreamTrack {
         MediaStreamTrack {
             eventtarget: EventTarget::new_inherited(),
             id,
+            capture: Default::default(),
+            stopped: Default::default(),
+            track_id: *uuid::Uuid::new_v4().as_bytes(),
             ty,
         }
     }
@@ -45,6 +53,27 @@ impl MediaStreamTrack {
         )
     }
 
+    pub(crate) fn for_capture(
+        cx: &mut js::context::JSContext,
+        global: &GlobalScope,
+        source: std::sync::Arc<servo_media::streams::CaptureSource>,
+        ty: MediaStreamType,
+    ) -> DomRoot<MediaStreamTrack> {
+        let track = Self::new(cx, global, source.id(), ty);
+        track
+            .capture
+            .replace(Some(servo_media::streams::CaptureTrack::new(source)));
+        track
+    }
+
+    pub(crate) fn ended(&self) -> bool {
+        self.stopped.get() ||
+            self.capture
+                .borrow()
+                .as_ref()
+                .is_some_and(servo_media::streams::CaptureTrack::ended)
+    }
+
     pub(crate) fn id(&self) -> MediaStreamId {
         self.id
     }
@@ -55,6 +84,25 @@ impl MediaStreamTrack {
 }
 
 impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
+    fn Stop(&self) {
+        self.stopped.set(true);
+        if let Some(capture) = self.capture.borrow().as_ref() {
+            capture.stop();
+        }
+    }
+
+    fn ReadyState(
+        &self,
+    ) -> crate::dom::bindings::codegen::Bindings::MediaStreamTrackBinding::MediaStreamTrackState
+    {
+        use crate::dom::bindings::codegen::Bindings::MediaStreamTrackBinding::MediaStreamTrackState;
+        if self.ended() {
+            MediaStreamTrackState::Ended
+        } else {
+            MediaStreamTrackState::Live
+        }
+    }
+
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-kind>
     fn Kind(&self) -> DOMString {
         match self.ty {
@@ -65,11 +113,14 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-id>
     fn Id(&self) -> DOMString {
-        self.id.id().to_string().into()
+        uuid::Uuid::from_bytes(self.track_id).to_string().into()
     }
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-clone>
     fn Clone(&self, cx: &mut js::context::JSContext) -> DomRoot<MediaStreamTrack> {
-        MediaStreamTrack::new(cx, &self.global(), self.id, self.ty)
+        let track = MediaStreamTrack::new(cx, &self.global(), self.id, self.ty);
+        track.capture.replace(self.capture.borrow().clone());
+        track.stopped.set(self.stopped.get());
+        track
     }
 }

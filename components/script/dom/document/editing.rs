@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use embedder_traits::{
-    ClipboardAction, EditingAction, EditingDirection, EditingMotion, EmbedderMsg, InputEventResult,
-    ModifySelection, MouseButton,
+    ClipboardAction, ClipboardEdit, EditingAction, EditingDirection, EditingMotion,
+    InputEventResult, ModifySelection, MouseButton,
 };
 use js::context::{JSContext, NoGC};
 use keyboard_types::{
@@ -144,10 +144,7 @@ impl Document {
                     // Implementations should create alternate text/html and text/plain
                     // clipboard formats when content in a web page is selected.
                     if let Some(selection) = editing_context.selection_content(cx) {
-                        self.send_to_embedder(EmbedderMsg::SetClipboardText(
-                            self.webview_id(),
-                            selection,
-                        ));
+                        self.clipboard_edit(ClipboardEdit::Write(selection));
                     }
                     // Step 3.2. Fire a clipboard event named clipboardchange
                     self.fire_clipboard_event(cx, &event_target, ClipboardEventType::Change);
@@ -169,10 +166,7 @@ impl Document {
                         // Step 3.1.1. Copy the selected contents, if any, to the clipboard.
                         // Implementations should create alternate text/html and text/plain
                         // clipboard formats when content in a web page is selected.
-                        self.send_to_embedder(EmbedderMsg::SetClipboardText(
-                            self.webview_id(),
-                            selection,
-                        ));
+                        self.clipboard_edit(ClipboardEdit::Write(selection));
 
                         // Step 3.1.2. Remove the contents of the selection from the document
                         // and collapse the selection.
@@ -288,12 +282,12 @@ impl Document {
                 drag_data_store.set_mode(Mode::ReadWrite);
             },
             ClipboardEventType::Paste => {
-                let (callback, receiver) =
-                    GenericCallback::new_blocking().expect("Could not create callback");
-                self.send_to_embedder(EmbedderMsg::GetClipboardText(self.webview_id(), callback));
-                let text_contents = receiver
-                    .recv()
-                    .map(Result::unwrap_or_default)
+                let text_contents = GenericCallback::new_blocking()
+                    .ok()
+                    .and_then(|(callback, receiver)| {
+                        self.clipboard_edit(ClipboardEdit::Read(callback));
+                        receiver.recv().ok()?.ok()
+                    })
                     .unwrap_or_default();
 
                 // Step 7.1.1
@@ -340,39 +334,28 @@ impl Document {
         DomRoot::from(clipboard_event)
     }
 
+    pub(crate) fn clipboard_edit(&self, edit: ClipboardEdit) {
+        let _ = self
+            .window()
+            .as_global_scope()
+            .script_to_constellation_chan()
+            .send(servo_constellation_traits::ScriptToConstellationMessage::EditClipboard(edit));
+    }
+
     /// <https://www.w3.org/TR/clipboard-apis/#write-content-to-the-clipboard>
     fn write_content_to_the_clipboard(&self, drag_data_store: &DragDataStore) {
-        // Step 1
-        if drag_data_store.list_len() > 0 {
-            // Step 1.1 Clear the clipboard.
-            self.send_to_embedder(EmbedderMsg::ClearClipboard(self.webview_id()));
-            // Step 1.2
-            for item in drag_data_store.iter_item_list() {
-                match item {
-                    Kind::Text { data, .. } => {
-                        // Step 1.2.1.1 Ensure encoding is correct per OS and locale conventions
-                        // Step 1.2.1.2 Normalize line endings according to platform conventions
-                        // Step 1.2.1.3
-                        self.send_to_embedder(EmbedderMsg::SetClipboardText(
-                            self.webview_id(),
-                            data.to_string(),
-                        ));
-                    },
-                    Kind::File { .. } => {
-                        // Step 1.2.2 If data is of a type listed in the mandatory data types list, then
-                        // Step 1.2.2.1 Place part on clipboard with the appropriate OS clipboard format description
-                        // Step 1.2.3 Else this is left to the implementation
-                    },
-                }
-            }
-        } else {
-            // Step 2.1
-            if drag_data_store.clear_was_called {
-                // Step 2.1.1 If types-to-clear list is empty, clear the clipboard
-                self.send_to_embedder(EmbedderMsg::ClearClipboard(self.webview_id()));
-                // Step 2.1.2 Else remove the types in the list from the clipboard
-                // As of now this can't be done with Arboard, and it's possible that will be removed from the spec
-            }
+        // Only plain text is implemented. Replace it atomically in one native
+        // operation so a failed copy cannot erase the existing clipboard.
+        if let Some(text) = drag_data_store
+            .iter_item_list()
+            .find_map(|item| match item {
+                Kind::Text { data, type_ } if type_.str() == "text/plain" => Some(data.to_string()),
+                _ => None,
+            })
+        {
+            self.clipboard_edit(ClipboardEdit::Write(text));
+        } else if drag_data_store.list_len() == 0 && drag_data_store.clear_was_called {
+            self.clipboard_edit(ClipboardEdit::Clear);
         }
     }
 
@@ -815,18 +798,12 @@ impl EditingContext {
 pub(crate) fn editing_action_from_keyboard_event(
     event: &KeyboardTypesEvent,
 ) -> Option<EditingAction> {
+    if let Some(action) = ClipboardAction::from_keyboard(event) {
+        return Some(EditingAction::Clipboard(action));
+    }
     let mut modifiers = event.modifiers;
     if let Some(action) = ShortcutMatcher::new(event.state, event.key.clone(), modifiers)
         .shortcut(CMD_OR_CONTROL, 'A', || Some(EditingAction::SelectAll))
-        .shortcut(CMD_OR_CONTROL, 'C', || {
-            Some(EditingAction::Clipboard(ClipboardAction::Copy))
-        })
-        .shortcut(CMD_OR_CONTROL, 'X', || {
-            Some(EditingAction::Clipboard(ClipboardAction::Cut))
-        })
-        .shortcut(CMD_OR_CONTROL, 'V', || {
-            Some(EditingAction::Clipboard(ClipboardAction::Paste))
-        })
         // TODO: Figure out if the bit about Option+Enter works and whether or not this
         //       ends up providing the correct behavior on Mac. (i.e. whether or not
         //       Shift should be accepted in addition to Option.)

@@ -6,10 +6,13 @@
 //! view of a script thread. When an `EventLoop` is dropped, an `ExitScriptThread`
 //! message is sent to the script thread, asking it to shut down.
 
+use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
-use background_hang_monitor_api::{BackgroundHangMonitorControlMsg, HangAlert};
+use background_hang_monitor_api::BackgroundHangMonitorControlMsg;
+#[cfg(feature = "multiprocess")]
+use background_hang_monitor_api::HangAlert;
 use embedder_traits::ScriptToEmbedderChan;
 #[cfg(feature = "multiprocess")]
 use embedder_traits::resources::ResourceBytes;
@@ -17,8 +20,11 @@ use layout_api::ScriptThreadFactory;
 use log::error;
 use media::WindowGLContext;
 use script_traits::{InitialScriptState, ScriptThreadMessage};
+#[cfg(feature = "multiprocess")]
 use serde::{Deserialize, Serialize};
-use servo_base::generic_channel::{GenericReceiver, GenericSender, SendError};
+#[cfg(feature = "multiprocess")]
+use servo_base::generic_channel::GenericReceiver;
+use servo_base::generic_channel::{GenericSender, SendError};
 use servo_base::id::ScriptEventLoopId;
 #[cfg(feature = "multiprocess")]
 use servo_config::opts::{self, Opts};
@@ -27,9 +33,11 @@ use servo_config::prefs::{self, Preferences};
 use servo_constellation_traits::ServiceWorkerManagerFactory;
 
 use crate::Constellation;
+use crate::constellation::ScriptSource;
 
 /// <https://html.spec.whatwg.org/multipage/#event-loop>
 pub struct EventLoop {
+    pub(crate) group: Rc<RefCell<crate::constellation::BrowsingContextGroup>>,
     script_chan: GenericSender<ScriptThreadMessage>,
     id: ScriptEventLoopId,
     is_private: bool,
@@ -54,6 +62,7 @@ impl EventLoop {
     pub(crate) fn spawn<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory>(
         constellation: &mut Constellation<STF, SWF>,
         is_private: bool,
+        group: Rc<RefCell<crate::constellation::BrowsingContextGroup>>,
     ) -> Result<Rc<Self>, SendError> {
         let (script_chan, script_port) =
             servo_base::generic_channel::channel().expect("Pipeline script chan");
@@ -63,20 +72,17 @@ impl EventLoop {
         let script_to_embedder_sender = ScriptToEmbedderChan::new(embedder_chan, eventloop_waker);
 
         let resource_threads = if is_private {
-            constellation.private_resource_threads.clone()
+            constellation.private_resource_threads.content.clone()
         } else {
-            constellation.public_resource_threads.clone()
-        };
-        let storage_threads = if is_private {
-            constellation.private_storage_threads.clone()
-        } else {
-            constellation.public_storage_threads.clone()
+            constellation.public_resource_threads.content.clone()
         };
 
         let event_loop_id = ScriptEventLoopId::new();
+        let namespace = constellation.next_pipeline_namespace_id();
         let initial_script_state = InitialScriptState {
             id: event_loop_id,
-            script_to_constellation_sender: constellation.script_sender.clone(),
+            script_to_constellation_sender: constellation
+                .script_endpoint(ScriptSource::EventLoop(event_loop_id, namespace))?,
             script_to_embedder_sender,
             namespace_request_sender: constellation.namespace_ipc_sender.clone(),
             #[cfg(feature = "devtools")]
@@ -85,12 +91,17 @@ impl EventLoop {
             bluetooth_sender: constellation.bluetooth_ipc_sender.clone(),
             system_font_service: constellation.system_font_service.to_sender(),
             resource_threads,
-            storage_threads,
-            time_profiler_sender: constellation.time_profiler_chan.clone(),
-            memory_profiler_sender: constellation.mem_profiler_chan.clone(),
+            time_profiler_sender: if is_private {
+                profile_traits::time::ProfilerChan(None)
+            } else {
+                constellation.time_profiler_chan.clone()
+            },
+            memory_profiler_sender: constellation
+                .mem_profiler_chan
+                .reporter_channel(is_private)?,
             constellation_to_script_sender: script_chan,
             constellation_to_script_receiver: script_port,
-            pipeline_namespace_id: constellation.next_pipeline_namespace_id(),
+            pipeline_namespace_id: namespace,
             cross_process_paint_api: constellation.paint_proxy.cross_process_paint_api.clone(),
             #[cfg(feature = "webgl")]
             webgl_chan: constellation
@@ -99,19 +110,19 @@ impl EventLoop {
                 .map(|threads| threads.pipeline()),
             webxr_registry: constellation.webxr_registry.clone(),
             player_context: WindowGLContext::get(),
-            privileged_urls: constellation.privileged_urls.clone(),
             user_contents_for_manager_id: constellation.user_contents_for_manager_id.clone(),
             online: constellation.online(),
         };
 
         #[cfg(feature = "multiprocess")]
         let event_loop = if opts::get().multiprocess {
-            Self::spawn_in_process(constellation, initial_script_state, is_private)?
+            Self::spawn_in_process(constellation, initial_script_state, is_private, group)?
         } else {
-            Self::spawn_in_thread(constellation, initial_script_state, is_private)
+            Self::spawn_in_thread(constellation, initial_script_state, is_private, group)
         };
         #[cfg(not(feature = "multiprocess"))]
-        let event_loop = Self::spawn_in_thread(constellation, initial_script_state, is_private);
+        let event_loop =
+            Self::spawn_in_thread(constellation, initial_script_state, is_private, group);
 
         let event_loop = Rc::new(event_loop);
         constellation.add_event_loop(&event_loop);
@@ -122,6 +133,7 @@ impl EventLoop {
         constellation: &mut Constellation<STF, SWF>,
         initial_script_state: InitialScriptState,
         is_private: bool,
+        group: Rc<RefCell<crate::constellation::BrowsingContextGroup>>,
     ) -> Self {
         let script_chan = initial_script_state.constellation_to_script_sender.clone();
         let id = initial_script_state.id;
@@ -139,6 +151,7 @@ impl EventLoop {
 
         Self {
             script_chan,
+            group,
             id,
             is_private,
             background_hang_monitor_sender: None,
@@ -151,6 +164,7 @@ impl EventLoop {
         constellation: &mut Constellation<STF, SWF>,
         initial_script_state: InitialScriptState,
         is_private: bool,
+        group: Rc<RefCell<crate::constellation::BrowsingContextGroup>>,
     ) -> Result<Self, SendError> {
         let script_chan = initial_script_state.constellation_to_script_sender.clone();
         let id = initial_script_state.id;
@@ -179,6 +193,7 @@ impl EventLoop {
 
         Ok(Self {
             script_chan,
+            group,
             id,
             is_private,
             background_hang_monitor_sender: Some(background_hand_monitor_sender),

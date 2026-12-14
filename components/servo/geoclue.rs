@@ -22,8 +22,7 @@ use log::{debug, error};
 use net::async_runtime;
 use servo_config::pref;
 use zbus::proxy::CacheProperties;
-use zbus::zvariant::OwnedObjectPath;
-use zbus::{Connection, proxy};
+use zbus::{Connection, OwnedObjectPath, proxy};
 
 use crate::geolocation_delegate::{PositionRequest, PositionWatch};
 
@@ -125,7 +124,7 @@ async fn read_position(
     // A Location object is an immutable snapshot that GeoClue discards again, so caching its
     // properties would only add a PropertiesChanged subscription with nothing to report.
     let location = LocationProxy::builder(connection)
-        .path(path)?
+        .path(path)
         .cache_properties(CacheProperties::No)
         .build()
         .await?;
@@ -242,6 +241,10 @@ impl GeoclueTaskState {
                 }
             }
 
+            if self.session.is_none() {
+                updates_stream = None;
+            }
+
             let next_update = async {
                 match updates_stream.as_mut() {
                     Some(stream) => stream.next().await,
@@ -260,8 +263,9 @@ impl GeoclueTaskState {
                 },
                 update = next_update.fuse() => match update {
                     Some(update) => self.handle_update(update).await,
-                    // GeoClue went away.
-                    None => self.close_session().await,
+                    None => self.handle_failure(zbus::Error::Failure(
+                        "GeoClue update stream closed".into(),
+                    )),
                 },
             }
         }
@@ -430,7 +434,7 @@ impl GeoclueTaskState {
         let connection = Connection::system().await?;
         let manager = ManagerProxy::new(&connection).await?;
         let client = ClientProxy::builder(&connection)
-            .path(manager.get_client().await?)?
+            .path(manager.get_client().await?)
             .cache_properties(CacheProperties::No)
             .build()
             .await?;

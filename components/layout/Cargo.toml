@@ -6,7 +6,6 @@ license.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
-repository.workspace = true
 description.workspace = true
 
 [lib]
@@ -16,7 +15,7 @@ test = true
 doctest = false
 
 [features]
-tracing = ["dep:tracing"]
+tracing = ["dep:tracing", "profile_traits/tracing"]
 
 [dependencies]
 accesskit = { workspace = true }

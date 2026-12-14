@@ -752,6 +752,9 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
     /// <https://w3c.github.io/webrtc-pc/#legacy-interface-extensions>
     fn AddStream(&self, stream: &MediaStream) {
         for track in &*stream.get_tracks() {
+            if track.ended() {
+                continue;
+            }
             self.controller
                 .borrow()
                 .as_ref()

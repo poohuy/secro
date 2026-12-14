@@ -20,6 +20,8 @@ use quickcheck::{Arbitrary, Gen};
 
 static PANIC_HOOK_MUTEX: Mutex<()> = Mutex::new(());
 
+type PanicHook = Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send>;
+
 // Suppresses panic messages. Some tests need to fail and we don't want them to spam the console.
 // Note that, because the panic hook is process-wide, tests that are expected to fail might
 // suppress panic messages from other failing tests. To work around this, run failing tests one at
@@ -27,7 +29,7 @@ static PANIC_HOOK_MUTEX: Mutex<()> = Mutex::new(());
 struct PanicMsgSuppressor<'a> {
     #[expect(dead_code)]
     mutex_guard: MutexGuard<'a, ()>,
-    prev_hook: Option<Box<dyn Fn(&PanicHookInfo<'_>) + 'static + Sync + Send>>,
+    prev_hook: Option<PanicHook>,
 }
 
 impl<'a> PanicMsgSuppressor<'a> {
@@ -123,10 +125,10 @@ fn check_node_balance(node: &FloatBandNode) {
         assert!(right.level == node.level || right.level == node.level - 1);
     }
     // 4. The level of every right grandchild is strictly less than that of its grandparent.
-    if let Some(ref right) = node.right.0 {
-        if let Some(ref right_right) = right.right.0 {
-            assert!(right_right.level < node.level);
-        }
+    if let Some(ref right) = node.right.0 &&
+        let Some(ref right_right) = right.right.0
+    {
+        assert!(right_right.level < node.level);
     }
     // 5. Every node of level greater than one has two children.
     if node.level > 1 {
@@ -739,7 +741,9 @@ fn check_floats_rule_10(placement: &FloatPlacement) {
             match this_float.info.clear {
                 Clear::InlineStart => assert_ne!(other_float.info.side, FloatSide::InlineStart),
                 Clear::InlineEnd => assert_ne!(other_float.info.side, FloatSide::InlineEnd),
-                Clear::Both => assert!(false),
+                Clear::Both => {
+                    panic!("float with clearance on both sides overlaps an earlier float")
+                },
                 Clear::None => unreachable!(),
             }
         }

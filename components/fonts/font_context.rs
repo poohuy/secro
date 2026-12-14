@@ -33,7 +33,7 @@ use paint_api::CrossProcessPaintApi;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_arc::Arc as ServoArc;
-use servo_base::id::{PainterId, WebViewId};
+use servo_base::id::{PainterId, PipelineId, WebViewId};
 use servo_config::pref;
 use servo_url::ServoUrl;
 use skrifa::font::Blob;
@@ -198,6 +198,7 @@ pub trait NetworkTimingHandler: Send + std::fmt::Debug + MallocSizeOf {
 /// Document-specific data required to fetch a web font.
 #[derive(Debug, MallocSizeOf)]
 pub struct WebFontDocumentContext {
+    pub pipeline_id: PipelineId,
     #[conditional_malloc_size_of]
     pub policy_container: Arc<PolicyContainer>,
     pub request_client: RequestClient,
@@ -209,6 +210,7 @@ pub struct WebFontDocumentContext {
 impl Clone for WebFontDocumentContext {
     fn clone(&self) -> WebFontDocumentContext {
         Self {
+            pipeline_id: self.pipeline_id,
             policy_container: self.policy_container.clone(),
             request_client: self.request_client.clone(),
             document_url: self.document_url.clone(),
@@ -1453,6 +1455,7 @@ impl RemoteWebFontDownloader {
             Referrer::ReferrerUrl(document_context.document_url.clone()),
         )
         .destination(Destination::Font)
+        .pipeline_id(Some(document_context.pipeline_id))
         .mode(RequestMode::CorsMode)
         .credentials_mode(CredentialsMode::CredentialsSameOrigin)
         .service_workers_mode(ServiceWorkersMode::All)
@@ -1474,7 +1477,6 @@ impl RemoteWebFontDownloader {
         fetch_async(
             &core_resource_thread_clone,
             request,
-            None,
             Box::new(move |response_message| {
                 match downloader.handle_web_font_fetch_message(response_message) {
                     DownloaderResponseResult::InProcess => {},

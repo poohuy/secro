@@ -30,6 +30,7 @@ use crate::dom::bluetooth::Bluetooth;
 #[cfg(feature = "bluetooth")]
 use crate::dom::bluetoothpermissionresult::BluetoothPermissionResult;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::notification::NotificationPermissionRequests;
 use crate::dom::permissionstatus::PermissionStatus;
 use crate::dom::promise::Promise;
 use crate::dom::window::Window;
@@ -155,6 +156,14 @@ impl Permissions {
             },
             _ => {
                 match op {
+                    Operation::Request if root_desc.name == PermissionName::Notifications => {
+                        NotificationPermissionRequests::request(
+                            &self.global(),
+                            &p,
+                            None,
+                            Some(&status),
+                        );
+                    },
                     Operation::Request => {
                         // (Request) Step 6.
                         Permissions::permission_request(cx, &p, &root_desc, &status);
@@ -175,6 +184,9 @@ impl Permissions {
                     Operation::Revoke => {
                         // (Revoke) Step 3.
                         let globalscope = self.global();
+                        if root_desc.name == PermissionName::Notifications {
+                            NotificationPermissionRequests::invalidate(&globalscope);
+                        }
                         globalscope
                             .permission_state_invocation_results()
                             .borrow_mut()
@@ -294,6 +306,10 @@ pub(crate) fn descriptor_permission_state(
         Some(env_settings_obj) => DomRoot::from_ref(env_settings_obj),
         None => GlobalScope::current().expect("No current global object"),
     };
+
+    if feature == PermissionName::Notifications && !pref!(dom_notification_enabled) {
+        return PermissionState::Denied;
+    }
 
     // Step 2. If settings is a non-secure context, return "denied".
     if !global_scope.is_secure_context() {

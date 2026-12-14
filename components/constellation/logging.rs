@@ -60,11 +60,7 @@ impl Log for FromScriptLogger {
                 (
                     TEST_WEBVIEW_ID,
                     TEST_PIPELINE_ID,
-                    ScriptToConstellationMessage::LogEntry(
-                        ScriptEventLoopId::installed(),
-                        thread_name,
-                        entry,
-                    ),
+                    ScriptToConstellationMessage::LogEntry(thread_name, entry),
                 ),
             );
         }

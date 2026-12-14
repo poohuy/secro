@@ -11,7 +11,6 @@ use servo_config::opts::{self, Opts};
 #[cfg(feature = "multiprocess")]
 use servo_config::{prefs, prefs::Preferences};
 use servo_constellation_traits::{SWManagerSenders, ServiceWorkerManagerFactory};
-use servo_url::ImmutableOrigin;
 
 #[cfg(feature = "multiprocess")]
 use crate::process_manager::Process;
@@ -29,14 +28,12 @@ pub struct ServiceWorkerUnprivilegedContent {
     #[cfg(feature = "multiprocess")]
     pub prefs: Box<Preferences>,
     senders: SWManagerSenders,
-    origin: ImmutableOrigin,
     lifeline_sender: Option<GenericSender<()>>,
 }
 
 impl ServiceWorkerUnprivilegedContent {
     pub fn new(
         senders: SWManagerSenders,
-        origin: ImmutableOrigin,
         lifeline_sender: Option<GenericSender<()>>,
     ) -> ServiceWorkerUnprivilegedContent {
         ServiceWorkerUnprivilegedContent {
@@ -45,7 +42,6 @@ impl ServiceWorkerUnprivilegedContent {
             #[cfg(feature = "multiprocess")]
             prefs: Box::new(prefs::get().clone()),
             senders,
-            origin,
             lifeline_sender,
         }
     }
@@ -55,7 +51,7 @@ impl ServiceWorkerUnprivilegedContent {
     where
         SWF: ServiceWorkerManagerFactory,
     {
-        SWF::create(self.senders, self.origin);
+        SWF::create(self.senders);
     }
 
     /// Start the agent-cluster in it's own process.

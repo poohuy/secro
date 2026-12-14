@@ -4,6 +4,7 @@
 
 use std::io::Cursor;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::{fs, ptr, str};
 
 use encoding_rs::{Encoding, UTF_8};
@@ -22,6 +23,7 @@ use mime::{self, Mime};
 use net_traits::request::{
     BodyChunkRequest, BodyChunkResponse, BodySource as NetBodySource, RequestBody,
 };
+use parking_lot::Mutex;
 use script_bindings::reflector::DomObject;
 use servo_base::generic_channel::GenericSharedMemory;
 use servo_constellation_traits::BlobImpl;
@@ -31,6 +33,7 @@ use crate::dom::RootedPromise;
 use crate::dom::bindings::buffer_source::{create_buffer_source, get_buffer_source_copy};
 use crate::dom::bindings::codegen::Bindings::BlobBinding::Blob_Binding::BlobMethods;
 use crate::dom::bindings::codegen::Bindings::FormDataBinding::FormDataMethods;
+use crate::dom::bindings::codegen::Bindings::ReadableStreamDefaultReaderBinding::ReadableStreamDefaultReaderMethods;
 use crate::dom::bindings::codegen::Bindings::XMLHttpRequestBinding::BodyInit;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
@@ -50,6 +53,7 @@ use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::readablestream::{
     ReadableStream, get_read_promise_bytes, get_read_promise_done, pipe_through,
 };
+use crate::dom::stream::readablestreamdefaultreader::ReadableStreamDefaultReader;
 use crate::dom::urlsearchparams::URLSearchParams;
 use crate::fetch::mime_multipart::{Node, read_multipart_body};
 use crate::realms::enter_auto_realm;
@@ -102,7 +106,6 @@ enum SendableBody {
     Stream {
         stream: Trusted<ReadableStream>,
         task_source: SendableTaskSource,
-        source: BodySource,
     },
 }
 
@@ -115,6 +118,7 @@ enum SendableBody {
 struct TransmitBodyConnectHandler {
     body: SendableBody,
     bytes_sender: Option<IpcSender<BodyChunkResponse>>,
+    reader: Arc<Mutex<Option<Trusted<ReadableStreamDefaultReader>>>>,
 }
 
 impl TransmitBodyConnectHandler {
@@ -122,7 +126,19 @@ impl TransmitBodyConnectHandler {
         TransmitBodyConnectHandler {
             body,
             bytes_sender: None,
+            reader: Default::default(),
         }
+    }
+
+    fn snapshot(
+        &self,
+        reply: servo_base::generic_channel::GenericCallback<Option<GenericSharedMemory>>,
+    ) {
+        let bytes = match &self.body {
+            SendableBody::InMemory { data, .. } => Some(data.clone()),
+            SendableBody::Stream { .. } => None,
+        };
+        let _ = reply.send(bytes);
     }
 
     /// Reset the `done` flag when this is an in-memory body, called when a stream is
@@ -136,16 +152,23 @@ impl TransmitBodyConnectHandler {
     /// Re-extract the source to support streaming it again for a re-direct.
     /// TODO: actually re-extract the source, instead of just cloning data, to support Blob.
     fn re_extract(&mut self, chunk_request_receiver: IpcReceiver<BodyChunkRequest>) {
-        let mut body_handler = self.clone();
+        let mut body_handler = Self::new(self.body.clone());
         body_handler.reset_in_memory_done();
 
         ROUTER.add_typed_route(
             chunk_request_receiver,
             Box::new(move |message| {
-                let request = message.unwrap();
+                let Ok(request) = message else {
+                    return body_handler.disconnect();
+                };
                 match request {
+                    BodyChunkRequest::Snapshot(reply) => body_handler.snapshot(reply),
                     BodyChunkRequest::Connect(sender) => {
-                        body_handler.start_reading(sender);
+                        if matches!(body_handler.body, SendableBody::InMemory { .. }) {
+                            body_handler.start_reading(sender);
+                        } else {
+                            let _ = sender.send(BodyChunkResponse::Error);
+                        }
                     },
                     BodyChunkRequest::Extract(receiver) => {
                         body_handler.re_extract(receiver);
@@ -171,19 +194,14 @@ impl TransmitBodyConnectHandler {
             SendableBody::InMemory { data, done } => {
                 // The memoized bytes are sent so we mark it as done again
                 *done = true;
-                let _ = self
-                    .bytes_sender
-                    .as_ref()
-                    .expect("No bytes sender to transmit source.")
-                    .send(BodyChunkResponse::Chunk(data.clone()));
+                if let Some(sender) = &self.bytes_sender {
+                    let _ = sender.send(BodyChunkResponse::Chunk(data.clone()));
+                }
             },
-            SendableBody::Stream { source, .. } => {
-                assert_ne!(
-                    *source,
-                    BodySource::Null,
-                    "ReadableStream(Null) sources should not re-direct."
-                );
-                warn!("Re-directs for file-based Blobs not supported yet.");
+            SendableBody::Stream { .. } => {
+                if let Some(sender) = self.bytes_sender.take() {
+                    let _ = sender.send(BodyChunkResponse::Error);
+                }
             },
         }
     }
@@ -191,46 +209,54 @@ impl TransmitBodyConnectHandler {
     /// Take the IPC sender sent by `net`, so we can send body chunks with it.
     /// Also the entry point to <https://fetch.spec.whatwg.org/#concept-request-transmit-body>
     fn start_reading(&mut self, sender: IpcSender<BodyChunkResponse>) {
-        self.bytes_sender = Some(sender);
-
-        // If we're using an actual ReadableStream, acquire a reader for it.
+        if self.bytes_sender.is_some() {
+            let _ = sender.send(BodyChunkResponse::Error);
+            return;
+        }
+        self.bytes_sender = Some(sender.clone());
         if let SendableBody::Stream {
-            source: BodySource::Null,
             stream,
             task_source,
+            ..
         } = &self.body
         {
             let stream = stream.clone();
+            let owned_reader = self.reader.clone();
             task_source.queue(task!(start_reading_request_body_stream: move |cx| {
-                // Step 1, Let body be request’s body.
-                let rooted_stream = stream.root();
-
-                // TODO: Step 2, If body is null.
-
-                // Step 3, get a reader for stream.
-                rooted_stream.acquire_default_reader(cx)
-                    .expect("Couldn't acquire a reader for the body stream.");
-
-                // Note: this algorithm continues when the first chunk is requested by `net`.
+                match stream.root().acquire_default_reader(cx) {
+                    Ok(reader) => *owned_reader.lock() = Some(Trusted::new(&*reader)),
+                    Err(_) => { let _ = sender.send(BodyChunkResponse::Error); }
+                }
             }));
         }
     }
 
+    fn disconnect(&mut self) {
+        if let SendableBody::Stream { task_source, .. } = &self.body {
+            let owned_reader = self.reader.clone();
+            task_source.queue(task!(release_network_body_reader: move |cx| {
+                let Some(reader) = owned_reader.lock().take() else { return };
+                let reader = reader.root();
+                rooted!(&in(cx) let reason = UndefinedValue());
+                reader.Cancel(cx, reason.handle()).set_promise_is_handled(cx);
+                let _ = reader.ReleaseLock(cx);
+            }));
+        }
+        self.bytes_sender = None;
+    }
+
     /// Take and drop [`Self::bytes_sender`].
     fn stop_reading(&mut self) {
-        let bytes_sender = self
-            .bytes_sender
-            .take()
-            .expect("Stop reading called multiple times on TransmitBodyConnectHandler.");
-        let _ = bytes_sender.send(BodyChunkResponse::Done);
+        if let Some(sender) = self.bytes_sender.take() {
+            let _ = sender.send(BodyChunkResponse::Done);
+        }
     }
 
     /// Step 4 and following of <https://fetch.spec.whatwg.org/#concept-request-transmit-body>
     fn transmit_body_chunk(&mut self) {
-        let bytes_sender = self
-            .bytes_sender
-            .clone()
-            .expect("No bytes sender to transmit chunk.");
+        let Some(bytes_sender) = self.bytes_sender.clone() else {
+            return;
+        };
 
         match &mut self.body {
             SendableBody::InMemory { done: true, .. } => {
@@ -245,31 +271,30 @@ impl TransmitBodyConnectHandler {
                 // matching the behavior of the promise-based flow
                 *done = true;
             },
-            SendableBody::Stream {
-                stream,
-                task_source,
-                ..
-            } => {
-                let stream = stream.clone();
+            SendableBody::Stream { task_source, .. } => {
+                let owned_reader = self.reader.clone();
                 task_source.queue(task!(setup_native_body_promise_handler: move |cx| {
-                    let rooted_stream = stream.root();
-                    let global = rooted_stream.global();
+                    let Some(reader) = owned_reader.lock().as_ref().map(Trusted::root) else {
+                        let _ = bytes_sender.send(BodyChunkResponse::Error);
+                        return;
+                    };
+                    let global = reader.global();
 
                     // Step 4, the result of reading a chunk from body’s stream with reader.
-                    let promise = rooted_stream.read_a_chunk(cx);
+                    let promise = reader.Read(cx);
 
                     // Step 5, the parallel steps waiting for and handling the result of the read promise,
                     // are a combination of the promise native handler here,
                     // and the corresponding IPC route in `component::net::http_loader`.
                     rooted!(&in(cx) let mut promise_handler = Some(TransmitBodyPromiseHandler {
                         bytes_sender: bytes_sender.clone(),
-                        stream: Dom::from_ref(&rooted_stream),
+                        reader: Dom::from_ref(&reader),
                     }));
 
                     rooted!(&in(cx) let mut rejection_handler =
                         Some(TransmitBodyPromiseRejectionHandler {
                             bytes_sender,
-                            stream: Dom::from_ref(&rooted_stream),
+                            reader: Dom::from_ref(&reader),
                         })
                     );
 
@@ -296,7 +321,7 @@ impl TransmitBodyConnectHandler {
 struct TransmitBodyPromiseHandler {
     #[no_trace]
     bytes_sender: IpcSender<BodyChunkResponse>,
-    stream: Dom<ReadableStream>,
+    reader: Dom<ReadableStreamDefaultReader>,
 }
 
 impl js::gc::Rootable for TransmitBodyPromiseHandler {}
@@ -308,9 +333,9 @@ impl Callback for TransmitBodyPromiseHandler {
             Ok(is_done) => is_done,
             Err(_) => {
                 // Step 5.5, the "otherwise" steps.
-                // TODO: terminate fetch.
-                let _ = self.bytes_sender.send(BodyChunkResponse::Done);
-                return self.stream.stop_reading(cx);
+                let _ = self.bytes_sender.send(BodyChunkResponse::Error);
+                let _ = self.reader.ReleaseLock(cx);
+                return;
             },
         };
 
@@ -318,7 +343,8 @@ impl Callback for TransmitBodyPromiseHandler {
             // Step 5.3, the "done" steps.
             // TODO: queue a fetch task on request to process request end-of-body.
             let _ = self.bytes_sender.send(BodyChunkResponse::Done);
-            return self.stream.stop_reading(cx);
+            let _ = self.reader.ReleaseLock(cx);
+            return;
         }
 
         let chunk = match get_read_promise_bytes(cx, &v) {
@@ -326,7 +352,8 @@ impl Callback for TransmitBodyPromiseHandler {
             Err(_) => {
                 // Step 5.5, the "otherwise" steps.
                 let _ = self.bytes_sender.send(BodyChunkResponse::Error);
-                return self.stream.stop_reading(cx);
+                let _ = self.reader.ReleaseLock(cx);
+                return;
             },
         };
 
@@ -348,7 +375,7 @@ impl Callback for TransmitBodyPromiseHandler {
 struct TransmitBodyPromiseRejectionHandler {
     #[no_trace]
     bytes_sender: IpcSender<BodyChunkResponse>,
-    stream: Dom<ReadableStream>,
+    reader: Dom<ReadableStreamDefaultReader>,
 }
 
 impl js::gc::Rootable for TransmitBodyPromiseRejectionHandler {}
@@ -358,7 +385,7 @@ impl Callback for TransmitBodyPromiseRejectionHandler {
     fn callback(&self, cx: &mut CurrentRealm, _v: HandleValue) {
         // Step 5.4, the "rejection" steps.
         let _ = self.bytes_sender.send(BodyChunkResponse::Error);
-        self.stream.stop_reading(cx);
+        let _ = self.reader.ReleaseLock(cx);
     }
 }
 
@@ -416,6 +443,7 @@ impl ExtractedBody {
             BodySource::Object => NetBodySource::Object,
         };
 
+        let snapshot_available = in_memory.is_some();
         let body = match in_memory {
             Some(data) => SendableBody::InMemory { data, done: false },
             None => {
@@ -425,7 +453,6 @@ impl ExtractedBody {
                 SendableBody::Stream {
                     stream: Trusted::new(&*stream),
                     task_source,
-                    source,
                 }
             },
         };
@@ -433,20 +460,27 @@ impl ExtractedBody {
         let mut body_handler = TransmitBodyConnectHandler::new(body);
         ROUTER.add_typed_route(
             chunk_request_receiver,
-            Box::new(move |message| match message.unwrap() {
-                BodyChunkRequest::Connect(sender) => {
-                    body_handler.start_reading(sender);
-                },
-                BodyChunkRequest::Extract(receiver) => {
-                    body_handler.re_extract(receiver);
-                },
-                BodyChunkRequest::Chunk => body_handler.transmit_body_chunk(),
+            Box::new(move |message| {
+                let Ok(message) = message else {
+                    return body_handler.disconnect();
+                };
+                match message {
+                    BodyChunkRequest::Snapshot(reply) => body_handler.snapshot(reply),
+                    BodyChunkRequest::Connect(sender) => {
+                        body_handler.start_reading(sender);
+                    },
+                    BodyChunkRequest::Extract(receiver) => {
+                        body_handler.re_extract(receiver);
+                    },
+                    BodyChunkRequest::Chunk => body_handler.transmit_body_chunk(),
+                }
             }),
         );
 
         // Return `components::net` view into this request body,
         // which can be used by `net` to transmit it over the network.
-        let request_body = RequestBody::new(chunk_request_sender, net_source, total_bytes);
+        let request_body = RequestBody::new(chunk_request_sender, net_source, total_bytes)
+            .with_snapshot_support(snapshot_available);
 
         // Also return the stream for this body, which can be used by script to consume it.
         (request_body, stream)

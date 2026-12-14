@@ -187,6 +187,7 @@ impl SharedWorkerMethods<crate::DomTypeHolder> for SharedWorker {
             outside_settings,
             caller_is_secure_context,
             outside_storage_key,
+            window.Document().determine_the_network_partition_key(),
             #[cfg(feature = "devtools")]
             None,
             Some(worker_id),
@@ -197,6 +198,11 @@ impl SharedWorkerMethods<crate::DomTypeHolder> for SharedWorker {
             Referrer::Client(url) => Referrer::ReferrerUrl(url),
             referrer => referrer,
         };
+        let Some(url) = url.into_transfer() else {
+            outside_settings.disentangle_port(cx, &outside_port);
+            worker.queue_simple_error();
+            return Ok(worker);
+        };
         let request = SharedWorkerConnect {
             connection_id: *outside_port.message_port_id(),
             port,
@@ -205,7 +211,6 @@ impl SharedWorkerMethods<crate::DomTypeHolder> for SharedWorker {
                 init,
                 webview_id: window.webview_id(),
                 browsing_context_id: window.window_proxy().browsing_context_id(),
-                top_level_site: window.Document().determine_the_network_partition_key(),
                 options: WorkerOptions {
                     name: options.parent.name.to_string(),
                     worker_type: match options.parent.type_ {
@@ -215,7 +220,7 @@ impl SharedWorkerMethods<crate::DomTypeHolder> for SharedWorker {
                     credentials: options.parent.credentials.convert(),
                     extended_lifetime: options.extendedLifetime,
                 },
-                url: url.into_transfer(),
+                url,
                 referrer,
                 policy_container: outside_settings.policy_container(),
                 insecure_requests_policy: outside_settings.insecure_requests_policy(),

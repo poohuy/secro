@@ -281,7 +281,7 @@ mod tests {
         for key in &keys {
             let serialized = serialize(key);
             let deserialized = deserialize(&serialized)
-                .expect(format!("Failed to deserialize key: {:?}", key).as_str());
+                .unwrap_or_else(|| panic!("Failed to deserialize key: {key:?}"));
             assert_eq!(key, &deserialized);
         }
     }

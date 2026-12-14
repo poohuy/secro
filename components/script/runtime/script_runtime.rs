@@ -906,7 +906,16 @@ fn in_range<T: PartialOrd + Copy>(val: T, min: T, max: T) -> Option<T> {
     }
 }
 
-thread_local!(static MALLOC_SIZE_OF_OPS: Cell<*mut MallocSizeOfOps> = const { Cell::new(ptr::null_mut()) });
+thread_local!(
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "Android std uses a lazy TLS key even for this const initializer"
+        )
+    )]
+    static MALLOC_SIZE_OF_OPS: Cell<*mut MallocSizeOfOps> = const { Cell::new(ptr::null_mut()) };
+);
 
 #[derive(Default)]
 struct InterfaceSizeData {
@@ -953,8 +962,26 @@ unsafe extern "C" fn get_size(obj: *mut JSObject) -> usize {
     })
 }
 
-thread_local!(static GC_CYCLE_START: Cell<Option<Instant>> = const { Cell::new(None) });
-thread_local!(static GC_SLICE_START: Cell<Option<Instant>> = const { Cell::new(None) });
+thread_local!(
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "Android std uses a lazy TLS key even for this const initializer"
+        )
+    )]
+    static GC_CYCLE_START: Cell<Option<Instant>> = const { Cell::new(None) };
+);
+thread_local!(
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "Android std uses a lazy TLS key even for this const initializer"
+        )
+    )]
+    static GC_SLICE_START: Cell<Option<Instant>> = const { Cell::new(None) };
+);
 
 #[expect(unsafe_code)]
 unsafe extern "C" fn gc_slice_callback(

@@ -80,8 +80,10 @@ impl OffscreenCanvasRenderingContext2D {
 }
 
 impl CanvasContext for OffscreenCanvasRenderingContext2D {
+    #[cfg(any(feature = "webgl", feature = "webgpu"))]
     type ID = <CanvasRenderingContext2D as CanvasContext>::ID;
 
+    #[cfg(any(feature = "webgl", feature = "webgpu"))]
     fn context_id(&self) -> Self::ID {
         self.context.context_id()
     }

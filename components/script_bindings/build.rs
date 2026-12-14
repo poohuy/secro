@@ -79,68 +79,43 @@ impl phf_shared::PhfHash for Bytes<'_> {
     }
 }
 
-/// Tests if a python command works by running it with --version.
-/// Returns Ok(()) if it works, Err with message if not.
-fn try_python_command(program: &str, args: &[&str]) -> Result<(), String> {
-    let mut command = Command::new(program);
-    command.args(args);
-    command.arg("--version");
-    command.stdin(Stdio::null());
-
-    let command_result = command.output();
-
-    if let Ok(output) = command_result {
-        return if output.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "`{} {:?}` failed with {}",
-                program,
-                args,
-                String::from_utf8_lossy(&output.stderr)
-            ))
-        };
-    }
-    Err(format!(
-        "`{} {:?}` failed to run (is it installed?)",
-        program, args
-    ))
-}
-
-/// Tries to find a suitable python, which in Servo is always `uv run python`.
-///
-/// To be accommodating to different environments, which may manage python differently, we fallback
-/// to `python3` and `python` in that order.
+/// Prefer the locked project environment. Standalone Cargo builds can also use
+/// a system interpreter that satisfies the Python requirement in pyproject.toml.
 fn find_python() -> Command {
-    // Test uv first - if it works, create a FRESH command to return
-    let uv_result = try_python_command("uv", &["run", "--frozen", "python"])
-        .inspect_err(|e| println!("cargo:warning={e}"));
-    if uv_result.is_ok() {
-        let mut cmd = Command::new("uv");
-        cmd.args(["run", "--frozen", "python"]);
-        return cmd;
+    let candidates: [(&str, &[&str]); 3] = [
+        ("uv", &["run", "--frozen", "python"]),
+        ("python3", &[]),
+        ("python", &[]),
+    ];
+    let mut errors = Vec::new();
+    for (program, args) in candidates {
+        let probe = Command::new(program)
+            .args(args)
+            .args(["-c", "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 'Python 3.11 or later is required')"])
+            .stdin(Stdio::null())
+            .output();
+        let reason = match probe {
+            Ok(output) if output.status.success() => {
+                let mut command = Command::new(program);
+                command.args(args);
+                return command;
+            },
+            Ok(output) => format!(
+                "{} ({})",
+                String::from_utf8_lossy(&output.stderr).trim(),
+                output.status
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => error.to_string(),
+        };
+        let message = format!("{program} {args:?}: {reason}");
+        if program == "uv" {
+            println!("cargo:warning=Could not use the locked Python environment: {message}");
+        }
+        errors.push(message);
     }
-
-    println!(
-        "cargo:warning=`uv` not found - Falling back to the default python! \
-        If the build fails, please install uv and make sure it is in your PATH or make sure \
-        to provision a python environment >= python 3.11."
+    panic!(
+        "No suitable Python 3.11+ found via uv, python3, or python. {}",
+        errors.join("; ")
     );
-
-    let python3_result = try_python_command("python3", &[]);
-    if python3_result.is_ok() {
-        return Command::new("python3");
-    }
-
-    let python_result = try_python_command("python", &[]);
-    if python_result.is_ok() {
-        return Command::new("python");
-    }
-
-    // We first try `python` before printing an error for `python3`, since python3 is often missing
-    // provided via python on Windows (but not necessarily on linux).
-    println!("cargo:warning={}", python3_result.unwrap_err());
-    println!("cargo:warning={}", python_result.unwrap_err());
-
-    panic!("No suitable python found! Tried: `uv run python`, `python3`, `python`.");
 }

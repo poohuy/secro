@@ -5,20 +5,17 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use content_security_policy::{self as csp};
-use http::header::{AUTHORIZATION, HeaderName};
+use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use http::{HeaderMap, Method};
 use ipc_channel::ipc::{self, IpcReceiver, IpcSender};
 use ipc_channel::router::ROUTER;
-use log::error;
 use malloc_size_of_derive::MallocSizeOf;
-use mime::Mime;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::GenericSharedMemory;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_url::{ImmutableOrigin, ServoUrl};
-use tokio::sync::oneshot::Sender as TokioSender;
 use url::Position;
 use uuid::Uuid;
 
@@ -27,15 +24,126 @@ use crate::blob_url_store::UrlWithBlobClaim;
 use crate::policy_container::{PolicyContainer, RequestPolicyContainer};
 use crate::pub_domains::{Site, is_same_site};
 use crate::resource_fetch_timing::ResourceTimingType;
-use crate::response::{RedirectTaint, Response};
+use crate::response::RedirectTaint;
 
 /// A [network partition key](https://fetch.spec.whatwg.org/#network-partition-keys).
 /// Currently consists of a top-level site, or null if unpartitioned.
 pub type NetworkPartitionKey = Option<Site>;
 
+/// Aggregate HTTP keepalive body budget for one fetch group.
+pub const MAX_KEEPALIVE_BYTES: u64 = 64 * 1024;
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
 /// An id to differentiate one network request from another.
 pub struct RequestId(pub Uuid);
+
+/// Source of authority for local file or Blob navigation, assigned on the browser port.
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub enum LocalNavigationSource {
+    Selected,
+    FromDocument(NetworkDocumentToken),
+    Denied,
+}
+
+/// Browser-confirmed owner of a document's network resources within this profile.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NetworkDocumentContext {
+    /// Exact internal document approved by the browser after observing its navigation.
+    pub internal_document_url: Option<ServoUrl>,
+    pub file_navigation: Option<RequestId>,
+    pub allows_browser_internals: bool,
+    pub webview: WebViewId,
+    pub pipeline: PipelineId,
+    pub client: NetworkClientContext,
+}
+
+/// Document privileges returned only after the receiving network profile has registered the token.
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct DocumentGrant {
+    pub token: Option<NetworkDocumentToken>,
+    pub page_metadata_token: PageMetadataToken,
+    pub allows_browser_internals: bool,
+}
+
+/// Identifies the document supplying its title and icon, independently of network access.
+#[derive(Clone, Copy, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub struct PageMetadataToken(Uuid);
+
+impl PageMetadataToken {
+    pub fn issue() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl std::fmt::Debug for PageMetadataToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PageMetadataToken")
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NetworkClientContext {
+    pub origin: ImmutableOrigin,
+    pub top_level_site: Site,
+    pub cross_site: bool,
+}
+
+/// A browser-issued proof of the document owning a network request.
+#[derive(Clone, Copy, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct NetworkDocumentToken(Uuid);
+
+impl NetworkDocumentToken {
+    pub fn issue() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl std::fmt::Debug for NetworkDocumentToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NetworkDocumentToken")
+    }
+}
+
+/// Network authority of one worker manager in its profile and storage partition.
+#[derive(Clone, Copy, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct NetworkWorkerToken(Uuid);
+
+impl NetworkWorkerToken {
+    pub fn issue() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl std::fmt::Debug for NetworkWorkerToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NetworkWorkerToken")
+    }
+}
+
+/// A transport permission query, sent only from Net to the trusted browser.
+#[derive(Clone, Debug)]
+pub struct LocalNetworkAccess {
+    pub peers: Vec<std::net::SocketAddr>,
+    pub document_token: Option<NetworkDocumentToken>,
+    pub webview: WebViewId,
+    pub pipeline: PipelineId,
+    pub request: RequestId,
+    pub initiator: Option<ImmutableOrigin>,
+    pub destination: ImmutableOrigin,
+    pub first_hop: bool,
+    pub proxy_dns: bool,
+    pub private_profile: bool,
+}
+
+impl LocalNetworkAccess {
+    pub fn matches_document(
+        &self,
+        token: Option<NetworkDocumentToken>,
+        origin: &ImmutableOrigin,
+    ) -> bool {
+        token.is_some() && self.document_token == token && self.initiator.as_ref() == Some(origin)
+    }
+}
 
 impl Default for RequestId {
     fn default() -> Self {
@@ -57,6 +165,18 @@ pub enum Initiator {
 
 /// A request [destination](https://fetch.spec.whatwg.org/#concept-request-destination)
 pub use csp::Destination;
+
+/// <https://fetch.spec.whatwg.org/#navigation-request>
+pub fn is_navigation_destination(destination: Destination) -> bool {
+    matches!(
+        destination,
+        Destination::Document
+            | Destination::Embed
+            | Destination::Frame
+            | Destination::IFrame
+            | Destination::Object
+    )
+}
 
 /// A request [origin](https://fetch.spec.whatwg.org/#concept-request-origin)
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
@@ -95,6 +215,55 @@ pub enum RequestMode {
         protocols: Vec<String>,
         original_url: ServoUrl,
     },
+}
+
+/// <https://websockets.spec.whatwg.org/#dom-websocket>
+pub fn validate_websocket_protocols(protocols: &[String]) -> Result<(), &'static str> {
+    let mut seen = HashSet::new();
+    for protocol in protocols {
+        if protocol.is_empty()
+            || !protocol
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c))
+        {
+            return Err("Protocol header field is not a valid token");
+        }
+        if !seen.insert(protocol.as_str()) {
+            return Err("Duplicate protocol header");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn websocket_protocols_preserve_case_and_require_distinct_http_tokens() {
+    for offered in [
+        vec![],
+        vec!["chat"],
+        vec!["chat", "Chat"],
+        vec!["v1+json", "chat.v2"],
+    ] {
+        assert!(
+            validate_websocket_protocols(
+                &offered.into_iter().map(String::from).collect::<Vec<_>>()
+            )
+            .is_ok()
+        );
+    }
+    for offered in [
+        vec![""],
+        vec!["chat", "chat"],
+        vec!["chat,more"],
+        vec!["a b"],
+        vec!["café"],
+    ] {
+        assert!(
+            validate_websocket_protocols(
+                &offered.into_iter().map(String::from).collect::<Vec<_>>()
+            )
+            .is_err()
+        );
+    }
 }
 
 /// Request [credentials mode](https://fetch.spec.whatwg.org/#concept-request-credentials-mode)
@@ -213,43 +382,15 @@ impl Default for PreloadId {
     }
 }
 
-/// <https://html.spec.whatwg.org/multipage/#preload-entry>
-#[derive(Debug, MallocSizeOf)]
-pub struct PreloadEntry {
-    /// <https://html.spec.whatwg.org/multipage/#preload-integrity-metadata>
-    pub integrity_metadata: String,
-    /// <https://html.spec.whatwg.org/multipage/#preload-response>
-    pub response: Option<Response>,
-    /// <https://html.spec.whatwg.org/multipage/#preload-on-response-available>
-    pub on_response_available: Option<TokioSender<Response>>,
-}
-
-impl PreloadEntry {
-    pub fn new(integrity_metadata: String) -> Self {
-        Self {
-            integrity_metadata,
-            response: None,
-            on_response_available: None,
-        }
-    }
-
-    /// Part of step 11.5 of <https://html.spec.whatwg.org/multipage/#preload>
-    pub fn with_response(&mut self, response: Response) {
-        // Step 11.5. If entry's on response available is null, then set entry's response to response;
-        // otherwise call entry's on response available given response.
-        if let Some(sender) = self.on_response_available.take() {
-            let _ = sender.send(response);
-        } else {
-            self.response = Some(response);
-        }
-    }
-}
-
 pub type PreloadedResources = FxHashMap<PreloadKey, PreloadId>;
 
 /// <https://fetch.spec.whatwg.org/#concept-request-client>
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct RequestClient {
+    #[serde(default)]
+    pub network_worker_token: Option<NetworkWorkerToken>,
+    #[serde(default)]
+    pub network_document_token: Option<NetworkDocumentToken>,
     /// <https://html.spec.whatwg.org/multipage/#map-of-preloaded-resources>
     pub preloaded_resources: PreloadedResources,
     /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-policy-container>
@@ -352,6 +493,9 @@ pub enum BodyChunkResponse {
 /// [request body transmission]: <https://fetch.spec.whatwg.org/#concept-request-transmit-body>
 #[derive(Debug, Deserialize, Serialize)]
 pub enum BodyChunkRequest {
+    /// Obtain a read-only copy when the producer already owns replayable bytes.
+    /// This does not connect, pull from, or advance the original upload.
+    Snapshot(servo_base::generic_channel::GenericCallback<Option<GenericSharedMemory>>),
     /// Connect a fetch in `net`, with a stream of bytes from `script`.
     Connect(IpcSender<BodyChunkResponse>),
     /// Re-extract a new stream from the source, following a redirect.
@@ -362,9 +506,7 @@ pub enum BodyChunkRequest {
 
 /// A process local view into <https://fetch.spec.whatwg.org/#bodies>.
 /// After IPC serialization, each process gets its own shared sender state for the same body
-/// stream. the net side fetch entry points own clearing their local copy once that fetch invocation
-/// reaches its terminal state. Redirect replay can later deserialize a fresh "RequestBody", so
-/// lower level fetch steps cannot always clean up immediately.
+/// stream. The network component keeps its copy through redirects and clears it at the end of the fetch.
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct RequestBody {
     /// Net's channel to communicate with script re this body.
@@ -374,6 +516,8 @@ pub struct RequestBody {
     source: BodySource,
     /// <https://fetch.spec.whatwg.org/#concept-body-total-bytes>
     total_bytes: Option<usize>,
+    #[serde(default)]
+    snapshot_available: bool,
 }
 
 impl RequestBody {
@@ -386,31 +530,34 @@ impl RequestBody {
             body_chunk_request_channel: Arc::new(Mutex::new(Some(body_chunk_request_channel))),
             source,
             total_bytes,
+            snapshot_available: false,
         }
     }
 
+    pub fn with_snapshot_support(mut self, available: bool) -> Self {
+        self.snapshot_available = available;
+        self
+    }
+
+    pub fn has_snapshot(&self) -> bool {
+        self.snapshot_available
+    }
+
     /// Step 12 of <https://fetch.spec.whatwg.org/#concept-http-redirect-fetch>
-    pub fn extract_source(&mut self) {
-        match self.source {
-            BodySource::Null => panic!("Null sources should never be re-directed."),
-            BodySource::Object => {
-                let (chan, port) = ipc::channel().unwrap();
-                let mut lock = self.body_chunk_request_channel.lock();
-                let Some(selfchan) = lock.as_mut() else {
-                    error!(
-                        "Could not re-extract the request body source because the body stream has already been closed."
-                    );
-                    return;
-                };
-                if let Err(error) = selfchan.send(BodyChunkRequest::Extract(port)) {
-                    error!(
-                        "Could not re-extract the request body source because the body stream has already been closed: {error}"
-                    );
-                    return;
-                }
-                *selfchan = chan;
-            },
+    pub fn extract_source(&mut self) -> Result<(), crate::NetworkError> {
+        if self.source_is_null() {
+            return Err(crate::NetworkError::RedirectError);
         }
+        let (sender, receiver) =
+            ipc::channel().map_err(|_| crate::NetworkError::ConnectionFailure)?;
+        let mut stream = self.body_chunk_request_channel.lock();
+        stream
+            .as_ref()
+            .ok_or(crate::NetworkError::ConnectionFailure)?
+            .send(BodyChunkRequest::Extract(receiver))
+            .map_err(|_| crate::NetworkError::ConnectionFailure)?;
+        *stream = Some(sender);
+        Ok(())
     }
 
     /// This is the current process shared optional sender for requesting body chunks.
@@ -510,6 +657,21 @@ pub struct RequestBuilder {
     /// <https://fetch.spec.whatwg.org/#request-service-workers-mode>
     pub service_workers_mode: ServiceWorkersMode,
     pub client: Option<RequestClient>,
+    /// Site for cookies of the initiator of a browser-owned navigation.
+    #[serde(default)]
+    pub navigation_cookie_site: Option<Site>,
+    /// Top-level site and ancestor chain of the target frame, chosen by the browser.
+    #[serde(default)]
+    pub navigation_cookie_partition: Option<crate::CookiePartitionKey>,
+    /// Set by the receiving network port after decoding the request.
+    #[serde(skip)]
+    pub require_network_client: bool,
+    pub file_navigation: Option<LocalNavigationSource>,
+    pub blob_navigation: Option<LocalNavigationSource>,
+    pub navigation_controller: Option<(
+        NetworkWorkerToken,
+        servo_base::generic_channel::GenericCallback<crate::service_worker::WorkerFetch>,
+    )>,
     /// <https://fetch.spec.whatwg.org/#concept-request-destination>
     pub destination: Destination,
     pub synchronous: bool,
@@ -600,6 +762,12 @@ impl RequestBuilder {
             user_activation: false,
             origin: Origin::Client,
             client: None,
+            navigation_cookie_site: None,
+            navigation_cookie_partition: None,
+            require_network_client: false,
+            file_navigation: None,
+            blob_navigation: None,
+            navigation_controller: None,
             policy_container: RequestPolicyContainer::default(),
             referrer,
             referrer_policy: ReferrerPolicy::EmptyString,
@@ -832,6 +1000,10 @@ impl RequestBuilder {
         request.response_tainting = self.response_tainting;
         request.crash = self.crash;
         request.client = self.client;
+        request.navigation_cookie_site = self.navigation_cookie_site;
+        request.navigation_cookie_partition = self.navigation_cookie_partition;
+        request.require_network_client = self.require_network_client;
+        request.file_navigation = self.file_navigation.is_some();
         request.user_activation = self.user_activation;
         request.policy_container = self.policy_container;
         request.is_internal_request = self.is_internal_request;
@@ -873,6 +1045,10 @@ pub struct Request {
     pub history_navigation: bool,
     /// <https://fetch.spec.whatwg.org/#concept-request-client>
     pub client: Option<RequestClient>,
+    pub navigation_cookie_site: Option<Site>,
+    pub navigation_cookie_partition: Option<crate::CookiePartitionKey>,
+    pub require_network_client: bool,
+    pub file_navigation: bool,
     /// <https://fetch.spec.whatwg.org/#concept-request-window>
     pub traversable_for_user_prompts: TraversableForUserPrompts,
     pub target_webview_id: Option<WebViewId>,
@@ -914,6 +1090,8 @@ pub struct Request {
     pub url_list: Vec<UrlWithBlobClaim>,
     /// <https://fetch.spec.whatwg.org/#concept-request-redirect-count>
     pub redirect_count: u32,
+    /// Enforced policies observed on followed HTTP navigation redirects.
+    pub opener_redirects: Vec<(ImmutableOrigin, crate::OpenerPolicy)>,
     /// <https://fetch.spec.whatwg.org/#concept-request-response-tainting>
     pub response_tainting: ResponseTainting,
     /// <https://fetch.spec.whatwg.org/#concept-request-parser-metadata>
@@ -950,6 +1128,10 @@ impl Request {
             reload_navigation: false,
             history_navigation: false,
             client: None,
+            navigation_cookie_site: None,
+            navigation_cookie_partition: None,
+            require_network_client: false,
+            file_navigation: false,
             traversable_for_user_prompts: TraversableForUserPrompts::Client,
             keep_alive: false,
             service_workers_mode: ServiceWorkersMode::All,
@@ -973,6 +1155,7 @@ impl Request {
             url_list: vec![url],
             parser_metadata: ParserMetadata::Default,
             redirect_count: 0,
+            opener_redirects: Vec::new(),
             response_tainting: ResponseTainting::Basic,
             policy_container: RequestPolicyContainer::Client,
             is_internal_request: Default::default(),
@@ -1000,9 +1183,31 @@ impl Request {
         }
     }
 
+    /// Use the current destination for a top-level HTTP navigation, including each redirect.
+    /// Embedded navigations and subresources retain their client's top-level site.
+    pub fn network_partition_key(&self) -> NetworkPartitionKey {
+        let client = self.client.as_ref()?;
+        if self.mode == RequestMode::Navigate && !client.is_nested_browsing_context {
+            let url = self.current_url();
+            if matches!(url.scheme(), "http" | "https") {
+                return Some(Site::from_origin(&url.origin()));
+            }
+        }
+        client.network_partition_key.clone()
+    }
+
     /// <https://fetch.spec.whatwg.org/#concept-request-current-url>
     pub fn current_url(&self) -> ServoUrl {
         self.current_url_with_blob_claim().url()
+    }
+
+    /// Include intermediate sites even when the response returns to the original site.
+    pub fn crosses_cookie_site(&self, initiator: Option<&Site>) -> bool {
+        let first = self.url_list[0].origin();
+        initiator.is_some_and(|site| site != &Site::from_origin(&first))
+            || self.url_list[1..]
+                .iter()
+                .any(|url| !is_same_site(&first, &url.origin()))
     }
 
     /// <https://fetch.spec.whatwg.org/#concept-request-current-url>
@@ -1017,34 +1222,27 @@ impl Request {
 
     /// <https://fetch.spec.whatwg.org/#navigation-request>
     pub fn is_navigation_request(&self) -> bool {
-        matches!(
-            self.destination,
-            Destination::Document |
-                Destination::Embed |
-                Destination::Frame |
-                Destination::IFrame |
-                Destination::Object
-        )
+        is_navigation_destination(self.destination)
     }
 
     /// <https://fetch.spec.whatwg.org/#subresource-request>
     pub fn is_subresource_request(&self) -> bool {
         matches!(
             self.destination,
-            Destination::Audio |
-                Destination::AudioWorklet |
-                Destination::Font |
-                Destination::Image |
-                Destination::Json |
-                Destination::Manifest |
-                Destination::PaintWorklet |
-                Destination::Script |
-                Destination::Style |
-                Destination::Text |
-                Destination::Track |
-                Destination::Video |
-                Destination::Xslt |
-                Destination::None
+            Destination::Audio
+                | Destination::AudioWorklet
+                | Destination::Font
+                | Destination::Image
+                | Destination::Json
+                | Destination::Manifest
+                | Destination::PaintWorklet
+                | Destination::Script
+                | Destination::Style
+                | Destination::Text
+                | Destination::Track
+                | Destination::Video
+                | Destination::Xslt
+                | Destination::None
         )
     }
 
@@ -1073,12 +1271,9 @@ impl Request {
             }
         }
         // Step 2. If request’s origin is "client":
-        if self.origin == Origin::Client {
-            let Some(client) = self.client.as_ref() else {
-                // Step 2.1. Assert: request’s client is non-null.
-                unreachable!();
-            };
-            // Step 2.2. Set request’s origin to request’s client’s origin.
+        if self.origin == Origin::Client
+            && let Some(client) = self.client.as_ref()
+        {
             self.origin = client.origin.clone();
         }
         // Step 3. If request’s policy container is "client":
@@ -1144,8 +1339,8 @@ impl Request {
 
             // Step 4.2. If url’s origin is not same site with lastURL’s origin and
             // request’s origin is not same site with lastURL’s origin, then return "cross-site".
-            if !is_same_site(&url.origin(), &last_url.origin()) &&
-                !is_same_site(request_origin, &last_url.origin())
+            if !is_same_site(&url.origin(), &last_url.origin())
+                && !is_same_site(request_origin, &last_url.origin())
             {
                 return RedirectTaint::CrossSite;
             }
@@ -1231,28 +1426,17 @@ pub fn is_cors_safelisted_request_content_type(value: &[u8]) -> bool {
     if value.iter().any(is_cors_unsafe_request_header_byte) {
         return false;
     }
-    // step 2
-    let value_string = if let Ok(s) = std::str::from_utf8(value) {
-        s
-    } else {
-        return false;
-    };
-    let value_mime_result: Result<Mime, _> = value_string.parse();
-    match value_mime_result {
-        Err(_) => false, // step 3
-        Ok(value_mime) => match (value_mime.type_(), value_mime.subtype()) {
-            (mime::APPLICATION, mime::WWW_FORM_URLENCODED) |
-            (mime::MULTIPART, mime::FORM_DATA) |
-            (mime::TEXT, mime::PLAIN) => true,
-            _ => false, // step 4
-        },
-    }
+    // MIME Sniffing parses parameters after the essence and skips malformed
+    // parameters. Only the essence participates in this comparison.
+    let essence =
+        crate::trim_http_whitespace(value.split(|byte| *byte == b';').next().unwrap_or_default());
+    essence.eq_ignore_ascii_case(b"application/x-www-form-urlencoded")
+        || essence.eq_ignore_ascii_case(b"multipart/form-data")
+        || essence.eq_ignore_ascii_case(b"text/plain")
 }
 
-// TODO: "DPR", "Downlink", "Save-Data", "Viewport-Width", "Width":
-// ... once parsed, the value should not be failure.
 // https://fetch.spec.whatwg.org/#cors-safelisted-request-header
-pub fn is_cors_safelisted_request_header<N: AsRef<str>, V: AsRef<[u8]>>(
+pub fn is_cors_safelisted_request_header<N: AsRef<str> + ?Sized, V: AsRef<[u8]> + ?Sized>(
     name: &N,
     value: &V,
 ) -> bool {
@@ -1271,35 +1455,26 @@ pub fn is_cors_safelisted_request_header<N: AsRef<str>, V: AsRef<[u8]>>(
 }
 
 pub fn is_cors_safelisted_request_range(value: &[u8]) -> bool {
-    if let Ok(value_str) = std::str::from_utf8(value) {
-        return validate_range_header(value_str);
-    }
-    false
-}
-
-fn validate_range_header(value: &str) -> bool {
-    let trimmed = value.trim();
-    if !trimmed.starts_with("bytes=") {
+    let Some((start, end)) = std::str::from_utf8(value)
+        .ok()
+        .and_then(|s| s.strip_prefix("bytes="))
+        .and_then(|s| s.split_once('-'))
+    else {
+        return false;
+    };
+    if start.is_empty()
+        || !start.bytes().all(|b| b.is_ascii_digit())
+        || !end.bytes().all(|b| b.is_ascii_digit())
+    {
         return false;
     }
-
-    if let Some(range) = trimmed.strip_prefix("bytes=") {
-        let mut parts = range.split('-');
-        let start = parts.next();
-        let end = parts.next();
-
-        if let Some(start) = start &&
-            let Ok(start_num) = start.parse::<u64>()
-        {
-            return match end {
-                Some(e) if !e.is_empty() => {
-                    e.parse::<u64>().is_ok_and(|end_num| start_num <= end_num)
-                },
-                _ => true,
-            };
-        }
+    if end.is_empty() {
+        return true;
     }
-    false
+    // Compare decimal integers without a machine-word limit.
+    let start = start.trim_start_matches('0');
+    let end = end.trim_start_matches('0');
+    (start.len(), start) <= (end.len(), end)
 }
 
 /// <https://fetch.spec.whatwg.org/#cors-safelisted-method>
@@ -1313,27 +1488,29 @@ pub fn is_cors_non_wildcard_request_header_name(name: &HeaderName) -> bool {
 }
 
 /// <https://fetch.spec.whatwg.org/#cors-unsafe-request-header-names>
-pub fn get_cors_unsafe_header_names(headers: &HeaderMap) -> Vec<HeaderName> {
+pub fn get_cors_unsafe_header_names<'a>(
+    headers: impl IntoIterator<Item = (&'a HeaderName, &'a HeaderValue)>,
+) -> Vec<HeaderName> {
     // Step 1
     let mut unsafe_names: Vec<&HeaderName> = vec![];
     // Step 2
-    let mut potentillay_unsafe_names: Vec<&HeaderName> = vec![];
+    let mut potentially_unsafe_names: Vec<&HeaderName> = vec![];
     // Step 3
     let mut safelist_value_size = 0;
 
     // Step 4
-    for (name, value) in headers.iter() {
-        if !is_cors_safelisted_request_header(&name, &value) {
+    for (name, value) in headers {
+        if !is_cors_safelisted_request_header(name, value) {
             unsafe_names.push(name);
         } else {
-            potentillay_unsafe_names.push(name);
+            potentially_unsafe_names.push(name);
             safelist_value_size += value.as_ref().len();
         }
     }
 
     // Step 5
     if safelist_value_size > 1024 {
-        unsafe_names.extend_from_slice(&potentillay_unsafe_names);
+        unsafe_names.extend_from_slice(&potentially_unsafe_names);
     }
 
     // Step 6
@@ -1356,16 +1533,39 @@ pub fn create_request_body_with_content(content: String) -> RequestBody {
     let content_len = content_bytes.len();
 
     let (chunk_request_sender, chunk_request_receiver) = ipc::channel().unwrap();
+    serve_body_bytes(chunk_request_receiver, content_bytes);
+    RequestBody::new(chunk_request_sender, BodySource::Object, Some(content_len))
+        .with_snapshot_support(true)
+}
+
+/// A replayable byte source. Both initial requests and 307/308 redirects use the
+/// same pull protocol as script streams.
+fn serve_body_bytes(receiver: IpcReceiver<BodyChunkRequest>, bytes: GenericSharedMemory) {
+    let mut destination = None;
+    let mut sent = false;
     ROUTER.add_typed_route(
-        chunk_request_receiver,
-        Box::new(move |message| {
-            let request = message.unwrap();
-            if let BodyChunkRequest::Connect(sender) = request {
-                let _ = sender.send(BodyChunkResponse::Chunk(content_bytes.clone()));
-                let _ = sender.send(BodyChunkResponse::Done);
-            }
+        receiver,
+        Box::new(move |message| match message {
+            Ok(BodyChunkRequest::Connect(sender)) => {
+                destination = Some(sender);
+                sent = false;
+            },
+            Ok(BodyChunkRequest::Snapshot(reply)) => {
+                let _ = reply.send(Some(bytes.clone()));
+            },
+            Ok(BodyChunkRequest::Extract(receiver)) => serve_body_bytes(receiver, bytes.clone()),
+            Ok(BodyChunkRequest::Chunk) => {
+                if let Some(sender) = destination.as_ref() {
+                    if sent || bytes.is_empty() {
+                        let _ = sender.send(BodyChunkResponse::Done);
+                        destination = None;
+                    } else {
+                        sent = true;
+                        let _ = sender.send(BodyChunkResponse::Chunk(bytes.clone()));
+                    }
+                }
+            },
+            Err(_) => destination = None,
         }),
     );
-
-    RequestBody::new(chunk_request_sender, BodySource::Object, Some(content_len))
 }

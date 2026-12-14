@@ -22,6 +22,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 mod callback;
 pub use callback::GenericCallback;
+mod local_transfer;
+use local_transfer::LocalTransfer;
 mod lazy_callback;
 pub use lazy_callback::{CallbackSetter, LazyCallback, lazy_callback};
 mod oneshot;
@@ -105,7 +107,7 @@ enum GenericSenderVariants<T: Serialize> {
     Crossbeam(crossbeam_channel::Sender<Result<T, SendError>>),
 }
 
-fn serialize_generic_sender_variants<T: Serialize, S: Serializer>(
+fn serialize_generic_sender_variants<T: Serialize + Send + 'static, S: Serializer>(
     value: &GenericSenderVariants<T>,
     s: S,
 ) -> Result<S::Ok, S::Error> {
@@ -113,30 +115,14 @@ fn serialize_generic_sender_variants<T: Serialize, S: Serializer>(
         GenericSenderVariants::Ipc(sender) => {
             s.serialize_newtype_variant("GenericSender", 0, "Ipc", sender)
         },
-        // All GenericSenders will be IPC channels in multi-process mode, so sending a
-        // GenericChannel over existing IPC channels is no problem and won't fail.
-        // In single-process mode, we can also send GenericSenders over other GenericSenders
-        // just fine, since no serialization is required.
-        // The only reason we need / want serialization is to support sending GenericSenders
-        // over existing IPC channels **in single process mode**. This allows us to
-        // incrementally port channels to the GenericChannel, without needing to follow a
-        // top-to-bottom approach.
-        // Long-term we can remove this branch in the code again and replace it with
-        // unreachable, since likely all IPC channels would be GenericChannels.
         GenericSenderVariants::Crossbeam(sender) => {
-            if use_ipc() {
-                return Err(serde::ser::Error::custom(
-                    "Crossbeam channel found in multiprocess mode!",
-                ));
-            } // We know everything is in one address-space, so we can "serialize" the sender by
-            // sending a leaked Box pointer.
-            let sender_clone_addr = Box::into_raw(Box::new(sender.clone())) as *mut _ as usize;
-            s.serialize_newtype_variant("GenericSender", 1, "Crossbeam", &sender_clone_addr)
+            let transfer = LocalTransfer::new(sender.clone()).map_err(serde::ser::Error::custom)?;
+            s.serialize_newtype_variant("GenericSender", 2, "LocalTransfer", &transfer)
         },
     }
 }
 
-impl<T: Serialize> Serialize for GenericSender<T> {
+impl<T: Serialize + Send + 'static> Serialize for GenericSender<T> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         serialize_generic_sender_variants(&self.0, s)
     }
@@ -146,7 +132,9 @@ struct GenericSenderVisitor<T> {
     marker: PhantomData<T>,
 }
 
-impl<'de, T: Serialize + Deserialize<'de>> serde::de::Visitor<'de> for GenericSenderVisitor<T> {
+impl<'de, T: Serialize + Deserialize<'de> + Send + 'static> serde::de::Visitor<'de>
+    for GenericSenderVisitor<T>
+{
     type Value = GenericSenderVariants<T>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
@@ -161,6 +149,7 @@ impl<'de, T: Serialize + Deserialize<'de>> serde::de::Visitor<'de> for GenericSe
         enum GenericSenderVariantNames {
             Ipc,
             Crossbeam,
+            LocalTransfer,
         }
 
         let (variant_name, variant_data): (GenericSenderVariantNames, _) = data.variant()?;
@@ -170,31 +159,25 @@ impl<'de, T: Serialize + Deserialize<'de>> serde::de::Visitor<'de> for GenericSe
                 .newtype_variant::<ipc_channel::ipc::IpcSender<T>>()
                 .map(|sender| GenericSenderVariants::Ipc(sender)),
             GenericSenderVariantNames::Crossbeam => {
-                if use_ipc() {
-                    return Err(serde::de::Error::custom(
-                        "Crossbeam channel found in multiprocess mode!",
-                    ));
-                }
-                let addr = variant_data.newtype_variant::<usize>()?;
-                let ptr = addr as *mut crossbeam_channel::Sender<Result<T, SendError>>;
-                // SAFETY: We know we are in the same address space as the sender, so we can safely
-                // reconstruct the Box.
-                #[expect(unsafe_code)]
-                let sender = unsafe { Box::from_raw(ptr) };
-                Ok(GenericSenderVariants::Crossbeam(*sender))
+                Err(serde::de::Error::custom("obsolete address-based endpoint"))
             },
+            GenericSenderVariantNames::LocalTransfer => variant_data
+                .newtype_variant::<LocalTransfer>()?
+                .claim()
+                .map(GenericSenderVariants::Crossbeam)
+                .map_err(serde::de::Error::custom),
         }
     }
 }
 
-impl<'a, T: Serialize + Deserialize<'a>> Deserialize<'a> for GenericSender<T> {
+impl<'a, T: Serialize + Deserialize<'a> + Send + 'static> Deserialize<'a> for GenericSender<T> {
     fn deserialize<D>(d: D) -> Result<GenericSender<T>, D::Error>
     where
         D: Deserializer<'a>,
     {
         d.deserialize_enum(
             "GenericSender",
-            &["Ipc", "Crossbeam"],
+            &["Ipc", "Crossbeam", "LocalTransfer"],
             GenericSenderVisitor {
                 marker: PhantomData,
             },
@@ -506,7 +489,7 @@ where
 
 impl<T> Serialize for GenericReceiver<T>
 where
-    T: for<'de> Deserialize<'de> + Serialize,
+    T: for<'de> Deserialize<'de> + Serialize + Send + 'static,
 {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match &self.0 {
@@ -514,15 +497,9 @@ where
                 s.serialize_newtype_variant("GenericReceiver", 0, "Ipc", receiver)
             },
             GenericReceiverVariants::Crossbeam(receiver) => {
-                if use_ipc() {
-                    return Err(serde::ser::Error::custom(
-                        "Crossbeam channel found in multiprocess mode!",
-                    ));
-                } // We know everything is in one address-space, so we can "serialize" the receiver by
-                // sending a leaked Box pointer.
-                let receiver_clone_addr =
-                    Box::into_raw(Box::new(receiver.clone())) as *mut _ as usize;
-                s.serialize_newtype_variant("GenericReceiver", 1, "Crossbeam", &receiver_clone_addr)
+                let transfer =
+                    LocalTransfer::new(receiver.clone()).map_err(serde::ser::Error::custom)?;
+                s.serialize_newtype_variant("GenericReceiver", 2, "LocalTransfer", &transfer)
             },
         }
     }
@@ -533,7 +510,7 @@ struct GenericReceiverVisitor<T> {
 }
 impl<'de, T> serde::de::Visitor<'de> for GenericReceiverVisitor<T>
 where
-    T: for<'a> Deserialize<'a> + Serialize,
+    T: for<'a> Deserialize<'a> + Serialize + Send + 'static,
 {
     type Value = GenericReceiver<T>;
 
@@ -549,6 +526,7 @@ where
         enum GenericReceiverVariantNames {
             Ipc,
             Crossbeam,
+            LocalTransfer,
         }
 
         let (variant_name, variant_data): (GenericReceiverVariantNames, _) = data.variant()?;
@@ -558,28 +536,20 @@ where
                 .newtype_variant::<ipc_channel::ipc::IpcReceiver<T>>()
                 .map(|receiver| GenericReceiver(GenericReceiverVariants::Ipc(receiver))),
             GenericReceiverVariantNames::Crossbeam => {
-                if use_ipc() {
-                    return Err(serde::de::Error::custom(
-                        "Crossbeam channel found in multiprocess mode!",
-                    ));
-                }
-                let addr = variant_data.newtype_variant::<usize>()?;
-                let ptr = addr as *mut RoutedReceiver<T>;
-                // SAFETY: We know we are in the same address space as the sender, so we can safely
-                // reconstruct the Box.
-                #[expect(unsafe_code)]
-                let receiver = unsafe { Box::from_raw(ptr) };
-                Ok(GenericReceiver(GenericReceiverVariants::Crossbeam(
-                    *receiver,
-                )))
+                Err(serde::de::Error::custom("obsolete address-based endpoint"))
             },
+            GenericReceiverVariantNames::LocalTransfer => variant_data
+                .newtype_variant::<LocalTransfer>()?
+                .claim()
+                .map(|value| GenericReceiver(GenericReceiverVariants::Crossbeam(value)))
+                .map_err(serde::de::Error::custom),
         }
     }
 }
 
 impl<'a, T> Deserialize<'a> for GenericReceiver<T>
 where
-    T: for<'de> Deserialize<'de> + Serialize,
+    T: for<'de> Deserialize<'de> + Serialize + Send + 'static,
 {
     fn deserialize<D>(d: D) -> Result<GenericReceiver<T>, D::Error>
     where
@@ -587,7 +557,7 @@ where
     {
         d.deserialize_enum(
             "GenericReceiver",
-            &["Ipc", "Crossbeam"],
+            &["Ipc", "Crossbeam", "LocalTransfer"],
             GenericReceiverVisitor {
                 marker: PhantomData,
             },

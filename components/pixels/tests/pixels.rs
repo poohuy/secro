@@ -18,10 +18,7 @@ const YELLOW: [u8; 4] = [255, 255, 0, 255];
 const COLORS: [[u8; 4]; 4] = [RED, GREEN, BLUE, YELLOW];
 
 fn create_rgba8_image(number_of_pixels: usize) -> Vec<u8> {
-    (0..number_of_pixels)
-        .map(|i| COLORS[i % 4])
-        .flatten()
-        .collect()
+    (0..number_of_pixels).flat_map(|i| COLORS[i % 4]).collect()
 }
 
 #[test]

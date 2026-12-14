@@ -1,0 +1,30 @@
+[package]
+name = "servo-system-resolver"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+publish = false
+rust-version.workspace = true
+description = "System address lookup and the browser DNS worker protocol"
+
+[lib]
+path = "lib.rs"
+
+[[bin]]
+name = "secro-dns-worker"
+path = "main.rs"
+
+[dependencies]
+postcard = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+socket2 = "0.6"
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
+
+[lints]
+workspace = true

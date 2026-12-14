@@ -17,16 +17,15 @@ use embedder_traits::ScriptToEmbedderChan;
 use js::context::JSContext;
 use net_traits::ResourceThreads;
 use net_traits::image_cache::ImageCache;
-use net_traits::request::UpgradeInsecureNavigations;
+use net_traits::request::{NetworkPartitionKey, UpgradeInsecureNavigations};
 use profile_traits::{mem, time};
 use script_bindings::cell::DomRefCell;
 use script_traits::Painter;
 #[cfg(feature = "devtools")]
 use servo_base::generic_channel::GenericCallback;
-use servo_base::id::PipelineId;
+use servo_base::id::{PipelineId, WebViewId};
 use servo_constellation_traits::ScriptToConstellationSender;
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
-use storage_traits::StorageThreads;
 use stylo_atoms::Atom;
 
 use crate::dom::Window;
@@ -56,6 +55,10 @@ pub(crate) struct WorkletGlobalScope {
     /// The base URL for this worklet.
     #[no_trace]
     base_url: ServoUrl,
+    #[no_trace]
+    network_partition_key: NetworkPartitionKey,
+    #[no_trace]
+    webview_id: WebViewId,
     /// Sender back to the script thread
     to_script_thread_sender: Sender<MainThreadScriptMsg>,
     /// Worklet task executor
@@ -143,7 +146,6 @@ impl WorkletGlobalScope {
                 init.script_to_constellation_sender.clone(),
                 init.to_embedder_sender.clone(),
                 init.resource_threads.clone(),
-                init.storage_threads.clone(),
                 base_url.clone(),
                 None,
                 #[cfg(feature = "webgpu")]
@@ -153,6 +155,8 @@ impl WorkletGlobalScope {
                 false,
             ),
             base_url,
+            network_partition_key: init.network_partition_key.clone(),
+            webview_id: init.webview_id,
             to_script_thread_sender: init.to_script_thread_sender.clone(),
             executor,
             pipeline_id,
@@ -167,6 +171,14 @@ impl WorkletGlobalScope {
             closing,
             module_map: Default::default(),
         }
+    }
+
+    pub(crate) fn network_partition_key(&self) -> NetworkPartitionKey {
+        self.network_partition_key.clone()
+    }
+
+    pub(crate) fn webview_id(&self) -> WebViewId {
+        self.webview_id
     }
 
     pub(crate) fn module_map(
@@ -228,7 +240,6 @@ impl From<&Window> for WorkletGlobalScopeInit {
         WorkletGlobalScopeInit {
             to_script_thread_sender: window.main_thread_script_chan().clone(),
             resource_threads: global_scope.resource_threads().clone(),
-            storage_threads: global_scope.storage_threads().clone(),
             mem_profiler_chan: global_scope.mem_profiler_chan().clone(),
             time_profiler_chan: global_scope.time_profiler_chan().clone(),
             #[cfg(feature = "devtools")]
@@ -236,6 +247,8 @@ impl From<&Window> for WorkletGlobalScopeInit {
             script_to_constellation_sender: global_scope.script_to_constellation_chan().sender,
             to_embedder_sender: global_scope.script_to_embedder_chan().clone(),
             image_cache: global_scope.image_cache(),
+            network_partition_key: global_scope.network_partition_key(),
+            webview_id: window.webview_id(),
             #[cfg(feature = "webgpu")]
             gpu_id_hub: global_scope.wgpu_id_hub(),
             inherited_upgrade_insecure_navigations_set: window
@@ -253,8 +266,6 @@ pub(crate) struct WorkletGlobalScopeInit {
     pub(crate) to_script_thread_sender: Sender<MainThreadScriptMsg>,
     /// Channel to a resource thread
     pub(crate) resource_threads: ResourceThreads,
-    /// Channels to the [`StorageThreads`].
-    pub(crate) storage_threads: StorageThreads,
     /// Channel to the memory profiler
     pub(crate) mem_profiler_chan: mem::ProfilerChan,
     /// Channel to the time profiler
@@ -266,6 +277,10 @@ pub(crate) struct WorkletGlobalScopeInit {
     pub(crate) to_embedder_sender: ScriptToEmbedderChan,
     /// The image cache
     pub(crate) image_cache: Arc<dyn ImageCache>,
+    /// Network partition of the document that owns the worklet.
+    network_partition_key: NetworkPartitionKey,
+    /// WebView that owns this worklet.
+    webview_id: WebViewId,
     /// Identity manager for WebGPU resources
     #[cfg(feature = "webgpu")]
     pub(crate) gpu_id_hub: Arc<IdentityHub>,

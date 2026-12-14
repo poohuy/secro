@@ -105,7 +105,7 @@ fn test_evaluate_javascript_panic() {
 fn runs_in_csp_restricted() {
     let servo_test = ServoTest::new();
 
-    static MESSAGE: &'static [u8] = b"<!DOCTYPE html><p id=\"para\">Some text here</p>";
+    static MESSAGE: &[u8] = b"<!DOCTYPE html><p id=\"para\">Some text here</p>";
     let handler =
         move |_: HyperRequest<Incoming>,
               response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {

@@ -9,7 +9,6 @@ use js::context::JSContext;
 use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::reflect_dom_object;
-use servo_base::generic_channel::{GenericSend, GenericSender};
 use storage_traits::indexeddb::{AsyncSchemaOperation, IndexedDBThreadMsg, KeyPath, SyncOperation};
 use stylo_atoms::Atom;
 use uuid::Uuid;
@@ -53,6 +52,10 @@ pub struct IDBDatabase {
 }
 
 impl IDBDatabase {
+    pub(crate) fn connection_id(&self) -> Uuid {
+        self.id
+    }
+
     pub fn new_inherited(
         name: DOMString,
         id: Uuid,
@@ -90,10 +93,6 @@ impl IDBDatabase {
             )),
             global,
         )
-    }
-
-    fn get_idb_thread(&self) -> GenericSender<IndexedDBThreadMsg> {
-        self.global().storage_threads().sender()
     }
 
     pub fn get_name(&self) -> DOMString {
@@ -207,8 +206,9 @@ impl IDBDatabase {
             self.name.to_string(),
         );
         let _ = self
-            .get_idb_thread()
-            .send(IndexedDBThreadMsg::Sync(operation));
+            .global()
+            .script_to_constellation_chan()
+            .send_indexeddb(IndexedDBThreadMsg::Sync(operation));
     }
 }
 
@@ -265,7 +265,7 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
         // stores named in scope.
         let durability = options.durability;
         let scope = DOMStringList::new(cx, &self.global(), scope);
-        let transaction = IDBTransaction::new(cx, &self.global(), self, mode, durability, &scope);
+        let transaction = IDBTransaction::new(cx, &self.global(), self, mode, durability, &scope)?;
 
         // Step 8. Set transaction’s cleanup event loop to the current event loop.
         transaction.set_cleanup_event_loop();
@@ -371,8 +371,9 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
             auto_increment,
         };
 
-        self.get_idb_thread()
-            .send(IndexedDBThreadMsg::AsyncSchemaOperation {
+        self.global()
+            .script_to_constellation_chan()
+            .send_indexeddb(IndexedDBThreadMsg::AsyncSchemaOperation {
                 origin: self.global().origin().immutable().clone(),
                 database_name: self.name.to_string(),
                 store_name: name.to_string(),
@@ -421,8 +422,9 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
         let operation = AsyncSchemaOperation::DeleteObjectStore {
             callback: transaction.create_abort_callback(),
         };
-        self.get_idb_thread()
-            .send(IndexedDBThreadMsg::AsyncSchemaOperation {
+        self.global()
+            .script_to_constellation_chan()
+            .send_indexeddb(IndexedDBThreadMsg::AsyncSchemaOperation {
                 origin: self.global().origin().immutable().clone(),
                 database_name: self.name.to_string(),
                 store_name: name.to_string(),

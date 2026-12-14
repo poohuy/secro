@@ -69,6 +69,7 @@ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use serde::de::VariantAccess;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::LocalTransfer;
 use crate::generic_channel::{
     GenericReceiver, GenericReceiverVariants, SendError, SendResult, use_ipc,
 };
@@ -124,6 +125,26 @@ where
     }
 }
 
+/// Runs the owner callback on disconnection as well as on a normal reply.
+struct PendingReply<T, F: FnOnce(Result<T, SendError>)> {
+    callback: Option<F>,
+    message: PhantomData<fn(T)>,
+}
+
+impl<T, F: FnOnce(Result<T, SendError>)> PendingReply<T, F> {
+    fn complete(&mut self, result: Result<T, SendError>) {
+        if let Some(callback) = self.callback.take() {
+            callback(result);
+        }
+    }
+}
+
+impl<T, F: FnOnce(Result<T, SendError>)> Drop for PendingReply<T, F> {
+    fn drop(&mut self) {
+        self.complete(Err(SendError::Disconnected));
+    }
+}
+
 impl<T> GenericCallback<T>
 where
     T: for<'de> Deserialize<'de> + Serialize + Send + 'static,
@@ -147,6 +168,18 @@ where
             GenericCallback(GenericCallbackVariants::InProcess(callback))
         };
         Ok(generic_callback)
+    }
+
+    /// Deliver exactly one result. If the channel cannot be created or every
+    /// sender disappears before replying, deliver a disconnection instead.
+    pub fn new_once<F: FnOnce(Result<T, SendError>) + Send + 'static>(
+        callback: F,
+    ) -> Result<Self, SendError> {
+        let mut pending = PendingReply {
+            callback: Some(callback),
+            message: PhantomData,
+        };
+        Self::new(move |reply| pending.complete(reply))
     }
 
     /// Produces a GenericCallback and a channel. You can block on this channel for the result.
@@ -204,24 +237,10 @@ where
             GenericCallbackVariants::CrossProcess(sender) => {
                 s.serialize_newtype_variant("GenericCallback", 0, "CrossProcess", sender)
             },
-            // The only reason we need / want serialization in single-process mode is to support
-            // sending GenericCallbacks over existing IPC channels. This allows us to
-            // incrementally port IPC channels to the GenericChannel, without needing to follow a
-            // top-to-bottom approach.
-            // Long-term we can remove this branch in the code again and replace it with
-            // unreachable, since likely all IPC channels would be GenericChannels.
-            GenericCallbackVariants::InProcess(wrapped_callback) => {
-                if use_ipc() {
-                    return Err(serde::ser::Error::custom(
-                        "InProcess callback can't be serialized in multiprocess mode",
-                    ));
-                }
-                // Due to the signature of `serialize` we need to clone the Arc to get an owned
-                // pointer we can leak.
-                // We additionally need to Box to get a thin pointer.
-                let cloned_callback = Box::new(wrapped_callback.clone());
-                let sender_clone_addr = Box::into_raw(cloned_callback) as usize;
-                s.serialize_newtype_variant("GenericCallback", 1, "InProcess", &sender_clone_addr)
+            GenericCallbackVariants::InProcess(callback) => {
+                let transfer =
+                    LocalTransfer::new(callback.clone()).map_err(serde::ser::Error::custom)?;
+                s.serialize_newtype_variant("GenericCallback", 2, "LocalTransfer", &transfer)
             },
         }
     }
@@ -249,6 +268,7 @@ where
         enum GenericCallbackVariantNames {
             CrossProcess,
             InProcess,
+            LocalTransfer,
         }
 
         let (variant_name, variant_data): (GenericCallbackVariantNames, _) = data.variant()?;
@@ -258,24 +278,13 @@ where
                 .newtype_variant::<IpcSender<T>>()
                 .map(|sender| GenericCallback(GenericCallbackVariants::CrossProcess(sender))),
             GenericCallbackVariantNames::InProcess => {
-                if use_ipc() {
-                    return Err(serde::de::Error::custom(
-                        "InProcess callback found in multiprocess mode",
-                    ));
-                }
-                let addr = variant_data.newtype_variant::<usize>()?;
-                let ptr = addr as *mut Arc<Mutex<_>>;
-                // SAFETY: We know we are in the same address space as the sender, so we can safely
-                // reconstruct the Arc, that we previously leaked with `into_raw` during
-                // serialization.
-                // Attention: Code reviewers should carefully compare the deserialization here
-                // with the serialization above.
-                #[expect(unsafe_code)]
-                let callback = unsafe { Box::from_raw(ptr) };
-                Ok(GenericCallback(GenericCallbackVariants::InProcess(
-                    *callback,
-                )))
+                Err(serde::de::Error::custom("obsolete address-based endpoint"))
             },
+            GenericCallbackVariantNames::LocalTransfer => variant_data
+                .newtype_variant::<LocalTransfer>()?
+                .claim()
+                .map(|value| GenericCallback(GenericCallbackVariants::InProcess(value)))
+                .map_err(serde::de::Error::custom),
         }
     }
 }
@@ -290,7 +299,7 @@ where
     {
         d.deserialize_enum(
             "GenericCallback",
-            &["CrossProcess", "InProcess"],
+            &["CrossProcess", "InProcess", "LocalTransfer"],
             GenericCallbackVisitor {
                 marker: PhantomData,
             },
@@ -363,6 +372,32 @@ mod single_process_callback_test {
             });
         });
         assert_eq!(number.load(Ordering::SeqCst), 42);
+    }
+
+    #[test]
+    fn one_reply_reports_disconnection_and_suppresses_duplicates() {
+        for deliver in [false, true] {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let callback =
+                GenericCallback::<u8>::new_once(move |reply| sender.send(reply).unwrap()).unwrap();
+            let duplicate = callback.clone();
+            drop(callback);
+            assert!(receiver.try_recv().is_err());
+            if deliver {
+                duplicate.send(7).unwrap();
+                duplicate.send(8).unwrap();
+            }
+            drop(duplicate);
+            let reply = receiver
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap();
+            if deliver {
+                assert_eq!(reply.unwrap(), 7);
+            } else {
+                assert!(matches!(reply, Err(super::SendError::Disconnected)));
+            }
+            assert!(receiver.try_recv().is_err());
+        }
     }
 
     #[test]

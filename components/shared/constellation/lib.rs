@@ -12,7 +12,6 @@ mod from_script_message;
 mod sharedworker;
 mod structured_data;
 
-use std::collections::VecDeque;
 use std::fmt;
 
 use accesskit::ActionRequest;
@@ -38,21 +37,43 @@ use servo_base::id::{
 };
 use servo_canvas_traits::webgl::GenericSender;
 use servo_config::prefs::PrefValue;
-use servo_url::{ImmutableOrigin, ServoUrl};
+use servo_url::ServoUrl;
 pub use sharedworker::*;
 pub use structured_data::*;
 use strum::IntoStaticStr;
 use webrender_api::units::LayoutVector2D;
 use webrender_api::{ExternalScrollId, ImageKey};
 
+pub type FilePickerReply =
+    tokio::sync::oneshot::Sender<Option<embedder_traits::ApprovedFileSelection>>;
+
 /// Messages to the Constellation from the embedding layer, whether from `ServoRenderer` or
 /// from `libservo` itself.
 #[derive(IntoStaticStr)]
 pub enum EmbedderToConstellationMessage {
+    WorkerRegistrationSites(
+        std::sync::mpsc::Sender<Result<Vec<String>, net_traits::SiteDataError>>,
+    ),
+    ClearWorkerRegistrationSites(
+        Vec<String>,
+        std::sync::mpsc::Sender<Result<(), net_traits::SiteDataError>>,
+    ),
+    CheckLocalNetwork(
+        net_traits::request::LocalNetworkAccess,
+        tokio::sync::oneshot::Sender<bool>,
+    ),
+    ResolveLocalNetwork(WebViewId, std::sync::Arc<()>, bool),
+    ConfirmFilePicker(
+        embedder_traits::EmbedderControlId,
+        servo_url::ImmutableOrigin,
+        embedder_traits::FileSelectionToken,
+        FilePickerReply,
+    ),
     /// Exit the constellation.
     Exit,
     /// Whether to allow script to navigate.
     AllowNavigationResponse(PipelineId, bool),
+    ResolveClipboardPermission(WebViewId, std::sync::Arc<()>, embedder_traits::AllowOrDeny),
     /// Request to load a page, with optionally additional data in [`URLRequest`].
     LoadUrl(WebViewId, UrlRequest),
     /// Request to traverse the joint session history of the provided browsing context.
@@ -75,7 +96,7 @@ pub enum EmbedderToConstellationMessage {
     /// A log entry, with the top-level browsing context id and thread name
     LogEntry(Option<ScriptEventLoopId>, Option<String>, LogEntry),
     /// Create a new top level browsing context.
-    NewWebView(ServoUrl, NewWebViewDetails),
+    NewWebView(ServoUrl, NewWebViewDetails, bool),
     /// Close a top level browsing context.
     CloseWebView(WebViewId),
     /// Set whether a WebView has system focus. This corresponds to the [HTML
@@ -235,37 +256,55 @@ impl SessionHistoryTraversalRequest {
 /// A task on the <https://html.spec.whatwg.org/multipage/#port-message-queue>
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct PortMessageTask {
-    /// The origin of this task.
-    pub origin: ImmutableOrigin,
+    /// Address of the entangled destination at the time the task was queued.
+    pub destination: PortToken,
     /// A data-holder for serialized data and transferred objects.
     pub data: StructuredSerializedData,
+}
+
+/// Captured before structured serialization can transfer or close the sending port.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct PortPost {
+    pub source: MessagePortId,
+    pub target: MessagePortId,
+    pub destination: PortToken,
+    pub transfer: Option<PortToken>,
+    pub operation: PortToken,
 }
 
 /// The information needed by a global to process the transfer of a port.
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct PortTransferInfo {
-    /// <https://html.spec.whatwg.org/multipage/#port-message-queue>
-    pub port_message_queue: VecDeque<PortMessageTask>,
+    pub claim: PortToken,
     /// A boolean indicating whether the port has been disentangled while in transfer,
     /// if so, the disentanglement should be completed along with the transfer.
     /// <https://html.spec.whatwg.org/multipage/#disentangle>
     pub disentangled: bool,
 }
 
+/// An opaque bearer token used to address a port or claim one pending transfer.
+#[derive(Clone, Copy, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct PortToken(uuid::Uuid);
+
+impl PortToken {
+    pub fn issue() -> Self {
+        Self(uuid::Uuid::new_v4())
+    }
+}
+
+impl fmt::Debug for PortToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PortToken")
+    }
+}
+
 /// Messages for communication between the constellation and a global managing ports.
 #[derive(Debug, Deserialize, Serialize)]
-#[expect(clippy::large_enum_variant)]
 pub enum MessagePortMsg {
-    /// Complete the transfer for a batch of ports.
-    CompleteTransfer(FxHashMap<MessagePortId, PortTransferInfo>),
-    /// Complete the transfer of a single port,
-    /// whose transfer was pending because it had been requested
-    /// while a previous failed transfer was being rolled-back.
-    CompletePendingTransfer(MessagePortId, PortTransferInfo),
     /// <https://html.spec.whatwg.org/multipage/#disentangle>
     CompleteDisentanglement(MessagePortId),
     /// Handle a new port-message-task.
-    NewTask(MessagePortId, PortMessageTask),
+    TaskAvailable(MessagePortId),
 }
 
 /// A data structure which contains information for the pipeline after a scroll happens in the

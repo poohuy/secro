@@ -6,6 +6,7 @@
 mod common;
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use euclid::Point2D;
 use servo::{
@@ -166,6 +167,114 @@ fn test_control_rect_in_iframe() {
 }
 
 #[test]
+fn credential_management_is_disabled_by_default_in_a_secure_document() {
+    let servo = ServoTest::new();
+    let view = WebViewBuilder::new(servo.servo(), servo.rendering_context.clone())
+        .url(Url::parse("about:blank").unwrap())
+        .build();
+    assert_eq!(
+        evaluate_javascript(
+            &servo,
+            view,
+            "isSecureContext && !('credentials' in navigator)"
+        )
+        .unwrap(),
+        servo::JSValue::Boolean(true)
+    );
+}
+
+#[test]
+fn credential_requests_preserve_cancellation_and_report_an_unavailable_provider() {
+    let servo = ServoTest::new_with_builder(|builder| {
+        builder.preferences(servo::Preferences {
+            dom_credential_management_enabled: true,
+            ..Default::default()
+        })
+    });
+    let view = WebViewBuilder::new(servo.servo(), servo.rendering_context.clone())
+        .url(Url::parse("data:text/html,<!doctype html><iframe></iframe>").unwrap())
+        .build();
+    evaluate_javascript(&servo, view.clone(), r#"
+        (async () => {
+            const credentials = navigator.credentials;
+            const child = document.querySelector('iframe').contentWindow;
+            for (const method of ['get', 'create']) {
+                for (const reason of ['cancel', null, new child.Error('cancel')]) {
+                    const signal = child.AbortSignal.abort(reason);
+                    try { await credentials[method]({signal}); }
+                    catch (e) { if (Object.is(reason, e)) continue; }
+                    throw new Error(method + ' changed the abort reason');
+                }
+            }
+            const local = new PasswordCredential({id: 'fixture', origin: location.origin, password: 'fixture'});
+            for (const operation of [
+                () => credentials.get({password: true, mediation: 'silent'}),
+                () => credentials.create({}),
+                () => credentials.store(local),
+                () => credentials.preventSilentAccess(),
+            ]) {
+                try { await operation(); }
+                catch (e) { if (e.name === 'NotSupportedError') continue; throw e; }
+                throw new Error('Unexpected credential provider');
+            }
+            document.title = 'Checks passed';
+        })().catch(e => { document.title = 'Check failed: ' + e.message; });
+        void 0
+    "#).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    servo.spin(|| {
+        view.page_title().is_none_or(|title| title.is_empty()) && Instant::now() < deadline
+    });
+    assert_eq!(view.page_title().as_deref(), Some("Checks passed"));
+}
+
+#[test]
+fn password_input_method_omits_editing_context_and_updates_while_focused() {
+    let servo = ServoTest::new();
+    let delegate = Rc::new(WebViewDelegateImpl::default());
+    let view = WebViewBuilder::new(servo.servo(), servo.rendering_context.clone())
+        .delegate(delegate.clone())
+        .url(
+            Url::parse(
+                "data:text/html,<!doctype html><input id=field type=password inputmode=numeric>",
+            )
+            .unwrap(),
+        )
+        .build();
+    show_webview_and_wait_for_rendering_to_be_ready(&servo, &view, &delegate);
+    for (action, expected_type) in [
+        (
+            "field.value = 'fixture-only'; field.setSelectionRange(3, 3); field.focus()",
+            InputMethodType::Password,
+        ),
+        ("field.removeAttribute('type')", InputMethodType::Number),
+        ("field.type = 'password'", InputMethodType::Password),
+        ("field.blur(); field.focus()", InputMethodType::Password),
+    ] {
+        delegate.reset();
+        evaluate_javascript(&servo, view.clone(), action).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        servo.spin(|| delegate.controls_shown.borrow().is_empty() && Instant::now() < deadline);
+        let controls = delegate.controls_shown.borrow();
+        let [EmbedderControl::InputMethod(ime)] = controls.as_slice() else {
+            panic!("expected one input method for {action}");
+        };
+        assert_eq!(ime.input_method_type(), expected_type);
+        if expected_type == InputMethodType::Password {
+            assert!(ime.text().is_empty());
+            assert_eq!(ime.insertion_point(), None);
+        } else {
+            assert_eq!(ime.text(), "fixture-only");
+            assert!(ime.insertion_point().is_some());
+        }
+    }
+    assert_eq!(
+        evaluate_javascript(&servo, view, "field.value").unwrap(),
+        servo::JSValue::String("fixture-only".into())
+    );
+}
+
+#[test]
 fn test_input_mode_ime() {
     let servo_test = ServoTest::new();
     let delegate = Rc::new(WebViewDelegateImpl::default());
@@ -210,7 +319,7 @@ fn test_input_mode_ime() {
         let _ = evaluate_javascript(
             &servo_test,
             webview.clone(),
-            &format!("document.getElementById('{id}').focus()"),
+            format!("document.getElementById('{id}').focus()"),
         );
         let captured_delegate = delegate.clone();
         servo_test.spin(move || captured_delegate.number_of_controls_shown.get() != 1);

@@ -7,7 +7,6 @@ license.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
-repository.workspace = true
 description.workspace = true
 
 [lib]
@@ -158,6 +157,7 @@ unicode-bidi = { workspace = true }
 unicode-script = { workspace = true }
 url = { workspace = true }
 urlpattern = { workspace = true }
+sha2 = { workspace = true }
 uuid = { workspace = true, features = ["serde"] }
 web_atoms = { workspace = true }
 webdriver = { workspace = true }
@@ -166,6 +166,9 @@ webrender_api = { workspace = true }
 webxr-api = { workspace = true, optional = true }
 xml5ever = { workspace = true }
 xpath = { workspace = true }
+
+[dev-dependencies]
+fonts = { workspace = true, features = ["harfrust"] }
 
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 mozangle = { workspace = true, optional = true }

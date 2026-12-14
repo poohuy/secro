@@ -17,7 +17,7 @@ interface ServiceWorkerContainer : EventTarget {
   //void startMessages();
 
   // events
-  //attribute EventHandler oncontrollerchange;
+  attribute EventHandler oncontrollerchange;
   //attribute EventHandler onerror;
   attribute EventHandler onmessage;
   attribute EventHandler onmessageerror;

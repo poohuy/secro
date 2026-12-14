@@ -25,6 +25,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use serde::de::VariantAccess;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::LocalTransfer;
 use crate::generic_channel::{GenericCallback, SendError, SendResult, use_ipc};
 
 /// Basic struct for [LazyCallback]
@@ -118,24 +119,10 @@ where
             CallbackSetterVariants::Ipc(sender) => {
                 s.serialize_newtype_variant("CallbackSetter", 0, "Ipc", sender)
             },
-            // The only reason we need / want serialization in single-process mode is to support
-            // sending GenericCallbacks over existing IPC channels. This allows us to
-            // incrementally port IPC channels to the GenericChannel, without needing to follow a
-            // top-to-bottom approach.
-            // Long-term we can remove this branch in the code again and replace it with
-            // unreachable, since likely all IPC channels would be GenericChannels.
-            CallbackSetterVariants::InProcess(wrapped_callback) => {
-                if use_ipc() {
-                    return Err(serde::ser::Error::custom(
-                        "InProcess callback setter can't be serialized in multiprocess mode",
-                    ));
-                }
-                // Due to the signature of `serialize` we need to clone the Arc to get an owned
-                // pointer we can leak.
-                // We additionally need to Box to get a thin pointer.
-                let cloned_callback = Box::new(wrapped_callback.clone());
-                let sender_clone_addr = Box::into_raw(cloned_callback) as *mut _ as usize;
-                s.serialize_newtype_variant("CallbackSetter", 1, "InProcess", &sender_clone_addr)
+            CallbackSetterVariants::InProcess(callback) => {
+                let transfer =
+                    LocalTransfer::new(callback.clone()).map_err(serde::ser::Error::custom)?;
+                s.serialize_newtype_variant("CallbackSetter", 2, "LocalTransfer", &transfer)
             },
         }
     }
@@ -163,6 +150,7 @@ where
         enum LazyCallbackSetterVariantNames {
             Ipc,
             InProcess,
+            LocalTransfer,
         }
 
         let (variant_name, variant_data): (LazyCallbackSetterVariantNames, _) = data.variant()?;
@@ -172,22 +160,13 @@ where
                 .newtype_variant::<IpcReceiver<T>>()
                 .map(|receiver| CallbackSetter(CallbackSetterVariants::Ipc(receiver))),
             LazyCallbackSetterVariantNames::InProcess => {
-                if use_ipc() {
-                    return Err(serde::de::Error::custom(
-                        "InProcess callback found in multiprocess mode",
-                    ));
-                }
-                let addr = variant_data.newtype_variant::<usize>()?;
-                let ptr = addr as *mut _;
-                // SAFETY: We know we are in the same address space as the sender, so we can safely
-                // reconstruct the Box, that we previously leaked with `into_raw` during
-                // serialization.
-                // Attention: Code reviewers should carefully compare the deserialization here
-                // with the serialization above.
-                #[expect(unsafe_code)]
-                let callback = unsafe { Box::from_raw(ptr) };
-                Ok(CallbackSetter(CallbackSetterVariants::InProcess(*callback)))
+                Err(serde::de::Error::custom("obsolete address-based endpoint"))
             },
+            LazyCallbackSetterVariantNames::LocalTransfer => variant_data
+                .newtype_variant::<LocalTransfer>()?
+                .claim()
+                .map(|value| CallbackSetter(CallbackSetterVariants::InProcess(value)))
+                .map_err(serde::de::Error::custom),
         }
     }
 }
@@ -201,8 +180,8 @@ where
         D: Deserializer<'a>,
     {
         d.deserialize_enum(
-            "GenericCallback",
-            &["CrossProcess", "InProcess"],
+            "CallbackSetter",
+            &["Ipc", "InProcess", "LocalTransfer"],
             LazyCallbackSetterVisitor {
                 marker: PhantomData,
             },

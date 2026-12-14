@@ -1003,7 +1003,8 @@ impl CanvasState {
                         },
                     }
                 },
-                _ => {
+                #[cfg(feature = "webgpu")]
+                RenderingContext::WebGPU(_) => {
                     return Err(Error::InvalidState(Some(
                         "Unsupported rendering context".to_string(),
                     )));

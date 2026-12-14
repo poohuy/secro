@@ -6,7 +6,7 @@
 //! [JSON packets](https://firefox-source-docs.mozilla.org/devtools/backend/protocol.html#json-packets).
 
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
 
 use malloc_size_of_derive::MallocSizeOf;
@@ -39,85 +39,92 @@ pub trait JsonPacketStream {
 /// operations are synchronized when cloning across threads.
 #[derive(Clone, MallocSizeOf)]
 pub(crate) struct DevtoolsConnection {
-    /// Copy of [`TcpStream`] handle to use for receiving from the client.
-    ///
-    /// `TcpStream::read` is a mutating I/O operation that doesn't fit with `RwLock`.
-    /// We clone a single stream handle into two mutexes so we can still lock
-    /// reads and writes independently.
-    #[ignore_malloc_size_of = "TcpStream owns no heap memory and receiver Mutex is held during blocking reads"]
-    receiver: Arc<Mutex<TcpStream>>,
-    /// Copy of [`TcpStream`] handle to use for sending bytes to the client.
-    #[ignore_malloc_size_of = "TcpStream owns no heap memory"]
-    sender: Arc<Mutex<TcpStream>>,
+    #[ignore_malloc_size_of = "Shared fixed-size socket and I/O guards"]
+    inner: Arc<ConnectionIo>,
+}
+
+struct ConnectionIo {
+    socket: TcpStream,
+    reader: Mutex<()>,
+    writer: Mutex<()>,
 }
 
 impl From<TcpStream> for DevtoolsConnection {
-    fn from(value: TcpStream) -> Self {
+    fn from(socket: TcpStream) -> Self {
         Self {
-            receiver: Arc::new(Mutex::new(value.try_clone().unwrap())),
-            sender: Arc::new(Mutex::new(value)),
+            inner: Arc::new(ConnectionIo {
+                socket,
+                reader: Mutex::new(()),
+                writer: Mutex::new(()),
+            }),
         }
     }
 }
 
 impl DevtoolsConnection {
-    /// Calls [`TcpStream::peer_addr`] on the underlying stream.
-    pub(crate) fn peer_addr(&self) -> io::Result<SocketAddr> {
-        self.receiver.lock().unwrap().peer_addr()
-    }
-
-    /// Calls [`TcpStream::shutdown`] on the underlying stream.
     pub(crate) fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-        self.receiver.lock().unwrap().shutdown(how)
+        // A blocked reader or writer must also be woken by shutdown.
+        self.inner.socket.shutdown(how)
     }
 }
 
 impl JsonPacketStream for DevtoolsConnection {
     fn write_json_packet<T: serde::Serialize>(&mut self, message: &T) -> Result<(), ActorError> {
         let s = serde_json::to_string(message).map_err(|_| ActorError::Internal)?;
-        log::debug!("<- {}", s);
-        let mut stream = self.sender.lock().unwrap();
-        write!(*stream, "{}:{}", s.len(), s).map_err(|_| ActorError::Internal)
+        log::debug!("Sending DevTools packet of {} bytes", s.len());
+        let _writer = self.inner.writer.lock().unwrap();
+        write!(&self.inner.socket, "{}:{}", s.len(), s).map_err(|_| {
+            // A partial frame makes subsequent packets ambiguous to the peer.
+            let _ = self.shutdown(Shutdown::Both);
+            ActorError::Internal
+        })
     }
 
     fn read_json_packet(&mut self) -> Result<Option<Value>, String> {
-        // https://firefox-source-docs.mozilla.org/devtools/backend/protocol.html#stream-transport
-        // In short, each JSON packet is [ascii length]:[JSON data of given length]
-        let mut buffer = vec![];
-        // Guard should be held until exactly one complete message has been read.
-        let mut stream = self.receiver.lock().unwrap();
-        loop {
-            let mut buf = [0];
-            match (*stream).read(&mut buf) {
-                Ok(0) => return Ok(None), // EOF
-                Ok(1) if buf[0] == b':' => {
-                    let packet_len_str = String::from_utf8(buffer)
-                        .map_err(|_| "nonvalid UTF8 in packet length".to_owned())?;
-                    let packet_len = packet_len_str
-                        .parse::<u64>()
-                        .map_err(|_| "packet length missing / not parsable".to_owned())?;
-                    let mut packet = String::new();
-                    stream
-                        // Temporarily clone stream to allow the object to be
-                        // moved out of the guard. This is okay as long as we
-                        // guarantee that the clone does not outlive the guard.
-                        .try_clone()
-                        .unwrap()
-                        .take(packet_len)
-                        .read_to_string(&mut packet)
-                        .map_err(|e| e.to_string())?;
-                    log::debug!("{}", packet);
-                    return serde_json::from_str(&packet)
-                        .map(Some)
-                        .map_err(|e| e.to_string());
-                },
-                Ok(1) => buffer.push(buf[0]),
-                Ok(_) => unreachable!(),
-                Err(e) if e.kind() == ErrorKind::ConnectionReset => return Ok(None), // EOF
-                Err(e) => return Err(e.to_string()),
-            }
+        let _reader = self.inner.reader.lock().unwrap();
+        read_json_packet_from(&self.inner.socket)
+    }
+}
+
+const MAX_PACKET_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PACKET_LENGTH_DIGITS: usize = 8;
+
+pub(super) fn read_json_packet_from(mut reader: impl Read) -> Result<Option<Value>, String> {
+    let mut packet_len = 0;
+    let mut digits = 0;
+    loop {
+        let mut byte = [0];
+        match reader.read(&mut byte) {
+            Ok(0) if digits == 0 => return Ok(None),
+            Ok(0) => return Err("incomplete DevTools packet length".into()),
+            Ok(_) if byte[0] == b':' && digits > 0 => break,
+            Ok(_) if byte[0].is_ascii_digit() && digits < MAX_PACKET_LENGTH_DIGITS => {
+                digits += 1;
+                packet_len = packet_len * 10 + u64::from(byte[0] - b'0');
+                if packet_len > MAX_PACKET_BYTES {
+                    return Err("DevTools packet exceeds maximum size".into());
+                }
+            },
+            Ok(_) => return Err("invalid DevTools packet length".into()),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == ErrorKind::ConnectionReset && digits == 0 => {
+                return Ok(None);
+            },
+            Err(error) => return Err(error.to_string()),
         }
     }
+
+    let mut packet = String::new();
+    let read = reader
+        .take(packet_len)
+        .read_to_string(&mut packet)
+        .map_err(|error| error.to_string())?;
+    if read as u64 != packet_len {
+        return Err("incomplete DevTools packet body".into());
+    }
+    serde_json::from_str(&packet)
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 /// Wrapper around a client stream that guarantees request/reply invariants.
@@ -227,5 +234,51 @@ impl JsonPacketStream for ClientRequest<'_, '_> {
 
     fn read_json_packet(&mut self) -> Result<Option<Value>, String> {
         self.stream.read_json_packet()
+    }
+}
+
+#[cfg(test)]
+mod packet_tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_does_not_wait_for_a_blocked_packet_reader() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let connection: DevtoolsConnection = listener.accept().unwrap().0.into();
+        let reader = connection.clone();
+        let (ready, started) = crossbeam_channel::bounded(1);
+        let thread = std::thread::spawn(move || {
+            let _reader = reader.inner.reader.lock().unwrap();
+            ready.send(()).unwrap();
+            read_json_packet_from(&reader.inner.socket)
+        });
+        let timeout = std::time::Duration::from_secs(3);
+        started.recv_timeout(timeout).unwrap();
+        let (closed, done) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || closed.send(connection.shutdown(Shutdown::Both)).unwrap());
+        done.recv_timeout(timeout).unwrap().unwrap();
+        assert_eq!(thread.join().unwrap().unwrap(), None);
+    }
+
+    #[test]
+    fn reads_consecutive_complete_packets() {
+        let mut input = "10:{\"x\":\"é\"}2:{}".as_bytes();
+        assert_eq!(
+            read_json_packet_from(&mut input).unwrap(),
+            Some(json!({"x": "é"}))
+        );
+        assert_eq!(read_json_packet_from(&mut input).unwrap(), Some(json!({})));
+        assert_eq!(read_json_packet_from(&mut input).unwrap(), None);
+    }
+
+    #[test]
+    fn rejects_incomplete_invalid_and_oversized_packets() {
+        for input in ["3:{}", "1", ":{}", "x:{}", "000000000", "16777217:"] {
+            assert!(
+                read_json_packet_from(input.as_bytes()).is_err(),
+                "{input:?}"
+            );
+        }
     }
 }

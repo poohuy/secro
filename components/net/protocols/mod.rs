@@ -5,14 +5,11 @@
 use std::collections::hash_map::Entry;
 use std::future;
 use std::future::Future;
-use std::ops::Bound;
 use std::pin::Pin;
 
-use headers::Range;
 use http::StatusCode;
 use log::error;
 use net_traits::blob_url_store::UrlWithBlobClaim;
-use net_traits::filemanager_thread::RelativePos;
 use net_traits::request::Request;
 use net_traits::response::Response;
 use net_traits::{DiscardFetch, NetworkError};
@@ -20,11 +17,11 @@ use rustc_hash::FxHashMap;
 use servo_url::ServoUrl;
 use url::Position;
 
-use crate::fetch::methods::{DoneChannel, FetchContext, RangeRequestBounds, fetch};
+use crate::fetch::methods::{DoneChannel, FetchContext, fetch};
 
 mod blob;
 mod data;
-mod file;
+pub(crate) mod file;
 
 use blob::BlobProtocolHander;
 use data::DataProtocolHander;
@@ -41,6 +38,16 @@ pub trait ProtocolHandler: Send + Sync {
     /// interface to perform privileged operations that manipulate Servo internals.
     fn privileged_paths(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// Additional internal documents that use packaged resources without privileged DOM APIs.
+    fn unprivileged_document_paths(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Check protocol-specific access before Fetch considers preloads or embedder responses.
+    fn allows_request(&self, _request: &Request, _context: &FetchContext) -> bool {
+        true
     }
 
     /// Triggers the load of a resource for this protocol and returns a future
@@ -159,10 +166,21 @@ impl ProtocolRegistry {
     }
 
     pub fn privileged_urls(&self) -> Vec<ServoUrl> {
+        self.document_urls(|handler| handler.privileged_paths())
+    }
+
+    pub fn unprivileged_document_urls(&self) -> Vec<ServoUrl> {
+        self.document_urls(|handler| handler.unprivileged_document_paths())
+    }
+
+    fn document_urls(
+        &self,
+        paths_for: impl Fn(&dyn ProtocolHandler) -> &'static [&'static str],
+    ) -> Vec<ServoUrl> {
         self.handlers
             .iter()
             .flat_map(|(scheme, handler)| {
-                let paths = handler.privileged_paths();
+                let paths = paths_for(handler.as_ref());
                 paths
                     .iter()
                     .filter_map(move |path| ServoUrl::parse(&format!("{scheme}:{path}")).ok())
@@ -237,30 +255,77 @@ pub fn is_url_potentially_trustworthy(
     url.is_potentially_trustworthy() || protocol_registry.is_secure(url.scheme())
 }
 
-pub fn range_not_satisfiable_error(response: &mut Response) {
+pub fn range_not_satisfiable_error(response: &mut Response, size: u64) {
+    use headers::HeaderMapExt;
+    response
+        .headers
+        .typed_insert(headers::ContentRange::unsatisfied_bytes(size));
+    response.headers.typed_insert(headers::ContentLength(0));
     response.status = StatusCode::RANGE_NOT_SATISFIABLE.into();
 }
 
-/// Get the range bounds if the `Range` header is present.
-pub fn get_range_request_bounds(range: Option<Range>, len: u64) -> RangeRequestBounds {
-    if let Some(ref range) = range {
-        let (start, end) = match range.satisfiable_ranges(len).next() {
-            Some((Bound::Included(start), Bound::Unbounded)) => (start, None),
-            Some((Bound::Included(start), Bound::Included(end))) => {
-                // `end` should be less or equal to `start`.
-                (start, Some(i64::max(start as i64, end as i64)))
-            },
-            Some((Bound::Unbounded, Bound::Included(offset))) => {
-                return RangeRequestBounds::Pending(offset);
-            },
-            _ => (0, None),
-        };
-        RangeRequestBounds::Final(RelativePos::from_opts(Some(start as i64), end))
-    } else {
-        RangeRequestBounds::Final(RelativePos::from_opts(Some(0), None))
+/// Translate a single HTTP byte range to an exclusive range within the resource.
+pub(crate) fn file_byte_range(
+    header: Option<&http::HeaderValue>,
+    size: u64,
+) -> Option<std::ops::Range<u64>> {
+    let Some(header) = header else {
+        return Some(0..size);
+    };
+    let (unit, spec) = header.to_str().ok()?.trim().split_once('=')?;
+    if !unit.eq_ignore_ascii_case("bytes") || size == 0 {
+        return None;
     }
+    let (first, last) = spec.split_once('-')?;
+    let number = |value: &str| {
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        value.parse::<u64>().ok()
+    };
+    if first.is_empty() {
+        let suffix = number(last)?;
+        return (suffix != 0).then(|| size.saturating_sub(suffix)..size);
+    }
+    let start = number(first)?;
+    let end = if last.is_empty() {
+        size
+    } else {
+        number(last)?.saturating_add(1).min(size)
+    };
+    (start < end).then_some(start..end)
 }
 
 pub fn partial_content(response: &mut Response) {
     response.status = StatusCode::PARTIAL_CONTENT.into();
+}
+
+#[test]
+fn file_and_blob_http_byte_ranges() {
+    use http::HeaderValue;
+    for (value, expected) in [
+        ("bytes=0-0", Some(0..1)),
+        ("bytes=7-", Some(7..10)),
+        ("bytes=-4", Some(6..10)),
+        ("bytes=-30", Some(0..10)),
+        ("bytes=2-18446744073709551615", Some(2..10)),
+        ("bytes=10-", None),
+        ("bytes=9-8", None),
+        ("bytes=-0", None),
+        ("bytes=0-2,4-5", None),
+        ("items=1-3", None),
+        ("bytes=+2-3", None),
+        ("bytes=-", None),
+    ] {
+        assert_eq!(
+            file_byte_range(Some(&HeaderValue::from_static(value)), 10),
+            expected,
+            "{value}"
+        );
+    }
+    assert_eq!(file_byte_range(None, 0), Some(0..0));
+    assert_eq!(
+        file_byte_range(Some(&HeaderValue::from_static("bytes=0-")), 0),
+        None
+    );
 }

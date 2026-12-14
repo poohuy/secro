@@ -311,23 +311,25 @@ impl SoftwareRenderingContext {
         Self::new_with_optional_refresh_driver(size, Some(refresh_driver))
     }
 
+    fn surface_size(size: PhysicalSize<u32>) -> Result<UntypedSize2D<i32>, Error> {
+        let width = i32::try_from(size.width).map_err(|_| Error::Failed)?;
+        let height = i32::try_from(size.height).map_err(|_| Error::Failed)?;
+        if width == 0 || height == 0 {
+            return Err(Error::Failed);
+        }
+        Ok(UntypedSize2D::new(width, height))
+    }
+
     fn new_with_optional_refresh_driver(
         size: PhysicalSize<u32>,
         refresh_driver: Option<Rc<dyn RefreshDriver>>,
     ) -> Result<Self, Error> {
-        if size.width == 0 || size.height == 0 {
-            log::error!(
-                "Unable to create SoftwareRenderingContext with size under 1x1 ({size:?} provided)"
-            );
-            return Err(Error::Failed);
-        }
-
+        let surfman_size = Self::surface_size(size)?;
         let connection = Connection::new()?;
         let adapter = connection.create_software_adapter()?;
         let surfman_rendering_info =
             SurfmanRenderingContext::new(&connection, &adapter, refresh_driver)?;
 
-        let surfman_size = Size2D::new(size.width as i32, size.height as i32);
         let surface =
             surfman_rendering_info.create_surface(SurfaceType::Generic { size: surfman_size })?;
         surfman_rendering_info.bind_surface(surface)?;
@@ -364,21 +366,20 @@ impl RenderingContext for SoftwareRenderingContext {
     }
 
     fn resize(&self, size: PhysicalSize<u32>) {
-        assert!(
-            size.width > 0 && size.height > 0,
-            "Dimensions must be at least 1x1, got {size:?}",
-        );
-
         if self.size.get() == size {
             return;
         }
-
-        self.size.set(size);
+        let Ok(surface_size) = Self::surface_size(size) else {
+            warn!("Invalid software surface size: {size:?}");
+            return;
+        };
 
         let device = &mut self.surfman_rendering_info.device.borrow_mut();
         let context = &mut self.surfman_rendering_info.context.borrow_mut();
-        let size = Size2D::new(size.width as i32, size.height as i32);
-        let _ = self.swap_chain.resize(device, context, size);
+        match self.swap_chain.resize(device, context, surface_size) {
+            Ok(()) => self.size.set(size),
+            Err(error) => warn!("Error resizing software surface: {error:?}"),
+        }
     }
 
     #[servo_tracing::instrument(skip_all, name = "SoftwareRenderingContext::present")]

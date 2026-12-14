@@ -15,7 +15,7 @@ use js::rust::HandleValue;
 use profile_traits::generic_callback::GenericCallback;
 use script_bindings::reflector::{DomObject, reflect_dom_object};
 use serde::{Deserialize, Serialize};
-use servo_base::generic_channel::{GenericSend, SendError};
+use servo_base::generic_channel::SendError;
 use storage_traits::indexeddb::{
     AsyncOperation, AsyncReadOnlyOperation, BackendError, BackendResult, IndexedDBKeyType,
     IndexedDBRecord, IndexedDBThreadMsg, IndexedDBTxnMode, PutItemResult, SyncOperation,
@@ -131,14 +131,15 @@ impl RequestListener {
         // A transaction is inactive after control returns to the event loop and
         // when events are not being dispatched. We call this after dispatching
         // the request event, so the backend can reevaluate commit eligibility.
-        let send_result = global.storage_threads().send(IndexedDBThreadMsg::Sync(
-            SyncOperation::RequestHandled {
-                origin: global.origin().immutable().clone(),
-                db_name: String::from(transaction.get_db_name()),
-                txn: transaction.get_serial_number(),
-                request_id,
-            },
-        ));
+        let send_result =
+            global
+                .script_to_constellation_chan()
+                .send_indexeddb(IndexedDBThreadMsg::Sync(SyncOperation::RequestHandled {
+                    origin: global.origin().immutable().clone(),
+                    db_name: String::from(transaction.get_db_name()),
+                    txn: transaction.get_serial_number(),
+                    request_id,
+                }));
         if send_result.is_err() {
             error!("Failed to send SyncOperation::RequestHandled");
         }
@@ -551,8 +552,8 @@ impl IDBRequest {
         // separate queued task, backend scheduling decides when requests begin.
         transaction
             .global()
-            .storage_threads()
-            .send(IndexedDBThreadMsg::Async(
+            .script_to_constellation_chan()
+            .send_indexeddb(IndexedDBThreadMsg::Async(
                 global.origin().immutable().clone(),
                 String::from(transaction.get_db_name()),
                 String::from(source.get_name()),

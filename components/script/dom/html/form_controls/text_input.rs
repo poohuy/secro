@@ -9,8 +9,7 @@ use std::ops::Range;
 
 use app_units::Au;
 use embedder_traits::{
-    EditingAction, EditingDirection, EditingMotion, EmbedderMsg, ModifySelection,
-    ScriptToEmbedderChan,
+    ClipboardEdit, EditingAction, EditingDirection, EditingMotion, ModifySelection,
 };
 use js::context::JSContext;
 use layout_api::SegmentGranularity;
@@ -19,9 +18,9 @@ use script_bindings::root::Dom;
 use script_bindings::trace::CustomTraceable;
 use script_traits::MouseButtons;
 use servo_base::generic_channel::GenericCallback;
-use servo_base::id::WebViewId;
 use servo_base::text::{AssumeUnder4GB, RangeAny, Utf8CodeUnits, Utf16CodeUnits, Utf32CodeUnits};
 use servo_base::{Rope, RopeIndex, RopeMovement, RopeSlice};
+use servo_constellation_traits::{ScriptToConstellationChan, ScriptToConstellationMessage};
 
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::str::DOMString;
@@ -45,22 +44,26 @@ pub trait ClipboardProvider {
 
 #[derive(MallocSizeOf)]
 pub(crate) struct EmbedderClipboardProvider {
-    pub embedder_sender: ScriptToEmbedderChan,
-    pub webview_id: WebViewId,
+    pub sender: ScriptToConstellationChan,
 }
 
 impl ClipboardProvider for EmbedderClipboardProvider {
     fn get_text(&mut self) -> Result<String, String> {
-        let (callback, rx) = GenericCallback::new_blocking().unwrap();
-        self.embedder_sender
-            .send(EmbedderMsg::GetClipboardText(self.webview_id, callback))
-            .unwrap();
-        rx.recv().unwrap()
+        let (reply, receiver) = GenericCallback::new_blocking().map_err(|e| e.to_string())?;
+        self.sender
+            .send(ScriptToConstellationMessage::EditClipboard(
+                ClipboardEdit::Read(reply),
+            ))
+            .map_err(|e| e.to_string())?;
+        receiver.recv().map_err(|e| e.to_string())?
     }
-    fn set_text(&mut self, s: String) {
-        self.embedder_sender
-            .send(EmbedderMsg::SetClipboardText(self.webview_id, s))
-            .unwrap();
+
+    fn set_text(&mut self, text: String) {
+        let _ = self
+            .sender
+            .send(ScriptToConstellationMessage::EditClipboard(
+                ClipboardEdit::Write(text),
+            ));
     }
 }
 

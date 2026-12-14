@@ -39,7 +39,7 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
-use crate::dom::bindings::str::{DOMString, USVString, is_token};
+use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::blob::Blob;
 use crate::dom::closeevent::CloseEvent;
 use crate::dom::csp::{GlobalCspReporting, Violation};
@@ -293,24 +293,8 @@ impl WebSocketMethods<crate::DomTypeHolder> for WebSocket {
         // Step 9. If any of the values in protocols occur more than once or otherwise fail to match the requirements
         // for elements that comprise the value of `Sec-WebSocket-Protocol` fields as defined by The WebSocket protocol,
         // then throw a "SyntaxError" DOMException.
-        for (i, protocol) in protocols.iter().enumerate() {
-            // https://tools.ietf.org/html/rfc6455#section-4.1
-            // Handshake requirements, step 10
-
-            if protocols[i + 1..]
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case(protocol))
-            {
-                return Err(Error::Syntax(Some("Duplicate protocol header".into())));
-            }
-
-            // https://tools.ietf.org/html/rfc6455#section-4.1
-            if !is_token(protocol.as_bytes()) {
-                return Err(Error::Syntax(Some(
-                    "Protocol header field is not a valid token".into(),
-                )));
-            }
-        }
+        net_traits::request::validate_websocket_protocols(&protocols)
+            .map_err(|reason| Error::Syntax(Some(reason.into())))?;
 
         // Create the interface for communication with the resource thread
         let (dom_action_sender, resource_action_receiver) = lazy_callback();
@@ -336,7 +320,7 @@ impl WebSocketMethods<crate::DomTypeHolder> for WebSocket {
         })
         .service_workers_mode(ServiceWorkersMode::None)
         .credentials_mode(CredentialsMode::Include)
-        .cache_mode(CacheMode::NoCache)
+        .cache_mode(CacheMode::NoStore)
         .redirect_mode(RedirectMode::Error);
 
         let task_source = global.task_manager().websocket_task_source().to_sendable();
@@ -378,7 +362,7 @@ impl WebSocketMethods<crate::DomTypeHolder> for WebSocket {
         };
         let _ = global
             .core_resource_thread()
-            .send(CoreResourceMsg::Fetch(request, channels));
+            .send(CoreResourceMsg::Fetch(Box::new(request), channels));
 
         Ok(ws)
     }

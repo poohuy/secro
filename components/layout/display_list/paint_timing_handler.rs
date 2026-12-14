@@ -161,8 +161,10 @@ pub(crate) struct PaintTimingHandler {
     previously_reported_paints: PaintTimingReport,
     /// Counter for generating unique LCP candidate UUIDs.
     lcp_next_uuid: u64,
-    /// The LCP candidate, it may be a image or text.
-    lcp_candidate: Option<LCPCandidate>,
+    /// Largest visual size reported for the lifetime of this document.
+    largest_lcp_area: f32,
+    /// New candidate to hand to script after this display list is built.
+    pending_lcp_candidate: Option<LCPCandidate>,
     /// The set of image nodes that have been reported as LCP candidates.
     reported_image_nodes: HashSet<OpaqueNode>,
     /// <https://www.w3.org/TR/paint-timing/#images-pending-rendering>
@@ -193,7 +195,8 @@ impl PaintTimingHandler {
             is_document_contentful: false,
             previously_reported_paints: PaintTimingReport::default(),
             lcp_next_uuid: 0,
-            lcp_candidate: None,
+            largest_lcp_area: 0.0,
+            pending_lcp_candidate: None,
             viewport_rect: LayoutRect::from_size(viewport_size),
             reported_image_nodes: HashSet::new(),
             images_pending_rendering: Vec::new(),
@@ -404,10 +407,7 @@ impl PaintTimingHandler {
         // Step 1. Let currentSize be currentCandidate’s size if
         // currentCandidate is not null or 0 otherwise.
         // Step 2. Let largestSize be currentSize.
-        let mut largest_size = self
-            .lcp_candidate
-            .as_ref()
-            .map_or(0.0, |candidate| candidate.area as f32);
+        let mut largest_size = self.largest_lcp_area;
 
         // Step 3. Let newCandidate be null.
         let mut new_candidate = None;
@@ -524,6 +524,8 @@ impl PaintTimingHandler {
         // width is less than or equal to 3, and newCandidate’s height minus
         // currentCandidate’s height is less than or equal to 3, return null.
 
+        // Keep the document maximum even across frames with no new candidate.
+        self.largest_lcp_area = largest_size;
         // Step 7. Return newCandidate.
         new_candidate
     }
@@ -546,14 +548,8 @@ impl PaintTimingHandler {
         // contentful paint candidate given document, paintedImages,
         // paintedTextNodes, and document’s current largest contentful paint
         // candidate.
-        self.lcp_candidate = self.compute_new_lcp_candidate(painted_images, painted_text_nodes);
-
-        // Step 4. If newCandidate is null, return.
-        // Step 5. Set document’s current largest contentful paint candidate to
-        // newCandidate.
-        // Note: Step 4-5 are fulfilled by the assignment above, as the new
-        // candidate wether `None or Some` is computed and assigned to the
-        // current candidate.
+        self.pending_lcp_candidate =
+            self.compute_new_lcp_candidate(painted_images, painted_text_nodes);
 
         // Step 6. Let entry be the result of creating a LargestContentfulPaint
         // entry with newCandidate, paintTimingInfo, and document.
@@ -718,6 +714,7 @@ impl PaintTimingHandler {
     ) -> PaintTimingReport {
         // Step 1. If the document's browsing context is not paint-timing
         // eligible, return.
+        self.pending_lcp_candidate = None;
         if !paint_timing_eligible {
             return PaintTimingReport::default();
         }
@@ -790,7 +787,11 @@ impl PaintTimingHandler {
         paint_timing_report
     }
 
-    pub(crate) fn largest_contentful_paint_candidate(&self) -> Option<LCPCandidate> {
-        self.lcp_candidate.clone()
+    pub(crate) fn pending_lcp_candidate(&self) -> Option<&LCPCandidate> {
+        self.pending_lcp_candidate.as_ref()
+    }
+
+    pub(crate) fn take_pending_lcp_candidate(&mut self) -> Option<LCPCandidate> {
+        self.pending_lcp_candidate.take()
     }
 }

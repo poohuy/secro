@@ -32,10 +32,16 @@ impl AddToCaps for Constrain<u32> {
         builder: gstreamer::caps::Builder<NoFeature>,
     ) -> Option<gstreamer::caps::Builder<NoFeature>> {
         match self {
-            Constrain::Value(v) => Some(builder.field(name, v)),
+            Constrain::Value(v) => Some(builder.field(name, i32::try_from(*v).ok()?)),
             Constrain::Range(r) => {
-                let min = into_i32(r.min.unwrap_or(min));
-                let max = into_i32(r.max.unwrap_or(max));
+                let min = i32::try_from(r.min.unwrap_or(min)).ok()?;
+                let max = i32::try_from(r.max.unwrap_or(max)).unwrap_or(i32::MAX);
+                if min > max {
+                    return None;
+                }
+                if min == max {
+                    return Some(builder.field(name, min));
+                }
                 let range = gstreamer::IntRange::<i32>::new(min, max);
 
                 // TODO: Include the ideal caps value in the caps, needs a refactor
@@ -43,14 +49,6 @@ impl AddToCaps for Constrain<u32> {
                 Some(builder.field(name, range))
             },
         }
-    }
-}
-
-fn into_i32(x: u32) -> i32 {
-    if x > i32::MAX as u32 {
-        i32::MAX
-    } else {
-        x as i32
     }
 }
 
@@ -65,17 +63,22 @@ impl AddToCaps for Constrain<f64> {
     ) -> Option<gstreamer::caps::Builder<NoFeature>> {
         match self {
             Constrain::Value(v) => {
-                Some(builder.field("name", gstreamer::Fraction::approximate_f64(*v)?))
+                if !v.is_finite() || *v < 0.0 {
+                    return None;
+                }
+                Some(builder.field(name, gstreamer::Fraction::approximate_f64(*v)?))
             },
             Constrain::Range(r) => {
-                let min = r
-                    .min
-                    .and_then(gstreamer::Fraction::approximate_f64)
-                    .unwrap_or(gstreamer::Fraction::new(min, 1));
-                let max = r
-                    .max
-                    .and_then(gstreamer::Fraction::approximate_f64)
-                    .unwrap_or(gstreamer::Fraction::new(max, 1));
+                let min = r.min.unwrap_or(f64::from(min));
+                let max = r.max.unwrap_or(f64::from(max));
+                if !min.is_finite() || !max.is_finite() || min < 0.0 || min > max {
+                    return None;
+                }
+                let min = gstreamer::Fraction::approximate_f64(min)?;
+                let max = gstreamer::Fraction::approximate_f64(max)?;
+                if min == max {
+                    return Some(builder.field(name, min));
+                }
                 let range = gstreamer::FractionRange::new(min, max);
                 // TODO: Include the ideal caps value in the caps, needs a refactor
                 //       of the AddToCaps trait
@@ -128,11 +131,9 @@ impl GstMediaDevices {
             ("audio/x-raw", "Audio/Source")
         };
         let caps = into_caps(constraints, format)?;
-        let f = self.monitor.add_filter(Some(filter), Some(&caps));
+        let filter_id = self.monitor.add_filter(Some(filter), Some(&caps))?;
         let devices = self.monitor.devices();
-        if let Some(f) = f {
-            let _ = self.monitor.remove_filter(f);
-        }
+        let _ = self.monitor.remove_filter(filter_id);
         match devices.front() {
             Some(d) => {
                 let element = d.create_element(None).ok()?;
@@ -169,4 +170,45 @@ pub fn create_audioinput_stream(constraint_set: MediaTrackConstraintSet) -> Opti
 
 pub fn create_videoinput_stream(constraint_set: MediaTrackConstraintSet) -> Option<MediaStreamId> {
     create_input_stream(MediaStreamType::Video, constraint_set)
+}
+
+#[test]
+fn constraints_preserve_fields_and_reject_inverted_ranges() {
+    gstreamer::init().unwrap();
+    let exact = MediaTrackConstraintSet {
+        height: Some(Constrain::Range(ConstrainRange {
+            min: Some(720),
+            max: Some(720),
+            ideal: None,
+        })),
+        frame_rate: Some(Constrain::Value(30.0)),
+        ..Default::default()
+    };
+    let caps = into_caps(exact, "video/x-raw").unwrap();
+    let structure = caps.structure(0).unwrap();
+    assert_eq!(structure.get::<i32>("height").unwrap(), 720);
+    assert_eq!(
+        structure.get::<gstreamer::Fraction>("framerate").unwrap(),
+        gstreamer::Fraction::new(30, 1)
+    );
+    let invalid = MediaTrackConstraintSet {
+        width: Some(Constrain::Range(ConstrainRange {
+            min: Some(1000),
+            max: Some(500),
+            ideal: None,
+        })),
+        ..Default::default()
+    };
+    assert!(into_caps(invalid, "video/x-raw").is_none());
+    for (min, max) in [(20.0, 15.0), (f64::NAN, 30.0)] {
+        let invalid = MediaTrackConstraintSet {
+            frame_rate: Some(Constrain::Range(ConstrainRange {
+                min: Some(min),
+                max: Some(max),
+                ideal: None,
+            })),
+            ..Default::default()
+        };
+        assert!(into_caps(invalid, "video/x-raw").is_none());
+    }
 }

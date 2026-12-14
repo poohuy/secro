@@ -45,6 +45,16 @@ impl ScriptWindowProxies {
         self.map.borrow_mut().insert(id, Dom::from_ref(proxy));
     }
 
+    pub(crate) fn discard_webview(&self, view: WebViewId) {
+        self.map.borrow_mut().0.retain(|_, proxy| {
+            if proxy.webview_id() != view {
+                return true;
+            }
+            proxy.discard_browsing_context();
+            false
+        });
+    }
+
     pub(crate) fn remove(&self, id: BrowsingContextId) {
         self.map.borrow_mut().remove(&id);
     }
@@ -55,23 +65,35 @@ impl ScriptWindowProxies {
     // get the browsing context for the parent if there is one,
     // construct a new dissimilar-origin browsing context, add it
     // to the `window_proxies` map, and return it.
-    pub(crate) fn remote_window_proxy(
+    fn remote_window_proxy(
         &self,
         cx: &mut js::context::JSContext,
         senders: &ScriptThreadSenders,
         global_to_clone: &GlobalScope,
-        webview_id: WebViewId,
+        (webview_id, source_pipeline): (WebViewId, PipelineId),
         pipeline_id: PipelineId,
         opener: Option<BrowsingContextId>,
     ) -> Option<DomRoot<WindowProxy>> {
-        let (browsing_context_id, parent_pipeline_id) =
-            self.ask_constellation_for_browsing_context_info(senders, webview_id, pipeline_id)?;
+        let (browsing_context_id, parent_pipeline_id) = self
+            .ask_constellation_for_browsing_context_info(
+                senders,
+                webview_id,
+                source_pipeline,
+                pipeline_id,
+            )?;
         if let Some(window_proxy) = self.find_window_proxy(browsing_context_id) {
             return Some(window_proxy);
         }
 
         let parent_browsing_context = parent_pipeline_id.and_then(|parent_id| {
-            self.remote_window_proxy(cx, senders, global_to_clone, webview_id, parent_id, opener)
+            self.remote_window_proxy(
+                cx,
+                senders,
+                global_to_clone,
+                (webview_id, source_pipeline),
+                parent_id,
+                opener,
+            )
         });
 
         let opener_browsing_context = opener.and_then(|id| self.find_window_proxy(id));
@@ -124,7 +146,7 @@ impl ScriptWindowProxies {
                 cx,
                 senders,
                 window.upcast(),
-                webview_id,
+                (webview_id, pipeline_id),
                 parent_id,
                 opener,
             ),
@@ -157,16 +179,16 @@ impl ScriptWindowProxies {
         &self,
         senders: &ScriptThreadSenders,
         webview_id: WebViewId,
-        pipeline_id: PipelineId,
+        source_pipeline: PipelineId,
+        target_pipeline: PipelineId,
     ) -> Option<(BrowsingContextId, Option<PipelineId>)> {
-        let (result_sender, result_receiver) = generic_channel::channel().unwrap();
-        let msg = ScriptToConstellationMessage::GetBrowsingContextInfo(pipeline_id, result_sender);
+        let (result_sender, result_receiver) = generic_channel::channel()?;
+        let msg =
+            ScriptToConstellationMessage::GetBrowsingContextInfo(target_pipeline, result_sender);
         senders
             .pipeline_to_constellation_sender
-            .send((webview_id, pipeline_id, msg))
-            .expect("Failed to send to constellation.");
-        result_receiver
-            .recv()
-            .expect("Failed to get browsing context info from constellation.")
+            .send((webview_id, source_pipeline, msg))
+            .ok()?;
+        result_receiver.recv().ok().flatten()
     }
 }

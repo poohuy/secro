@@ -15,7 +15,7 @@ use servo_base::generic_channel::GenericSender;
 use servo_url::origin::ImmutableOrigin;
 use uuid::Uuid;
 
-use crate::client_storage::StorageProxyMap;
+use crate::webstorage_thread::WebStorageArea;
 
 // TODO Box<dyn Error> is not serializable, fix needs to be found
 pub type DbError = String;
@@ -507,45 +507,33 @@ pub struct DatabaseInfo {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub enum SyncOperation {
+pub enum SyncOperation<K = ImmutableOrigin> {
     /// Gets existing databases.
-    GetDatabases(
-        GenericCallback<BackendResult<Vec<DatabaseInfo>>>,
-        ImmutableOrigin,
-    ),
-    /// Upgrades the version of the database
-    UpgradeVersion(
-        /// Sender to send new version as the result of the operation
-        GenericSender<BackendResult<u64>>,
-        ImmutableOrigin,
-        String, // Database
-        u64,    // Serial number for the transaction
-        u64,    // Version to upgrade to
-    ),
+    GetDatabases(GenericCallback<BackendResult<Vec<DatabaseInfo>>>, K),
     /// Get object store info
     GetObjectStore(
         GenericSender<BackendResult<IndexedDBObjectStore>>,
-        ImmutableOrigin,
+        K,
         String, // Database
         String, // Store
     ),
     /// Commits changes of a transaction to the database
     Commit(
         GenericCallback<TxnCompleteMsg>,
-        ImmutableOrigin,
+        K,
         String, // Database
         u64,    // Transaction serial number
     ),
     /// Aborts a transaction in the backend
     Abort(
         GenericCallback<TxnCompleteMsg>,
-        ImmutableOrigin,
+        K,
         String, // Database
         u64,    // Transaction serial number
     ),
     /// Upgrade transaction finished after its event was fired in script.
     UpgradeTransactionFinished {
-        origin: ImmutableOrigin,
+        origin: K,
         db_name: String,
         txn: u64,
         committed: bool,
@@ -558,32 +546,27 @@ pub enum SyncOperation {
     /// additional requests to be made against the transaction. Once the
     /// event dispatch is complete, the transaction’s state is set to inactive again.
     RequestHandled {
-        origin: ImmutableOrigin,
+        origin: K,
         db_name: String,
         txn: u64,
         request_id: u64,
     },
     CreateTransaction {
+        connection: Uuid,
         sender: GenericSender<BackendResult<u64>>,
-        origin: ImmutableOrigin,
+        origin: K,
         db_name: String,
         mode: IndexedDBTxnMode,
         scope: Vec<String>,
     },
-    /// Request script to recheck transaction commit eligibility.
-    TxnMaybeCommit {
-        origin: ImmutableOrigin,
-        db_name: String,
-        txn: u64,
-    },
     TransactionFinished {
-        origin: ImmutableOrigin,
+        origin: K,
         db_name: String,
         txn: u64,
     },
 
     CloseDatabase(
-        ImmutableOrigin,
+        K,
         Uuid,
         String, // Database
     ),
@@ -592,58 +575,43 @@ pub enum SyncOperation {
         // Callback for the result.
         GenericCallback<ConnectionMsg>,
         // Origin of the request.
-        ImmutableOrigin,
+        K,
         // Name of the database.
         String,
         // Requested db version(optional).
         Option<u64>,
         // The id of the request.
         Uuid,
-        // The Storage proxy map.
-        StorageProxyMap,
     ),
 
     /// Deletes the database
     DeleteDatabase(
         GenericCallback<BackendResult<u64>>,
-        ImmutableOrigin,
+        K,
         // Database name.
         String,
-        // The Storage proxy map.
-        StorageProxyMap,
         Uuid,
-    ),
-
-    /// Returns the version of the database
-    Version(
-        GenericSender<BackendResult<u64>>,
-        ImmutableOrigin,
-        String, // Database
     ),
 
     /// Abort pending database upgrades
     AbortPendingUpgrades {
         pending_upgrades: HashMap<String, HashSet<Uuid>>,
-        origin: ImmutableOrigin,
-        proxy_map: StorageProxyMap,
+        origin: K,
     },
 
     NotifyEndOfVersionChange {
         id: Uuid,
         name: String,
         old_version: u64,
-        origin: ImmutableOrigin,
+        origin: K,
     },
-
-    /// Send a reply when done cleaning up thread resources and then shut it down
-    Exit(GenericSender<()>),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub enum IndexedDBThreadMsg {
-    Sync(SyncOperation),
+pub enum IndexedDBThreadMsg<K = ImmutableOrigin> {
+    Sync(SyncOperation<K>),
     Async(
-        ImmutableOrigin,
+        K,
         String, // Database
         String, // ObjectStore
         u64,    // Serial number of the transaction that requests this operation
@@ -652,20 +620,196 @@ pub enum IndexedDBThreadMsg {
         AsyncOperation,
     ),
     AsyncSchemaOperation {
-        origin: ImmutableOrigin,
+        origin: K,
         database_name: String,
         store_name: String,
         operation: AsyncSchemaOperation,
         transaction_serial_number: u64,
     },
+}
+
+// Only browser and engine code holds a sender for this channel.
+#[derive(Debug, Deserialize, Serialize)]
+pub enum IndexedDBCommand {
+    Document(
+        servo_base::id::PipelineId,
+        IndexedDBThreadMsg<WebStorageArea>,
+    ),
+    Revoke(servo_base::id::PipelineId),
+    Exit(GenericSender<()>),
     EngineTxnBatchComplete {
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         db_name: String,
         txn: u64,
     },
 
     /// Measure memory used by this thread and send the report over the provided channel.
     CollectMemoryReport(ReportsChan),
+}
+
+impl IndexedDBThreadMsg {
+    /// Only the browser supplies the storage area used for backend lookups.
+    pub fn in_area(self, area: WebStorageArea) -> IndexedDBThreadMsg<WebStorageArea> {
+        use SyncOperation as Op;
+        match self {
+            Self::Async(_, db, store, txn, id, mode, op) => {
+                IndexedDBThreadMsg::Async(area, db, store, txn, id, mode, op)
+            },
+            Self::AsyncSchemaOperation {
+                database_name,
+                store_name,
+                operation,
+                transaction_serial_number,
+                ..
+            } => IndexedDBThreadMsg::AsyncSchemaOperation {
+                origin: area,
+                database_name,
+                store_name,
+                operation,
+                transaction_serial_number,
+            },
+            Self::Sync(op) => IndexedDBThreadMsg::Sync(match op {
+                Op::GetDatabases(reply, _) => Op::GetDatabases(reply, area),
+                Op::GetObjectStore(reply, _, db, store) => {
+                    Op::GetObjectStore(reply, area, db, store)
+                },
+                Op::Commit(reply, _, db, txn) => Op::Commit(reply, area, db, txn),
+                Op::Abort(reply, _, db, txn) => Op::Abort(reply, area, db, txn),
+                Op::CloseDatabase(_, id, db) => Op::CloseDatabase(area, id, db),
+                Op::OpenDatabase(reply, _, db, version, id) => {
+                    Op::OpenDatabase(reply, area, db, version, id)
+                },
+                Op::DeleteDatabase(reply, _, db, id) => Op::DeleteDatabase(reply, area, db, id),
+                Op::UpgradeTransactionFinished {
+                    db_name,
+                    txn,
+                    committed,
+                    origin: _,
+                } => Op::UpgradeTransactionFinished {
+                    db_name,
+                    txn,
+                    committed,
+                    origin: area,
+                },
+                Op::RequestHandled {
+                    db_name,
+                    txn,
+                    request_id,
+                    origin: _,
+                } => Op::RequestHandled {
+                    db_name,
+                    txn,
+                    request_id,
+                    origin: area,
+                },
+                Op::CreateTransaction {
+                    connection,
+                    sender,
+                    db_name,
+                    mode,
+                    scope,
+                    origin: _,
+                } => Op::CreateTransaction {
+                    connection,
+                    sender,
+                    db_name,
+                    mode,
+                    scope,
+                    origin: area,
+                },
+                Op::TransactionFinished {
+                    db_name,
+                    txn,
+                    origin: _,
+                } => Op::TransactionFinished {
+                    db_name,
+                    txn,
+                    origin: area,
+                },
+                Op::AbortPendingUpgrades {
+                    pending_upgrades,
+                    origin: _,
+                } => Op::AbortPendingUpgrades {
+                    pending_upgrades,
+                    origin: area,
+                },
+                Op::NotifyEndOfVersionChange {
+                    id,
+                    name,
+                    old_version,
+                    origin: _,
+                } => Op::NotifyEndOfVersionChange {
+                    id,
+                    name,
+                    old_version,
+                    origin: area,
+                },
+            }),
+        }
+    }
+}
+
+impl<K> IndexedDBThreadMsg<K> {
+    pub fn content_origin(&self) -> &K {
+        use SyncOperation as Op;
+        match self {
+            Self::Async(origin, ..) | Self::AsyncSchemaOperation { origin, .. } => origin,
+            Self::Sync(op) => match op {
+                Op::GetDatabases(_, origin) |
+                Op::GetObjectStore(_, origin, ..) |
+                Op::Commit(_, origin, ..) |
+                Op::Abort(_, origin, ..) |
+                Op::CloseDatabase(origin, ..) |
+                Op::OpenDatabase(_, origin, ..) |
+                Op::DeleteDatabase(_, origin, ..) |
+                Op::UpgradeTransactionFinished { origin, .. } |
+                Op::RequestHandled { origin, .. } |
+                Op::CreateTransaction { origin, .. } |
+                Op::TransactionFinished { origin, .. } |
+                Op::AbortPendingUpgrades { origin, .. } |
+                Op::NotifyEndOfVersionChange { origin, .. } => origin,
+            },
+        }
+    }
+
+    pub fn reject(self)
+    where
+        K: Into<ImmutableOrigin>,
+    {
+        use SyncOperation as Op;
+        let err = BackendError::Abort;
+        match self {
+            Self::Async(.., op) => op.notify_error(err),
+            Self::AsyncSchemaOperation { operation, .. } => operation.notify_error(err),
+            Self::Sync(op) => match op {
+                Op::GetDatabases(reply, _) => {
+                    let _ = reply.send(Err(err));
+                },
+                Op::CreateTransaction { sender: reply, .. } => {
+                    let _ = reply.send(Err(err));
+                },
+                Op::GetObjectStore(reply, ..) => {
+                    let _ = reply.send(Err(err));
+                },
+                Op::DeleteDatabase(reply, ..) => {
+                    let _ = reply.send(Err(err));
+                },
+                Op::OpenDatabase(reply, _, name, _, id) => {
+                    let _ = reply.send(ConnectionMsg::AbortError { name, id });
+                },
+                Op::Commit(reply, origin, db_name, txn) |
+                Op::Abort(reply, origin, db_name, txn) => {
+                    let _ = reply.send(TxnCompleteMsg {
+                        origin: origin.into(),
+                        db_name,
+                        txn,
+                        result: Err(err),
+                    });
+                },
+                _ => {},
+            },
+        }
+    }
 }
 
 #[cfg(test)]

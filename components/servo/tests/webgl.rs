@@ -104,17 +104,21 @@ const CREATE_SCENES: &str = r#"
 /// the script thread aborts this test process.
 #[test]
 fn test_vertex_array_objects_and_buffers_collected_together() {
-    assert!(
-        cfg!(feature = "webgl"),
-        "Build this test with the `webgl` feature, or getContext() always returns null",
-    );
+    const {
+        assert!(
+            cfg!(feature = "webgl"),
+            "The WebGL test requires the webgl feature"
+        );
+    }
 
     let servo_test = ServoTest::new_with_builder(|builder| {
-        let mut preferences = Preferences::default();
-        preferences.network_http_proxy_uri = String::new();
-        preferences.network_https_proxy_uri = String::new();
-        preferences.dom_webgl2_enabled = true;
-        preferences.dom_testutils_enabled = true;
+        let preferences = Preferences {
+            network_http_proxy_uri: String::new(),
+            network_https_proxy_uri: String::new(),
+            dom_webgl2_enabled: true,
+            dom_testutils_enabled: true,
+            ..Default::default()
+        };
         builder.preferences(preferences)
     });
 

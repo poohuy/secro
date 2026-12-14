@@ -44,6 +44,8 @@ use crate::image_cache::KeyCacheState::PipelineClosed;
 const MAX_SVG_DEPTH: u32 = 500;
 
 thread_local! {
+    #[cfg_attr(target_os = "android", expect(clippy::missing_const_for_thread_local,
+        reason = "Android std uses a lazy TLS key even for this const initializer"))]
     pub static SUPPRESS_ABORT_IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -90,8 +92,8 @@ fn parse_svg_document_in_memory(
     usvg_options: Arc<usvg::Options>,
 ) -> Result<usvg::Tree, &'static str> {
     usvg::Tree::from_data(bytes, &usvg_options)
-        .inspect_err(|error| {
-            warn!("Error when parsing SVG data: {error}");
+        .inspect_err(|_| {
+            warn!("Failed to parse SVG image data");
         })
         .map_err(|_| "Not a valid SVG document")
 }
@@ -979,42 +981,40 @@ impl ImageCache for ImageCacheImpl {
         {
             match result {
                 Ok((image, image_url)) => {
-                    debug!("{} is available", url);
+                    debug!("Image cache hit");
                     return ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable {
                         image,
                         url: image_url,
                     });
                 },
                 Err(()) => {
-                    debug!("{} is not available", url);
+                    debug!("Cached image load failed");
                     return ImageCacheResult::FailedToLoadOrDecode;
                 },
             }
         }
 
-        let result = store
-            .pending_loads
-            .get_cached(url.clone(), origin, cors_setting);
+        let result = store.pending_loads.get_cached(url, origin, cors_setting);
         match result {
             CacheResult::Hit(key, pl) => match (&pl.result, &pl.metadata) {
                 (&Some(Ok(_)), _) => ImageCacheResult::Pending(key),
                 (&None, Some(meta)) => {
-                    debug!("Metadata available for {} ({:?})", url, key);
+                    debug!("Image metadata available for {key:?}");
                     ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(
                         *meta, key,
                     ))
                 },
                 (&Some(Err(_)), _) | (&None, &None) => {
-                    debug!("{} ({:?}) is still pending", url, key);
+                    debug!("Image load still pending for {key:?}");
                     ImageCacheResult::Pending(key)
                 },
             },
             CacheResult::Miss(Some((key, _pl))) => {
-                debug!("Should be requesting {} ({:?})", url, key);
+                debug!("Image request needed for {key:?}");
                 ImageCacheResult::ReadyForRequest(key)
             },
             CacheResult::Miss(None) => {
-                debug!("Couldn't find an entry for {}", url);
+                debug!("No image cache entry available");
                 ImageCacheResult::FailedToLoadOrDecode
             },
         }
@@ -1257,7 +1257,10 @@ impl ImageCache for ImageCacheImpl {
             (FetchResponseMsg::ProcessRequestBody(..), _) |
             (FetchResponseMsg::ProcessCspViolations(..), _) => (),
             (FetchResponseMsg::ProcessResponse(_, response), _) => {
-                debug!("Received {:?} for {:?}", response.as_ref().map(|_| ()), id);
+                debug!(
+                    "Received image response for {id:?}, success={}",
+                    response.is_ok()
+                );
                 let mut store = self.store.lock();
                 if let Some(pending_load) = store.pending_loads.get_by_key_mut(&id) {
                     let (cors_status, metadata): (_, Option<Metadata>) = match response {
@@ -1316,7 +1319,7 @@ impl ImageCache for ImageCacheImpl {
                                 pending_load.response_end = Some(
                                     timing.response_end.unwrap_or_else(CrossProcessInstant::now),
                                 );
-                                debug!("Async decoding {} ({:?})", pending_load.url, key);
+                                debug!("Starting image decode for {key:?}");
                                 (
                                     pending_load.bytes.mark_complete(),
                                     pending_load.cors_status,
@@ -1341,8 +1344,8 @@ impl ImageCache for ImageCacheImpl {
                             local_store.lock().handle_decoder(msg);
                         });
                     },
-                    Err(error) => {
-                        debug!("Processing error for {key:?}: {error:?}");
+                    Err(_) => {
+                        debug!("Image request failed for {key:?}");
                         let mut store = self.store.lock();
                         store.complete_load(id, LoadResult::FailedToLoadOrDecode)
                     },

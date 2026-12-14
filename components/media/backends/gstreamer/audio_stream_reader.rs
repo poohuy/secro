@@ -22,7 +22,7 @@ pub struct GStreamerAudioStreamReader {
 impl GStreamerAudioStreamReader {
     pub fn new(stream: MediaStreamId, sample_rate: f32) -> Result<Self, String> {
         let (tx, rx) = channel();
-        let stream = get_stream(&stream).unwrap();
+        let stream = get_stream(&stream).ok_or("Media stream is unavailable")?;
         let mut stream = stream.lock().unwrap();
         let g_stream = stream
             .as_mut_any()

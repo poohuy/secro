@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
 use std::thread;
 
@@ -11,27 +11,35 @@ use log::error;
 use net_traits::request::Request;
 use net_traits::response::Response;
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
-use servo_url::ImmutableOrigin;
 use storage_traits::cache_storage::{
     CacheStorageError, CacheStorageThreadHandle, CacheStorageThreadMessage,
-    CacheStorageThreadResponse,
+    CacheStorageThreadResponse, MAX_CACHE_NAME_BYTES, MAX_CACHE_NAMES, MAX_CACHE_NAMES_BYTES,
 };
-use storage_traits::client_storage::StorageProxyMap;
+use storage_traits::client_storage::{
+    ClientStorageThreadHandle, StorageIdentifier, StorageProxyMap,
+};
+use storage_traits::webstorage_thread::WebStorageArea;
 
 trait CacheStorageEngine {
     type Error: Debug;
 
+    fn restore_cache_names(
+        &mut self,
+        area: &WebStorageArea,
+        client: &ClientStorageThreadHandle,
+    ) -> Result<(), String>;
+
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
     fn has_cache(
         &self,
-        origin: &ImmutableOrigin,
+        origin: &WebStorageArea,
         cache_name: &str,
     ) -> Result<bool, CacheStorageError<Self::Error>>;
 
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-open>
     fn open_cache(
         &mut self,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         cache_name: String,
         proxy_map: &StorageProxyMap,
     ) -> Result<(), CacheStorageError<Self::Error>>;
@@ -39,17 +47,17 @@ trait CacheStorageEngine {
     /// <https://w3c.github.io/ServiceWorker/#cache-keys>
     fn keys(
         &mut self,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         cache_name: &str,
     ) -> Result<Vec<String>, CacheStorageError<Self::Error>>;
 
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-keys>
-    fn cache_names(&self, origin: &ImmutableOrigin) -> Vec<String>;
+    fn cache_names(&self, origin: &WebStorageArea) -> Vec<String>;
 
     /// <https://w3c.github.io/ServiceWorker/#dom-cachestorage-delete>
     fn delete_cache(
         &mut self,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         cache_name: &str,
         proxy_map: &StorageProxyMap,
     ) -> Result<bool, CacheStorageError<Self::Error>>;
@@ -64,17 +72,49 @@ pub struct RequestResponseList {
 pub struct MemCacheStorageEngine {
     /// “A name to cache map is an ordered map”
     /// <https://w3c.github.io/ServiceWorker/#dfn-name-to-cache-map>
-    caches_by_origin: HashMap<ImmutableOrigin, IndexMap<String, RequestResponseList>>,
+    caches_by_origin: HashMap<WebStorageArea, IndexMap<String, RequestResponseList>>,
+    empty_areas: VecDeque<WebStorageArea>,
+}
+
+impl MemCacheStorageEngine {
+    fn remember_empty(&mut self, area: WebStorageArea) {
+        const MAX_EMPTY_AREAS: usize = 64;
+        if self.empty_areas.len() == MAX_EMPTY_AREAS {
+            self.empty_areas.pop_front();
+        }
+        self.empty_areas.push_back(area);
+    }
 }
 
 impl CacheStorageEngine for MemCacheStorageEngine {
     type Error = ();
 
+    fn restore_cache_names(
+        &mut self,
+        area: &WebStorageArea,
+        client: &ClientStorageThreadHandle,
+    ) -> Result<(), String> {
+        if !self.caches_by_origin.contains_key(area) && !self.empty_areas.contains(area) {
+            let bottle = client.local_bottle(StorageIdentifier::Caches, area)?;
+            let caches: IndexMap<_, _> = bottle
+                .databases()?
+                .into_iter()
+                .map(|(name, _)| (name, RequestResponseList { list: Vec::new() }))
+                .collect();
+            if caches.is_empty() {
+                self.remember_empty(area.clone());
+            } else {
+                self.caches_by_origin.insert(area.clone(), caches);
+            }
+        }
+        Ok(())
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
     /// The parallel steps.
     fn has_cache(
         &self,
-        origin: &ImmutableOrigin,
+        origin: &WebStorageArea,
         cache_name: &str,
     ) -> Result<bool, CacheStorageError<Self::Error>> {
         // Step 2.1:For each key → value of the relevant name to cache map:
@@ -91,7 +131,7 @@ impl CacheStorageEngine for MemCacheStorageEngine {
     /// The parallel steps.
     fn open_cache(
         &mut self,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         cache_name: String,
         proxy_map: &StorageProxyMap,
     ) -> Result<(), CacheStorageError<Self::Error>> {
@@ -110,7 +150,15 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         // Step 2.3: Set the relevant name to cache map[cacheName] to cache.
         // If this cache write operation failed due to exceeding the granted quota limit,
         // reject promise with a QuotaExceededError and abort these steps.
-        // Note: there are no quota checks storage side at this point.
+        if cache_name.len() > MAX_CACHE_NAME_BYTES ||
+            self.caches_by_origin.get(&origin).is_some_and(|caches| {
+                caches.len() >= MAX_CACHE_NAMES ||
+                    caches.keys().map(String::len).sum::<usize>() + cache_name.len() >
+                        MAX_CACHE_NAMES_BYTES
+            })
+        {
+            return Err(CacheStorageError::QuotaExceeded);
+        }
         let Ok(response) = proxy_map
             .handle
             .create_database(proxy_map.bottle_id, cache_name.clone())
@@ -121,6 +169,7 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         if response.is_err() {
             return Err(CacheStorageError::Internal(()));
         }
+        self.empty_areas.retain(|area| *area != origin);
         self.caches_by_origin
             .entry(origin)
             .or_default()
@@ -135,7 +184,7 @@ impl CacheStorageEngine for MemCacheStorageEngine {
     /// The parallel steps.
     fn keys(
         &mut self,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         cache_name: &str,
     ) -> Result<Vec<String>, CacheStorageError<Self::Error>> {
         // Step 5.1: Let requests be an empty list.
@@ -161,7 +210,7 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         Ok(requests)
     }
 
-    fn cache_names(&self, origin: &ImmutableOrigin) -> Vec<String> {
+    fn cache_names(&self, origin: &WebStorageArea) -> Vec<String> {
         // Step 2.1: Let cacheKeys be the result of getting the keys of the relevant name to cache map.
         // Note: The items in the result ordered set are in the order that their corresponding entry
         // was added to the name to cache map.
@@ -175,7 +224,7 @@ impl CacheStorageEngine for MemCacheStorageEngine {
     /// The "running the algorithm specified in has" part, and the parallel steps.
     fn delete_cache(
         &mut self,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         cache_name: &str,
         proxy: &StorageProxyMap,
     ) -> Result<bool, CacheStorageError<Self::Error>> {
@@ -193,37 +242,31 @@ impl CacheStorageEngine for MemCacheStorageEngine {
 
         // Step 2.3: Run the following substeps in parallel:
         // Step 2.3.1: Remove the relevant name to cache map[cacheName].
-        let has = caches.shift_remove(cache_name).is_some();
+        if !caches.contains_key(cache_name) {
+            return Ok(false);
+        }
+        proxy
+            .handle
+            .delete_database(proxy.bottle_id, cache_name.to_owned())
+            .recv()
+            .map_err(|_| CacheStorageError::Internal(()))?
+            .map_err(|_| CacheStorageError::Internal(()))?;
+        caches.shift_remove(cache_name);
         if caches.is_empty() {
             self.caches_by_origin.remove(&origin);
+            self.remember_empty(origin);
         }
-
-        if has {
-            let Ok(response) = proxy
-                .handle
-                .delete_database(proxy.bottle_id, cache_name.to_string())
-                .recv()
-            else {
-                return Err(CacheStorageError::Internal(()));
-            };
-            if response.is_err() {
-                return Err(CacheStorageError::Internal(()));
-            }
-        }
-
-        // Step 2.3.2: Resolve cacheJobPromise with true.
-        // Note: promise resolved in script.
-        Ok(has)
+        Ok(true)
     }
 }
 
 pub trait CacheStorageThreadFactory {
-    fn new() -> Self;
+    fn new(client: ClientStorageThreadHandle) -> Self;
 }
 
 impl CacheStorageThreadFactory for CacheStorageThreadHandle {
     // Current memory-only implementation needs no tempdir or config dir.
-    fn new() -> CacheStorageThreadHandle {
+    fn new(client: ClientStorageThreadHandle) -> CacheStorageThreadHandle {
         let (generic_sender, generic_receiver) = generic_channel::channel().unwrap();
         let sender_clone = generic_sender.clone();
         thread::Builder::new()
@@ -231,9 +274,10 @@ impl CacheStorageThreadFactory for CacheStorageThreadHandle {
             .spawn(move || {
                 let engine = MemCacheStorageEngine {
                     caches_by_origin: Default::default(),
+                    empty_areas: Default::default(),
                 };
                 let mut cache_storage_thread =
-                    CacheStorageThread::new(sender_clone, generic_receiver, engine);
+                    CacheStorageThread::new(sender_clone, generic_receiver, engine, client);
                 cache_storage_thread.start();
             })
             .expect("Thread spawning failed");
@@ -243,9 +287,10 @@ impl CacheStorageThreadFactory for CacheStorageThreadHandle {
 }
 
 struct CacheStorageThread<E: CacheStorageEngine> {
-    receiver: GenericReceiver<CacheStorageThreadMessage>,
+    client: ClientStorageThreadHandle,
+    receiver: GenericReceiver<CacheStorageThreadMessage<WebStorageArea>>,
     // Note: a sender to self might be required later for the storage engine.
-    _sender: GenericSender<CacheStorageThreadMessage>,
+    _sender: GenericSender<CacheStorageThreadMessage<WebStorageArea>>,
     engine: E,
 }
 
@@ -254,11 +299,13 @@ where
     E: CacheStorageEngine,
 {
     pub fn new(
-        _sender: GenericSender<CacheStorageThreadMessage>,
-        receiver: GenericReceiver<CacheStorageThreadMessage>,
+        _sender: GenericSender<CacheStorageThreadMessage<WebStorageArea>>,
+        receiver: GenericReceiver<CacheStorageThreadMessage<WebStorageArea>>,
         engine: E,
+        client: ClientStorageThreadHandle,
     ) -> CacheStorageThread<E> {
         CacheStorageThread {
+            client,
             _sender,
             receiver,
             engine,
@@ -267,11 +314,16 @@ where
 
     pub fn start(&mut self) {
         while let Ok(message) = self.receiver.recv() {
+            if let Some(area) = message.content_origin() &&
+                self.engine.restore_cache_names(area, &self.client).is_err()
+            {
+                message.reject();
+                continue;
+            }
             match message {
                 CacheStorageThreadMessage::HasCache {
                     cache_name,
                     callback,
-                    proxy: _,
                     origin,
                 } => {
                     let result = self.engine.has_cache(&origin, &cache_name);
@@ -287,17 +339,26 @@ where
                 CacheStorageThreadMessage::OpenCache {
                     cache_name,
                     callback,
-                    proxy,
                     origin,
                 } => {
                     let result = self
-                        .engine
-                        .open_cache(origin.clone(), cache_name.clone(), &proxy);
+                        .client
+                        .local_bottle(StorageIdentifier::Caches, &origin)
+                        .map_err(CacheStorageError::Internal)
+                        .and_then(|proxy| {
+                            self.engine
+                                .open_cache(origin.clone(), cache_name.clone(), &proxy)
+                                .map_err(|e| match e {
+                                    CacheStorageError::QuotaExceeded => {
+                                        CacheStorageError::QuotaExceeded
+                                    },
+                                    CacheStorageError::Internal(_) => CacheStorageError::Internal(
+                                        "Cache creation failed".to_owned(),
+                                    ),
+                                })
+                        });
                     if callback
-                        .send(CacheStorageThreadResponse::OpenCacheResult {
-                            result: result.map_err(|e| format!("{:?}", e)),
-                            cache_name,
-                        })
+                        .send(CacheStorageThreadResponse::OpenCacheResult { result, cache_name })
                         .is_err()
                     {
                         error!("Failed to send response to script for OpenCache message.");
@@ -321,7 +382,7 @@ where
                 CacheStorageThreadMessage::CacheNames { origin, callback } => {
                     let names = self.engine.cache_names(&origin);
                     if callback
-                        .send(CacheStorageThreadResponse::CacheNames(names))
+                        .send(CacheStorageThreadResponse::CacheNames(Ok(names)))
                         .is_err()
                     {
                         error!("Failed to send response to script for CacheNames message.");
@@ -330,16 +391,18 @@ where
                 CacheStorageThreadMessage::DeleteCache {
                     cache_name,
                     callback,
-                    proxy,
                     origin,
                 } => {
                     let result = self
-                        .engine
-                        .delete_cache(origin.clone(), &cache_name, &proxy);
+                        .client
+                        .local_bottle(StorageIdentifier::Caches, &origin)
+                        .and_then(|proxy| {
+                            self.engine
+                                .delete_cache(origin.clone(), &cache_name, &proxy)
+                                .map_err(|e| format!("{e:?}"))
+                        });
                     if callback
-                        .send(CacheStorageThreadResponse::DeleteCacheResult(
-                            result.map_err(|e| format!("{:?}", e)),
-                        ))
+                        .send(CacheStorageThreadResponse::DeleteCacheResult(result))
                         .is_err()
                     {
                         error!("Failed to send response to script for DeleteCache message.");

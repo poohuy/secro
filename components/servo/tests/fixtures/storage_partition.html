@@ -1,0 +1,64 @@
+<!doctype html>
+<meta charset="utf-8">
+<body>
+<script>
+const first = "https://top.example";
+const third = "https://frame.test";
+const params = new URLSearchParams(location.search);
+const role = params.get("role");
+const key = params.get("key") || crypto.randomUUID();
+function addFrame(origin, role) {
+    const frame = document.createElement("iframe");
+    frame.src = origin + "/storage?" + new URLSearchParams({role, key});
+    document.body.append(frame);
+    return frame;
+}
+switch (role) {
+case "top": {
+    localStorage.setItem(key, "direct");
+    const middle = addFrame(third, "middle");
+    addEventListener("storage", event => {
+        if (event.key === key) document.title = "WPT FAIL event escaped the partition";
+    });
+    addEventListener("message", e => {
+        if (e.origin !== third || e.source !== middle.contentWindow) return;
+        if (document.title.startsWith("WPT FAIL")) return;
+        document.title = e.data === "stored" && localStorage.getItem(key) === "direct"
+            ? "WPT PASS" : "WPT FAIL " + e.data;
+        localStorage.removeItem(key);
+    });
+    break;
+}
+case "middle": {
+    const listener = addFrame(first, "listener");
+    let writer;
+    addEventListener("message", e => {
+        if (e.origin !== first) return;
+        if (e.source === listener.contentWindow && e.data === "ready" && !writer) {
+            writer = addFrame(first, "writer");
+        } else if (e.source === listener.contentWindow || (writer && e.source === writer.contentWindow)) {
+            parent.postMessage(e.data, first);
+        }
+    });
+    break;
+}
+case "listener":
+    addEventListener("storage", e => {
+        if (e.key === key) {
+            const valid = e.storageArea === localStorage && e.oldValue === null &&
+                e.newValue === "embedded" && localStorage.getItem(key) === "embedded";
+            localStorage.removeItem(key);
+            parent.postMessage(valid ? "stored" : "incorrect storage event", third);
+        }
+    });
+    parent.postMessage(localStorage.getItem(key) === null ? "ready" : "listener read direct value", third);
+    break;
+case "writer":
+    if (localStorage.getItem(key) === null) {
+        localStorage.setItem(key, "embedded");
+    } else {
+        parent.postMessage("writer read direct value", third);
+    }
+    break;
+}
+</script>

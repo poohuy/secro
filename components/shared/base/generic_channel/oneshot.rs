@@ -98,20 +98,22 @@ where
     }
 }
 
-impl<T: Serialize> Serialize for GenericOneshotSender<T> {
+impl<T: Serialize + Send + 'static> Serialize for GenericOneshotSender<T> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         serialize_generic_sender_variants(&self.0, s)
     }
 }
 
-impl<'a, T: Serialize + Deserialize<'a>> Deserialize<'a> for GenericOneshotSender<T> {
+impl<'a, T: Serialize + Deserialize<'a> + Send + 'static> Deserialize<'a>
+    for GenericOneshotSender<T>
+{
     fn deserialize<D>(d: D) -> Result<GenericOneshotSender<T>, D::Error>
     where
         D: Deserializer<'a>,
     {
         d.deserialize_enum(
             "GenericSender",
-            &["Ipc", "Crossbeam"],
+            &["Ipc", "Crossbeam", "LocalTransfer"],
             GenericSenderVisitor {
                 marker: PhantomData,
             },

@@ -197,7 +197,7 @@ where
         + RoutedPromiseListener<crate::DomTypeHolder, T>,
     T: Serialize + 'static + Send + DeserializeOwned,
 {
-    fn callback_promise_dom_manipulation_task_source(&self, d: &S) -> GenericCallback<T> {
+    fn callback_promise_dom_manipulation_task_source(&self, d: &S) -> Option<GenericCallback<T>> {
         let task_manager = <S as DomGlobal>::global(d).task_manager();
         callback_promise(self, d, task_manager.dom_manipulation_task_source())
     }

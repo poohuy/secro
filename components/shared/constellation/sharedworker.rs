@@ -10,7 +10,6 @@ use fonts_traits::SystemFontServiceProxySender;
 use net_traits::ResourceThreads;
 use net_traits::blob_url_store::TransferableUrlWithBlobClaim;
 use net_traits::policy_container::PolicyContainer;
-use net_traits::pub_domains::Site;
 use net_traits::request::{CredentialsMode, InsecureRequestsPolicy, Referrer};
 use paint_api::CrossProcessPaintApi;
 use serde::{Deserialize, Serialize};
@@ -40,7 +39,6 @@ pub struct SharedWorkerCreationData {
     pub init: WorkerGlobalScopeInit,
     pub webview_id: WebViewId,
     pub browsing_context_id: BrowsingContextId,
-    pub top_level_site: Option<Site>,
     pub options: SharedWorkerOptions,
     pub url: TransferableUrlWithBlobClaim,
     pub referrer: Referrer,

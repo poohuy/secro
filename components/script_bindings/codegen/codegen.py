@@ -9016,7 +9016,7 @@ class CGBindingRoot(CGThing):
             dictionaries=dictionaries,
             enums=enums,
             typedefs=typedefs,
-            imports=["crate::import::base::*"],
+            imports=["crate::import::base::*", "js::rust::CustomTrace", "js::typedarray"],
             config=config,
         )
 

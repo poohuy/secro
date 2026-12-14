@@ -19,6 +19,11 @@ use servo::{
 };
 use webrender_api::units::DevicePoint;
 
+// On macOS the first bytes from a debug WebView have arrived over 15 seconds
+// after the loopback fixture accepted the connection.
+#[allow(dead_code)] // Only integration tests with real loopback listeners use this budget.
+pub(crate) const LOOPBACK_TIMEOUT: Duration = Duration::from_secs(60);
+
 pub struct ServoTest {
     pub servo: Servo,
     pub rendering_context: Rc<dyn RenderingContext>,
@@ -57,9 +62,11 @@ impl ServoTest {
 
         let user_event_triggered = Arc::new(AtomicBool::new(false));
         // Set the proxy to null as the tests will all be on localhost, hence, proxy might interfere.
-        let mut preferences = Preferences::default();
-        preferences.network_http_proxy_uri = String::new();
-        preferences.network_https_proxy_uri = String::new();
+        let preferences = Preferences {
+            network_http_proxy_uri: String::new(),
+            network_https_proxy_uri: String::new(),
+            ..Default::default()
+        };
 
         let builder = ServoBuilder::default()
             .preferences(preferences)
@@ -235,7 +242,7 @@ pub(crate) fn evaluate_javascript(
     webview: WebView,
     script: impl ToString,
 ) -> Result<JSValue, JavaScriptEvaluationError> {
-    let _ = servo_test.spin(|| {
+    servo_test.spin(|| {
         !matches!(
             webview.load_status(),
             LoadStatus::Complete | LoadStatus::Stopped,
@@ -248,7 +255,7 @@ pub(crate) fn evaluate_javascript(
         *callback_result.borrow_mut() = Some(result)
     });
 
-    let _ = servo_test.spin(|| saved_result.borrow().is_none());
+    servo_test.spin(|| saved_result.borrow().is_none());
 
     (*saved_result.borrow())
         .clone()
@@ -275,7 +282,7 @@ pub(crate) fn show_webview_and_wait_for_rendering_to_be_ready(
     // Trigger a change to the display of the document, so that we get at least one
     // new frame after load is complete.
     let _ = evaluate_javascript(
-        &servo_test,
+        servo_test,
         webview.clone(),
         "requestAnimationFrame(() => { \
            document.body.style.background = 'red'; \

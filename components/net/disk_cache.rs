@@ -2,56 +2,66 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use log::error;
 use malloc_size_of_derive::MallocSizeOf;
-use rusqlite::Row;
-use sea_query::{ColumnDef, Expr, ExprTrait, Iden, OnConflict, Query, SqliteQueryBuilder, Table};
-use sea_query_rusqlite::RusqliteBinder;
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
+use sea_query::{ColumnDef, Iden, SqliteQueryBuilder, Table};
 use servo_config::pref;
-use servo_url::ServoUrl;
 use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock};
 
+use crate::disk_cache_db;
 use crate::http_cache::{CacheEntry, CacheKey, CachedResource};
 
+pub(crate) const DISK_KEY_PREFIX: &str = "v10|";
+
 #[derive(MallocSizeOf)]
-pub(crate) struct DiskCacheMetadata {
-    key: CacheKey,
-    /// The size of the serialization or the exact size from the cache metadata.
-    size: usize,
+pub(crate) struct DiskCache {
+    max_size: i64,
+    #[ignore_malloc_size_of = "Inline atomic counter"]
+    generation: AtomicU64,
+    #[ignore_malloc_size_of = "Find a better way"]
+    db: TokioMutex<DiskCacheDatabase>,
+    #[ignore_malloc_size_of = "Transient queued writes"]
+    pending: Mutex<FxHashMap<String, Arc<AtomicBool>>>,
+    #[ignore_malloc_size_of = "SQLite connection that holds the session lock"]
+    _profile_lock: Mutex<rusqlite::Connection>,
 }
 
-impl From<&Row<'_>> for DiskCacheMetadata {
-    fn from(row: &Row) -> Self {
-        let s: String = row.get_unwrap("key");
-        Self {
-            key: CacheKey::from_url(ServoUrl::parse(&s).unwrap()),
-            size: row.get_unwrap("size"),
-        }
+struct DiskCacheDatabase {
+    connection: rusqlite::Connection,
+    usable: bool,
+}
+
+/// Registered before the write task is spawned to preserve eviction order.
+pub(crate) struct PendingDiskWrite {
+    cache: Arc<DiskCache>,
+    key: String,
+    generation: u64,
+    superseded: Arc<AtomicBool>,
+}
+
+impl PendingDiskWrite {
+    pub(crate) async fn store(self, entry: CacheEntry) {
+        self.cache.store(&self, entry).await;
     }
 }
 
-/// The inner part of a `DiskCache`. This data structure stores the state of the cache, so if other
-/// instances share the same underlying SQLite database, care must be taken to ensure consistency.
-#[derive(MallocSizeOf)]
-struct DiskCacheInner {
-    entries: VecDeque<DiskCacheMetadata>,
-    size: usize,
-    #[ignore_malloc_size_of = "Find a better way"]
-    db: rusqlite::Connection,
-}
-
-#[derive(MallocSizeOf)]
-/// A struct representing the disk cache.
-pub(crate) struct DiskCache {
-    path: PathBuf,
-    max_size: usize,
-    // the non constant data.
-    inner: TokioMutex<DiskCacheInner>,
+impl Drop for PendingDiskWrite {
+    fn drop(&mut self) {
+        let mut pending = self.cache.pending.lock();
+        if pending
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.superseded))
+        {
+            pending.remove(&self.key);
+        }
+    }
 }
 
 /// Identifications for sea_query of the cache table.
@@ -79,20 +89,64 @@ impl Iden for DiskCacheTable {
 impl DiskCache {
     /// Try to create a new [`DiskCache`], returning `None` if this fails. This creates the SQLite
     /// table in the cache file if it does not exist and starts a database connection.
-    ///
-    /// TODO: Implement WAL and other sqlite pragma.
     pub(crate) fn new(cache_directory: PathBuf) -> Option<Arc<DiskCache>> {
-        let disk_cache_path = cache_directory.join("cache.sqlite3");
-        let Ok(max_disk_cache_size) = pref!(network_http_disk_cache_size).try_into() else {
-            return None;
-        };
+        Self::new_with_budget(cache_directory, pref!(network_http_disk_cache_size))
+    }
 
-        let Ok(database) = rusqlite::Connection::open(&disk_cache_path) else {
+    pub(super) fn new_with_budget(cache_directory: PathBuf, budget: u64) -> Option<Arc<DiskCache>> {
+        let budget = i64::try_from(budget).ok()?;
+        // NOFOLLOW also rejects system directory aliases such as /var on macOS.
+        let cache_directory = cache_directory.canonicalize().ok()?;
+        let disk_cache_path = cache_directory.join("cache.sqlite3");
+
+        // A clean shutdown may acknowledge only its own cache session.
+        let flags = rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let profile_lock = rusqlite::Connection::open_with_flags(
+            cache_directory.join("cache.sqlite3.lock"),
+            flags,
+        )
+        .ok()?;
+        profile_lock.busy_timeout(std::time::Duration::ZERO).ok()?;
+        profile_lock.execute_batch("BEGIN EXCLUSIVE").ok()?;
+        let Ok(mut database) = rusqlite::Connection::open_with_flags(&disk_cache_path, flags)
+        else {
             error!("Could not open disk cache database");
             return None;
         };
 
-        let _ = database.execute("PRAGMA journal_mode = WAL;", ());
+        let journal: String = database
+            .pragma_update_and_check(None, "journal_mode", "DELETE", |r| r.get(0))
+            .ok()?;
+        if !journal.eq_ignore_ascii_case("delete") {
+            return None;
+        }
+        database.pragma_update(None, "synchronous", "FULL").ok()?;
+        database.pragma_update(None, "cache_spill", false).ok()?;
+        let page_size: i64 = database
+            .pragma_query_value(None, "page_size", |r| r.get(0))
+            .ok()?;
+        // Reserve room for the rollback journal, sector padding and metadata.
+        // With spill disabled a transaction journals each original page once.
+        let max_pages = budget / 3 / page_size;
+        if max_pages < 8 {
+            return None;
+        }
+        let existing: i64 = database
+            .pragma_query_value(None, "page_count", |r| r.get(0))
+            .ok()?;
+        if existing > max_pages {
+            // The cache is replaceable. Compact an older database when the
+            // profile's disk budget shrinks before accepting new entries.
+            disk_cache_db::clear(&database).ok()?;
+            database.execute_batch("VACUUM").ok()?;
+        }
+        let limit: i64 = database
+            .pragma_update_and_check(None, "max_page_count", max_pages, |r| r.get(0))
+            .ok()?;
+        if limit > max_pages {
+            return None;
+        }
+        let max_size = (limit - 4) * page_size;
         let query = Table::create()
             .table(DiskCacheTable::Table)
             .if_not_exists()
@@ -115,227 +169,206 @@ impl DiskCache {
             return None;
         }
 
-        let (query, values) = Query::select()
-            .columns([DiskCacheTable::Key, DiskCacheTable::Size])
-            .from(DiskCacheTable::Table)
-            .build_rusqlite(SqliteQueryBuilder);
-
-        let (entries, size) = {
-            let Ok(mut st) = database.prepare(query.as_str()) else {
-                error!("Could not get disk data");
-                return None;
-            };
-            let entries = st
-                .query_map(&*values.as_params(), |row| Ok(DiskCacheMetadata::from(row)))
-                .unwrap()
-                .map(|entry| entry.unwrap())
-                .collect::<VecDeque<_>>();
-
-            let size = entries.iter().map(|entry| entry.size).sum();
-            (entries, size)
-        };
-        let inner = DiskCacheInner {
-            entries,
-            size,
-            db: database,
-        };
+        let prune = (|| {
+            let transaction = database.transaction()?;
+            transaction.execute(
+                "CREATE TABLE IF NOT EXISTS cache_session (id INTEGER PRIMARY KEY CHECK(id = 1))",
+                [],
+            )?;
+            if transaction.execute("INSERT OR IGNORE INTO cache_session VALUES (1)", [])? == 0 {
+                // An interrupted or failed session may have acknowledged an
+                // invalidation in memory before SQLite could apply it.
+                disk_cache_db::clear(&transaction)?;
+            }
+            transaction.execute(
+                "DELETE FROM disk_cache WHERE key NOT GLOB ?1",
+                [format!("{}*", DISK_KEY_PREFIX)],
+            )?;
+            disk_cache_db::prune(&transaction, max_size)?;
+            transaction.commit()
+        })();
+        if let Err(err) = prune {
+            error!("Could not prepare disk cache: {err}");
+            return None;
+        }
         Some(Arc::new(DiskCache {
-            inner: TokioMutex::new(inner),
-            path: disk_cache_path,
-            max_size: max_disk_cache_size,
+            max_size,
+            generation: AtomicU64::new(0),
+            db: TokioMutex::new(DiskCacheDatabase {
+                connection: database,
+                usable: true,
+            }),
+            pending: Mutex::default(),
+            _profile_lock: profile_lock.into(),
         }))
     }
 
-    /// Restores a cache entry from the disk if it exists.
-    /// Deletes the entry from the disk cache
-    #[servo_tracing::instrument(skip(self))]
-    pub(crate) async fn get(&self, key: CacheKey) -> Option<Arc<TokioRwLock<Vec<CachedResource>>>> {
-        let bytes = {
-            // we lock the metadata before we update the sqlite database so that
-            // the database and metadata are consistent when this lock is released.
-            let mut inner = self.inner.lock().await;
-            let (bytes, new_size) = {
-                let _span = profile_traits::trace_span!("query disk cache").entered();
-                let (query, query_values) = Query::select()
-                    .columns([DiskCacheTable::Data])
-                    .from(DiskCacheTable::Table)
-                    .and_where(Expr::col(DiskCacheTable::Key).eq(key.as_ref()))
-                    .build_rusqlite(SqliteQueryBuilder);
-                let (delete, delete_values) = Query::delete()
-                    .from_table(DiskCacheTable::Table)
-                    .and_where(Expr::col(DiskCacheTable::Key).eq(key.as_ref()))
-                    .build_rusqlite(SqliteQueryBuilder);
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
 
-                let mut st = inner.db.prepare(query.as_str()).ok()?;
-                let data: Vec<u8> = st
-                    .query_one(&*query_values.as_params(), |row| Ok(row.get_unwrap("data")))
-                    .ok()?;
+    pub(crate) fn queue_write(
+        self: &Arc<Self>,
+        key: CacheKey,
+        generation: u64,
+    ) -> Option<PendingDiskWrite> {
+        let key = key.disk_key()?;
+        let mut pending = self.pending.lock();
+        if generation != self.generation() {
+            return None;
+        }
+        let superseded = Arc::new(AtomicBool::new(false));
+        if let Some(previous) = pending.insert(key.clone(), superseded.clone()) {
+            previous.store(true, Ordering::Release);
+        }
+        Some(PendingDiskWrite {
+            cache: self.clone(),
+            key,
+            generation,
+            superseded,
+        })
+    }
 
-                if inner
-                    .db
-                    .execute(delete.as_str(), &*delete_values.as_params())
-                    .is_err()
-                {
-                    error!("Could not delete cached data from disk");
-                    return None;
-                }
-
-                (data, self.get_disk_cache_total_size(&inner.db))
-            };
-
-            {
-                // update the metadata
-                let entry_index = inner
-                    .entries
-                    .iter()
-                    .position(|metadata| metadata.key == key);
-                if let Some(entry_index) = entry_index {
-                    inner.entries.remove(entry_index);
-                }
-                if let Some(new_size) = new_size {
-                    inner.size = new_size;
-                } else {
-                    error!("Could not get disk cache size");
-                }
-            }
-            bytes
-        };
+    /// Consumes a cache entry and publishes it before a concurrent clear can proceed.
+    #[servo_tracing::instrument(skip(self, key, publish))]
+    pub(crate) async fn get<T>(
+        &self,
+        key: &CacheKey,
+        publish: impl FnOnce(CacheEntry) -> T,
+    ) -> Option<T> {
+        let key = key.disk_key()?;
+        let db = self.db.lock().await;
+        if !db.usable {
+            return None;
+        }
+        let bytes = disk_cache_db::take(&db.connection, &key, self.max_size).ok()??;
         let _span = profile_traits::trace_span!("deserialize cache request").entered();
         let Ok(value) = postcard::from_bytes(&bytes) else {
             error!("Could not deserialize cached resource");
             return None;
         };
-        let deserialized_vec_cached_response = Arc::new(TokioRwLock::new(value));
-
-        Some(deserialized_vec_cached_response)
+        Some(publish(Arc::new(TokioRwLock::new(value))))
     }
 
-    /// Stores a [`CacheEntry`]` to disk.
-    #[servo_tracing::instrument(skip(self))]
-    pub(crate) async fn store(&self, key: CacheKey, entry: CacheEntry) {
+    /// Stores a cache entry unless an intervening clear or invalidation cancelled the write.
+    #[servo_tracing::instrument(skip(self, write, entry))]
+    async fn store(&self, write: &PendingDiskWrite, entry: CacheEntry) {
         let entry = entry.read().await;
-        let data_to_serialize: Vec<&CachedResource> = entry
-            .iter()
-            .filter(|cached_resource| cached_resource.is_done())
-            .collect();
-        let Ok(data) = postcard::to_stdvec(&*data_to_serialize) else {
-            error!("Could not deserialize value");
+        // A large number of variants is still usable in memory. Bound the
+        // bookkeeping for a single disk entry and serialize one writer at a time.
+        if entry.len() > 128 {
+            return;
+        }
+        let mut db = self.db.lock().await;
+        if !db.usable
+            || write.generation != self.generation()
+            || write.superseded.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let resources: Vec<&CachedResource> =
+            entry.iter().filter(|r| r.can_store_on_disk()).collect();
+        if resources.is_empty() {
+            return;
+        }
+        let Ok(size) = postcard::experimental::serialized_size(&resources) else {
             return;
         };
-
-        {
-            let mut inner = self.inner.lock().await;
-            let data_size = data.len();
-
-            let timestamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_secs())
-                .unwrap_or(0);
-            let (query, params) = Query::insert()
-                .into_table(DiskCacheTable::Table)
-                .columns([
-                    DiskCacheTable::Key,
-                    DiskCacheTable::Data,
-                    DiskCacheTable::Size,
-                    DiskCacheTable::InsertionTimestamp,
-                ])
-                .on_conflict(
-                    OnConflict::column(DiskCacheTable::Key)
-                        .update_columns([
-                            DiskCacheTable::Data,
-                            DiskCacheTable::Data,
-                            DiskCacheTable::Size,
-                            DiskCacheTable::InsertionTimestamp,
-                        ])
-                        .to_owned(),
-                )
-                .values_panic([
-                    key.as_ref().into(),
-                    data.into(),
-                    (data_size as u32).into(),
-                    timestamp.into(),
-                ])
-                .build_rusqlite(SqliteQueryBuilder);
-
-            if let Err(e) = inner.db.execute(query.as_str(), &*params.as_params()) {
-                error!("Could not insert cache data. Error {}", e);
-            }
-            inner.entries.push_back(DiskCacheMetadata {
-                key,
-                size: data_size,
-            });
-            if let Some(new_cache_size) = self.get_disk_cache_total_size(&inner.db) {
-                inner.size = new_cache_size;
-            }
-        }
-        self.delete_until_cache_size().await;
-    }
-
-    /// Deletes data from the cache until the size is <= max_size
-    #[servo_tracing::instrument(skip(self))]
-    async fn delete_until_cache_size(&self) {
-        let mut inner = self.inner.lock().await;
-        let mut keys_to_delete = vec![];
-        while self.max_size < inner.size {
-            if let Some(metadata) = inner.entries.pop_back() {
-                keys_to_delete.push(metadata.key);
-                inner.size -= metadata.size;
-            }
-        }
-
-        let keys_ref = keys_to_delete.iter().map(|key| key.as_ref());
-        let (query, values) = Query::delete()
-            .from_table(DiskCacheTable::Table)
-            .and_where(Expr::col(DiskCacheTable::Key).is_in(keys_ref))
-            .build_rusqlite(SqliteQueryBuilder);
-
-        if inner
-            .db
-            .execute(query.as_str(), &*values.as_params())
-            .is_err()
-        {
-            error!("Could not delete old disk cache entries");
-        }
-    }
-
-    /// Queries the current disk cache size from the sql database.
-    #[servo_tracing::instrument(skip(self))]
-    fn get_disk_cache_total_size(&self, conn: &rusqlite::Connection) -> Option<usize> {
-        let (size, size_values) = Query::select()
-            .expr(Expr::col(DiskCacheTable::Size).sum())
-            .from(DiskCacheTable::Table)
-            .build_rusqlite(SqliteQueryBuilder);
-        let Ok(mut st) = conn.prepare(size.as_str()) else {
-            return None;
+        let Ok(footprint) = i64::try_from(size.saturating_add(write.key.len())) else {
+            return;
         };
-
-        // According to the sqlite documentation we will return NULL on an empty table.
-        let query_result =
-            st.query_one(&*size_values.as_params(), |row| Ok(row.get(0).unwrap_or(0)));
-        if let Err(query_result) = query_result {
-            error!("Could nto get new sum size {}", query_result);
-            None
-        } else {
-            query_result.ok()
+        if footprint > self.max_size {
+            return;
+        }
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(size).is_err() {
+            return;
+        }
+        bytes.resize(size, 0);
+        let Ok(data) = postcard::to_slice(&resources, &mut bytes) else {
+            return;
+        };
+        drop(entry);
+        if write.generation != self.generation() || write.superseded.load(Ordering::Acquire) {
+            return;
+        }
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut insert = |reclaim_pages: bool| -> rusqlite::Result<()> {
+            let tx = db.connection.transaction()?;
+            disk_cache_db::remove(&tx, &write.key)?;
+            if reclaim_pages {
+                // Indexes and row headers can fill the physical file before its
+                // logical byte budget. Roll eviction back if the retry also fails.
+                tx.execute(
+                    "DELETE FROM disk_cache WHERE rowid IN (
+                    SELECT rowid FROM disk_cache ORDER BY insertion_timestamp, rowid
+                    LIMIT (SELECT max(1, count(*) / 4) FROM disk_cache))",
+                    [],
+                )?;
+            }
+            disk_cache_db::prune(&tx, self.max_size - footprint)?;
+            tx.execute(
+                "INSERT INTO disk_cache (key,data,size,insertion_timestamp) VALUES (?1,?2,?3,?4)",
+                (
+                    &write.key,
+                    &*data,
+                    data.len() as i64,
+                    i64::try_from(timestamp).unwrap_or(i64::MAX),
+                ),
+            )?;
+            tx.commit()
+        };
+        let result = insert(false).or_else(|error| {
+            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+                insert(true)
+            } else {
+                Err(error)
+            }
+        });
+        if let Err(err) = result {
+            error!("Could not store disk cache entry: {err}");
         }
     }
 
-    /// Clears the disk cache.
-    /// Should only be called in sync context and will panic.
-    #[servo_tracing::instrument(skip(self))]
-    pub(crate) fn clear(&self) {
-        let mut inner = self.inner.blocking_lock();
-        let (query, params) = Query::delete()
-            .from_table(DiskCacheTable::Table)
-            .build_rusqlite(SqliteQueryBuilder);
-        if inner
-            .db
-            .execute(query.as_str(), &*params.as_params())
-            .is_err()
+    /// Clears the logical contents of the disk cache. Call from a synchronous context.
+    #[servo_tracing::instrument(skip(self, clear_memory))]
+    pub(crate) fn clear(&self, clear_memory: impl FnOnce()) -> rusqlite::Result<()> {
+        let mut db = self.db.blocking_lock();
+        clear_memory();
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        let result = disk_cache_db::clear(&db.connection);
+        db.usable = result.is_ok();
+        result
+    }
+
+    pub(crate) async fn invalidate(&self, key: &CacheKey, remove_from_memory: impl FnOnce()) {
+        let mut db = self.db.lock().await;
+        remove_from_memory();
+        // Also discard queued writes. A concurrent eviction may already have detached the entry.
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        if db.usable
+            && let Some(key) = key.disk_key()
+            && let Err(err) = disk_cache_db::remove(&db.connection, &key)
         {
-            error!("Could not clear disk cache");
+            error!("Could not invalidate disk cache entry: {err}");
+            db.usable = disk_cache_db::clear(&db.connection).is_ok();
         }
-        inner.entries.clear();
-        inner.size = 0;
+    }
+}
+
+impl Drop for DiskCache {
+    fn drop(&mut self) {
+        let db = self.db.get_mut();
+        if db.usable
+            && db
+                .connection
+                .execute("DELETE FROM cache_session", [])
+                .is_err()
+        {
+            error!("Could not mark disk cache shutdown clean");
+        }
     }
 }

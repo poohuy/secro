@@ -31,7 +31,7 @@ pub enum BlobURLStoreError {
     /// Invalid entry content
     InvalidEntry,
     /// Invalid range
-    InvalidRange,
+    InvalidRange(u64),
     /// External error, from like file system, I/O etc.
     External(String),
 }
@@ -52,6 +52,9 @@ pub struct BlobBuf {
 ///
 /// <https://w3c.github.io/FileAPI/#url-intro>
 pub fn parse_blob_url(url: &ServoUrl) -> Result<Uuid, &'static str> {
+    if url.scheme() != "blob" {
+        return Err("Not a blob URL");
+    }
     if url.query().is_some() {
         return Err("URL should not contain a query");
     }
@@ -72,16 +75,18 @@ pub struct UrlWithBlobClaim {
 }
 
 impl UrlWithBlobClaim {
-    pub fn into_transfer(self) -> TransferableUrlWithBlobClaim {
-        TransferableUrlWithBlobClaim {
+    pub fn into_transfer(self) -> Option<TransferableUrlWithBlobClaim> {
+        let token = match self.token {
+            Some(guard) => Some(Arc::new(BlobTransferState {
+                token: Mutex::new(Some(guard.token.refresh()?)),
+                serialized: AtomicBool::new(false),
+            })),
+            None => None,
+        };
+        Some(TransferableUrlWithBlobClaim {
             url: self.url,
-            token: self.token.map(|guard| {
-                Arc::new(BlobTransferState {
-                    token: Mutex::new(Some(guard.token.refresh())),
-                    serialized: AtomicBool::new(false),
-                })
-            }),
-        }
+            token,
+        })
     }
 
     pub fn new(url: ServoUrl, token: Option<TokenSerializationGuard>) -> Self {
@@ -90,6 +95,16 @@ impl UrlWithBlobClaim {
 
     pub fn token(&self) -> Option<&BlobToken> {
         self.token.as_ref().map(|guard| guard.token.as_ref())
+    }
+
+    /// A transferred claim belongs to one serialized blob URL, including its creator origin.
+    pub fn has_consistent_claim(&self) -> bool {
+        self.token().is_none_or(|token| {
+            parse_blob_url(&self.url) == Ok(token.file_id) &&
+                self.url.path().rsplit_once('/').is_some_and(|(origin, _)| {
+                    origin == token.origin.ascii_serialization().as_ref()
+                })
+        })
     }
 
     pub fn blob_id(&self) -> Option<Uuid> {
@@ -252,12 +267,23 @@ pub struct TokenSerializationGuard {
     token: Arc<BlobToken>,
 }
 
+impl TokenSerializationGuard {
+    pub fn new(token: BlobToken) -> Self {
+        Self {
+            token: Arc::new(token),
+        }
+    }
+}
+
 impl serde::Serialize for TokenSerializationGuard {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
-        let mut new_token = self.token.refresh();
+        let mut new_token = self
+            .token
+            .refresh()
+            .ok_or_else(|| serde::ser::Error::custom("blob claim is unavailable"))?;
         let result = new_token.serialize(serializer);
         if result.is_ok() {
             // This token belongs to whoever receives the serialized message, so don't free it.
@@ -300,6 +326,7 @@ impl<'a> serde::Deserialize<'a> for TokenSerializationGuard {
 
 #[derive(Clone, MallocSizeOf)]
 pub struct BlobResolver<'a> {
+    pub client: crate::filemanager_thread::BlobClient,
     pub origin: ImmutableOrigin,
     pub resource_threads: &'a ResourceThreads,
 }
@@ -336,26 +363,26 @@ impl BlobTokenCommunicator {
 }
 
 impl BlobToken {
-    fn refresh(&self) -> Self {
-        let (new_token_sender, new_token_receiver) = generic_channel::channel().unwrap();
+    fn refresh(&self) -> Option<Self> {
+        let (sender, receiver) = generic_channel::channel()?;
         let refresh_request = BlobTokenRefreshRequest {
             blob_id: self.file_id,
-            new_token_sender,
+            token: self.token,
+            new_token_sender: sender,
         };
         self.communicator
             .lock()
             .refresh_token_sender
             .send(CoreResourceMsg::RefreshTokenForFile(refresh_request))
-            .unwrap();
-        let new_token = new_token_receiver.recv().unwrap();
-
-        BlobToken {
-            token: new_token,
+            .ok()?;
+        let token = receiver.recv().ok()??;
+        Some(BlobToken {
+            token,
             file_id: self.file_id,
             communicator: self.communicator.clone(),
             disowned: false,
             origin: self.origin.clone(),
-        }
+        })
     }
 
     /// Prevents this token from revoking itself when it is dropped.
@@ -370,12 +397,13 @@ impl<'a> BlobResolver<'a> {
             return None;
         }
         let file_id = parse_blob_url(url)
-            .inspect_err(|error| log::warn!("Failed to acquire token for {url}: {error}"))
+            .inspect_err(|error| log::warn!("Failed to acquire blob token: {error}"))
             .ok()?;
         let (sender, receiver) = generic_channel::channel().unwrap();
         self.resource_threads
-            .send(CoreResourceMsg::ToFileManager(
-                FileManagerThreadMsg::GetTokenForFile(file_id, sender),
+            .send(CoreResourceMsg::ClientFileManager(
+                self.client,
+                FileManagerThreadMsg::GetTokenForFile(file_id, self.origin.clone(), sender),
             ))
             .ok()?;
         let reply = receiver.recv().ok()?;
@@ -419,11 +447,8 @@ impl Drop for BlobToken {
 impl fmt::Debug for BlobToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BlobToken")
-            .field("token", &self.token)
-            .field("file_id", &self.file_id)
             .field("disowned", &self.disowned)
-            .field("origin", &self.origin)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

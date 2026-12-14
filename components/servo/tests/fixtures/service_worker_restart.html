@@ -1,0 +1,135 @@
+<!doctype html><meta charset="utf-8">
+<script>
+(async () => {
+    const workers = navigator.serviceWorker;
+    document.title = "testing document.cookie";
+    document.cookie = "stage_fixture=window; Path=/";
+    if (!document.cookie.split("; ").includes("stage_fixture=window")) throw Error("early document cookie write");
+    document.title = "testing request after cookie write";
+    if (await (await fetch("/cookie-check", {cache: "no-store"})).text() !== "present") throw Error("fetch after cookie write");
+    document.title = "testing window cookieStore";
+    if ((await cookieStore.get("stage_fixture"))?.value !== "window") throw Error("window Cookie Store value");
+    if (location.pathname === "/install") {
+        document.title = "registering worker";
+        await workers.register("/worker.js");
+        const until = performance.now() + 15000;
+        while ((await workers.getRegistration(location.href))?.active?.state !== "activated") {
+            if (performance.now() > until) throw Error("activation timeout");
+            await new Promise(resolve => setTimeout(resolve, 30));
+        }
+        localStorage.setItem("profile-check", "present");
+        location.replace("/client");
+        return;
+    }
+    const registration = await workers.getRegistration(location.href);
+    const windowQueries = [];
+    for (const operation of ["get", "getAll"]) {
+        for (const url of ["http://[", "/different-path", location.href + "#fragment"]) {
+            try {
+                await cookieStore[operation]({name: "test", url});
+                windowQueries.push("ok");
+            } catch (error) { windowQueries.push(error.name); }
+        }
+    }
+    let fetchEvent = false;
+    let workerQueries;
+    if (registration?.active) {
+        const watched = {name: "watched", url: "/client"};
+        const marker = {name: "marker"};
+        await registration.cookies.subscribe([watched, watched, marker]);
+        try {
+            await registration.cookies.subscribe([{name: "prefix"}, {url: "https://example.invalid/"}]);
+            throw Error("foreign subscription accepted");
+        } catch (error) { if (error.name !== "TypeError") throw error; }
+        if (!(await registration.cookies.getSubscriptions()).some(s => s.name === "prefix"))
+            throw Error("valid subscription before the invalid entry was lost");
+        await registration.cookies.unsubscribe([{name: "prefix"}]);
+        const channel = new MessageChannel();
+        document.title = "testing worker cookieStore";
+        let timer;
+        const reply = new Promise((resolve, reject) => {
+            timer = setTimeout(() => reject(Error("worker cookieStore timed out")), 12000);
+            channel.port1.onmessage = e => e.data.error ? reject(Error(e.data.error)) : resolve(e.data);
+        });
+        registration.active.postMessage("capabilities", [channel.port2]);
+        const capabilities = await reply;
+        if (capabilities.origin !== location.origin) throw Error("unexpected installed worker origin");
+        if (!capabilities.imports) throw Error("installed worker script map");
+        ({fetchEvent, results: workerQueries} = capabilities);
+        if (JSON.stringify(capabilities.names) !== JSON.stringify(["watched", "marker"]) ||
+            capabilities.url !== new URL("/client", location.href).href) throw Error("worker subscriptions " + JSON.stringify(capabilities));
+        async function waitFor(name, deleted = false) {
+            const until = performance.now() + 8000;
+            let result;
+            do {
+                await new Promise(resolve => setTimeout(resolve, 100));
+                const channel = new MessageChannel();
+                try {
+                    result = await new Promise((resolve, reject) => {
+                        const timer = setTimeout(() => reject(Error("worker event report timeout")), 3000);
+                        channel.port1.onmessage = event => { clearTimeout(timer); resolve(event.data); };
+                        registration.active.postMessage("events", [channel.port2]);
+                    });
+                } finally { channel.port1.close(); }
+                if (result.events.some(e => e[deleted ? "deleted" : "changed"].includes(name))) return result;
+            } while (performance.now() < until);
+            throw Error("missing " + name + " in " + JSON.stringify(result));
+        }
+        // The idle timeout in this fixture is one second. An event must start a fresh worker.
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        document.cookie = "unrelated=x; Path=/";
+        document.cookie = "watched=hidden; Path=/client";
+        document.cookie = "watched=first; Path=/";
+        const wake = await waitFor("watched");
+        if (!wake.imports || wake.origin !== location.origin || wake.boot === capabilities.boot || wake.firstEvent !== "cookiechange" || wake.events[0].value !== "first")
+            throw Error("scope or idle wake " + JSON.stringify(wake));
+        document.cookie = "watched=; Max-Age=0; Path=/";
+        await waitFor("watched", true);
+        await registration.cookies.unsubscribe([watched]);
+        document.cookie = "watched=second; Path=/";
+        const broadcasts = new BroadcastChannel("subscription-updates");
+        const announcement = new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(Error("worker broadcast timeout")), 6000);
+            broadcasts.onmessage = event => { clearTimeout(timer); resolve(event.data); };
+        });
+        document.cookie = "marker=barrier; Path=/";
+        const {events: changes} = await waitFor("marker");
+        if (await announcement !== wake.boot) throw Error("unexpected broadcast sender");
+        broadcasts.close();
+        const observed = changes.flatMap(e => e.changed.concat(e.deleted));
+        if (JSON.stringify(observed) !== JSON.stringify(["watched", "watched", "marker"])) throw Error("unexpected delivery " + JSON.stringify(changes));
+        const previous = await workers.register("/worker.js", {scope: "/replacement/"});
+        await previous.cookies.subscribe([{name: "previous"}]);
+        if (!await previous.unregister()) throw Error("failed to remove registration");
+        const replacement = await workers.register("/worker.js", {scope: "/replacement/"});
+        if ((await replacement.cookies.getSubscriptions()).length) throw Error("inherited old subscriptions");
+        try {
+            await previous.cookies.subscribe([{name: "stale"}]);
+            throw Error("old registration modified new subscriptions");
+        } catch (error) { if (error.name !== "InvalidStateError") throw error; }
+        if ((await replacement.cookies.getSubscriptions()).length) throw Error("stale subscription");
+        if (!await replacement.unregister()) throw Error("failed to remove replacement registration");
+        clearTimeout(timer);
+        channel.port1.close();
+    }
+    const echo = await fetch("/echo", {method: "POST", body: "payload", headers: {"X-Probe": "visible"}});
+    if (await echo.text() !== "POST:visible:payload") throw Error("worker request body or headers");
+    const passed = await fetch("/pass-post", {method: "POST", body: "unchanged"});
+    if (await passed.text() !== "unchanged") throw Error("network fallback consumed the upload");
+    for (const path of ["/reject", "/prevent"]) {
+        try { await fetch(path); throw Error("expected request failure"); }
+        catch (error) { if (error.name !== "TypeError") throw error; }
+    }
+    if (await (await fetch("/cookie-check", {cache: "no-store"})).text() !== "present") throw Error("pass-through credentials");
+    const frame = document.createElement("iframe");
+    const loaded = new Promise(resolve => frame.onload = resolve);
+    frame.src = "/controlled-nav";
+    document.documentElement.append(frame);
+    await loaded;
+    if (frame.contentDocument?.title !== "controlled navigation") throw Error("navigation bypassed controller");
+    frame.remove();
+    const response = await (await fetch("/probe", {cache: "no-store"})).text();
+    document.title = "SW " + JSON.stringify({registered: !!registration?.active,
+        controlled: !!workers.controller, fetchEvent, windowQueries, workerQueries, response, profile: localStorage.getItem("profile-check")});
+})().catch(e => document.title = "SW error " + e);
+</script>

@@ -24,7 +24,9 @@ impl Sampler for DummySampler {
 
 pub struct NativeStack {
     instruction_ptrs: [*mut std::ffi::c_void; MAX_NATIVE_FRAMES],
+    #[cfg(feature = "sampler")]
     stack_ptrs: [*mut std::ffi::c_void; MAX_NATIVE_FRAMES],
+    #[cfg(feature = "sampler")]
     count: usize,
 }
 
@@ -32,13 +34,16 @@ impl Default for NativeStack {
     fn default() -> Self {
         NativeStack {
             instruction_ptrs: [ptr::null_mut(); MAX_NATIVE_FRAMES],
+            #[cfg(feature = "sampler")]
             stack_ptrs: [ptr::null_mut(); MAX_NATIVE_FRAMES],
+            #[cfg(feature = "sampler")]
             count: 0,
         }
     }
 }
 
 impl NativeStack {
+    #[cfg(feature = "sampler")]
     #[cfg_attr(
         any(
             target_os = "windows",

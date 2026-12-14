@@ -14,11 +14,11 @@ use embedder_traits::{
     SelectElementOptionOrOptgroup, SelectElementRequest, SimpleDialogRequest, TraversalId,
     WebResourceRequest, WebResourceResponse, WebResourceResponseMsg,
 };
+use net::embedder::ResourceResponseSender;
 use paint_api::rendering_context::RenderingContext;
 use servo_base::generic_channel::{GenericCallback, GenericSender, SendError};
 use servo_base::id::PipelineId;
 use servo_constellation_traits::EmbedderToConstellationMessage;
-use tokio::sync::mpsc::UnboundedSender as TokioSender;
 use tokio::sync::oneshot::Sender;
 use url::Url;
 use webrender_api::units::{DeviceIntPoint, DeviceIntRect, DeviceIntSize};
@@ -74,7 +74,9 @@ impl Drop for NavigationRequest {
 /// either by reading a cached value or querying the user for permission via the user
 /// interface.
 pub struct PermissionRequest {
+    pub(crate) local_network_target: Option<(String, bool)>,
     pub(crate) requested_feature: PermissionFeature,
+    pub(crate) requesting_origin: Option<String>,
     pub(crate) allow_deny_request: AllowOrDenyRequest,
 }
 
@@ -82,6 +84,24 @@ impl PermissionRequest {
     /// Get the [`PermissionFeature`] for which permission is being requested by page content.
     pub fn feature(&self) -> PermissionFeature {
         self.requested_feature
+    }
+
+    /// The origin verified by the browser for this operation.
+    pub fn requesting_origin(&self) -> Option<&str> {
+        self.requesting_origin.as_deref()
+    }
+
+    /// Native user-facing message for a verified local network permission request.
+    pub fn local_network_message(&self) -> Option<String> {
+        let source = self.requesting_origin()?;
+        let (target, proxy_dns) = self.local_network_target.as_ref()?;
+        Some(if *proxy_dns {
+            format!(
+                "Allow {source} to connect to {target} for this visit? Your proxy resolves its address, which could be on your local network."
+            )
+        } else {
+            format!("Allow {source} to connect to {target} on your local network for this visit?")
+        })
     }
 
     /// Grant permission to the web content to access the requested feature.
@@ -101,7 +121,96 @@ impl PermissionRequest {
 /// by the embedder.
 pub struct AllowOrDenyRequest(AutomaticResponder<AllowOrDeny>, ServoErrorSender);
 
+struct ForegroundPermissionDecision {
+    pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    callback: GenericCallback<AllowOrDeny>,
+}
+
+impl crate::responders::AbstractSender for ForegroundPermissionDecision {
+    type Message = AllowOrDeny;
+    fn send(&self, decision: AllowOrDeny) -> servo_base::generic_channel::SendResult {
+        let current = self
+            .pending
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        if current {
+            self.callback.send(decision)
+        } else {
+            // Dropping this one-shot reply cancels the operation without recording a
+            // user decision for a document that lost the prompt.
+            Ok(())
+        }
+    }
+}
+
+enum DocumentPermission {
+    Clipboard,
+    LocalNetwork,
+}
+
+struct DocumentPermissionDecision {
+    kind: DocumentPermission,
+    webview: servo_base::id::WebViewId,
+    token: std::sync::Arc<()>,
+    proxy: ConstellationProxy,
+}
+
+impl crate::responders::AbstractSender for DocumentPermissionDecision {
+    type Message = AllowOrDeny;
+    fn send(&self, decision: AllowOrDeny) -> servo_base::generic_channel::SendResult {
+        if matches!(self.kind, DocumentPermission::LocalNetwork) {
+            self.proxy
+                .send(EmbedderToConstellationMessage::ResolveLocalNetwork(
+                    self.webview,
+                    self.token.clone(),
+                    matches!(decision, AllowOrDeny::Allow),
+                ));
+        } else {
+            self.proxy
+                .send(EmbedderToConstellationMessage::ResolveClipboardPermission(
+                    self.webview,
+                    self.token.clone(),
+                    decision,
+                ));
+        }
+        Ok(())
+    }
+}
+
 impl AllowOrDenyRequest {
+    pub(crate) fn foreground_permission(
+        pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        callback: GenericCallback<AllowOrDeny>,
+        errors: ServoErrorSender,
+    ) -> Self {
+        Self(
+            AutomaticResponder::new_same_process(
+                Box::new(ForegroundPermissionDecision { pending, callback }),
+                AllowOrDeny::Deny,
+            ),
+            errors,
+        )
+    }
+
+    pub(crate) fn clipboard(
+        webview: servo_base::id::WebViewId,
+        token: std::sync::Arc<()>,
+        proxy: ConstellationProxy,
+        errors: ServoErrorSender,
+    ) -> Self {
+        Self(
+            AutomaticResponder::new_same_process(
+                Box::new(DocumentPermissionDecision {
+                    kind: DocumentPermission::Clipboard,
+                    webview,
+                    token,
+                    proxy,
+                }),
+                AllowOrDeny::Deny,
+            ),
+            errors,
+        )
+    }
+
     pub(crate) fn new(
         response_sender: GenericSender<AllowOrDeny>,
         default_response: AllowOrDeny,
@@ -110,6 +219,26 @@ impl AllowOrDenyRequest {
         Self(
             AutomaticResponder::new(response_sender, default_response),
             error_sender,
+        )
+    }
+
+    pub(crate) fn local_network(
+        webview: servo_base::id::WebViewId,
+        token: std::sync::Arc<()>,
+        proxy: ConstellationProxy,
+        errors: ServoErrorSender,
+    ) -> Self {
+        Self(
+            AutomaticResponder::new_same_process(
+                Box::new(DocumentPermissionDecision {
+                    kind: DocumentPermission::LocalNetwork,
+                    webview,
+                    token,
+                    proxy,
+                }),
+                AllowOrDeny::Deny,
+            ),
+            errors,
         )
     }
 
@@ -239,22 +368,19 @@ impl AuthenticationRequest {
 /// by calling [`WebResourceLoad::intercept`].
 pub struct WebResourceLoad {
     pub request: WebResourceRequest,
-    pub(crate) responder: AutomaticResponder<WebResourceResponseMsg>,
+    pub(crate) responder: ResourceResponseSender,
     pub(crate) error_sender: ServoErrorSender,
 }
 
 impl WebResourceLoad {
     pub(crate) fn new(
         web_resource_request: WebResourceRequest,
-        response_sender: TokioSender<WebResourceResponseMsg>,
+        response_sender: ResourceResponseSender,
         error_sender: ServoErrorSender,
     ) -> Self {
         Self {
             request: web_resource_request,
-            responder: AutomaticResponder::new_same_process(
-                Box::new(response_sender),
-                WebResourceResponseMsg::DoNotIntercept,
-            ),
+            responder: response_sender,
             error_sender,
         }
     }
@@ -266,9 +392,9 @@ impl WebResourceLoad {
 
     /// Intercept this [`WebResourceLoad`] and control the response via the returned
     /// [`InterceptedWebResourceLoad`].
-    pub fn intercept(mut self, response: WebResourceResponse) -> InterceptedWebResourceLoad {
+    pub fn intercept(self, response: WebResourceResponse) -> InterceptedWebResourceLoad {
         if let Err(error) = self.responder.send(WebResourceResponseMsg::Start(response)) {
-            self.error_sender.raise_response_send_error(error);
+            self.error_sender.raise_resource_response_error(error);
         }
         InterceptedWebResourceLoad {
             request: self.request.clone(),
@@ -286,7 +412,7 @@ impl WebResourceLoad {
 /// this interception will automatically be finished when dropped.
 pub struct InterceptedWebResourceLoad {
     pub request: WebResourceRequest,
-    pub(crate) response_sender: AutomaticResponder<WebResourceResponseMsg>,
+    pub(crate) response_sender: ResourceResponseSender,
     pub(crate) finished: bool,
     pub(crate) error_sender: ServoErrorSender,
 }
@@ -299,16 +425,23 @@ impl InterceptedWebResourceLoad {
             .response_sender
             .send(WebResourceResponseMsg::SendBodyData(data))
         {
-            self.error_sender.raise_response_send_error(error);
+            self.error_sender.raise_resource_response_error(error);
         }
     }
+    /// Send a chunk when the network thread has capacity. Intercepted bodies are limited
+    /// to 32 MiB. A sender that cannot suspend may use `send_body_data`, which cancels
+    /// the response if the queue is full.
+    pub async fn send_body_data_when_ready(&mut self, data: Vec<u8>) -> std::io::Result<()> {
+        self.response_sender.send_body_data_when_ready(data).await
+    }
+
     /// Finish this [`InterceptedWebResourceLoad`] and complete the response.
     pub fn finish(mut self) {
         if let Err(error) = self
             .response_sender
             .send(WebResourceResponseMsg::FinishLoad)
         {
-            self.error_sender.raise_response_send_error(error);
+            self.error_sender.raise_resource_response_error(error);
         }
         self.finished = true;
     }
@@ -318,7 +451,7 @@ impl InterceptedWebResourceLoad {
             .response_sender
             .send(WebResourceResponseMsg::CancelLoad)
         {
-            self.error_sender.raise_response_send_error(error);
+            self.error_sender.raise_resource_response_error(error);
         }
         self.finished = true;
     }
@@ -331,7 +464,7 @@ impl Drop for InterceptedWebResourceLoad {
                 .response_sender
                 .send(WebResourceResponseMsg::FinishLoad)
         {
-            self.error_sender.raise_response_send_error(error);
+            self.error_sender.raise_resource_response_error(error);
         }
     }
 }
@@ -580,7 +713,8 @@ impl Drop for ColorPicker {
 pub struct FilePicker {
     pub(crate) id: EmbedderControlId,
     pub(crate) file_picker_request: FilePickerRequest,
-    pub(crate) response_sender: Option<Sender<Option<Vec<PathBuf>>>>,
+    pub(crate) active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) response_sender: Option<servo_constellation_traits::FilePickerReply>,
 }
 
 impl FilePicker {
@@ -605,8 +739,7 @@ impl FilePicker {
         self.file_picker_request.select_directory
     }
 
-    /// Get the currently selected files in this [`FilePicker`]. This is initially the files that
-    /// were previously selected before the picker is opened.
+    /// Get the currently selected files in this [`FilePicker`]. A newly opened native picker starts empty.
     pub fn current_paths(&self) -> &[PathBuf] {
         &self.file_picker_request.current_paths
     }
@@ -619,9 +752,14 @@ impl FilePicker {
     /// Resolve the prompt with the files that have been selected by calling [`Self::select`] previously.
     pub fn submit(mut self) {
         if let Some(sender) = self.response_sender.take() {
-            let _ = sender.send(Some(std::mem::take(
-                &mut self.file_picker_request.current_paths,
-            )));
+            let paths = self
+                .active
+                .load(std::sync::atomic::Ordering::Acquire)
+                .then(|| embedder_traits::ApprovedFileSelection {
+                    paths: std::mem::take(&mut self.file_picker_request.current_paths),
+                    active: self.active.clone(),
+                });
+            let _ = sender.send(paths);
         }
     }
 
@@ -1246,7 +1384,7 @@ mod test {
 
         // Explicit intercept with explicit cancel yields Start and Cancel and nothing else
         let errors = ServoErrorChannel::default();
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = net::embedder::ResourceResponseSender::channel();
         let request = WebResourceLoad::new(web_resource_request(), sender, errors.sender());
         request.intercept(web_resource_response()).cancel();
         assert!(matches!(
@@ -1257,12 +1395,12 @@ mod test {
             receiver.try_recv(),
             Ok(WebResourceResponseMsg::CancelLoad)
         ));
-        assert!(matches!(receiver.try_recv(), Err(_)));
+        assert!(receiver.try_recv().is_err());
         assert!(errors.try_recv().is_none());
 
         // Explicit intercept with no further action yields Start and FinishLoad and nothing else
         let errors = ServoErrorChannel::default();
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = net::embedder::ResourceResponseSender::channel();
         let request = WebResourceLoad::new(web_resource_request(), sender, errors.sender());
         drop(request.intercept(web_resource_response()));
         assert!(matches!(
@@ -1273,24 +1411,24 @@ mod test {
             receiver.try_recv(),
             Ok(WebResourceResponseMsg::FinishLoad)
         ));
-        assert!(matches!(receiver.try_recv(), Err(_)));
+        assert!(receiver.try_recv().is_err());
         assert!(errors.try_recv().is_none());
 
         // No response yields DoNotIntercept and nothing else
         let errors = ServoErrorChannel::default();
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = net::embedder::ResourceResponseSender::channel();
         let request = WebResourceLoad::new(web_resource_request(), sender, errors.sender());
         drop(request);
         assert!(matches!(
             receiver.try_recv(),
             Ok(WebResourceResponseMsg::DoNotIntercept)
         ));
-        assert!(matches!(receiver.try_recv(), Err(_)));
+        assert!(receiver.try_recv().is_err());
         assert!(errors.try_recv().is_none());
 
         // Explicit intercept with explicit cancel when receiver disconnected yields error
         let errors = ServoErrorChannel::default();
-        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, receiver) = net::embedder::ResourceResponseSender::channel();
         let request = WebResourceLoad::new(web_resource_request(), sender, errors.sender());
         drop(receiver);
         request.intercept(web_resource_response()).cancel();
@@ -1298,7 +1436,7 @@ mod test {
 
         // Explicit intercept with no further action when receiver disconnected yields error
         let errors = ServoErrorChannel::default();
-        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, receiver) = net::embedder::ResourceResponseSender::channel();
         let request = WebResourceLoad::new(web_resource_request(), sender, errors.sender());
         drop(receiver);
         drop(request.intercept(web_resource_response()));
@@ -1306,7 +1444,7 @@ mod test {
 
         // No response when receiver disconnected yields no error
         let errors = ServoErrorChannel::default();
-        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, receiver) = net::embedder::ResourceResponseSender::channel();
         let request = WebResourceLoad::new(web_resource_request(), sender, errors.sender());
         drop(receiver);
         drop(request);

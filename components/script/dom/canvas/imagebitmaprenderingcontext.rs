@@ -147,8 +147,10 @@ impl ImageBitmapRenderingContext {
 }
 
 impl CanvasContext for ImageBitmapRenderingContext {
+    #[cfg(any(feature = "webgl", feature = "webgpu"))]
     type ID = ();
 
+    #[cfg(any(feature = "webgl", feature = "webgpu"))]
     fn context_id(&self) -> Self::ID {}
 
     fn canvas(&self) -> Option<RootedHTMLCanvasElementOrOffscreenCanvas> {

@@ -11,15 +11,15 @@ use hyper_serde::Serde;
 use itertools::Itertools;
 use js::context::JSContext;
 use js::jsval::NullValue;
-use net_traits::CookieSource::NonHTTP;
 use net_traits::{
-    CookieAsyncResponse, CookieChange, CookieChangeType, CookieData, CoreResourceMsg,
+    CookieAsyncResponse, CookieChange, CookieData, CookieStoreOperation, CookieStoreToken,
+    CoreResourceMsg,
 };
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::CookieStoreBinding::CookieSameSite;
 use script_bindings::reflector::reflect_dom_object;
-use servo_base::generic_channel::{GenericCallback, GenericSend, GenericSender};
-use servo_base::id::CookieStoreId;
+use servo_base::generic_channel::{self, GenericCallback, GenericSender};
+use servo_constellation_traits::ScriptToConstellationMessage;
 use servo_url::ServoUrl;
 use style::Atom;
 use style::str::starts_with_ignore_ascii_case;
@@ -48,24 +48,18 @@ use crate::tasks::task_source::SendableTaskSource;
 
 #[derive(JSTraceable, MallocSizeOf)]
 struct DroppableCookieStore {
-    // Store an id so that we can send it with requests and the resource thread knows who to respond to
     #[no_trace]
-    store_id: CookieStoreId,
+    token: Cell<Option<CookieStoreToken>>,
     #[no_trace]
     unregister_channel: GenericSender<CoreResourceMsg>,
-    unregistered: Cell<bool>,
 }
 
 impl DroppableCookieStore {
     fn unregister(&self) {
-        if !self.unregistered.get() {
-            self.unregistered.set(true);
-            let res = self
+        if let Some(token) = self.token.take() {
+            let _ = self
                 .unregister_channel
-                .send(CoreResourceMsg::RemoveCookieListener(self.store_id));
-            if res.is_err() {
-                error!("Failed to send cookiestore message to resource threads");
-            }
+                .send(CoreResourceMsg::RemoveCookieListener(token));
         }
     }
 }
@@ -100,22 +94,26 @@ impl CookieListener {
         // https://cookiestore.spec.whatwg.org/#process-cookie-changes
         if let CookieData::Change(changes) = message.data {
             self.task_source.queue(task!(cookie_change: move |cx| {
-                let store = context.root();
-                let global = store.global();
-                if let Some(window) = global.downcast::<Window>() {
-                    // Step 1. For every Window window, run the following steps:
-                    store.fire_a_change_event(cx, atom!("change"), changes, window);
-                } else if let Some(service_worker_global_scope) =
-                    global.downcast::<ServiceWorkerGlobalScope>()
-                {
-                    // Step 2. For every service worker registration registration, run the following steps:
-                    store.fire_a_cookiechange_event(cx, atom!("cookiechange"), changes, service_worker_global_scope);
-                }
-                }));
+            let store = context.root();
+            let global = store.global();
+            if let Some(window) = global.downcast::<Window>() {
+                // Step 1. For every Window window, run the following steps:
+                store.fire_a_change_event(cx, atom!("change"), changes, window);
+            }
+            }));
             return;
         }
 
         self.task_source.queue(task!(cookie_message: move |cx| {
+            if matches!(message.data, CookieData::Closed) {
+                let store = context.root();
+                store.droppable.token.set(None);
+                let pending = std::mem::take(&mut *store.in_flight.borrow_mut());
+                for promise in pending {
+                    promise.root(cx).reject_error(cx, Error::InvalidState(None));
+                }
+                return;
+            }
             let Some(promise) = context.root().in_flight.safe_borrow_mut(cx.no_gc()).pop_front().map(|promise| promise.root(cx)) else {
                 warn!("No promise exists for cookie store response");
                 return;
@@ -143,7 +141,7 @@ impl CookieListener {
                 CookieData::Set(_) => {
                     promise.resolve_native(cx, &());
                 }
-                CookieData::Change(_) => unreachable!()
+                CookieData::Closed | CookieData::Change(_) => unreachable!()
             }
         }));
     }
@@ -155,9 +153,8 @@ impl CookieStore {
             eventtarget: EventTarget::new_inherited(),
             in_flight: Default::default(),
             droppable: DroppableCookieStore {
-                store_id: CookieStoreId::new(),
+                token: Cell::new(None),
                 unregister_channel,
-                unregistered: Cell::new(false),
             },
         }
     }
@@ -183,17 +180,13 @@ impl CookieStore {
 
     fn setup_route(&self) {
         let global = self.global();
-        let (global_url, task_source) = if let Some(service_worker_global_scope) =
-            global.downcast::<ServiceWorkerGlobalScope>()
-        {
-            let task_source = global.task_manager().functional_task_source().to_sendable();
-            (service_worker_global_scope.scope_url(), task_source)
+        let task_source = if global.is::<ServiceWorkerGlobalScope>() {
+            global.task_manager().functional_task_source().to_sendable()
         } else {
-            let task_source = global
+            global
                 .task_manager()
                 .dom_manipulation_task_source()
-                .to_sendable();
-            (global.creation_url(), task_source)
+                .to_sendable()
         };
 
         let context = Trusted::new(self);
@@ -208,16 +201,37 @@ impl CookieStore {
         })
         .expect("Could not create cookie store callback");
 
-        let res = self
-            .global()
-            .resource_threads()
-            .send(CoreResourceMsg::NewCookieListener(
-                self.droppable.store_id,
+        let Some((reply, receiver)) = generic_channel::channel() else {
+            return;
+        };
+        let _ = global.script_to_constellation_chan().send(
+            ScriptToConstellationMessage::OpenCookieStore(
+                global.network_document_token(),
                 callback,
-                global_url,
-            ));
-        if res.is_err() {
-            error!("Failed to send cookiestore message to resource threads");
+                reply,
+            ),
+        );
+        self.droppable.token.set(receiver.recv().ok());
+    }
+
+    fn send_request(
+        &self,
+        cx: &mut JSContext,
+        promise: &RootedPromise,
+        operation: CookieStoreOperation,
+    ) {
+        let sent = self.droppable.token.get().is_some_and(|token| {
+            self.droppable
+                .unregister_channel
+                .send(CoreResourceMsg::CookieStore(token, operation))
+                .is_ok()
+        });
+        if sent {
+            self.in_flight
+                .safe_borrow_mut(cx.no_gc())
+                .push_back(promise.to_traced());
+        } else {
+            promise.reject_error(cx, Error::InvalidState(None));
         }
     }
 }
@@ -245,23 +259,15 @@ fn prepare_lists(changes: Vec<CookieChange>) -> (Vec<CookieListItem>, Vec<Cookie
 
     // 3. For each change in changes, run these steps:
     for change in changes {
-        // 3.1. Let item be the result of running create a CookieListItem from change’s cookie.
-        let mut item = cookie_to_list_item(change.cookie.into_inner());
-
-        match change.type_ {
-            // 3.2. If change’s type is changed, then append item to changedList.
-            CookieChangeType::Changed => {
-                changed_list.push(item);
-            },
-            // 3.3. Otherwise, run these steps:
-            CookieChangeType::Deleted => {
-                // 3.3.1. Set item["value"] to undefined.
-                item.value = None;
-
-                // 3.3.2. Append item to deletedList.
-                deleted_list.push(item);
-            },
-        }
+        let target = if change.value.is_some() {
+            &mut changed_list
+        } else {
+            &mut deleted_list
+        };
+        target.push(CookieListItem {
+            name: Some(change.name.into()),
+            value: change.value.map(Into::into),
+        });
     }
 
     // 4. Return changedList and deletedList.
@@ -291,27 +297,10 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
             return p;
         }
 
-        // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
-
         let name = CookieStore::normalize(&name);
 
         // 6. Run the following steps in parallel:
-        let res = self
-            .global()
-            .resource_threads()
-            .send(CoreResourceMsg::GetCookieDataForUrlAsync(
-                self.droppable.store_id,
-                creation_url,
-                Some(name),
-            ));
-        if res.is_err() {
-            error!("Failed to send cookiestore message to resource threads");
-        } else {
-            self.in_flight
-                .safe_borrow_mut(cx.no_gc())
-                .push_back(p.to_traced());
-        }
+        self.send_request(cx, &p, CookieStoreOperation::Get(Some(name)));
 
         // 7. Return p.
         p
@@ -349,56 +338,20 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
             return p;
         }
 
-        let mut final_url = creation_url.clone();
-
-        // 6. If options["url"] is present, then run these steps:
-        if let Some(get_url) = &options.url {
-            // 6.1. Let parsed be the result of parsing options["url"] with settings’s API base URL.
-            let parsed_url = ServoUrl::parse_with_base(Some(&global.api_base_url()), get_url);
-
-            // 6.2. If this’s relevant global object is a Window object and parsed does not equal url with exclude fragments set to true,
-            // then return a promise rejected with a TypeError.
-            if let Some(_window) = DomRoot::downcast::<Window>(self.global()) &&
-                parsed_url
-                    .as_ref()
-                    .is_ok_and(|parsed| !parsed.is_equal_excluding_fragments(&creation_url))
-            {
-                p.reject_error(cx, Error::Type(c"URL does not match context".to_owned()));
-                return p;
-            }
-
-            // 6.3. If parsed’s origin and url’s origin are not the same origin,
-            // then return a promise rejected with a TypeError.
-            if parsed_url
-                .as_ref()
-                .is_ok_and(|parsed| creation_url.origin() != parsed.origin())
-            {
-                p.reject_error(cx, Error::Type(c"Not same origin".to_owned()));
-                return p;
-            }
-
-            // 6.4. Set url to parsed.
-            if let Ok(url) = parsed_url {
-                final_url = url;
-            }
+        if !Self::valid_query_url(&global, &creation_url, options.url.as_ref()) {
+            p.reject_error(
+                cx,
+                Error::Type(c"Invalid Cookie Store query URL".to_owned()),
+            );
+            return p;
         }
 
         // 6. Run the following steps in parallel:
-        let res = self
-            .global()
-            .resource_threads()
-            .send(CoreResourceMsg::GetCookieDataForUrlAsync(
-                self.droppable.store_id,
-                final_url,
-                options.name.clone().map(|val| CookieStore::normalize(&val)),
-            ));
-        if res.is_err() {
-            error!("Failed to send cookiestore message to resource threads");
-        } else {
-            self.in_flight
-                .safe_borrow_mut(cx.no_gc())
-                .push_back(p.to_traced());
-        }
+        self.send_request(
+            cx,
+            &p,
+            CookieStoreOperation::Get(options.name.as_ref().map(CookieStore::normalize)),
+        );
 
         p
     }
@@ -424,28 +377,12 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
             );
             return p;
         }
-        // 4. Let url be settings’s creation URL.
-        let creation_url = global.creation_url();
 
         // Normalize name here rather than passing the un-nomarlized name around to the resource thread and back
         let name = CookieStore::normalize(&name);
 
         // 6. Run the following steps in parallel:
-        let res =
-            self.global()
-                .resource_threads()
-                .send(CoreResourceMsg::GetAllCookieDataForUrlAsync(
-                    self.droppable.store_id,
-                    creation_url,
-                    Some(name),
-                ));
-        if res.is_err() {
-            error!("Failed to send cookiestore message to resource threads");
-        } else {
-            self.in_flight
-                .safe_borrow_mut(cx.no_gc())
-                .push_back(p.to_traced());
-        }
+        self.send_request(cx, &p, CookieStoreOperation::GetAll(Some(name)));
 
         // 7. Return p.
         p
@@ -476,56 +413,20 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
         // 4. Let url be settings’s creation URL.
         let creation_url = global.creation_url();
 
-        let mut final_url = creation_url.clone();
-
-        // 5. If options["url"] is present, then run these steps:
-        if let Some(get_url) = &options.url {
-            // 5.1. Let parsed be the result of parsing options["url"] with settings’s API base URL.
-            let parsed_url = ServoUrl::parse_with_base(Some(&global.api_base_url()), get_url);
-
-            // If this’s relevant global object is a Window object and parsed does not equal url with exclude fragments set to true,
-            // then return a promise rejected with a TypeError.
-            if let Some(_window) = DomRoot::downcast::<Window>(self.global()) &&
-                parsed_url
-                    .as_ref()
-                    .is_ok_and(|parsed| !parsed.is_equal_excluding_fragments(&creation_url))
-            {
-                p.reject_error(cx, Error::Type(c"URL does not match context".to_owned()));
-                return p;
-            }
-
-            // 5.3. If parsed’s origin and url’s origin are not the same origin,
-            // then return a promise rejected with a TypeError.
-            if parsed_url
-                .as_ref()
-                .is_ok_and(|parsed| creation_url.origin() != parsed.origin())
-            {
-                p.reject_error(cx, Error::Type(c"Not same origin".to_owned()));
-                return p;
-            }
-
-            // 5.4. Set url to parsed.
-            if let Ok(url) = parsed_url {
-                final_url = url;
-            }
+        if !Self::valid_query_url(&global, &creation_url, options.url.as_ref()) {
+            p.reject_error(
+                cx,
+                Error::Type(c"Invalid Cookie Store query URL".to_owned()),
+            );
+            return p;
         }
 
         // 7. Run the following steps in parallel:
-        let res =
-            self.global()
-                .resource_threads()
-                .send(CoreResourceMsg::GetAllCookieDataForUrlAsync(
-                    self.droppable.store_id,
-                    final_url,
-                    options.name.clone().map(|val| CookieStore::normalize(&val)),
-                ));
-        if res.is_err() {
-            error!("Failed to send cookiestore message to resource threads");
-        } else {
-            self.in_flight
-                .safe_borrow_mut(cx.no_gc())
-                .push_back(p.to_traced());
-        }
+        self.send_request(
+            cx,
+            &p,
+            CookieStoreOperation::GetAll(options.name.as_ref().map(CookieStore::normalize)),
+        );
 
         // 8. Return p
         p
@@ -574,22 +475,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
         };
 
         // 6. Run the following steps in parallel:
-        let res = self
-            .global()
-            .resource_threads()
-            .send(CoreResourceMsg::SetCookieForUrlAsync(
-                self.droppable.store_id,
-                creation_url.clone(),
-                Serde(cookie),
-                NonHTTP,
-            ));
-        if res.is_err() {
-            error!("Failed to send cookiestore message to resource threads");
-        } else {
-            self.in_flight
-                .safe_borrow_mut(cx.no_gc())
-                .push_back(p.to_traced());
-        }
+        self.send_request(cx, &p, CookieStoreOperation::Set(Serde(cookie)));
 
         // 7. Return p.
         p
@@ -630,22 +516,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
         };
 
         // 6. Run the following steps in parallel:
-        let res = self
-            .global()
-            .resource_threads()
-            .send(CoreResourceMsg::SetCookieForUrlAsync(
-                self.droppable.store_id,
-                creation_url.clone(),
-                Serde(cookie),
-                NonHTTP,
-            ));
-        if res.is_err() {
-            error!("Failed to send cookiestore message to resource threads");
-        } else {
-            self.in_flight
-                .safe_borrow_mut(cx.no_gc())
-                .push_back(p.to_traced());
-        }
+        self.send_request(cx, &p, CookieStoreOperation::Set(Serde(cookie)));
 
         // 7. Return p
         p
@@ -690,21 +561,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
         };
 
         // 6. Run the following steps in parallel:
-        let res = global
-            .resource_threads()
-            .send(CoreResourceMsg::SetCookieForUrlAsync(
-                self.droppable.store_id,
-                creation_url.clone(),
-                Serde(cookie),
-                NonHTTP,
-            ));
-        if res.is_err() {
-            error!("Failed to send cookiestore message to resource threads");
-        } else {
-            self.in_flight
-                .safe_borrow_mut(cx.no_gc())
-                .push_back(p.to_traced());
-        }
+        self.send_request(cx, &p, CookieStoreOperation::Set(Serde(cookie)));
 
         // 7. Return p.
         p
@@ -744,21 +601,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
         };
 
         // 6. Run the following steps in parallel:
-        let res = global
-            .resource_threads()
-            .send(CoreResourceMsg::SetCookieForUrlAsync(
-                self.droppable.store_id,
-                creation_url.clone(),
-                Serde(cookie),
-                NonHTTP,
-            ));
-        if res.is_err() {
-            error!("Failed to send cookiestore message to resource threads");
-        } else {
-            self.in_flight
-                .safe_borrow_mut(cx.no_gc())
-                .push_back(p.to_traced());
-        }
+        self.send_request(cx, &p, CookieStoreOperation::Set(Serde(cookie)));
 
         // 7. Return p.
         p
@@ -769,6 +612,21 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
 }
 
 impl CookieStore {
+    /// Cookie Store get and getAll resolve relative URLs against the API base.
+    /// Both windows and service workers may query only their creation URL.
+    fn valid_query_url(
+        global: &GlobalScope,
+        creation_url: &ServoUrl,
+        option: Option<&USVString>,
+    ) -> bool {
+        option.is_none_or(|value| {
+            ServoUrl::parse_with_base(Some(&global.api_base_url()), value).is_ok_and(|parsed| {
+                parsed.is_equal_excluding_fragments(creation_url) &&
+                    parsed.origin() == creation_url.origin()
+            })
+        })
+    }
+
     /// <https://cookiestore.spec.whatwg.org/#normalize-a-cookie-name-or-value>
     pub(crate) fn normalize(value: &USVString) -> String {
         value.trim_matches([' ', '\t']).into()
@@ -935,7 +793,7 @@ impl CookieStore {
         // "receives a cookie" with url as request-uri, encodedName as cookie-name, encodedValue as
         // cookie-value, and attributes as cookie-attribute-list.
         //
-        // Note: This is done by the caller sending `CoreResourceMsg::SetCookieForUrlAsync`.
+        // The network service applies this operation to the authorized creation URL.
 
         // 25. Return success.
         Some(cookie.build())
@@ -1039,8 +897,7 @@ impl CookieStore {
     }
 
     /// Step 2 of <https://cookiestore.spec.whatwg.org/#process-cookie-changes>
-    fn fire_a_cookiechange_event(
-        &self,
+    pub(crate) fn fire_a_cookiechange_event(
         cx: &mut JSContext,
         type_: Atom,
         changes: Vec<CookieChange>,

@@ -4,17 +4,15 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
-use std::ops::Index;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{self, AtomicBool, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use embedder_traits::{
-    EmbedderControlId, EmbedderControlResponse, FilePickerRequest, GenericEmbedderProxy,
-    SelectedFile,
+    EmbedderControlId, EmbedderControlResponse, GenericEmbedderProxy, SelectedFile,
 };
-use headers::{ContentLength, ContentRange, ContentType, HeaderMap, HeaderMapExt, Range};
+use headers::{ContentLength, ContentRange, ContentType, HeaderMap, HeaderMapExt};
 use log::warn;
 use mime::Mime;
 use net_traits::blob_url_store::{BlobBuf, BlobTokenCommunicator, BlobURLStoreError};
@@ -37,8 +35,8 @@ use walkdir::WalkDir;
 
 use crate::async_runtime::spawn_task;
 use crate::embedder::NetToEmbedderMsg;
-use crate::fetch::methods::{CancellationListener, Data, RangeRequestBounds};
-use crate::protocols::get_range_request_bounds;
+use crate::fetch::methods::{CancellationListener, Data};
+use crate::protocols::file_byte_range;
 
 pub const FILE_CHUNK_SIZE: usize = 32768; // 32 KB
 
@@ -46,44 +44,135 @@ pub const FILE_CHUNK_SIZE: usize = 32768; // 32 KB
 struct FileStoreEntry {
     /// Origin of the entry's "creator"
     origin: ImmutableOrigin,
-    /// Backend implementation
-    file_impl: FileImpl,
-    /// Number of FileID holders that the ID is used to
-    /// index this entry in `FileManagerStore`.
-    /// Reference holders include a FileStoreEntry or
-    /// a script-side File-based Blob
-    refs: AtomicUsize,
-    /// UUIDs only become valid blob URIs when explicitly requested
-    /// by the user with createObjectURL. Validity can be revoked as well.
-    /// (The UUID is the one that maps to this entry in `FileManagerStore`)
-    is_valid_url: AtomicBool,
+    partition: Option<Arc<net_traits::request::NetworkClientContext>>,
+    creator: Option<net_traits::filemanager_thread::BlobClient>,
+    file: BlobView,
+    /// One script-side File holds this entry until its first DecRef.
+    held: bool,
+    is_valid_url: bool,
     /// UUIDs of fetch instances that acquired an interest in this file,
     /// when the url was still valid.
     outstanding_tokens: FxHashSet<Uuid>,
 }
 
-#[derive(Clone)]
 struct FileMetaData {
+    directory: Arc<cap_std::fs::Dir>,
     path: PathBuf,
     size: u64,
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(windows)]
+    identity: same_file::Handle,
 }
 
-/// File backend implementation
-#[derive(Clone)]
-enum FileImpl {
-    /// Metadata of on-disk file
-    MetaDataOnly(FileMetaData),
-    /// In-memory Blob buffer object
+impl FileMetaData {
+    fn open_regular(directory: &cap_std::fs::Dir, path: &Path) -> std::io::Result<File> {
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        }
+        let file = directory.open_with(path, &options)?.into_std();
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("Not a regular file"));
+        }
+        Ok(file)
+    }
+
+    fn capture(directory: Arc<cap_std::fs::Dir>, path: &Path) -> std::io::Result<Self> {
+        let file = Self::open_regular(&directory, path)?;
+        let metadata = file.metadata()?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            directory,
+            path: path.to_owned(),
+            size: metadata.len(),
+            modified: metadata.modified()?,
+            created: metadata.created().ok(),
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino()),
+            #[cfg(windows)]
+            identity: same_file::Handle::from_file(file)?,
+        })
+    }
+
+    fn open(&self) -> Result<File, BlobURLStoreError> {
+        let file = Self::open_regular(&self.directory, &self.path)
+            .map_err(|_| BlobURLStoreError::InvalidEntry)?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| BlobURLStoreError::InvalidEntry)?;
+        if self.size != metadata.len() ||
+            metadata.modified().ok() != Some(self.modified) ||
+            metadata.created().ok() != self.created
+        {
+            return Err(BlobURLStoreError::InvalidEntry);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if self.identity != (metadata.dev(), metadata.ino()) {
+                return Err(BlobURLStoreError::InvalidEntry);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let identity = file
+                .try_clone()
+                .and_then(same_file::Handle::from_file)
+                .map_err(|_| BlobURLStoreError::InvalidEntry)?;
+            if self.identity != identity {
+                return Err(BlobURLStoreError::InvalidEntry);
+            }
+        }
+        Ok(file)
+    }
+}
+
+enum BlobBacking {
+    File(FileMetaData),
     Memory(BlobBuf),
-    /// A reference to parent entry in `FileManagerStore`,
-    /// representing a sliced version of the parent entry data
-    Sliced(Uuid, RelativePos),
+}
+
+#[derive(Clone)]
+struct BlobView {
+    backing: Arc<BlobBacking>,
+    bytes: Range<u64>,
+}
+
+impl BlobView {
+    fn len(&self) -> u64 {
+        self.bytes.end - self.bytes.start
+    }
+
+    fn subrange(&self, range: Range<u64>) -> Self {
+        debug_assert!(range.start <= range.end && range.end <= self.len());
+        Self {
+            backing: self.backing.clone(),
+            bytes: (self.bytes.start + range.start)..(self.bytes.start + range.end),
+        }
+    }
+
+    fn slice(&self, position: RelativePos) -> Self {
+        self.subrange(position.byte_range(self.len()))
+    }
+}
+
+impl FileStoreEntry {
+    fn unused(&self) -> bool {
+        !self.held && !self.is_valid_url && self.outstanding_tokens.is_empty()
+    }
 }
 
 #[derive(Clone)]
 pub struct FileManager {
     embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
-    store: Arc<FileManagerStore>,
+    store: FileManagerStore,
     blob_token_communicator: Arc<Mutex<BlobTokenCommunicator>>,
 }
 
@@ -94,9 +183,94 @@ impl FileManager {
     ) -> FileManager {
         FileManager {
             embedder_proxy,
-            store: Arc::new(FileManagerStore::new()),
+            store: FileManagerStore::new(),
             blob_token_communicator,
         }
+    }
+
+    pub(crate) fn for_client(
+        &self,
+        client: net_traits::filemanager_thread::BlobClient,
+        owner: &net_traits::request::NetworkClientContext,
+    ) -> Self {
+        let mut manager = self.clone();
+        manager.store.partition = Some(Arc::new(owner.clone()));
+        manager.store.creator = Some(client);
+        manager
+    }
+
+    pub(crate) fn revoke_client(&self, client: net_traits::filemanager_thread::BlobClient) {
+        self.store.entries.write().retain(|_, entry| {
+            if entry.creator == Some(client) {
+                entry.held = false;
+                entry.is_valid_url = false;
+            }
+            !entry.unused()
+        });
+    }
+
+    pub(crate) fn deny(&self, msg: FileManagerThreadMsg) {
+        match msg {
+            FileManagerThreadMsg::SelectFiles(_, _, _, reply) => {
+                let _ = reply.send(EmbedderControlResponse::FilePicker(None));
+            },
+            FileManagerThreadMsg::ReadFile(reply, _, _) => {
+                let _ = reply.send(Err(FileManagerThreadError::BlobURLStoreError(
+                    BlobURLStoreError::InvalidOrigin,
+                )));
+            },
+            FileManagerThreadMsg::AddSlicedURLEntry(_, _, reply, _) => {
+                let _ = reply.send(Err(BlobURLStoreError::InvalidOrigin));
+            },
+            FileManagerThreadMsg::ActivateBlobURL(_, reply, _) |
+            FileManagerThreadMsg::RevokeBlobURL(_, _, reply) |
+            FileManagerThreadMsg::DecRef(_, _, reply) => {
+                let _ = reply.send(Err(BlobURLStoreError::InvalidOrigin));
+            },
+            FileManagerThreadMsg::GetTokenForFile(_, _, reply) => {
+                let communicator = self.blob_token_communicator.lock();
+                let _ = reply.send(GetTokenForFileReply {
+                    token: None,
+                    revoke_sender: communicator.revoke_sender.clone(),
+                    refresh_sender: communicator.refresh_token_sender.clone(),
+                });
+            },
+            FileManagerThreadMsg::PromoteMemory(..) |
+            FileManagerThreadMsg::RevokeTokenForFile(..) => {},
+        }
+    }
+
+    /// Redeem a URL in the browser's selected profile. Only explicit browser
+    /// navigations can select the owning partition from the URL itself.
+    pub(crate) fn navigation_claim(
+        &self,
+        url: &servo_url::ServoUrl,
+        owner: Option<&net_traits::request::NetworkClientContext>,
+    ) -> Option<(Self, net_traits::blob_url_store::TokenSerializationGuard)> {
+        let id = net_traits::blob_url_store::parse_blob_url(url).ok()?;
+        let (serialized_origin, _) = url.path().rsplit_once('/')?;
+        let mut entries = self.store.entries.write();
+        let entry = entries.get_mut(&id)?;
+        if !entry.is_valid_url ||
+            serialized_origin != entry.origin.ascii_serialization().as_ref() ||
+            owner.is_some_and(|o| entry.partition.as_deref() != Some(o))
+        {
+            return None;
+        }
+        let token = Uuid::new_v4();
+        entry.outstanding_tokens.insert(token);
+        let mut manager = self.clone();
+        manager.store.partition.clone_from(&entry.partition);
+        let guard = net_traits::blob_url_store::TokenSerializationGuard::new(
+            net_traits::blob_url_store::BlobToken {
+                token,
+                file_id: id,
+                disowned: false,
+                origin: entry.origin.clone(),
+                communicator: self.blob_token_communicator.clone(),
+            },
+        );
+        Some((manager, guard))
     }
 
     fn read_file(
@@ -113,8 +287,26 @@ impl FileManager {
         });
     }
 
-    pub(crate) fn get_token_for_file(&self, file_id: &Uuid, allow_revoked: bool) -> FileTokenCheck {
-        self.store.get_token_for_file(file_id, allow_revoked)
+    pub(crate) fn get_token_for_file(
+        &self,
+        file_id: &Uuid,
+        origin: &ImmutableOrigin,
+    ) -> FileTokenCheck {
+        self.store.get_token_for_file(file_id, origin)
+    }
+
+    pub(crate) fn accepts_claim(
+        &self,
+        id: &Uuid,
+        token: &FileTokenCheck,
+        origin: &ImmutableOrigin,
+    ) -> bool {
+        matches!(token, FileTokenCheck::Required(_)) &&
+            self.store.get_view(id, token, origin).is_ok()
+    }
+
+    pub(crate) fn refresh_token(&self, id: &Uuid, previous: &Uuid) -> Option<Uuid> {
+        self.store.refresh_token(id, previous)
     }
 
     pub(crate) fn invalidate_token(&self, token: &FileTokenCheck, file_id: &Uuid) {
@@ -133,17 +325,56 @@ impl FileManager {
         file_token: &FileTokenCheck,
         origin: ImmutableOrigin,
         response: &mut Response,
-        range: Option<Range>,
+        range_header: Option<&http::HeaderValue>,
     ) -> Result<(), BlobURLStoreError> {
-        self.fetch_blob_buf(
-            done_sender,
-            cancellation_listener,
-            &id,
-            file_token,
-            &origin,
-            BlobBounds::Unresolved(range),
-            response,
-        )
+        let view = self.store.get_view(&id, file_token, &origin)?;
+        let size = view.len();
+        let range =
+            file_byte_range(range_header, size).ok_or(BlobURLStoreError::InvalidRange(size))?;
+        let content_range = if range_header.is_some() {
+            ContentRange::bytes(range.clone(), size).ok()
+        } else {
+            None
+        };
+        let view = view.subrange(range);
+        match view.backing.as_ref() {
+            BlobBacking::Memory(buf) => {
+                let bytes = buf
+                    .bytes
+                    .get(view.bytes.start as usize..view.bytes.end as usize)
+                    .ok_or(BlobURLStoreError::InvalidEntry)?;
+                set_blob_response_headers(
+                    &mut response.headers,
+                    view.len(),
+                    buf.type_string.parse().unwrap_or(mime::TEXT_PLAIN),
+                    content_range,
+                );
+                let _ = done_sender.send(Data::Payload(Bytes::copy_from_slice(bytes), None));
+                let _ = done_sender.send(Data::Done);
+            },
+            BlobBacking::File(metadata) => {
+                let mut reader = BufReader::with_capacity(FILE_CHUNK_SIZE, metadata.open()?);
+                reader
+                    .seek(SeekFrom::Start(view.bytes.start))
+                    .map_err(|_| BlobURLStoreError::InvalidEntry)?;
+                set_blob_response_headers(
+                    &mut response.headers,
+                    view.len(),
+                    mime_guess::from_path(&metadata.path)
+                        .first()
+                        .unwrap_or(mime::TEXT_PLAIN),
+                    content_range,
+                );
+                self.fetch_file_bytes(
+                    done_sender,
+                    reader,
+                    response.body.clone(),
+                    cancellation_listener,
+                    Some(view.len()),
+                );
+            },
+        }
+        Ok(())
     }
 
     pub fn promote_memory(
@@ -159,14 +390,24 @@ impl FileManager {
     /// Message handler
     pub fn handle(&self, msg: FileManagerThreadMsg) {
         match msg {
-            FileManagerThreadMsg::SelectFiles(control_id, file_picker_request, response_sender) => {
+            FileManagerThreadMsg::SelectFiles(control_id, token, origin, response_sender) => {
                 let store = self.store.clone();
                 let embedder = self.embedder_proxy.clone();
                 spawn_task(async move {
                     let embedder_control_msg = store
-                        .select_files(control_id, file_picker_request, embedder)
+                        .select_files(control_id, token, origin.clone(), embedder)
                         .await;
-                    response_sender.send(embedder_control_msg).unwrap();
+                    let files = match &embedder_control_msg {
+                        EmbedderControlResponse::FilePicker(Some(files)) => {
+                            files.iter().map(|file| file.id).collect::<Vec<_>>()
+                        },
+                        _ => Vec::new(),
+                    };
+                    if response_sender.send(embedder_control_msg).is_err() {
+                        for id in files {
+                            let _ = store.dec_ref(&id, &origin);
+                        }
+                    }
                 });
             },
             FileManagerThreadMsg::ReadFile(sender, id, origin) => {
@@ -187,18 +428,24 @@ impl FileManager {
             FileManagerThreadMsg::ActivateBlobURL(id, sender, origin) => {
                 let _ = sender.send(self.store.set_blob_url_validity(true, &id, &origin));
             },
-            FileManagerThreadMsg::GetTokenForFile(id, sender) => {
-                let token = match self.get_token_for_file(&id, false) {
+            FileManagerThreadMsg::GetTokenForFile(id, origin, sender) => {
+                let token = match self.get_token_for_file(&id, &origin) {
                     FileTokenCheck::Required(token) => Some(token),
                     _ => None,
                 };
 
                 let communicator = self.blob_token_communicator.lock();
-                let _ = sender.send(GetTokenForFileReply {
-                    token,
-                    revoke_sender: communicator.revoke_sender.clone(),
-                    refresh_sender: communicator.refresh_token_sender.clone(),
-                });
+                if sender
+                    .send(GetTokenForFileReply {
+                        token,
+                        revoke_sender: communicator.revoke_sender.clone(),
+                        refresh_sender: communicator.refresh_token_sender.clone(),
+                    })
+                    .is_err() &&
+                    let Some(token) = token
+                {
+                    self.invalidate_token(&FileTokenCheck::Required(token), &id);
+                }
             },
             FileManagerThreadMsg::RevokeTokenForFile(token, id) => {
                 self.invalidate_token(&FileTokenCheck::Required(token), &id);
@@ -206,369 +453,222 @@ impl FileManager {
         }
     }
 
+    /// Stream a reader already positioned at the requested start. HTTP end offsets are inclusive.
     pub fn fetch_file_in_chunks(
+        &self,
+        sender: &mut TokioSender<Data>,
+        reader: impl BufRead + Send + 'static,
+        body: ServoArc<Mutex<ResponseBody>>,
+        cancellation: Arc<CancellationListener>,
+        range: RelativePos,
+    ) {
+        let limit = match range.end {
+            None if range.start >= 0 => None,
+            Some(end) if range.start >= 0 && end >= range.start => {
+                Some((end - range.start) as u64 + 1)
+            },
+            _ => {
+                *body.lock() = ResponseBody::Done(Vec::new());
+                let _ = sender.send(Data::Error(net_traits::NetworkError::ResourceLoadError(
+                    "Invalid file range".into(),
+                )));
+                return;
+            },
+        };
+        self.fetch_file_bytes(sender, reader, body, cancellation, limit);
+    }
+
+    pub(crate) fn fetch_file_bytes(
         &self,
         done_sender: &mut TokioSender<Data>,
         mut reader: impl BufRead + Send + 'static,
         res_body: ServoArc<Mutex<ResponseBody>>,
         cancellation_listener: Arc<CancellationListener>,
-        range: RelativePos,
+        mut remaining: Option<u64>,
     ) {
-        let done_sender = done_sender.clone();
+        use net_traits::NetworkError;
+        let sender = done_sender.clone();
         spawn_task(async move {
-            loop {
+            while remaining != Some(0) {
                 if cancellation_listener.cancelled() {
                     *res_body.lock() = ResponseBody::Done(vec![]);
-                    let _ = done_sender.send(Data::Cancelled);
+                    let _ = sender.send(Data::Cancelled);
                     return;
                 }
-                let length = {
-                    let buffer = reader.fill_buf().unwrap();
-                    let mut buffer_len = buffer.len();
-                    if let ResponseBody::Receiving(ref mut body) = *res_body.lock() {
-                        let offset = usize::min(
-                            {
-                                if let Some(end) = range.end {
-                                    // HTTP Range requests are specified with closed ranges,
-                                    // while Rust uses half-open ranges. We add +1 here so
-                                    // we don't skip the last requested byte.
-                                    let remaining_bytes =
-                                        end as usize - range.start as usize - body.len() + 1;
-                                    if remaining_bytes <= FILE_CHUNK_SIZE {
-                                        // This is the last chunk so we set buffer
-                                        // len to 0 to break the reading loop.
-                                        buffer_len = 0;
-                                        remaining_bytes
-                                    } else {
-                                        FILE_CHUNK_SIZE
-                                    }
-                                } else {
-                                    FILE_CHUNK_SIZE
-                                }
-                            },
-                            buffer.len(),
-                        );
-                        let chunk = &buffer[0..offset];
-                        body.extend_from_slice(chunk);
-                        let _ =
-                            done_sender.send(Data::Payload(Bytes::copy_from_slice(chunk), None));
-                    }
-                    buffer_len
+                let buffer = match reader.fill_buf() {
+                    Ok([]) if remaining.is_none() => break,
+                    Ok(buffer) if !buffer.is_empty() => buffer,
+                    _ => {
+                        *res_body.lock() = ResponseBody::Done(vec![]);
+                        let _ = sender.send(Data::Error(NetworkError::ResourceLoadError(
+                            "Could not read selected file".into(),
+                        )));
+                        return;
+                    },
                 };
-                if length == 0 {
-                    let mut body = res_body.lock();
-                    let completed_body = match *body {
-                        ResponseBody::Receiving(ref mut body) => std::mem::take(body),
-                        _ => vec![],
-                    };
-                    *body = ResponseBody::Done(completed_body);
-                    let _ = done_sender.send(Data::Done);
-                    break;
+                let count = remaining
+                    .unwrap_or(u64::MAX)
+                    .min(FILE_CHUNK_SIZE as u64)
+                    .min(buffer.len() as u64) as usize;
+                let chunk = &buffer[..count];
+                if let ResponseBody::Receiving(body) = &mut *res_body.lock() {
+                    body.extend_from_slice(chunk);
                 }
-                reader.consume(length);
-                yield_now().await
+                if sender
+                    .send(Data::Payload(Bytes::copy_from_slice(chunk), None))
+                    .is_err()
+                {
+                    return;
+                }
+                reader.consume(count);
+                if let Some(left) = &mut remaining {
+                    *left -= count as u64;
+                }
+                yield_now().await;
             }
+            let mut body = res_body.lock();
+            if let ResponseBody::Receiving(bytes) = &mut *body {
+                *body = ResponseBody::Done(std::mem::take(bytes));
+            }
+            let _ = sender.send(Data::Done);
         });
     }
-
-    #[expect(clippy::too_many_arguments)]
-    fn fetch_blob_buf(
-        &self,
-        done_sender: &mut TokioSender<Data>,
-        cancellation_listener: Arc<CancellationListener>,
-        id: &Uuid,
-        file_token: &FileTokenCheck,
-        origin_in: &ImmutableOrigin,
-        bounds: BlobBounds,
-        response: &mut Response,
-    ) -> Result<(), BlobURLStoreError> {
-        let file_impl = self.store.get_impl(id, file_token, origin_in)?;
-        /*
-           Only Fetch Blob Range Request would have unresolved range, and only in that case we care about range header.
-        */
-        let mut is_range_requested = false;
-        match file_impl {
-            FileImpl::Memory(buf) => {
-                let bounds = match bounds {
-                    BlobBounds::Unresolved(range) => {
-                        if range.is_some() {
-                            is_range_requested = true;
-                        }
-                        get_range_request_bounds(range, buf.size)
-                    },
-                    BlobBounds::Resolved(bounds) => bounds,
-                };
-                let range = bounds
-                    .get_final(Some(buf.size))
-                    .map_err(|_| BlobURLStoreError::InvalidRange)?;
-
-                let range = range.to_abs_blob_range(buf.size as usize);
-                let len = range.len() as u64;
-                let content_range = if is_range_requested {
-                    ContentRange::bytes(range.start as u64..range.end as u64, buf.size).ok()
-                } else {
-                    None
-                };
-
-                set_blob_response_headers(
-                    &mut response.headers,
-                    len,
-                    buf.type_string.parse().unwrap_or(mime::TEXT_PLAIN),
-                    content_range,
-                );
-
-                let mut bytes = vec![];
-                bytes.extend_from_slice(buf.bytes.index(range));
-
-                let _ = done_sender.send(Data::Payload(Bytes::copy_from_slice(&bytes), None));
-                let _ = done_sender.send(Data::Done);
-
-                Ok(())
-            },
-            FileImpl::MetaDataOnly(metadata) => {
-                /* XXX: Snapshot state check (optional) https://w3c.github.io/FileAPI/#snapshot-state.
-                        Concretely, here we create another file, and this file might not
-                        has the same underlying file state (meta-info plus content) as the time
-                        create_entry is called.
-                */
-
-                let file = File::open(&metadata.path)
-                    .map_err(|e| BlobURLStoreError::External(e.to_string()))?;
-                let mut is_range_requested = false;
-                let bounds = match bounds {
-                    BlobBounds::Unresolved(range) => {
-                        if range.is_some() {
-                            is_range_requested = true;
-                        }
-                        get_range_request_bounds(range, metadata.size)
-                    },
-                    BlobBounds::Resolved(bounds) => bounds,
-                };
-                let range = bounds
-                    .get_final(Some(metadata.size))
-                    .map_err(|_| BlobURLStoreError::InvalidRange)?;
-
-                let mut reader = BufReader::with_capacity(FILE_CHUNK_SIZE, file);
-                if reader.seek(SeekFrom::Start(range.start as u64)).is_err() {
-                    return Err(BlobURLStoreError::External(
-                        "Unexpected method for blob".into(),
-                    ));
-                }
-
-                let content_range = if is_range_requested {
-                    let abs_range = range.to_abs_blob_range(metadata.size as usize);
-                    ContentRange::bytes(abs_range.start as u64..abs_range.end as u64, metadata.size)
-                        .ok()
-                } else {
-                    None
-                };
-                set_blob_response_headers(
-                    &mut response.headers,
-                    metadata.size,
-                    mime_guess::from_path(metadata.path)
-                        .first()
-                        .unwrap_or(mime::TEXT_PLAIN),
-                    content_range,
-                );
-
-                self.fetch_file_in_chunks(
-                    &mut done_sender.clone(),
-                    reader,
-                    response.body.clone(),
-                    cancellation_listener,
-                    range,
-                );
-
-                Ok(())
-            },
-            FileImpl::Sliced(parent_id, inner_rel_pos) => {
-                // Next time we don't need to check validity since
-                // we have already done that for requesting URL if necessary.
-                let bounds = RangeRequestBounds::Final(
-                    RelativePos::full_range().slice_inner(&inner_rel_pos),
-                );
-                self.fetch_blob_buf(
-                    done_sender,
-                    cancellation_listener,
-                    &parent_id,
-                    file_token,
-                    origin_in,
-                    BlobBounds::Resolved(bounds),
-                    response,
-                )
-            },
-        }
-    }
-}
-
-enum BlobBounds {
-    Unresolved(Option<Range>),
-    Resolved(RangeRequestBounds),
 }
 
 /// File manager's data store. It maintains a thread-safe mapping
 /// from FileID to FileStoreEntry which might have different backend implementation.
 /// Access to the content is encapsulated as methods of this struct.
+#[derive(Clone)]
 struct FileManagerStore {
-    entries: RwLock<FxHashMap<Uuid, FileStoreEntry>>,
+    entries: Arc<RwLock<FxHashMap<Uuid, FileStoreEntry>>>,
+    partition: Option<Arc<net_traits::request::NetworkClientContext>>,
+    creator: Option<net_traits::filemanager_thread::BlobClient>,
 }
 
 impl FileManagerStore {
     fn new() -> Self {
         FileManagerStore {
-            entries: RwLock::new(FxHashMap::default()),
+            entries: Default::default(),
+            partition: None,
+            creator: None,
         }
     }
 
-    /// Copy out the file backend implementation content
-    fn get_impl(
+    fn get_view(
         &self,
         id: &Uuid,
-        file_token: &FileTokenCheck,
-        origin_in: &ImmutableOrigin,
-    ) -> Result<FileImpl, BlobURLStoreError> {
-        match self.entries.read().get(id) {
-            Some(entry) => {
-                if *origin_in != entry.origin {
-                    Err(BlobURLStoreError::InvalidOrigin)
-                } else {
-                    match file_token {
-                        FileTokenCheck::NotRequired => Ok(entry.file_impl.clone()),
-                        FileTokenCheck::Required(token) => {
-                            if entry.outstanding_tokens.contains(token) {
-                                return Ok(entry.file_impl.clone());
-                            }
-                            Err(BlobURLStoreError::InvalidFileID)
-                        },
-                        FileTokenCheck::ShouldFail => Err(BlobURLStoreError::InvalidFileID),
-                    }
-                }
+        token: &FileTokenCheck,
+        origin: &ImmutableOrigin,
+    ) -> Result<BlobView, BlobURLStoreError> {
+        let entries = self.entries.read();
+        let entry = entries.get(id).ok_or(BlobURLStoreError::InvalidFileID)?;
+        if entry.origin != *origin || entry.partition != self.partition {
+            return Err(BlobURLStoreError::InvalidOrigin);
+        }
+        match token {
+            FileTokenCheck::NotRequired => Ok(entry.file.clone()),
+            FileTokenCheck::Required(token) if entry.outstanding_tokens.contains(token) => {
+                Ok(entry.file.clone())
             },
-            None => Err(BlobURLStoreError::InvalidFileID),
+            _ => Err(BlobURLStoreError::InvalidFileID),
         }
     }
 
-    fn invalidate_token(&self, token: &FileTokenCheck, file_id: &Uuid) {
-        if let FileTokenCheck::Required(token) = token {
-            let mut entries = self.entries.write();
-            if let Some(entry) = entries.get_mut(file_id) {
-                entry.outstanding_tokens.remove(token);
-
-                // Check if there are references left.
-                let zero_refs = entry.refs.load(Ordering::Acquire) == 0;
-
-                // Check if no other fetch has acquired a token for this file.
-                let no_outstanding_tokens = entry.outstanding_tokens.is_empty();
-
-                // Check if there is still a blob URL outstanding.
-                let valid = entry.is_valid_url.load(Ordering::Acquire);
-
-                // Can we remove this file?
-                let do_remove = zero_refs && no_outstanding_tokens && !valid;
-
-                if do_remove {
-                    entries.remove(file_id);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn get_token_for_file(&self, file_id: &Uuid, allow_revoked: bool) -> FileTokenCheck {
-        let mut entries = self.entries.write();
-        let parent_id = match entries.get(file_id) {
-            Some(entry) => {
-                if let FileImpl::Sliced(ref parent_id, _) = entry.file_impl {
-                    Some(*parent_id)
-                } else {
-                    None
-                }
-            },
-            None => return FileTokenCheck::ShouldFail,
+    fn invalidate_token(&self, token: &FileTokenCheck, id: &Uuid) {
+        let FileTokenCheck::Required(token) = token else {
+            return;
         };
-        let file_id = parent_id.as_ref().unwrap_or(file_id);
-
-        if let Some(entry) = entries.get_mut(file_id) {
-            if !allow_revoked && !entry.is_valid_url.load(Ordering::Acquire) {
-                log::warn!("Refusing to grant token for revoked blob url: {file_id:?}");
-                return FileTokenCheck::ShouldFail;
+        let mut entries = self.entries.write();
+        if let Some(entry) = entries.get_mut(id) {
+            entry.outstanding_tokens.remove(token);
+            if entry.unused() {
+                entries.remove(id);
             }
-            let token = Uuid::new_v4();
-            entry.outstanding_tokens.insert(token);
-            return FileTokenCheck::Required(token);
         }
-        FileTokenCheck::ShouldFail
     }
 
-    fn insert(&self, id: Uuid, entry: FileStoreEntry) {
-        self.entries.write().insert(id, entry);
-    }
-
-    fn remove(&self, id: &Uuid) {
-        self.entries.write().remove(id);
-    }
-
-    fn inc_ref(&self, id: &Uuid, origin_in: &ImmutableOrigin) -> Result<(), BlobURLStoreError> {
-        match self.entries.read().get(id) {
-            Some(entry) => {
-                if entry.origin == *origin_in {
-                    entry.refs.fetch_add(1, Ordering::Relaxed);
-                    Ok(())
-                } else {
-                    Err(BlobURLStoreError::InvalidOrigin)
-                }
-            },
-            None => Err(BlobURLStoreError::InvalidFileID),
+    fn get_token_for_file(&self, id: &Uuid, origin: &ImmutableOrigin) -> FileTokenCheck {
+        let mut entries = self.entries.write();
+        let Some(entry) = entries.get_mut(id) else {
+            return FileTokenCheck::ShouldFail;
+        };
+        if &entry.origin != origin || entry.partition != self.partition || !entry.is_valid_url {
+            return FileTokenCheck::ShouldFail;
         }
+        let token = Uuid::new_v4();
+        entry.outstanding_tokens.insert(token);
+        FileTokenCheck::Required(token)
+    }
+
+    /// A previously claimed URL stays usable after revokeObjectURL until its last claim is released.
+    fn refresh_token(&self, id: &Uuid, previous: &Uuid) -> Option<Uuid> {
+        let mut entries = self.entries.write();
+        let entry = entries.get_mut(id)?;
+        if !entry.outstanding_tokens.contains(previous) {
+            return None;
+        }
+        let token = Uuid::new_v4();
+        entry.outstanding_tokens.insert(token);
+        Some(token)
+    }
+
+    fn insert(&self, id: Uuid, origin: ImmutableOrigin, file: BlobView, valid: bool) -> bool {
+        use std::collections::hash_map::Entry;
+        if let Entry::Vacant(slot) = self.entries.write().entry(id) {
+            slot.insert(FileStoreEntry {
+                origin,
+                creator: self.creator,
+                partition: self.partition.clone(),
+                file,
+                held: true,
+                is_valid_url: valid,
+                outstanding_tokens: Default::default(),
+            });
+            return true;
+        }
+        false
     }
 
     fn add_sliced_url_entry(
         &self,
         parent_id: Uuid,
-        rel_pos: RelativePos,
+        pos: RelativePos,
         sender: GenericSender<Result<Uuid, BlobURLStoreError>>,
-        origin_in: ImmutableOrigin,
+        origin: ImmutableOrigin,
     ) {
-        match self.inc_ref(&parent_id, &origin_in) {
-            Ok(_) => {
-                let new_id = Uuid::new_v4();
-                self.insert(
-                    new_id,
-                    FileStoreEntry {
-                        origin: origin_in,
-                        file_impl: FileImpl::Sliced(parent_id, rel_pos),
-                        refs: AtomicUsize::new(1),
-                        // Valid here since AddSlicedURLEntry implies URL creation
-                        // from a BlobImpl::Sliced
-                        is_valid_url: AtomicBool::new(true),
-                        outstanding_tokens: Default::default(),
-                    },
-                );
-
-                // We assume that the returned id will be held by BlobImpl::File
-                let _ = sender.send(Ok(new_id));
-            },
-            Err(e) => {
-                let _ = sender.send(Err(e));
-            },
+        let result = self
+            .get_view(&parent_id, &FileTokenCheck::NotRequired, &origin)
+            .and_then(|parent| {
+                let id = Uuid::new_v4();
+                self.insert(id, origin, parent.slice(pos), true)
+                    .then_some(id)
+                    .ok_or(BlobURLStoreError::InvalidEntry)
+            });
+        let inserted = result.as_ref().ok().copied();
+        if sender.send(result).is_err() &&
+            let Some(id) = inserted
+        {
+            self.entries.write().remove(&id);
         }
     }
 
     async fn select_files(
         &self,
         control_id: EmbedderControlId,
-        file_picker_request: FilePickerRequest,
+        token: embedder_traits::FileSelectionToken,
+        origin: ImmutableOrigin,
         embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
     ) -> EmbedderControlResponse {
         let (sender, receiver) = tokio::sync::oneshot::channel();
 
-        let origin = file_picker_request.origin.clone();
         embedder_proxy.send(NetToEmbedderMsg::SelectFiles(
             control_id,
-            file_picker_request,
+            token,
+            origin.clone(),
             sender,
         ));
 
-        let paths = match receiver.await {
+        let selection = match receiver.await {
             Ok(Some(result)) => result,
             Ok(None) => {
                 return EmbedderControlResponse::FilePicker(None);
@@ -579,9 +679,12 @@ impl FileManagerStore {
             },
         };
 
-        let mut files = Vec::with_capacity(paths.len());
+        let mut files = Vec::new();
         let mut failed = false;
-        for path in paths {
+        for path in selection.paths {
+            if !selection.active.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
             if let Err(error) = self.create_entries(&path, origin.clone(), &mut files) {
                 failed = true;
                 warn!("Failed to create entries for selected path: {error:?}");
@@ -594,9 +697,14 @@ impl FileManagerStore {
         // > return error with error code invalid argument.
         //
         // WebDriver expects that if any of the files isn't found we don't select any files.
-        if failed {
-            for file in files.iter() {
-                self.remove(&file.id);
+        let revoked = !selection.active.load(std::sync::atomic::Ordering::Acquire);
+        if failed || revoked {
+            let mut entries = self.entries.write();
+            for file in &files {
+                entries.remove(&file.id);
+            }
+            if revoked {
+                return EmbedderControlResponse::FilePicker(None);
             }
             return EmbedderControlResponse::FilePicker(Some(Vec::new()));
         }
@@ -613,71 +721,93 @@ impl FileManagerStore {
         origin: ImmutableOrigin,
         files: &mut Vec<SelectedFile>,
     ) -> Result<(), FileManagerThreadError> {
+        use net_traits::filemanager_thread::FileManagerThreadError::FileSystemError;
         if !path.is_dir() {
-            files.push(self.create_entry(path, origin, None)?);
+            // A directly chosen symlink names an explicit file grant. Record its
+            // resolved parent and target while preserving the user-visible name.
+            let target = path
+                .canonicalize()
+                .map_err(|_| FileSystemError("Could not resolve selected file".into()))?;
+            let parent = target
+                .parent()
+                .ok_or_else(|| FileSystemError("Invalid file path".into()))?;
+            let target_name = target
+                .file_name()
+                .ok_or_else(|| FileSystemError("Missing file name".into()))?;
+            let name = path
+                .file_name()
+                .ok_or_else(|| FileSystemError("Missing file name".into()))?;
+            let directory =
+                cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())
+                    .map_err(|_| FileSystemError("Could not open selected directory".into()))?;
+            files.push(self.create_entry(
+                Arc::new(directory),
+                Path::new(target_name),
+                Path::new(name),
+                origin,
+                None,
+            )?);
             return Ok(());
         }
         let root_name = path
             .file_name()
-            .ok_or(FileManagerThreadError::FileSystemError(
-                "Invalid filepath".to_string(),
-            ))?;
-        let entries = walk_directory(path);
-        files.reserve(entries.len());
-        for (path, relative_path) in entries {
-            // A relative path starts from, and includes, the selected directory.
-            let relative_path = Path::new(root_name).join(relative_path);
-            // Paths in the entries API always use "/" as separator.
-            let relative_path = relative_path.to_string_lossy().replace('\\', "/");
-            files.push(self.create_entry(&path, origin.clone(), Some(relative_path))?);
+            .ok_or_else(|| FileSystemError("Invalid directory name".into()))?;
+        let directory = Arc::new(
+            cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
+                .map_err(|_| FileSystemError("Could not open selected directory".into()))?,
+        );
+        for entry in WalkDir::new(path) {
+            let entry =
+                entry.map_err(|_| FileSystemError("Could not read selected directory".into()))?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let relative = entry
+                .path()
+                .strip_prefix(path)
+                .map_err(|_| FileSystemError("Invalid directory entry".into()))?;
+            let display_path = Path::new(root_name)
+                .join(relative)
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            files.push(self.create_entry(
+                directory.clone(),
+                relative,
+                Path::new(entry.file_name()),
+                origin.clone(),
+                Some(display_path),
+            )?);
         }
         Ok(())
     }
 
     fn create_entry(
         &self,
-        file_path: &Path,
+        directory: Arc<cap_std::fs::Dir>,
+        relative: &Path,
+        filename_path: &Path,
         origin: ImmutableOrigin,
         relative_path: Option<String>,
     ) -> Result<SelectedFile, FileManagerThreadError> {
         use net_traits::filemanager_thread::FileManagerThreadError::FileSystemError;
-
-        let metadata = file_path
-            .metadata()
-            .map_err(|e| FileSystemError(e.to_string()))?;
-        let modified = metadata
-            .modified()
-            .map_err(|e| FileSystemError(e.to_string()))?;
-        let file_size = metadata.len();
-        let file_name = file_path
-            .file_name()
-            .ok_or(FileSystemError("Invalid filepath".to_string()))?;
-
-        let file_impl = FileImpl::MetaDataOnly(FileMetaData {
-            path: file_path.to_path_buf(),
-            size: file_size,
-        });
-
-        let id = Uuid::new_v4();
-
-        self.insert(
-            id,
-            FileStoreEntry {
-                origin,
-                file_impl,
-                refs: AtomicUsize::new(1),
-                // Invalid here since create_entry is called by file selection
-                is_valid_url: AtomicBool::new(false),
-                outstanding_tokens: Default::default(),
-            },
-        );
-
-        let filename_path = Path::new(file_name);
-        let type_string = match mime_guess::from_path(filename_path).first() {
-            Some(x) => format!("{}", x),
-            None => String::new(),
+        let metadata = FileMetaData::capture(directory, relative)
+            .map_err(|_| FileSystemError("Could not open selected file".into()))?;
+        let file_size = metadata.size;
+        let modified = metadata.modified;
+        let view = BlobView {
+            backing: Arc::new(BlobBacking::File(metadata)),
+            bytes: 0..file_size,
         };
-
+        let id = Uuid::new_v4();
+        if !self.insert(id, origin, view, false) {
+            return Err(FileSystemError("Could not register file".into()));
+        }
+        let type_string = mime_guess::from_path(filename_path)
+            .first_raw()
+            .unwrap_or("")
+            .to_owned();
         Ok(SelectedFile {
             id,
             filename: filename_path.to_path_buf(),
@@ -688,257 +818,125 @@ impl FileManagerStore {
         })
     }
 
-    async fn get_blob_buf(
-        &self,
-        sender: &GenericCallback<FileManagerResult<ReadFileProgress>>,
-        id: &Uuid,
-        file_token: &FileTokenCheck,
-        origin_in: &ImmutableOrigin,
-        rel_pos: RelativePos,
-    ) -> Result<(), BlobURLStoreError> {
-        let file_impl = self.get_impl(id, file_token, origin_in)?;
-        match file_impl {
-            FileImpl::Memory(buf) => {
-                let range = rel_pos.to_abs_range(buf.size as usize);
-                let buf = BlobBuf {
-                    filename: None,
-                    type_string: buf.type_string,
-                    size: range.len() as u64,
-                    bytes: buf.bytes.index(range).to_vec(),
-                };
-
-                let _ = sender.send(Ok(ReadFileProgress::Meta(buf)));
-                let _ = sender.send(Ok(ReadFileProgress::EOF));
-
-                Ok(())
-            },
-            FileImpl::MetaDataOnly(metadata) => {
-                /* XXX: Snapshot state check (optional) https://w3c.github.io/FileAPI/#snapshot-state.
-                        Concretely, here we create another file, and this file might not
-                        has the same underlying file state (meta-info plus content) as the time
-                        create_entry is called.
-                */
-
-                let opt_filename = metadata
-                    .path
-                    .file_name()
-                    .and_then(|osstr| osstr.to_str())
-                    .map(|s| s.to_string());
-
-                let mime = mime_guess::from_path(&metadata.path).first();
-                let range = rel_pos.to_abs_range(metadata.size as usize);
-
-                let mut file = tokio::fs::File::open(&metadata.path)
-                    .await
-                    .map_err(|e| BlobURLStoreError::External(e.to_string()))?;
-                let seeked_start = file
-                    .seek(SeekFrom::Start(range.start as u64))
-                    .await
-                    .map_err(|e| BlobURLStoreError::External(e.to_string()))?;
-
-                if seeked_start == (range.start as u64) {
-                    let type_string = match mime {
-                        Some(x) => format!("{}", x),
-                        None => String::new(),
-                    };
-
-                    read_file_in_chunks(sender, file, range.len(), opt_filename, type_string).await;
-                    Ok(())
-                } else {
-                    Err(BlobURLStoreError::InvalidEntry)
-                }
-            },
-            FileImpl::Sliced(parent_id, inner_rel_pos) => {
-                // Next time we don't need to check validity since
-                // we have already done that for requesting URL if necessary
-                Box::pin(self.get_blob_buf(
-                    sender,
-                    &parent_id,
-                    file_token,
-                    origin_in,
-                    rel_pos.slice_inner(&inner_rel_pos),
-                ))
-                .await
-            },
-        }
-    }
-
-    // Convenient wrapper over get_blob_buf
     async fn try_read_file(
         &self,
         sender: &GenericCallback<FileManagerResult<ReadFileProgress>>,
         id: Uuid,
-        origin_in: ImmutableOrigin,
+        origin: ImmutableOrigin,
     ) -> Result<(), BlobURLStoreError> {
-        self.get_blob_buf(
-            sender,
-            &id,
-            &FileTokenCheck::NotRequired,
-            &origin_in,
-            RelativePos::full_range(),
-        )
-        .await
-    }
-
-    fn dec_ref(&self, id: &Uuid, origin_in: &ImmutableOrigin) -> Result<(), BlobURLStoreError> {
-        let (do_remove, opt_parent_id) = match self.entries.read().get(id) {
-            Some(entry) => {
-                if entry.origin == *origin_in {
-                    let old_refs = entry.refs.fetch_sub(1, Ordering::Release);
-
-                    if old_refs > 1 {
-                        // not the last reference, no need to touch parent
-                        (false, None)
-                    } else {
-                        // last reference, and if it has a reference to parent id
-                        // dec_ref on parent later if necessary
-                        let is_valid = entry.is_valid_url.load(Ordering::Acquire);
-
-                        // Check if no fetch has acquired a token for this file.
-                        let no_outstanding_tokens = entry.outstanding_tokens.is_empty();
-
-                        // Can we remove this file?
-                        let do_remove = !is_valid && no_outstanding_tokens;
-
-                        if let FileImpl::Sliced(ref parent_id, _) = entry.file_impl {
-                            (do_remove, Some(*parent_id))
-                        } else {
-                            (do_remove, None)
-                        }
+        let view = self.get_view(&id, &FileTokenCheck::NotRequired, &origin)?;
+        match view.backing.as_ref() {
+            BlobBacking::Memory(buf) => {
+                let bytes = buf
+                    .bytes
+                    .get(view.bytes.start as usize..view.bytes.end as usize)
+                    .ok_or(BlobURLStoreError::InvalidEntry)?;
+                let data = BlobBuf {
+                    filename: None,
+                    type_string: buf.type_string.clone(),
+                    size: view.len(),
+                    bytes: bytes.to_vec(),
+                };
+                let _ = sender.send(Ok(ReadFileProgress::Meta(data)));
+            },
+            BlobBacking::File(metadata) => {
+                let mut file = tokio::fs::File::from_std(metadata.open()?);
+                file.seek(SeekFrom::Start(view.bytes.start))
+                    .await
+                    .map_err(|_| BlobURLStoreError::InvalidEntry)?;
+                let mut file = file.take(view.len());
+                let mut remaining = view.len();
+                let mut first = true;
+                loop {
+                    let mut bytes = vec![0; remaining.min(FILE_CHUNK_SIZE as u64) as usize];
+                    let read = file
+                        .read(&mut bytes)
+                        .await
+                        .map_err(|_| BlobURLStoreError::InvalidEntry)?;
+                    if read == 0 && remaining != 0 {
+                        return Err(BlobURLStoreError::InvalidEntry);
                     }
-                } else {
-                    return Err(BlobURLStoreError::InvalidOrigin);
+                    bytes.truncate(read);
+                    let progress = if first {
+                        ReadFileProgress::Meta(BlobBuf {
+                            filename: metadata
+                                .path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(str::to_owned),
+                            type_string: mime_guess::from_path(&metadata.path)
+                                .first_raw()
+                                .unwrap_or("")
+                                .to_owned(),
+                            size: view.len(),
+                            bytes,
+                        })
+                    } else {
+                        ReadFileProgress::Partial(bytes)
+                    };
+                    if sender.send(Ok(progress)).is_err() {
+                        return Ok(());
+                    }
+                    remaining -= read as u64;
+                    if remaining == 0 {
+                        break;
+                    }
+                    first = false;
                 }
             },
-            None => return Err(BlobURLStoreError::InvalidFileID),
-        };
-
-        // Trigger removing if its last reference is gone and it is
-        // not a part of a valid Blob URL
-        if do_remove {
-            atomic::fence(Ordering::Acquire);
-            self.remove(id);
-
-            if let Some(parent_id) = opt_parent_id {
-                return self.dec_ref(&parent_id, origin_in);
-            }
         }
-
+        let _ = sender.send(Ok(ReadFileProgress::EOF));
         Ok(())
     }
 
-    fn promote_memory(
-        &self,
-        id: Uuid,
-        blob_buf: BlobBuf,
-        set_valid: bool,
-        origin: ImmutableOrigin,
-    ) {
-        self.insert(
-            id,
-            FileStoreEntry {
-                origin,
-                file_impl: FileImpl::Memory(blob_buf),
-                refs: AtomicUsize::new(1),
-                is_valid_url: AtomicBool::new(set_valid),
-                outstanding_tokens: Default::default(),
-            },
-        );
+    fn dec_ref(&self, id: &Uuid, origin: &ImmutableOrigin) -> Result<(), BlobURLStoreError> {
+        let mut entries = self.entries.write();
+        let entry = entries
+            .get_mut(id)
+            .ok_or(BlobURLStoreError::InvalidFileID)?;
+        if entry.origin != *origin || entry.partition != self.partition {
+            return Err(BlobURLStoreError::InvalidOrigin);
+        }
+        if !entry.held {
+            return Err(BlobURLStoreError::InvalidFileID);
+        }
+        entry.held = false;
+        if entry.unused() {
+            entries.remove(id);
+        }
+        Ok(())
+    }
+
+    fn promote_memory(&self, id: Uuid, buf: BlobBuf, valid: bool, origin: ImmutableOrigin) {
+        let size = buf.bytes.len() as u64;
+        if size != buf.size {
+            return;
+        }
+        let view = BlobView {
+            backing: Arc::new(BlobBacking::Memory(buf)),
+            bytes: 0..size,
+        };
+        self.insert(id, origin, view, valid);
     }
 
     fn set_blob_url_validity(
         &self,
         validity: bool,
         id: &Uuid,
-        origin_in: &ImmutableOrigin,
+        origin: &ImmutableOrigin,
     ) -> Result<(), BlobURLStoreError> {
-        let (do_remove, opt_parent_id, res) = match self.entries.read().get(id) {
-            Some(entry) => {
-                if entry.origin == *origin_in {
-                    entry.is_valid_url.store(validity, Ordering::Release);
-
-                    if !validity {
-                        // Check if it is the last possible reference
-                        // since refs only accounts for blob id holders
-                        // and store entry id holders
-                        let zero_refs = entry.refs.load(Ordering::Acquire) == 0;
-
-                        // Check if no fetch has acquired a token for this file.
-                        let no_outstanding_tokens = entry.outstanding_tokens.is_empty();
-
-                        // Can we remove this file?
-                        let do_remove = zero_refs && no_outstanding_tokens;
-
-                        if let FileImpl::Sliced(ref parent_id, _) = entry.file_impl {
-                            (do_remove, Some(*parent_id), Ok(()))
-                        } else {
-                            (do_remove, None, Ok(()))
-                        }
-                    } else {
-                        (false, None, Ok(()))
-                    }
-                } else {
-                    (false, None, Err(BlobURLStoreError::InvalidOrigin))
-                }
-            },
-            None => (false, None, Err(BlobURLStoreError::InvalidFileID)),
-        };
-
-        if do_remove {
-            atomic::fence(Ordering::Acquire);
-            self.remove(id);
-
-            if let Some(parent_id) = opt_parent_id {
-                return self.dec_ref(&parent_id, origin_in);
-            }
+        let mut entries = self.entries.write();
+        let entry = entries
+            .get_mut(id)
+            .ok_or(BlobURLStoreError::InvalidFileID)?;
+        if entry.origin != *origin || entry.partition != self.partition {
+            return Err(BlobURLStoreError::InvalidOrigin);
         }
-        res
-    }
-}
-
-async fn read_file_in_chunks(
-    sender: &GenericCallback<FileManagerResult<ReadFileProgress>>,
-    mut file: tokio::fs::File,
-    size: usize,
-    opt_filename: Option<String>,
-    type_string: String,
-) {
-    // First chunk
-    let mut buf = vec![0; FILE_CHUNK_SIZE];
-    match file.read(&mut buf).await {
-        Ok(n) => {
-            buf.truncate(n);
-            let blob_buf = BlobBuf {
-                filename: opt_filename,
-                type_string,
-                size: size as u64,
-                bytes: buf,
-            };
-            let _ = sender.send(Ok(ReadFileProgress::Meta(blob_buf)));
-        },
-        Err(e) => {
-            let _ = sender.send(Err(FileManagerThreadError::FileSystemError(e.to_string())));
-            return;
-        },
-    }
-
-    // Send the remaining chunks
-    loop {
-        let mut buf = vec![0; FILE_CHUNK_SIZE];
-        match file.read(&mut buf).await {
-            Ok(0) => {
-                let _ = sender.send(Ok(ReadFileProgress::EOF));
-                return;
-            },
-            Ok(n) => {
-                buf.truncate(n);
-                let _ = sender.send(Ok(ReadFileProgress::Partial(buf)));
-            },
-            Err(e) => {
-                let _ = sender.send(Err(FileManagerThreadError::FileSystemError(e.to_string())));
-                return;
-            },
+        entry.is_valid_url = validity;
+        if entry.unused() {
+            entries.remove(id);
         }
+        Ok(())
     }
 }
 
@@ -955,24 +953,184 @@ fn set_blob_response_headers(
     headers.typed_insert(ContentType::from(mime));
 }
 
-/// Returns `(absolute path, path relative to root)` for each regular file under `root`.
-fn walk_directory(root: &Path) -> Vec<(PathBuf, PathBuf)> {
-    let mut files = Vec::new();
-    for entry in WalkDir::new(root) {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                warn!("Skipping an unreadable entry while walking a directory: {error}");
-                continue;
-            },
-        };
-        if entry.file_type().is_file() {
-            let relative_path = entry
-                .path()
-                .strip_prefix(root)
-                .expect("walked entries are under root");
-            files.push((entry.path().to_path_buf(), relative_path.to_path_buf()));
+#[cfg(test)]
+mod file_view_tests {
+    use servo_url::ServoUrl;
+
+    use super::*;
+
+    fn origin() -> ImmutableOrigin {
+        ServoUrl::parse("https://file.example").unwrap().origin()
+    }
+
+    fn buffer(bytes: &[u8]) -> BlobBuf {
+        BlobBuf {
+            bytes: bytes.to_vec(),
+            size: bytes.len() as u64,
+            type_string: "application/octet-stream".into(),
+            filename: None,
         }
     }
-    files
+
+    fn read(store: &FileManagerStore, id: Uuid) -> (Vec<u8>, u64) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let callback = GenericCallback::<FileManagerResult<ReadFileProgress>>::new(move |reply| {
+            tx.send(reply.unwrap().unwrap()).unwrap();
+        })
+        .unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(store.try_read_file(&callback, id, origin()))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut size = None;
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap() {
+                ReadFileProgress::Meta(buf) => {
+                    assert!(size.is_none());
+                    size = Some(buf.size);
+                    bytes.extend(buf.bytes);
+                },
+                ReadFileProgress::Partial(chunk) => bytes.extend(chunk),
+                ReadFileProgress::EOF => return (bytes, size.unwrap()),
+            }
+        }
+    }
+
+    fn sliced(store: &FileManagerStore, id: Uuid, start: i64, end: Option<i64>) -> Uuid {
+        let (tx, rx) = servo_base::generic_channel::channel().unwrap();
+        store.add_sliced_url_entry(id, RelativePos::from_opts(Some(start), end), tx, origin());
+        rx.recv().unwrap().unwrap()
+    }
+
+    #[test]
+    fn nested_blob_slices_bound_memory_and_disk_reads() {
+        let store = FileManagerStore::new();
+        let data: Vec<_> = (0..FILE_CHUNK_SIZE * 3).map(|n| (n % 251) as u8).collect();
+        let mem = Uuid::new_v4();
+        store.promote_memory(mem, buffer(&data), true, origin());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.bin");
+        std::fs::write(&path, &data).unwrap();
+        let mut selected = Vec::new();
+        store
+            .create_entries(&path, origin(), &mut selected)
+            .unwrap();
+        let file = selected[0].id;
+        for parent in [file, mem] {
+            let middle = sliced(&store, parent, 1, Some((FILE_CHUNK_SIZE + 9) as i64));
+            let tail = sliced(&store, middle, -8, None);
+            assert_eq!(
+                read(&store, tail),
+                (data[FILE_CHUNK_SIZE + 1..FILE_CHUNK_SIZE + 9].to_vec(), 8)
+            );
+            assert_eq!(
+                read(&store, middle),
+                (
+                    data[1..FILE_CHUNK_SIZE + 9].to_vec(),
+                    (FILE_CHUNK_SIZE + 8) as u64
+                )
+            );
+            let empty = sliced(&store, tail, i64::MAX, Some(i64::MIN));
+            assert_eq!(read(&store, empty), (vec![], 0));
+            let token = store.get_token_for_file(&tail, &origin());
+            store
+                .set_blob_url_validity(false, &tail, &origin())
+                .unwrap();
+            assert!(matches!(
+                store.get_token_for_file(&tail, &origin()),
+                FileTokenCheck::ShouldFail
+            ));
+            let FileTokenCheck::Required(previous) = token else {
+                panic!("expected a claim");
+            };
+            assert!(store.refresh_token(&middle, &previous).is_none());
+            let copy = store.refresh_token(&tail, &previous).unwrap();
+            store.invalidate_token(&FileTokenCheck::Required(copy), &tail);
+            assert!(store.refresh_token(&tail, &copy).is_none());
+            assert!(store.get_view(&tail, &token, &origin()).is_ok());
+            assert!(store.get_view(&middle, &token, &origin()).is_err());
+            store.dec_ref(&tail, &origin()).unwrap();
+            store.invalidate_token(&token, &tail);
+            assert!(store.get_view(&tail, &token, &origin()).is_err());
+        }
+    }
+
+    #[test]
+    fn blob_promotions_preserve_the_original_owner_and_bytes() {
+        let store = FileManagerStore::new();
+        let id = Uuid::new_v4();
+        let mut bad = buffer(b"sample");
+        bad.size = u64::MAX;
+        store.promote_memory(id, bad, true, origin());
+        assert!(store.entries.read().is_empty());
+        store.promote_memory(id, buffer(b"kept"), true, origin());
+        let other = ServoUrl::parse("https://other.example").unwrap().origin();
+        store.promote_memory(id, buffer(b"ignored"), true, other.clone());
+        assert!(
+            store
+                .get_view(&id, &FileTokenCheck::NotRequired, &other)
+                .is_err()
+        );
+        assert_eq!(read(&store, id), (b"kept".to_vec(), 4));
+    }
+
+    #[test]
+    fn directory_selection_remains_bound_to_its_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("chosen");
+        let moved = tmp.path().join("moved");
+        std::fs::create_dir_all(root.join("child")).unwrap();
+        std::fs::write(root.join("child/sample"), b"selected").unwrap();
+        let store = FileManagerStore::new();
+        let mut selected = vec![];
+        store
+            .create_entries(&root, origin(), &mut selected)
+            .unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(
+            selected[0].relative_path.as_deref(),
+            Some("chosen/child/sample")
+        );
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir_all(root.join("child")).unwrap();
+        std::fs::write(root.join("child/sample"), b"external").unwrap();
+        let id = selected[0].id;
+        assert_eq!(read(&store, id), (b"selected".to_vec(), 8));
+        #[cfg(unix)]
+        {
+            std::fs::rename(moved.join("child"), moved.join("before")).unwrap();
+            std::os::unix::fs::symlink(root.join("child"), moved.join("child")).unwrap();
+            let view = store
+                .get_view(&id, &FileTokenCheck::NotRequired, &origin())
+                .unwrap();
+            let BlobBacking::File(meta) = view.backing.as_ref() else {
+                panic!("expected file");
+            };
+            assert!(meta.open().is_err());
+        }
+    }
+
+    #[test]
+    fn changed_file_is_rejected_before_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample");
+        std::fs::write(&path, b"first").unwrap();
+        let store = FileManagerStore::new();
+        let mut selected = Vec::new();
+        store
+            .create_entries(&path, origin(), &mut selected)
+            .unwrap();
+        let id = selected[0].id;
+        std::fs::write(&path, b"different length").unwrap();
+        let view = store
+            .get_view(&id, &FileTokenCheck::NotRequired, &origin())
+            .unwrap();
+        let BlobBacking::File(meta) = view.backing.as_ref() else {
+            panic!("expected file");
+        };
+        assert!(meta.open().is_err());
+    }
 }

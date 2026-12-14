@@ -145,8 +145,7 @@ impl WebRtcControllerBackend for GStreamerWebRtcController {
     }
 
     fn add_stream(&mut self, stream_id: &MediaStreamId) -> WebRtcResult {
-        let stream =
-            get_stream(stream_id).expect("Media streams registry does not contain such ID");
+        let stream = get_stream(stream_id).ok_or("Media stream is unavailable")?;
         let mut stream = stream.lock().unwrap();
         let stream = stream
             .as_mut_any()
@@ -511,8 +510,9 @@ impl GStreamerWebRtcController {
     fn flush_pending_streams(&mut self, request_new_pads: bool) -> WebRtcResult {
         let pending_streams = std::mem::take(&mut self.pending_streams);
         for stream_id in pending_streams {
-            let stream =
-                get_stream(&stream_id).expect("Media streams registry does not contain such ID");
+            let Some(stream) = get_stream(&stream_id) else {
+                continue;
+            };
             let mut stream = stream.lock().unwrap();
             let stream = stream
                 .as_mut_any()

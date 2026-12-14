@@ -187,8 +187,9 @@ fn test_repeated_session_obtain_reuses_same_logical_rows() {
     let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(&storage_directory);
 
     let origin = ServoUrl::parse("https://example.com").unwrap().origin();
-    let webview = Some(WebViewId::new(servo_base::id::TEST_PAINTER_ID));
-    let browsing_context = Into::<BrowsingContextId>::into(webview.clone().unwrap()).to_string();
+    let view = WebViewId::new(servo_base::id::TEST_PAINTER_ID);
+    let browsing_context = BrowsingContextId::from(view).to_string();
+    let webview = Some(view);
 
     let first = obtain_bottle_map(
         &handle,
@@ -252,23 +253,23 @@ fn test_local_persistence_and_estimate() {
     );
 
     let (cb, rx) = GenericCallback::new_blocking().unwrap();
-    handle.persisted(origin.clone(), cb).unwrap();
+    handle.persisted(origin.clone().into(), cb).unwrap();
     assert!(!rx.recv().unwrap().unwrap());
 
     let (cb, rx) = GenericCallback::new_blocking().unwrap();
-    handle.persist(origin.clone(), false, cb).unwrap();
+    handle.persist(origin.clone().into(), false, cb).unwrap();
     assert!(!rx.recv().unwrap().unwrap());
 
     let (cb, rx) = GenericCallback::new_blocking().unwrap();
-    handle.persisted(origin.clone(), cb).unwrap();
+    handle.persisted(origin.clone().into(), cb).unwrap();
     assert!(!rx.recv().unwrap().unwrap());
 
     let (cb, rx) = GenericCallback::new_blocking().unwrap();
-    handle.persist(origin.clone(), true, cb).unwrap();
+    handle.persist(origin.clone().into(), true, cb).unwrap();
     assert!(rx.recv().unwrap().unwrap());
 
     let (cb, rx) = GenericCallback::new_blocking().unwrap();
-    handle.persisted(origin.clone(), cb).unwrap();
+    handle.persisted(origin.clone().into(), cb).unwrap();
     assert!(rx.recv().unwrap().unwrap());
 
     let (path, _created) = handle
@@ -280,7 +281,7 @@ fn test_local_persistence_and_estimate() {
     std::fs::write(path.join("payload.bin"), &payload).unwrap();
 
     let (cb, rx) = GenericCallback::new_blocking().unwrap();
-    handle.estimate(origin, cb).unwrap();
+    handle.estimate(origin.into(), cb).unwrap();
     let (usage, quota) = rx.recv().unwrap().unwrap();
     assert!(usage >= payload.len() as u64);
     assert!(quota > usage);
@@ -295,14 +296,86 @@ fn test_storage_manager_operations_fail_for_opaque_origins() {
     let origin = ServoUrl::parse("data:text/plain,hello").unwrap().origin();
 
     let (cb, rx) = GenericCallback::new_blocking().unwrap();
-    handle.persisted(origin.clone(), cb).unwrap();
+    handle.persisted(origin.clone().into(), cb).unwrap();
     assert!(rx.recv().unwrap().is_err());
 
     let (cb, rx) = GenericCallback::new_blocking().unwrap();
-    handle.persist(origin.clone(), true, cb).unwrap();
+    handle.persist(origin.clone().into(), true, cb).unwrap();
     assert!(rx.recv().unwrap().is_err());
 
     let (cb, rx) = GenericCallback::new_blocking().unwrap();
-    handle.estimate(origin, cb).unwrap();
+    handle.estimate(origin.into(), cb).unwrap();
     assert!(rx.recv().unwrap().is_err());
+}
+
+#[test]
+fn copied_registry_opens_databases_only_in_selected_profile() {
+    use std::fs;
+
+    use vedro::{RegistryEngine, Shed, SqliteEngine};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let original = root.join("original");
+    let copied = root.join("copy");
+    fs::create_dir(&original).unwrap();
+    fs::create_dir(&copied).unwrap();
+    let mut registry = SqliteEngine::new(original.clone()).unwrap();
+    let bottle = registry
+        .obtain_a_storage_bottle_map(
+            Shed::Local,
+            StorageIdentifier::IndexedDB,
+            "https://example.test",
+        )
+        .unwrap();
+    let (original_db, _) = registry.create_database(bottle, "notes".into()).unwrap();
+    drop(registry);
+    let registry_path = original.join("reg.sqlite");
+    let old = Connection::open(&registry_path).unwrap();
+    old.execute(
+        "UPDATE directories SET path = ?1",
+        [original_db.to_str().unwrap()],
+    )
+    .unwrap();
+    old.pragma_update(None, "user_version", 0).unwrap();
+    drop(old);
+    fs::copy(registry_path, copied.join("reg.sqlite")).unwrap();
+    let copied_db = copied.join(original_db.strip_prefix(&original).unwrap());
+    fs::create_dir_all(&copied_db).unwrap();
+    fs::write(original_db.join("original-only"), b"ordinary profile").unwrap();
+
+    for old_root_exists in [true, false] {
+        if !old_root_exists {
+            fs::rename(&original, root.join("moved-original")).unwrap();
+        }
+        let mut registry = SqliteEngine::new(copied.clone()).unwrap();
+        assert_eq!(
+            registry.databases(bottle).unwrap(),
+            [("notes".into(), copied_db.clone())]
+        );
+        assert_eq!(
+            registry.create_database(bottle, "notes".into()).unwrap(),
+            (copied_db.clone(), false)
+        );
+        assert_eq!(registry.estimate("https://example.test").unwrap().0, 0);
+        let db = Connection::open(copied.join("reg.sqlite")).unwrap();
+        let stored: String = db
+            .query_row("SELECT path FROM directories", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored, copied_db.file_name().unwrap().to_str().unwrap());
+    }
+    #[cfg(unix)]
+    {
+        let other = root.join("untouched");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("keep"), b"untouched").unwrap();
+        fs::remove_dir(&copied_db).unwrap();
+        std::os::unix::fs::symlink(&other, &copied_db).unwrap();
+        let mut registry = SqliteEngine::new(copied.clone()).unwrap();
+        assert!(registry.databases(bottle).is_err());
+        assert!(registry.create_database(bottle, "notes".into()).is_err());
+        assert!(registry.estimate("https://example.test").is_err());
+        let _ = registry.delete_database(bottle, "notes".into());
+        assert_eq!(fs::read(other.join("keep")).unwrap(), b"untouched");
+    }
 }

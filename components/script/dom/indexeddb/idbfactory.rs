@@ -11,9 +11,7 @@ use profile_traits::generic_callback::GenericCallback;
 use script_bindings::cell::DomRefCell;
 use script_bindings::inheritance::Castable;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
-use servo_base::generic_channel::GenericSend;
 use servo_url::origin::ImmutableOrigin;
-use storage_traits::client_storage::{StorageIdentifier, StorageProxyMap, StorageType};
 use storage_traits::indexeddb::{
     BackendResult, ConnectionMsg, DatabaseInfo, IndexedDBThreadMsg, SyncOperation,
 };
@@ -357,8 +355,8 @@ impl IDBFactory {
                     origin: global.origin().immutable().clone(),
                 };
                 if global
-                    .storage_threads()
-                    .send(IndexedDBThreadMsg::Sync(operation))
+                    .script_to_constellation_chan()
+                    .send_indexeddb(IndexedDBThreadMsg::Sync(operation))
                     .is_err()
                 {
                     error!("Failed to send SyncOperation::NotifyEndOfVersionChange.");
@@ -456,7 +454,6 @@ impl IDBFactory {
         name: DOMString,
         version: Option<u64>,
         request: &IDBOpenDBRequest,
-        proxy_map: StorageProxyMap,
     ) -> Result<(), ()> {
         let global = self.global();
         let request_id = request.get_id();
@@ -478,13 +475,12 @@ impl IDBFactory {
             String::from(name),
             version,
             request.get_id(),
-            proxy_map,
         );
 
         // Note: algo continues in parallel.
         if global
-            .storage_threads()
-            .send(IndexedDBThreadMsg::Sync(open_operation))
+            .script_to_constellation_chan()
+            .send_indexeddb(IndexedDBThreadMsg::Sync(open_operation))
             .is_err()
         {
             return Err(());
@@ -503,17 +499,12 @@ impl IDBFactory {
             })
             .collect();
         let origin = global.origin().immutable().clone();
-        let Ok(proxy_map) = self.obtain_a_local_storage_bottle_map(&global, origin.clone()) else {
-            debug_assert!(false, "Failed to obtain a proxy map.");
-            return;
-        };
         if global
-            .storage_threads()
-            .send(IndexedDBThreadMsg::Sync(
+            .script_to_constellation_chan()
+            .send_indexeddb(IndexedDBThreadMsg::Sync(
                 SyncOperation::AbortPendingUpgrades {
                     pending_upgrades,
                     origin,
-                    proxy_map,
                 },
             ))
             .is_err()
@@ -528,31 +519,6 @@ impl IDBFactory {
                 }
             }
         }
-    }
-
-    /// The indexeddb call into
-    /// <https://storage.spec.whatwg.org/#obtain-a-local-storage-bottle-map>
-    fn obtain_a_local_storage_bottle_map(
-        &self,
-        global: &GlobalScope,
-        origin: ImmutableOrigin,
-    ) -> Result<StorageProxyMap, Error> {
-        let handle = global.storage_threads().client_storage_handle();
-        let message = handle
-            .obtain_a_storage_bottle_map(
-                StorageType::Local,
-                global.webview_id(),
-                StorageIdentifier::IndexedDB,
-                origin,
-            )
-            .recv();
-        let Ok(response) = message else {
-            return Err(Error::Operation(None));
-        };
-        let Ok(proxy_map) = response else {
-            return Err(Error::Operation(None));
-        };
-        Ok(proxy_map)
     }
 }
 
@@ -576,21 +542,18 @@ impl IDBFactoryMethods<crate::DomTypeHolder> for IDBFactory {
 
         // Step 3: Let storageKey be the result of running obtain a storage key given environment.
         // If failure is returned, then throw a "SecurityError" DOMException and abort these steps.
-        let Some(storage_key) = global.obtain_storage_key() else {
+        let Some(storage_key) =
+            global.obtain_storage_key(servo_config::pref!(dom_indexeddb_enabled))
+        else {
             return Err(Error::Security(None));
         };
-
-        // Note: switching to obtaining a storage bottle map,
-        // as per https://github.com/w3c/IndexedDB/pull/334/
-        let proxy_map =
-            self.obtain_a_local_storage_bottle_map(&global, global.origin().immutable().clone())?;
 
         // Step 4: Let request be a new open request.
         let request = IDBOpenDBRequest::new(cx, &self.global());
 
         // Step 5: Runs in parallel
         if self
-            .open_database(storage_key, name, version, &request, proxy_map)
+            .open_database(storage_key, name, version, &request)
             .is_err()
         {
             return Err(Error::Operation(None));
@@ -611,21 +574,18 @@ impl IDBFactoryMethods<crate::DomTypeHolder> for IDBFactory {
 
         // Step 2: Let storageKey be the result of running obtain a storage key given environment.
         // If failure is returned, then throw a "SecurityError" DOMException and abort these steps.
-        let Some(storage_key) = global.obtain_storage_key() else {
+        let Some(storage_key) =
+            global.obtain_storage_key(servo_config::pref!(dom_indexeddb_enabled))
+        else {
             return Err(Error::Security(None));
         };
-
-        // Note: switching to obtaining a storage bottle map,
-        // as per https://github.com/w3c/IndexedDB/pull/334/
-        let proxy_map =
-            self.obtain_a_local_storage_bottle_map(&global, global.origin().immutable().clone())?;
 
         // Step 3: Let request be a new open request
         let request = IDBOpenDBRequest::new(cx, &self.global());
 
         // Step 4: Runs in parallel
         if request
-            .delete_database(storage_key, String::from(name), proxy_map)
+            .delete_database(storage_key, String::from(name))
             .is_err()
         {
             return Err(Error::Operation(None));
@@ -642,14 +602,15 @@ impl IDBFactoryMethods<crate::DomTypeHolder> for IDBFactory {
 
         // Step 2: Let storageKey be the result of running obtain a storage key given environment.
         // If failure is returned, then return a promise rejected with a "SecurityError" DOMException.
-        let storage_key = match global.obtain_storage_key() {
-            Some(storage_key) => storage_key,
-            None => {
-                let p = Promise::new(cx, &global);
-                p.reject_error(cx, Error::Security(None));
-                return p;
-            },
-        };
+        let storage_key =
+            match global.obtain_storage_key(servo_config::pref!(dom_indexeddb_enabled)) {
+                Some(storage_key) => storage_key,
+                None => {
+                    let p = Promise::new(cx, &global);
+                    p.reject_error(cx, Error::Security(None));
+                    return p;
+                },
+            };
 
         // Step 3: Let p be a new promise.
         let p = Promise::new(cx, &global);
@@ -698,8 +659,8 @@ impl IDBFactoryMethods<crate::DomTypeHolder> for IDBFactory {
 
         let get_operation = SyncOperation::GetDatabases(callback, storage_key);
         if global
-            .storage_threads()
-            .send(IndexedDBThreadMsg::Sync(get_operation))
+            .script_to_constellation_chan()
+            .send_indexeddb(IndexedDBThreadMsg::Sync(get_operation))
             .is_err()
         {
             error!("Failed to send SyncOperation::GetDatabases");

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use log::{info, warn};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
-use rusqlite::{Connection, Error, OptionalExtension, params};
+use rusqlite::{Connection, Error, OpenFlags, OptionalExtension, params};
 use sea_query::{Condition, Expr, ExprTrait, IntoCondition, SqliteQueryBuilder};
 use sea_query_rusqlite::RusqliteBinder;
 use servo_base::threadpool::ThreadPool;
@@ -110,8 +110,25 @@ impl SqliteEngine {
         self.created_db_path
     }
 
+    pub(crate) fn stored_version(path: &Path) -> rusqlite::Result<u64> {
+        let connection = Connection::open_with_flags(
+            path.join("indexeddb.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        Self::read_version(&connection)
+    }
+
+    fn read_version(connection: &Connection) -> rusqlite::Result<u64> {
+        let version: i64 =
+            connection.query_row("SELECT version FROM database LIMIT 1", [], |row| row.get(0))?;
+        Ok(u64::from_ne_bytes(version.to_ne_bytes()))
+    }
+
     fn init_db(path: &Path, db_info: &IndexedDBDescription) -> Result<Connection, Error> {
-        let connection = Connection::open(path)?;
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
         if connection.table_exists(None, "database")? {
             // Database already exists, no need to initialize
             return Ok(connection);
@@ -128,7 +145,7 @@ impl SqliteEngine {
             "INSERT INTO database (name, origin, version) VALUES (?, ?, ?)",
             params![
                 db_info.name.to_owned(),
-                db_info.origin.ascii_serialization().into_owned(),
+                db_info.origin.origin.ascii_serialization().into_owned(),
                 i64::from_ne_bytes(0_u64.to_ne_bytes())
             ],
         )?;
@@ -519,7 +536,7 @@ impl KvsEngine for SqliteEngine {
         };
         let path = self.db_path.clone();
         spawning_pool.spawn(move || {
-            let connection = match Connection::open(path) {
+            let connection = match Connection::open_with_flags(path, OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW) {
                 Ok(connection) => connection,
                 Err(error) => {
                     for request in transaction.requests {
@@ -856,10 +873,7 @@ impl KvsEngine for SqliteEngine {
     }
 
     fn version(&self) -> Result<u64, Self::Error> {
-        let version: i64 =
-            self.connection
-                .query_row("SELECT version FROM database LIMIT 1", [], |row| row.get(0))?;
-        Ok(u64::from_ne_bytes(version.to_ne_bytes()))
+        Self::read_version(&self.connection)
     }
 
     fn set_version(&self, version: u64) -> Result<(), Self::Error> {
@@ -986,7 +1000,7 @@ mod tests {
             created,
             &IndexedDBDescription {
                 name: "test_db".to_string(),
-                origin: test_origin(),
+                origin: test_origin().into(),
             },
             thread_pool.clone(),
         )
@@ -999,7 +1013,7 @@ mod tests {
             created,
             &IndexedDBDescription {
                 name: "test_db".to_string(),
-                origin: test_origin(),
+                origin: test_origin().into(),
             },
             thread_pool.clone(),
         )
@@ -1027,7 +1041,7 @@ mod tests {
             created,
             &IndexedDBDescription {
                 name: "test_db".to_string(),
-                origin: test_origin(),
+                origin: test_origin().into(),
             },
             thread_pool,
         )
@@ -1056,7 +1070,7 @@ mod tests {
             created,
             &IndexedDBDescription {
                 name: "test_db".to_string(),
-                origin: test_origin(),
+                origin: test_origin().into(),
             },
             thread_pool,
         )
@@ -1078,7 +1092,7 @@ mod tests {
             created,
             &IndexedDBDescription {
                 name: "test_db".to_string(),
-                origin: test_origin(),
+                origin: test_origin().into(),
             },
             thread_pool,
         )
@@ -1107,7 +1121,7 @@ mod tests {
             created,
             &IndexedDBDescription {
                 name: "test_db".to_string(),
-                origin: test_origin(),
+                origin: test_origin().into(),
             },
             thread_pool,
         )
@@ -1131,7 +1145,7 @@ mod tests {
             created,
             &IndexedDBDescription {
                 name: "test_db".to_string(),
-                origin: test_origin(),
+                origin: test_origin().into(),
             },
             thread_pool,
         )
@@ -1160,7 +1174,7 @@ mod tests {
             created,
             &IndexedDBDescription {
                 name: "test_db".to_string(),
-                origin: test_origin(),
+                origin: test_origin().into(),
             },
             thread_pool,
         )
@@ -1231,7 +1245,7 @@ mod tests {
             created,
             &IndexedDBDescription {
                 name: "test_db".to_string(),
-                origin: test_origin(),
+                origin: test_origin().into(),
             },
             thread_pool,
         )
@@ -1360,7 +1374,7 @@ mod tests {
                 let _ = done_tx.send(());
             }),
         );
-        let _ = done_rx.recv().unwrap();
+        done_rx.recv().unwrap();
         put.1.recv().unwrap().unwrap();
         put2.1.recv().unwrap().unwrap();
         put3.1.recv().unwrap().unwrap();
@@ -1405,7 +1419,7 @@ mod tests {
                 created,
                 &IndexedDBDescription {
                     name: "test_db".to_string(),
-                    origin: test_origin(),
+                    origin: test_origin().into(),
                 },
                 thread_pool,
             )

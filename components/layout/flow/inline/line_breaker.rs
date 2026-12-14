@@ -130,7 +130,7 @@ mod test {
 
         std::panic::catch_unwind(|| {
             let linebreaker = LineBreaker::new("abc def", LineBreakOptions::default());
-            linebreaks_in_range_after_current_offset(&linebreaker, 5..2);
+            linebreaks_in_range_after_current_offset(&linebreaker, Range { start: 5, end: 2 });
         })
         .expect_err("Reversed range should cause an assertion failure.");
     }
@@ -150,9 +150,9 @@ mod test {
             linebreaker.linebreaks,
             [Utf8CodeUnits(4), Utf8CodeUnits(6), Utf8CodeUnits(9)]
         );
-        assert!(
-            advance_to_linebreaks_in_range(&mut linebreaker, 0..7) ==
-                &[Utf8CodeUnits(4), Utf8CodeUnits(6)]
+        assert_eq!(
+            advance_to_linebreaks_in_range(&mut linebreaker, 0..7),
+            [Utf8CodeUnits(4), Utf8CodeUnits(6)]
         );
         assert!(advance_to_linebreaks_in_range(&mut linebreaker, 8..9).is_empty());
 
@@ -162,16 +162,16 @@ mod test {
         linebreaker.current_linebreak_offset = 0;
 
         // Sending a value out of range shouldn't break things.
-        assert!(
-            advance_to_linebreaks_in_range(&mut linebreaker, 0..999) ==
-                &[Utf8CodeUnits(4), Utf8CodeUnits(6)]
+        assert_eq!(
+            advance_to_linebreaks_in_range(&mut linebreaker, 0..999),
+            [Utf8CodeUnits(4), Utf8CodeUnits(6)]
         );
 
         linebreaker.current_linebreak_offset = 0;
 
         std::panic::catch_unwind(|| {
             let mut linebreaker = LineBreaker::new("abc d def", LineBreakOptions::default());
-            advance_to_linebreaks_in_range(&mut linebreaker, 2..0);
+            advance_to_linebreaks_in_range(&mut linebreaker, Range { start: 2, end: 0 });
         })
         .expect_err("Reversed range should cause an assertion failure.");
     }

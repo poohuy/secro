@@ -9,6 +9,8 @@ mod cookie;
 mod cookie_http_state;
 mod data_loader;
 mod decoder;
+mod disk_cache_db;
+
 mod fetch;
 
 fn fetch(request: Request, dc: Option<Sender<DevtoolsControlMsg>>) -> Response {
@@ -29,7 +31,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use devtools_traits::DevtoolsControlMsg;
 use embedder_traits::{AuthenticationResponse, EmbedderMsg, EmbedderProxy, GenericEmbedderProxy};
 use net::async_runtime::spawn_blocking_task;
-use net::connector::{CACertificates, create_http_client, create_tls_config};
+use net::connector::{CACertificates, HttpConnectionPools};
 use net::embedder::NetToEmbedderMsg;
 use net::fetch::cors_cache::CorsCache;
 use net::fetch::methods::{self, BackpressureListener, FetchContext};
@@ -46,11 +48,9 @@ use net_traits::filemanager_thread::FileTokenCheck;
 use net_traits::request::Request;
 use net_traits::response::Response;
 use parking_lot::RwLock;
-use rustc_hash::FxHashMap;
 use servo_url::{ImmutableOrigin, ServoUrl};
-use tokio::sync::Mutex as TokioMutex;
 
-const DEFAULT_USER_AGENT: &'static str = "Such Browser. Very Layout. Wow.";
+const DEFAULT_USER_AGENT: &str = "Such Browser. Very Layout. Wow.";
 
 struct FetchResponseCollector {
     sender: Option<tokio::sync::oneshot::Sender<Response>>,
@@ -110,20 +110,23 @@ fn create_http_state(fc: Option<GenericEmbedderProxy<NetToEmbedderMsg>>) -> Http
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let override_manager = net::connector::CertificateErrorOverrideManager::new();
+    let proxy_connector = net::connector::ProxyConnector::for_test_transport();
     HttpState {
+        private_profile: false,
+        preloaded_resources: Default::default(),
+        in_flight_keep_alive_records: Default::default(),
         hsts_list: RwLock::new(net::hsts::HstsList::default()),
         cookie_jar: RwLock::new(net::cookie_storage::CookieStorage::new(150)),
-        auth_cache: RwLock::new(net::resource_thread::AuthCache::default()),
         cors_cache: RwLock::new(net::fetch::cors_cache::CorsCache::default()),
-        history_states: RwLock::new(FxHashMap::default()),
         http_cache: net::http_cache::HttpCache::new(net::http_cache::HttpCacheAssignment::Private),
-        client: create_http_client(create_tls_config(
+        connection_pools: HttpConnectionPools::new(
             net::connector::CACertificates::Default,
-            false, /* ignore_certificate_errors */
+            false,
             override_manager.clone(),
-        )),
+            proxy_connector,
+        ),
         override_manager,
-        embedder_proxy: fc.unwrap_or_else(|| create_generic_embedder_proxy()),
+        embedder_proxy: fc.unwrap_or_else(create_generic_embedder_proxy),
     }
 }
 
@@ -132,7 +135,8 @@ fn new_fetch_context(
     fc: Option<GenericEmbedderProxy<NetToEmbedderMsg>>,
     backpressure_listener: Option<BackpressureListener>,
 ) -> FetchContext {
-    let sender = fc.unwrap_or_else(|| create_generic_embedder_proxy());
+    net::test_util::ensure_async_runtime();
+    let sender = fc.unwrap_or_else(create_generic_embedder_proxy);
 
     FetchContext {
         state: Arc::new(create_http_state(Some(sender.clone()))),
@@ -140,7 +144,7 @@ fn new_fetch_context(
         devtools_chan,
         filemanager: FileManager::new(sender.clone(), BlobTokenCommunicator::stub_for_testing()),
         file_token: FileTokenCheck::NotRequired,
-        request_interceptor: Arc::new(TokioMutex::new(RequestInterceptor::new(sender))),
+        request_interceptor: RequestInterceptor::new(sender),
         cancellation_listener: Arc::new(Default::default()),
         backpressure_listener,
         protocols: Arc::new(ProtocolRegistry::with_internal_protocols()),
@@ -164,13 +168,45 @@ impl FetchTaskTarget for FetchResponseCollector {
     fn process_response_length_hint(&mut self, _: &Request, _: usize) {}
 }
 
-fn fetch_with_context(request: Request, mut context: &mut FetchContext) -> Response {
+/// Run a single test in a child process so its logger also sees background threads
+/// without changing logging for unrelated tests. The parent receives the diagnostics.
+fn capture_test_diagnostics(test: &str, target: &'static str) -> Option<String> {
+    const CHILD: &str = "SECRO_NET_DIAGNOSTICS_TEST";
+    if std::env::var(CHILD).ok().as_deref() != Some(test) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, test)
+            .output()
+            .unwrap();
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{log}");
+        return Some(log);
+    }
+    struct TargetLogger(&'static str);
+    impl log::Log for TargetLogger {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.target() == self.0
+        }
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                eprintln!("{}", record.args());
+            }
+        }
+        fn flush(&self) {}
+    }
+    static LOGGER: std::sync::OnceLock<TargetLogger> = std::sync::OnceLock::new();
+    log::set_logger(LOGGER.get_or_init(|| TargetLogger(target))).unwrap();
+    log::set_max_level(log::LevelFilter::Trace);
+    None
+}
+
+fn fetch_with_context(request: Request, context: &mut FetchContext) -> Response {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let mut target = FetchResponseCollector {
         sender: Some(sender),
     };
     spawn_blocking_task(async move {
-        methods::fetch(request, &mut target, &mut context).await;
+        methods::fetch(request, &mut target, context).await;
         receiver.await.unwrap()
     })
 }
@@ -180,11 +216,11 @@ fn fetch_with_cors_cache(request: Request, cache: &mut CorsCache) -> Response {
     let mut target = FetchResponseCollector {
         sender: Some(sender),
     };
-    let mut fetch_context = new_fetch_context(None, None, None);
+    let fetch_context = new_fetch_context(None, None, None);
     // Pre-seed the shared CORS cache in the context, then read it back after.
     *fetch_context.state.cors_cache.write() = cache.clone();
     let (response, new_cors_cache) = spawn_blocking_task(async move {
-        methods::fetch(request, &mut target, &mut fetch_context).await;
+        methods::fetch(request, &mut target, &fetch_context).await;
         (
             receiver.await.unwrap(),
             fetch_context.state.cors_cache.read().clone(),

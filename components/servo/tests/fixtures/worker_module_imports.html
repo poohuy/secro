@@ -1,0 +1,37 @@
+<!doctype html><meta charset="utf-8"><script>
+(async () => {
+    const worklet = new TestWorklet();
+    const params = new URLSearchParams(location.search);
+    const modules = params.get("modules");
+    if (params.has("deny")) {
+        try {
+            await worklet.addModule(modules + "/denied.js", {credentials: "omit"});
+            throw Error("worklet module loaded without local access");
+        } catch (error) {
+            if (error.name !== "AbortError") throw error;
+        }
+    } else {
+        await worklet.addModule(modules + "/worklet.js", {credentials: "omit"});
+        if (worklet.lookup("static") !== "static import") throw Error("missing static dependency");
+        for (let i = 0; !worklet.lookup("dynamic") && i < 200; ++i)
+            await new Promise(resolve => setTimeout(resolve, 10));
+        if (worklet.lookup("dynamic") !== "TypeError") throw Error("worklet dynamic import");
+        if ((await import("/window.js")).default !== 42) throw Error("window dynamic import");
+        await navigator.serviceWorker.register("/service.js");
+        let registration;
+        for (let i = 0; i < 400; ++i) {
+            registration = await navigator.serviceWorker.getRegistration(location.href);
+            if (registration?.active?.state === "activated") break;
+            await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        if (registration?.active?.state !== "activated") throw Error("activation timeout");
+        const channel = new MessageChannel();
+        const reply = new Promise(resolve => channel.port1.onmessage = event => resolve(event.data));
+        registration.active.postMessage("import", [channel.port2]);
+        if (await reply !== "TypeError") throw Error("service worker dynamic import");
+        channel.port1.close();
+        await registration.unregister();
+    }
+    document.title = "SW PASS";
+})().catch(error => document.title = "SW FAIL " + error);
+</script>

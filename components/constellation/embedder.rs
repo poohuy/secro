@@ -6,12 +6,14 @@ use embedder_traits::{
     InputEventOutcome, JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId,
     MediaSessionEvent, NewWebViewDetails, TraversalId,
 };
-use servo_base::generic_channel::GenericSender;
+use servo_base::generic_channel::{GenericCallback, GenericSender};
 use servo_base::id::{PipelineId, WebViewId};
 use servo_url::ServoUrl;
 
 /// Messages sent from the `Constellation` to the embedder.
 pub enum ConstellationToEmbedderMsg {
+    PageTitleChanged(WebViewId, Option<String>),
+    FaviconChanged(WebViewId, Option<embedder_traits::Image>),
     /// Informs the embedder that the constellation has completed shutdown.
     /// Required because the constellation can have pending calls to make
     /// (e.g. SetFrameTree) at the time that we send it an ExitMsg.
@@ -38,6 +40,36 @@ pub enum ConstellationToEmbedderMsg {
     AllowOpeningWebView(WebViewId, GenericSender<Option<NewWebViewDetails>>),
     /// Whether or not to allow a pipeline to load a url.
     AllowNavigationRequest(WebViewId, PipelineId, ServoUrl),
+    PromptDocumentPermission(
+        WebViewId,
+        String,
+        embedder_traits::PermissionFeature,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        GenericCallback<embedder_traits::AllowOrDeny>,
+    ),
+    PromptLocalNetwork(WebViewId, std::sync::Arc<()>, String, String, bool),
+    PromptClipboard(
+        WebViewId,
+        std::sync::Arc<()>,
+        String,
+        embedder_traits::PermissionFeature,
+    ),
+    AccessClipboardText(
+        WebViewId,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        embedder_traits::ClipboardTextRequest,
+    ),
+    EditClipboard(
+        WebViewId,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        embedder_traits::ClipboardEdit,
+    ),
+    ShowFilePicker(
+        embedder_traits::EmbedderControlId,
+        embedder_traits::FilePickerRequest,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        servo_constellation_traits::FilePickerReply,
+    ),
     /// The history state has changed.
     HistoryChanged(WebViewId, Vec<ServoUrl>, usize),
     /// A pipeline exited, whether cleanly or because its content process died.

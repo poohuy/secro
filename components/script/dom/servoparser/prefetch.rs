@@ -158,9 +158,10 @@ impl TokenSink for PrefetchSink {
                     )
                     .client(self.request_client.clone())
                     .pipeline_id(Some(self.pipeline_id));
-                    let _ = self
-                        .resource_threads
-                        .send(CoreResourceMsg::Fetch(request, FetchChannels::Prefetch));
+                    let _ = self.resource_threads.send(CoreResourceMsg::Fetch(
+                        Box::new(request),
+                        FetchChannels::Prefetch,
+                    ));
                 }
                 TokenSinkResult::RawData(RawKind::ScriptData)
             },
@@ -179,9 +180,10 @@ impl TokenSink for PrefetchSink {
                     .pipeline_id(Some(self.pipeline_id))
                     .referrer_policy(self.get_referrer_policy(tag, local_name!("referrerpolicy")));
 
-                    let _ = self
-                        .resource_threads
-                        .send(CoreResourceMsg::Fetch(request, FetchChannels::Prefetch));
+                    let _ = self.resource_threads.send(CoreResourceMsg::Fetch(
+                        Box::new(request),
+                        FetchChannels::Prefetch,
+                    ));
                 }
                 TokenSinkResult::Continue
             },
@@ -213,9 +215,10 @@ impl TokenSink for PrefetchSink {
                     .referrer_policy(referrer_policy)
                     .integrity_metadata(integrity_metadata);
 
-                    let _ = self
-                        .resource_threads
-                        .send(CoreResourceMsg::Fetch(request, FetchChannels::Prefetch));
+                    let _ = self.resource_threads.send(CoreResourceMsg::Fetch(
+                        Box::new(request),
+                        FetchChannels::Prefetch,
+                    ));
                 }
                 TokenSinkResult::Continue
             },

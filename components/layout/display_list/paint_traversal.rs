@@ -65,8 +65,8 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         let root_fragment = root_fragment
             .as_ref()
             .map(|root_fragment| root_fragment.with_style());
-        if let Some(root_fragment) = &root_fragment &&
-            !root_fragment.is_inline_box()
+        if let Some(root_fragment) = &root_fragment
+            && !root_fragment.is_inline_box()
         {
             self.handle_box(&state, root_fragment);
         }
@@ -296,10 +296,10 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                     }
                 }
             },
-            Fragment::AbsoluteOrFixedPositionedPlaceholder(..) |
-            Fragment::Text(..) |
-            Fragment::Image(..) |
-            Fragment::IFrame(..) => {},
+            Fragment::AbsoluteOrFixedPositionedPlaceholder(..)
+            | Fragment::Text(..)
+            | Fragment::Image(..)
+            | Fragment::IFrame(..) => {},
         }
 
         saw_inline_level_or_replaced
@@ -390,11 +390,11 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                     }
                 }
             },
-            Fragment::AbsoluteOrFixedPositionedPlaceholder(_) |
-            Fragment::Float(..) |
-            Fragment::IFrame(_) |
-            Fragment::Image(_) |
-            Fragment::Text(..) => {},
+            Fragment::AbsoluteOrFixedPositionedPlaceholder(_)
+            | Fragment::Float(..)
+            | Fragment::IFrame(_)
+            | Fragment::Image(_)
+            | Fragment::Text(..) => {},
         }
     }
 
@@ -616,10 +616,11 @@ impl TraversalState {
         //
         // Also do not propagate text decorations to floats or replaced content.
         let mut propagated_text_decorations = self.text_decorations.clone();
-        if box_fragment.is_atomic_inline_level() ||
-            box_fragment.base.flags.contains(
-                FragmentFlags::IS_OUTSIDE_LIST_ITEM_MARKER | FragmentFlags::IS_REPLACED,
-            )
+        if box_fragment.is_atomic_inline_level()
+            || box_fragment
+                .base
+                .flags
+                .contains(FragmentFlags::IS_OUTSIDE_LIST_ITEM_MARKER | FragmentFlags::IS_REPLACED)
         {
             propagated_text_decorations = Default::default();
         }
@@ -656,10 +657,10 @@ impl TraversalState {
             // so use its tag:
             // - Non-inline box
             // - Style establishes a containing block
-            containing_element_tag: if !box_fragment.is_inline_box() ||
-                style.establishes_containing_block_for_absolute_descendants(
-                    box_fragment.base.flags,
-                ) {
+            containing_element_tag: if !box_fragment.is_inline_box()
+                || style
+                    .establishes_containing_block_for_absolute_descendants(box_fragment.base.flags)
+            {
                 box_fragment.base.tag.or(self.containing_element_tag)
             } else {
                 self.containing_element_tag
@@ -693,8 +694,8 @@ impl TraversalState {
             spatial_id: self.spatial_id,
             clip_id: self.clip_id,
             text_decorations: self.text_decorations.clone(),
-            accumulated_opacity: self.accumulated_opacity *
-                positioning_fragment.style.borrow().slow_clone_opacity(),
+            accumulated_opacity: self.accumulated_opacity
+                * positioning_fragment.style.borrow().slow_clone_opacity(),
             containing_element_tag: self.containing_element_tag,
             container_timing_roots: self.container_timing_roots.clone(),
         }
@@ -706,8 +707,8 @@ impl TraversalState {
             spatial_id: stacking_context.scroll_tree_node_id,
             clip_id: stacking_context.clip_id,
             text_decorations: stacking_context.text_decorations.clone(),
-            accumulated_opacity: self.accumulated_opacity *
-                stacking_context
+            accumulated_opacity: self.accumulated_opacity
+                * stacking_context
                     .fragment()
                     .map_or(1.0, |fragment| fragment.style().slow_clone_opacity()),
             containing_element_tag: self.containing_element_tag,

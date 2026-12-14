@@ -201,9 +201,9 @@ int test_webview_load_and_screenshot(void)
     }
 
     ServoWebViewDelegate delegate = {
-        &state,
-        on_load_status_changed,
-        on_new_frame_ready,
+        .user_data = &state,
+        .notify_load_status_changed = on_load_status_changed,
+        .notify_new_frame_ready = on_new_frame_ready,
     };
     servo_webview_builder_set_delegate(webview_builder, delegate);
 

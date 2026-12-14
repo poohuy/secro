@@ -272,3 +272,32 @@ pub(crate) fn get_public_key<D: Equivalence>(
 ) -> Result<DomRoot<CryptoKey<D>>, Error> {
     ec_common::get_public_key(cx, global, EcAlgorithm::Ecdsa, key, algorithm, usages)
 }
+
+#[cfg(test)]
+mod p521_tests {
+    use sha2::{Digest, Sha512};
+
+    use super::*;
+
+    #[test]
+    fn randomized_p521_sha512_signature_round_trips_in_webcrypto_format() {
+        let mut scalar = [0; 66];
+        scalar[65] = 1; // Public test fixture.
+        let private = p521::SecretKey::from_slice(&scalar).unwrap();
+        let signer = SigningKey::<NistP521>::from(&private);
+        let verifier = VerifyingKey::<NistP521>::from(&private.public_key());
+        let digest = Sha512::digest(b"Secro WebCrypto component test");
+        let signature: Signature<NistP521> = signer
+            .sign_prehash_with_rng(&mut rand::rng(), &digest)
+            .unwrap();
+        let wire = signature.to_vec();
+        assert_eq!(wire.len(), 132);
+        let signature = Signature::<NistP521>::from_slice(&wire).unwrap();
+        assert!(verifier.verify_prehash(&digest, &signature).is_ok());
+        assert!(
+            verifier
+                .verify_prehash(&Sha512::digest(b"different message"), &signature)
+                .is_err()
+        );
+    }
+}

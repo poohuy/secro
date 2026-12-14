@@ -34,7 +34,7 @@ use script_bindings::serializable::Serializable;
 use script_bindings::structuredclone::{
     StructuredData, StructuredDataReader, StructuredDataWriter,
 };
-use servo_base::id::{Index, NamespaceIndex, PipelineNamespaceId};
+use servo_base::id::NamespaceIndex;
 use servo_constellation_traits::{
     Serializable as SerializableInterface, StructuredSerializedData,
     Transferrable as TransferrableInterface,
@@ -163,6 +163,35 @@ fn reader_for_type(
     }
 }
 
+/// Side tables come from the sender and may be absent or contain an unrelated key.
+fn take_clone_entry<K: Eq + std::hash::Hash, V>(
+    entries: &mut Option<FxHashMap<K, V>>,
+    key: &K,
+) -> Option<V> {
+    let table = entries.as_mut()?;
+    let value = table.remove(key)?;
+    if table.is_empty() {
+        *entries = None;
+    }
+    Some(value)
+}
+
+#[test]
+fn clone_side_table_reads_only_the_requested_entry_once() {
+    let mut entries = Some([(1, "value")].into_iter().collect());
+    assert_eq!(take_clone_entry(&mut entries, &2), None);
+    assert_eq!(take_clone_entry(&mut entries, &1), Some("value"));
+    assert!(entries.is_none());
+    assert_eq!(take_clone_entry(&mut entries, &1), None);
+    assert!(
+        NamespaceIndex::<servo_base::id::MessagePortIndex>::try_from(StorageKey {
+            name_space: 1,
+            index: 0
+        })
+        .is_err()
+    );
+}
+
 unsafe fn read_object<T: Serializable<crate::DomTypeHolder>>(
     cx: &mut JSContext,
     owner: &GlobalScope,
@@ -171,44 +200,31 @@ unsafe fn read_object<T: Serializable<crate::DomTypeHolder>>(
 ) -> *mut JSObject {
     let mut name_space: u32 = 0;
     let mut index: u32 = 0;
-    unsafe {
-        assert!(JS_ReadUint32Pair(
-            r,
-            &mut name_space as *mut u32,
-            &mut index as *mut u32
-        ));
+    if !unsafe { JS_ReadUint32Pair(r, &mut name_space, &mut index) } {
+        return ptr::null_mut();
     }
-    let storage_key = StorageKey { index, name_space };
-
-    // 1. Re-build the key for the storage location
-    // of the serialized object.
-    let id: NamespaceIndex<T::Index> = storage_key.into();
-
-    // 2. Get the transferred object from its storage, using the key.
-    let objects = T::serialized_storage(StructuredData::Reader(sc_reader));
-    let objects_map = objects
-        .as_mut()
-        .expect("The SC holder does not have any relevant objects");
-    let serialized = objects_map
-        .remove(&id)
-        .expect("No object to be deserialized found.");
-    if objects_map.is_empty() {
-        *objects = None;
-    }
+    let Ok(id) = NamespaceIndex::<T::Index>::try_from(StorageKey { index, name_space }) else {
+        return ptr::null_mut();
+    };
+    let Some(serialized) = take_clone_entry(
+        T::serialized_storage(StructuredData::Reader(sc_reader)),
+        &id,
+    ) else {
+        return ptr::null_mut();
+    };
 
     if let Ok(obj) = T::deserialize(cx, owner, serialized) {
         let reflector = obj.reflector().get_jsobject().get();
         sc_reader.roots.push(Heap::boxed(reflector));
         return reflector;
     }
-    warn!("Reading structured data failed in {:?}.", owner.get_url());
+    warn!("Could not deserialize a platform object.");
     ptr::null_mut()
 }
 
 unsafe fn write_object<T: Serializable<crate::DomTypeHolder>>(
     no_gc: &NoGC,
     interface: SerializableInterface,
-    owner: &GlobalScope,
     object: &T,
     w: *mut JSStructuredCloneWriter,
     sc_writer: &mut StructuredDataWriter,
@@ -219,21 +235,12 @@ unsafe fn write_object<T: Serializable<crate::DomTypeHolder>>(
         objects.insert(new_id, serialized);
         let storage_key = StorageKey::new(new_id);
 
-        unsafe {
-            assert!(JS_WriteUint32PairUnchecked(
-                w,
-                StructuredCloneTags::from(interface) as u32,
-                0
-            ));
-            assert!(JS_WriteUint32PairUnchecked(
-                w,
-                storage_key.name_space,
-                storage_key.index
-            ));
-        }
-        return true;
+        return unsafe {
+            JS_WriteUint32PairUnchecked(w, StructuredCloneTags::from(interface) as u32, 0) &&
+                JS_WriteUint32PairUnchecked(w, storage_key.name_space, storage_key.index)
+        };
     }
-    warn!("Writing structured data failed in {:?}.", owner.get_url());
+    warn!("Could not serialize a platform object.");
     false
 }
 
@@ -245,14 +252,9 @@ unsafe extern "C" fn read_callback(
     _data: u32,
     closure: *mut raw::c_void,
 ) -> *mut JSObject {
-    assert!(
-        tag < StructuredCloneTags::Max as u32,
-        "tag should be lower than StructuredCloneTags::Max"
-    );
-    assert!(
-        tag > StructuredCloneTags::Min as u32,
-        "tag should be higher than StructuredCloneTags::Min"
-    );
+    if tag <= StructuredCloneTags::Min as u32 || tag >= StructuredCloneTags::Max as u32 {
+        return ptr::null_mut();
+    }
 
     // SAFETY: it is safe to construct a JSContext from engine hook.
     let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
@@ -282,13 +284,12 @@ unsafe fn try_serialize<T: Serializable<crate::DomTypeHolder> + IDLInterface>(
     cx: &mut JSContext,
     val: SerializableInterface,
     object: RawHandleObject,
-    global: &GlobalScope,
     w: *mut JSStructuredCloneWriter,
     writer: &mut StructuredDataWriter,
 ) -> Result<bool, OperationError> {
     let object = unsafe { root_from_object::<T>(cx, *object) };
     if let Ok(obj) = object {
-        return unsafe { Ok(write_object(cx.no_gc(), val, global, &*obj, w, writer)) };
+        return unsafe { Ok(write_object(cx.no_gc(), val, &*obj, w, writer)) };
     }
     Err(OperationError::InterfaceDoesNotMatch)
 }
@@ -297,7 +298,6 @@ type SerializeOperation = unsafe fn(
     &mut JSContext,
     SerializableInterface,
     RawHandleObject,
-    &GlobalScope,
     *mut JSStructuredCloneWriter,
     &mut StructuredDataWriter,
 ) -> Result<bool, OperationError>;
@@ -336,12 +336,9 @@ unsafe extern "C" fn write_callback(
 
     let sc_writer = unsafe { &mut *(closure as *mut StructuredDataWriter) };
 
-    let mut realm = CurrentRealm::assert(cx);
-    let global = GlobalScope::from_current_realm(&mut realm);
-
     for serializable in SerializableInterface::iter() {
         let serializer = serialize_for_type(serializable);
-        if let Ok(result) = unsafe { serializer(cx, serializable, obj, &global, w, sc_writer) } {
+        if let Ok(result) = unsafe { serializer(cx, serializable, obj, w, sc_writer) } {
             return result;
         }
     }
@@ -376,35 +373,17 @@ fn receive_object<T: Transferable>(
 ) -> Result<(), ()> {
     // 1. Re-build the key for the storage location
     // of the transferred object.
-    let big: [u8; 8] = extra_data.to_ne_bytes();
-    let (name_space, index) = big.split_at(4);
-
-    let namespace_id = PipelineNamespaceId(u32::from_ne_bytes(
-        name_space
-            .try_into()
-            .expect("name_space to be a slice of four."),
-    ));
-    let id: NamespaceIndex<T::Index> = NamespaceIndex {
-        namespace_id,
-        index: Index::new(u32::from_ne_bytes(
-            index.try_into().expect("index to be a slice of four."),
-        ))
-        .expect("Index to be non-zero"),
+    let bytes = extra_data.to_ne_bytes();
+    let key = StorageKey {
+        name_space: u32::from_ne_bytes(bytes[..4].try_into().unwrap()),
+        index: u32::from_ne_bytes(bytes[4..].try_into().unwrap()),
     };
-
-    // 2. Get the transferred object from its storage, using the key.
-    let storage = T::serialized_storage(StructuredData::Reader(sc_reader));
-    let serialized = if let Some(objects) = storage.as_mut() {
-        let object = objects.remove(&id).expect("Transferred port to be stored");
-        if objects.is_empty() {
-            *storage = None;
-        }
-        object
-    } else {
-        panic!(
-            "An interface was transfer-received, yet the SC holder does not have any serialized objects"
-        );
-    };
+    let id = NamespaceIndex::<T::Index>::try_from(key)?;
+    let serialized = take_clone_entry(
+        T::serialized_storage(StructuredData::Reader(sc_reader)),
+        &id,
+    )
+    .ok_or(())?;
 
     let Ok(received) = T::transfer_receive(cx, owner, id, serialized) else {
         return Err(());
@@ -751,11 +730,13 @@ pub(crate) fn read(
         );
         let scdata = &mut ((*scbuf.as_raw_ptr()).data_);
 
-        WriteBytesToJSStructuredCloneData(
-            data.serialized.as_mut_ptr() as *const u8,
+        if !WriteBytesToJSStructuredCloneData(
+            data.serialized.as_ptr(),
             data.serialized.len(),
             scdata,
-        );
+        ) {
+            return Err(Error::DataClone(None));
+        }
 
         let result = JS_ReadStructuredClone(
             cx,
@@ -788,7 +769,13 @@ pub(crate) fn read(
             message_ports.push(message_port);
         }
         // Any transfer-received port-impls should have been taken out.
-        assert!(sc_reader.port_impls.is_none());
+        if sc_reader.port_impls.is_some() ||
+            sc_reader.transform_streams_port_impls.is_some() ||
+            sc_reader.offscreen_canvases.is_some() ||
+            sc_reader.transferred_image_bitmaps.is_some()
+        {
+            return Err(Error::DataClone(None));
+        }
         Ok(message_ports)
     }
 }

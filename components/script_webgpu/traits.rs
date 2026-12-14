@@ -137,7 +137,7 @@ pub trait Equivalence = DomTypes<
 
 /// Trait for sending Promise callbacks
 pub trait WebGPUPromiseCallbackTrait<D: DomTypes, S, T: Serialize + 'static + Send> {
-    fn callback_promise_dom_manipulation_task_source(&self, d: &S) -> GenericCallback<T>;
+    fn callback_promise_dom_manipulation_task_source(&self, d: &S) -> Option<GenericCallback<T>>;
 }
 
 pub trait WebGPUGlobalTrait<D: DomTypes>: Sized + DomObject {

@@ -155,10 +155,14 @@ impl SpecificInputType for FileInputType {
         &self,
         cx: &mut JSContext,
         input: &HTMLInputElement,
-        test_paths: Option<Vec<DOMString>>,
+        test_paths: Option<(Vec<DOMString>, embedder_traits::FileSelectionSource)>,
     ) {
+        let selection_source = test_paths.as_ref().map_or(
+            embedder_traits::FileSelectionSource::Native,
+            |(_, source)| *source,
+        );
         let current_paths = match &test_paths {
-            Some(test_paths) => test_paths
+            Some((test_paths, _)) => test_paths
                 .iter()
                 .filter_map(|path_str| PathBuf::from_str(&path_str.str()).ok())
                 .collect(),
@@ -167,7 +171,6 @@ impl SpecificInputType for FileInputType {
             None => Default::default(),
         };
 
-        let accept_current_paths_for_testing = test_paths.is_some();
         input
             .owner_document()
             .embedder_controls()
@@ -179,7 +182,7 @@ impl SpecificInputType for FileInputType {
                     current_paths,
                     filter_patterns: filter_from_accept(&input.Accept()),
                     allow_select_multiple: input.Multiple(),
-                    accept_current_paths_for_testing,
+                    selection_source,
                     select_directory: input.Webkitdirectory(),
                 }),
                 None,

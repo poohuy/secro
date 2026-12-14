@@ -27,9 +27,11 @@ use js::jsapi::{Heap, JSContext as RawJSContext, Value};
 use js::realm::CurrentRealm;
 use js::rust::{HandleValue, MutableHandleValue, ParentRuntime};
 use mime::Mime;
-use net_traits::policy_container::PolicyContainer;
+use net_traits::blob_url_store::UrlWithBlobClaim;
+use net_traits::policy_container::{PolicyContainer, parse_csp_list_from_metadata};
 use net_traits::request::{
-    CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, RequestBuilder, RequestId,
+    CacheMode, CredentialsMode, Destination, InsecureRequestsPolicy, NetworkPartitionKey,
+    ParserMetadata, RequestBuilder, RequestId, ServiceWorkersMode,
 };
 use net_traits::{FetchMetadata, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming};
 use profile_traits::mem::{ProcessReports, perform_memory_report};
@@ -44,7 +46,9 @@ use script_bindings::reflector::DomObject;
 use script_bindings::root::rooted_heap_handle;
 use script_bindings::trace::CustomTraceable;
 use servo_base::cross_process_instant::CrossProcessInstant;
-use servo_base::generic_channel::{GenericSend, GenericSender, RoutedReceiver};
+#[cfg(feature = "devtools")]
+use servo_base::generic_channel::GenericSender;
+use servo_base::generic_channel::{GenericSend, RoutedReceiver};
 use servo_base::id::{PipelineId, PipelineNamespace, WorkerId};
 #[cfg(feature = "webgl")]
 use servo_canvas_traits::webgl::WebGLChan;
@@ -76,7 +80,7 @@ use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::bindings::utils::define_all_exposed_interfaces;
 use crate::dom::crypto::Crypto;
-use crate::dom::csp::{GlobalCspReporting, Violation, parse_csp_list_from_metadata};
+use crate::dom::csp::{GlobalCspReporting, Violation};
 use crate::dom::css::fontfaceset::FontFaceSet;
 #[cfg(feature = "devtools")]
 use crate::dom::debugger::debuggerglobalscope::DebuggerGlobalScope;
@@ -90,6 +94,7 @@ use crate::dom::promise::RootedPromise;
 use crate::dom::reporting::reportingendpoint::{ReportingEndpoint, SendReportsToEndpoints};
 use crate::dom::reporting::reportingobserver::ReportingObserver;
 use crate::dom::serviceworker::cachestorage::CacheStorage;
+use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::sharedworkerglobalscope::SharedWorkerGlobalScope;
 use crate::dom::trustedtypes::trustedscripturl::TrustedScriptURL;
 use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
@@ -133,6 +138,7 @@ pub(crate) fn prepare_workerscope_init(
     global: &GlobalScope,
     caller_is_secure_context: bool,
     origin: ImmutableOrigin,
+    network_partition_key: NetworkPartitionKey,
     #[cfg(feature = "devtools")] devtools_sender: Option<GenericSender<DevtoolScriptControlMsg>>,
     worker_id: Option<WorkerId>,
     #[cfg(feature = "webgl")] webgl_chan: Option<WebGLChan>,
@@ -150,8 +156,8 @@ pub(crate) fn prepare_workerscope_init(
     };
 
     WorkerGlobalScopeInit {
+        network_document_token: None,
         resource_threads: global.resource_threads().clone(),
-        storage_threads: global.storage_threads().clone(),
         mem_profiler_chan: global.mem_profiler_chan().clone(),
         #[cfg(feature = "devtools")]
         to_devtools_sender: global.devtools_chan().cloned(),
@@ -164,6 +170,7 @@ pub(crate) fn prepare_workerscope_init(
         animation_frame_provider_supported,
         pipeline_id: global.pipeline_id(),
         origin,
+        network_partition_key,
         inherited_secure_context: Some(caller_is_secure_context),
         inherited_upgrade_insecure_navigations_set: global
             .upgrade_insecure_navigations_set()
@@ -321,6 +328,12 @@ impl ResourceTimingListener for ScriptFetchContext {
 pub(crate) struct WorkerGlobalScope {
     globalscope: GlobalScope,
 
+    #[no_trace]
+    network_document_token: Option<net_traits::request::NetworkDocumentToken>,
+
+    #[no_trace]
+    network_partition_key: NetworkPartitionKey,
+
     worker_name: TracedDOMString,
     worker_type: WorkerType,
 
@@ -422,6 +435,56 @@ pub(crate) struct WorkerGlobalScope {
 }
 
 impl WorkerGlobalScope {
+    pub(crate) fn fetch_classic_import(
+        &self,
+        cx: &mut JSContext,
+        url: UrlWithBlobClaim,
+        cache_mode: CacheMode,
+    ) -> Fallible<Arc<ClassicWorkerScript>> {
+        let global_scope = self.upcast::<GlobalScope>();
+        let mut request =
+            RequestBuilder::new(global_scope.webview_id(), url, global_scope.get_referrer())
+                .destination(Destination::Script)
+                .credentials_mode(CredentialsMode::Include)
+                .parser_metadata(ParserMetadata::NotParserInserted)
+                .use_url_credentials(true)
+                .with_global_scope(global_scope);
+        if self.is::<ServiceWorkerGlobalScope>() {
+            request.service_workers_mode = ServiceWorkersMode::None;
+        }
+        request.cache_mode = cache_mode;
+        // https://html.spec.whatwg.org/multipage/#fetch-a-classic-worker-imported-script
+        let (metadata, bytes, muted_errors) = load_whole_resource(
+            request,
+            &global_scope.resource_threads().sender(),
+            global_scope,
+            &WorkerCspProcessor {
+                global_scope: DomRoot::from_ref(global_scope),
+            },
+            cx,
+        )
+        .map_err(|_| Error::Network(None))?;
+        if !metadata.status.is_success() ||
+            !metadata.content_type.is_some_and(|content_type| {
+                let mime: Mime = content_type.into_inner().into();
+                SCRIPT_JS_MIMES.contains(&mime.essence_str())
+            })
+        {
+            return Err(Error::Network(None));
+        }
+        Ok(Arc::new(ClassicWorkerScript {
+            final_url: metadata.final_url,
+            bytes,
+            muted_errors,
+        }))
+    }
+
+    pub(crate) fn network_document_token(
+        &self,
+    ) -> Option<net_traits::request::NetworkDocumentToken> {
+        self.network_document_token
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_inherited(
         init: WorkerGlobalScopeInit,
@@ -429,7 +492,7 @@ impl WorkerGlobalScope {
         worker_type: WorkerType,
         worker_url: ServoUrl,
         runtime: Runtime,
-        devtools_receiver: Option<RoutedReceiver<WorkerDevtoolsControlMsg>>,
+        _devtools_receiver: Option<RoutedReceiver<WorkerDevtoolsControlMsg>>,
         closing: Arc<AtomicBool>,
         #[cfg(feature = "webgpu")] gpu_id_hub: Arc<IdentityHub>,
         insecure_requests_policy: InsecureRequestsPolicy,
@@ -440,7 +503,7 @@ impl WorkerGlobalScope {
         PipelineNamespace::auto_install();
 
         #[cfg(feature = "devtools")]
-        let devtools_receiver = init.from_devtools_sender.as_ref().and(devtools_receiver);
+        let devtools_receiver = init.from_devtools_sender.as_ref().and(_devtools_receiver);
 
         Self {
             globalscope: GlobalScope::new_inherited(
@@ -451,7 +514,6 @@ impl WorkerGlobalScope {
                 init.script_to_constellation_chan,
                 init.script_to_embedder_chan,
                 init.resource_threads,
-                init.storage_threads,
                 worker_url.clone(),
                 None,
                 #[cfg(feature = "webgpu")]
@@ -460,6 +522,8 @@ impl WorkerGlobalScope {
                 init.inherited_upgrade_insecure_navigations_set,
                 init.unminify_js,
             ),
+            network_partition_key: init.network_partition_key,
+            network_document_token: init.network_document_token,
             caches: Default::default(),
             worker_id: init.worker_id,
             #[cfg(feature = "webgl")]
@@ -501,6 +565,10 @@ impl WorkerGlobalScope {
             module_map: Default::default(),
             online: init.online.into(),
         }
+    }
+
+    pub(crate) fn network_partition_key(&self) -> NetworkPartitionKey {
+        self.network_partition_key.clone()
     }
 
     pub(crate) fn online(&self) -> bool {
@@ -738,7 +806,7 @@ impl WorkerGlobalScope {
             return;
         }
         // Step 3. Set result's CSP list to the result of parsing a response's Content Security Policies given response.
-        self.set_csp_list(parse_csp_list_from_metadata(&metadata.headers));
+        self.set_csp_list(parse_csp_list_from_metadata(metadata.headers.as_deref()));
         // Step 5. Set result's referrer policy to the result of parsing the `Referrer-Policy`
         // header given response. [REFERRERPOLICY]
         let referrer_policy = metadata
@@ -909,48 +977,19 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
         }
 
         for url in urls {
-            let global_scope = self.upcast::<GlobalScope>();
-            let request =
-                RequestBuilder::new(global_scope.webview_id(), url, global_scope.get_referrer())
-                    .destination(Destination::Script)
-                    .credentials_mode(CredentialsMode::Include)
-                    .parser_metadata(ParserMetadata::NotParserInserted)
-                    .use_url_credentials(true)
-                    .with_global_scope(global_scope);
-
-            // https://html.spec.whatwg.org/multipage/#fetch-a-classic-worker-imported-script
-            let (url, bytes, muted_errors) = match load_whole_resource(
-                request,
-                &global_scope.resource_threads().sender(),
-                global_scope,
-                &WorkerCspProcessor {
-                    global_scope: DomRoot::from_ref(global_scope),
-                },
-                cx,
-            ) {
-                Err(_) => return Err(Error::Network(None)),
-                Ok((metadata, bytes, muted_errors)) => {
-                    // Step 7: Check if response status is not an ok status
-                    if !metadata.status.is_success() {
-                        return Err(Error::Network(None));
-                    }
-
-                    // Step 7: Check if the MIME type is not a JavaScript MIME type
-                    let not_a_javascript_mime_type =
-                        !metadata.content_type.is_some_and(|content_type| {
-                            let mime: Mime = content_type.into_inner().into();
-                            SCRIPT_JS_MIMES.contains(&mime.essence_str())
-                        });
-                    if not_a_javascript_mime_type {
-                        return Err(Error::Network(None));
-                    }
-
-                    (metadata.final_url, bytes, muted_errors)
-                },
+            let worker = self.downcast::<ServiceWorkerGlobalScope>();
+            let requested_url = url.url();
+            let mode = worker.map_or(CacheMode::Default, |worker| {
+                worker.script_resources().import_cache_mode()
+            });
+            let fetch = || self.fetch_classic_import(cx, url, mode);
+            let resource = match worker {
+                Some(scope) => scope.script_resources().import(requested_url, fetch)?,
+                None => fetch()?,
             };
 
             // Step 8. Let sourceText be the result of UTF-8 decoding bodyBytes.
-            let (source, _) = UTF_8.decode_with_bom_removal(&bytes);
+            let (source, _) = UTF_8.decode_with_bom_removal(&resource.bytes);
 
             // Step 9. Let mutedErrors be true if response was CORS-cross-origin, and false otherwise.
             // Note: done inside load_whole_resource
@@ -958,11 +997,11 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
             // Step 10. Let script be the result of creating a classic script
             // given sourceText, settingsObject, response's URL, the default script fetch options, and mutedErrors.
             let mut script_options = ScriptOptions::External;
-            script_options.set(ScriptOptions::MutedErrors, muted_errors);
+            script_options.set(ScriptOptions::MutedErrors, resource.muted_errors);
             let script = self.globalscope.create_a_classic_script(
                 cx,
                 source,
-                url,
+                resource.final_url.clone(),
                 script_options,
                 ScriptFetchOptions::default_classic_script(),
                 Some(IntroductionType::WORKER),
@@ -1358,6 +1397,12 @@ unsafe extern "C" fn interrupt_callback(cx: *mut RawJSContext) -> bool {
 
     // A false response causes the script to terminate.
     worker.wait_until_resumed()
+}
+
+pub(crate) struct ClassicWorkerScript {
+    pub(crate) final_url: ServoUrl,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) muted_errors: bool,
 }
 
 struct WorkerCspProcessor {

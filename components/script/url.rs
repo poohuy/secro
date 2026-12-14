@@ -15,6 +15,7 @@ pub(crate) fn ensure_blob_referenced_by_url_is_kept_alive(
         Ok(lock) => lock,
         Err(url) => {
             let token = BlobResolver {
+                client: global.blob_client(),
                 origin: global.origin().immutable().clone(),
                 resource_threads: global.resource_threads(),
             }

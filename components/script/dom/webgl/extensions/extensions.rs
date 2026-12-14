@@ -201,16 +201,17 @@ impl WebGLExtensions {
         }
     }
 
-    pub(crate) fn init_once<F>(&self, cb: F)
+    pub(crate) fn init_once<F>(&self, cb: F) -> Option<()>
     where
-        F: FnOnce() -> String,
+        F: FnOnce() -> Option<String>,
     {
         if self.extensions.borrow().is_empty() {
-            let gl_str = cb();
+            let gl_str = cb()?;
             self.features.borrow_mut().gl_extensions =
                 FxHashSet::from_iter(gl_str.split(&[',', ' '][..]).map(|s| s.into()));
             self.register_all_extensions();
         }
+        Some(())
     }
 
     pub(crate) fn register<T: 'static + WebGLExtension + JSTraceable + MallocSizeOf>(&self) {
@@ -223,17 +224,19 @@ impl WebGLExtensions {
     pub(crate) fn get_supported_extensions(&self) -> Vec<&'static str> {
         self.extensions
             .borrow()
-            .iter()
-            .filter(|v| {
-                if let WebGLExtensionSpec::Specific(version) = v.1.spec() &&
-                    self.webgl_version != version
-                {
-                    return false;
-                }
-                v.1.is_supported(self)
-            })
-            .map(|ref v| v.1.name())
+            .values()
+            .filter(|extension| self.supports(extension.as_ref()))
+            .map(|extension| extension.name())
             .collect()
+    }
+
+    fn supports(&self, extension: &dyn WebGLExtensionWrapper) -> bool {
+        if let WebGLExtensionSpec::Specific(version) = extension.spec() &&
+            self.webgl_version != version
+        {
+            return false;
+        }
+        extension.is_supported(self)
     }
 
     pub(crate) fn get_or_init_extension(
@@ -248,7 +251,7 @@ impl WebGLExtensions {
         let Some(extension) = extensions.get(&name) else {
             return;
         };
-        if extension.is_supported(self) {
+        if self.supports(extension.as_ref()) {
             extension.instance_or_init(cx, ctx, self, rval);
         }
     }
@@ -473,7 +476,6 @@ impl WebGLExtensions {
     /// Returns the formats EXT_color_buffer_float makes color-renderable;
     /// empty unless it is enabled on WebGL 2.
     pub(crate) fn color_buffer_float_formats(&self) -> &'static [u32] {
-        // getExtension ignores WebGLExtensionSpec, so a WebGL 1 context can enable it too.
         if self.webgl_version == WebGLVersion::WebGL2 && self.is_enabled::<EXTColorBufferFloat>() {
             ext::extcolorbufferfloat::COLOR_RENDERABLE_FORMATS
         } else {
@@ -498,3 +500,53 @@ impl WebGLExtensions {
 // Helper structs
 #[derive(Eq, Hash, MallocSizeOf, PartialEq)]
 struct TexFormatType(TexFormat, u32);
+
+#[test]
+fn extension_listing_and_lookup_respect_context_version_and_gpu_privacy() {
+    use style::thread_state::{self, ThreadState};
+
+    thread_state::initialize(ThreadState::SCRIPT);
+    for (version, expected, unavailable) in [
+        (
+            WebGLVersion::WebGL1,
+            "OES_standard_derivatives",
+            "EXT_color_buffer_float",
+        ),
+        (
+            WebGLVersion::WebGL2,
+            "EXT_color_buffer_float",
+            "OES_standard_derivatives",
+        ),
+    ] {
+        let manager =
+            WebGLExtensions::new(version, GlType::Gl, WebGLSLVersion { major: 3, minor: 0 });
+        assert_eq!(manager.init_once(|| None), None);
+        assert!(manager.extensions.borrow().is_empty());
+        assert_eq!(manager.init_once(|| Some(String::new())), Some(()));
+        assert_eq!(
+            manager.init_once(|| panic!("already initialized")),
+            Some(())
+        );
+        let supported = manager.get_supported_extensions();
+        assert!(supported.contains(&expected));
+        assert!(!supported.contains(&unavailable));
+        assert!(!supported.contains(&"WEBGL_debug_renderer_info"));
+        let registered = manager.extensions.borrow();
+        for (name, allowed) in [
+            (expected, true),
+            (unavailable, false),
+            ("WEBGL_debug_renderer_info", false),
+        ] {
+            let extension = &registered[&name.to_uppercase()];
+            assert_eq!(manager.supports(extension.as_ref()), allowed);
+        }
+        assert!(
+            !manager.is_get_parameter_name_enabled(
+                WEBGLDebugRendererInfoConstants::UNMASKED_VENDOR_WEBGL
+            )
+        );
+        assert!(!manager.is_get_parameter_name_enabled(
+            WEBGLDebugRendererInfoConstants::UNMASKED_RENDERER_WEBGL
+        ));
+    }
+}

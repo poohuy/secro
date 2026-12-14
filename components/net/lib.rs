@@ -11,6 +11,7 @@ pub mod cookie_storage;
 mod decoder;
 mod devtools;
 mod disk_cache;
+mod disk_cache_db;
 pub mod embedder;
 pub mod filemanager_thread;
 mod hosts;
@@ -19,10 +20,13 @@ pub mod http_cache;
 pub mod http_loader;
 pub mod image_cache;
 pub mod local_directory_listing;
+mod local_network;
 pub mod protocols;
 pub mod request_interceptor;
 pub mod resource_thread;
 pub mod subresource_integrity;
+#[cfg(not(target_env = "ohos"))]
+pub mod system_resolver;
 #[cfg(feature = "test-util")]
 pub mod test_util;
 mod websocket_loader;

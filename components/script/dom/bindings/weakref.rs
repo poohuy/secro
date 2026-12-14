@@ -30,6 +30,7 @@ impl<T: WeakReferenceable> MutableWeakRef<T> {
     }
 
     /// Set the pointee of a mutable weak reference.
+    #[cfg(feature = "testbinding")]
     pub(crate) fn set(&self, value: Option<&T>) {
         unsafe {
             *self.cell.get() = value.map(WeakRef::new);

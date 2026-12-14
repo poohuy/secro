@@ -6,19 +6,17 @@
 //! <https://html.spec.whatwg.org/multipage/#transferable-objects>. The implementations are here
 //! instead of in script as they need to be passed through the Constellation.
 
-use std::collections::VecDeque;
-
 use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
-use servo_base::id::MessagePortId;
+use servo_base::id::{MessagePortDataId, MessagePortId};
 use strum::EnumIter;
 
-use crate::PortMessageTask;
+use crate::PortToken;
 
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct TransformStreamData {
-    pub readable: (MessagePortId, MessagePortImpl),
-    pub writable: (MessagePortId, MessagePortImpl),
+    pub readable: (MessagePortDataId, MessagePortImpl),
+    pub writable: (MessagePortDataId, MessagePortImpl),
 }
 
 /// All the DOM interfaces that can be transferred.
@@ -59,10 +57,9 @@ pub struct MessagePortImpl {
     state: MessagePortState,
 
     /// <https://html.spec.whatwg.org/multipage/#entangle>
-    entangled_port: Option<MessagePortId>,
-
-    /// <https://html.spec.whatwg.org/multipage/#port-message-queue>
-    message_buffer: Option<VecDeque<PortMessageTask>>,
+    entangled_port: Option<(MessagePortId, PortToken)>,
+    pub delivery_token: PortToken,
+    pub transfer_token: Option<PortToken>,
 
     /// The UUID of this port.
     message_port_id: MessagePortId,
@@ -74,9 +71,18 @@ impl MessagePortImpl {
         MessagePortImpl {
             state: MessagePortState::Disabled(false),
             entangled_port: None,
-            message_buffer: None,
+            delivery_token: PortToken::issue(),
+            transfer_token: None,
             message_port_id: port_id,
         }
+    }
+
+    pub fn can_receive(&self) -> bool {
+        self.transfer_token.is_some() &&
+            matches!(
+                self.state,
+                MessagePortState::Enabled(true) | MessagePortState::Disabled(true)
+            )
     }
 
     /// Get the Id.
@@ -86,17 +92,21 @@ impl MessagePortImpl {
 
     /// Maybe get the Id of the entangled port.
     pub fn entangled_port_id(&self) -> Option<MessagePortId> {
-        self.entangled_port
+        self.entangled_port.map(|(id, _)| id)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#disentangle>
     pub fn disentangle(&mut self) -> Option<MessagePortId> {
-        self.entangled_port.take()
+        self.entangled_port.take().map(|(id, _)| id)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#entangle>
-    pub fn entangle(&mut self, other_id: MessagePortId) {
-        self.entangled_port = Some(other_id);
+    pub fn entangled_address(&self) -> Option<(MessagePortId, PortToken)> {
+        self.entangled_port
+    }
+
+    pub fn entangle(&mut self, other_id: MessagePortId, token: PortToken) {
+        self.entangled_port = Some((other_id, token));
     }
 
     /// Is this port enabled?
@@ -107,78 +117,25 @@ impl MessagePortImpl {
     /// Mark this port as having been shipped.
     /// <https://html.spec.whatwg.org/multipage/#has-been-shipped>
     pub fn set_has_been_shipped(&mut self) {
-        match self.state {
-            MessagePortState::Detached => {
-                panic!("Messageport set_has_been_shipped called in detached state")
-            },
-            MessagePortState::Enabled(_) => self.state = MessagePortState::Enabled(true),
-            MessagePortState::Disabled(_) => self.state = MessagePortState::Disabled(true),
-        }
+        // A transfer creates a new object with an initially disabled queue.
+        self.state = MessagePortState::Disabled(true);
     }
 
-    /// Handle the completion of the transfer,
-    /// this is data received from the constellation.
-    pub fn complete_transfer(&mut self, mut tasks: VecDeque<PortMessageTask>) {
+    pub fn complete_transfer(&mut self) {
         match self.state {
-            MessagePortState::Detached => return,
+            MessagePortState::Detached => {},
             MessagePortState::Enabled(_) => self.state = MessagePortState::Enabled(false),
             MessagePortState::Disabled(_) => self.state = MessagePortState::Disabled(false),
         }
-
-        // Note: these are the tasks that were buffered while the transfer was ongoing,
-        // hence they need to execute first.
-        // The global will call `start` if we are enabled,
-        // which will add tasks on the event-loop to dispatch incoming messages.
-        match self.message_buffer {
-            Some(ref mut incoming_buffer) => {
-                while let Some(task) = tasks.pop_back() {
-                    incoming_buffer.push_front(task);
-                }
-            },
-            None => self.message_buffer = Some(tasks),
-        }
     }
 
-    /// A message was received from our entangled port,
-    /// returns an optional task to be dispatched.
-    pub fn handle_incoming(&mut self, task: PortMessageTask) -> Option<PortMessageTask> {
-        let should_dispatch = match self.state {
-            MessagePortState::Detached => return None,
-            MessagePortState::Enabled(in_transfer) => !in_transfer,
-            MessagePortState::Disabled(_) => false,
+    /// Enable delivery once. If the port is still in transfer, the claim will enable the broker.
+    pub fn start(&mut self) -> bool {
+        let MessagePortState::Disabled(pending) = self.state else {
+            return false;
         };
-
-        if should_dispatch {
-            Some(task)
-        } else {
-            match self.message_buffer {
-                Some(ref mut buffer) => {
-                    buffer.push_back(task);
-                },
-                None => {
-                    let mut queue = VecDeque::new();
-                    queue.push_back(task);
-                    self.message_buffer = Some(queue);
-                },
-            }
-            None
-        }
-    }
-
-    /// <https://html.spec.whatwg.org/multipage/#dom-messageport-start>
-    /// returns an optional queue of tasks that were buffered while the port was disabled.
-    pub fn start(&mut self) -> Option<VecDeque<PortMessageTask>> {
-        match self.state {
-            MessagePortState::Detached => return None,
-            MessagePortState::Enabled(_) => {},
-            MessagePortState::Disabled(in_transfer) => {
-                self.state = MessagePortState::Enabled(in_transfer);
-            },
-        }
-        if let MessagePortState::Enabled(true) = self.state {
-            return None;
-        }
-        self.message_buffer.take()
+        self.state = MessagePortState::Enabled(pending);
+        !pending
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-messageport-close>

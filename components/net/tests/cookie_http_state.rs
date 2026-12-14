@@ -21,9 +21,7 @@ fn run(set_location: &str, set_cookies: &[&str], final_location: &str) -> String
 
     // Get cookies for the test location
     let url = ServoUrl::parse(final_location).unwrap();
-    storage
-        .cookies_for_url(&url, source)
-        .unwrap_or(String::new())
+    storage.cookies_for_url(&url, source).unwrap_or_default()
 }
 
 // Following are all tests extracted from https://github.com/abarth/http-state.git

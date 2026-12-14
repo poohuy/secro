@@ -1163,10 +1163,10 @@ impl WebGLRenderingContext {
         }
     }
 
-    fn get_gl_extensions(&self) -> String {
-        let (sender, receiver) = webgl_channel().unwrap();
-        self.send_command(WebGLCommand::GetExtensions(sender));
-        receiver.recv().unwrap()
+    fn get_gl_extensions(&self) -> Option<String> {
+        let (sender, receiver) = webgl_channel()?;
+        self.send_command_ignored(WebGLCommand::GetExtensions(sender));
+        receiver.recv().ok()
     }
 
     // https://www.khronos.org/registry/webgl/extensions/ANGLE_instanced_arrays/
@@ -2514,14 +2514,31 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             },
             WEBGLDebugRendererInfoConstants::UNMASKED_VENDOR_WEBGL |
             WEBGLDebugRendererInfoConstants::UNMASKED_RENDERER_WEBGL => {
+                if !pref!(gpu_renderer_diagnostics_enabled) {
+                    self.webgl_error(WebGLError::InvalidEnum);
+                    return retval.set(NullValue());
+                }
                 let param = if parameter == WEBGLDebugRendererInfoConstants::UNMASKED_VENDOR_WEBGL {
                     ParameterString::UnmaskedVendor
                 } else {
                     ParameterString::UnmaskedRenderer
                 };
-                let (sender, receiver) = webgl_channel().unwrap();
-                self.send_command(WebGLCommand::GetParameterString(param, sender));
-                receiver.recv().unwrap().to_jsval(cx, retval);
+                let Some((sender, receiver)) = webgl_channel() else {
+                    self.webgl_error(WebGLError::InvalidOperation);
+                    return retval.set(NullValue());
+                };
+                self.send_command_ignored(WebGLCommand::GetParameterString(param, sender));
+                match receiver.recv() {
+                    Ok(Some(value)) => value.to_jsval(cx, retval),
+                    Ok(None) => {
+                        self.webgl_error(WebGLError::InvalidEnum);
+                        retval.set(NullValue());
+                    },
+                    Err(_) => {
+                        self.webgl_error(WebGLError::InvalidOperation);
+                        retval.set(NullValue());
+                    },
+                }
                 return;
             },
             constants::SHADING_LANGUAGE_VERSION => {
@@ -2794,7 +2811,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.14>
     fn GetSupportedExtensions(&self) -> Option<Vec<DOMString>> {
         self.extension_manager
-            .init_once(|| self.get_gl_extensions());
+            .init_once(|| self.get_gl_extensions())?;
         let extensions = self.extension_manager.get_supported_extensions();
         Some(
             extensions
@@ -2811,10 +2828,14 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         name: DOMString,
         rval: MutableHandleObject,
     ) {
-        self.extension_manager
-            .init_once(|| self.get_gl_extensions());
-        self.extension_manager
-            .get_or_init_extension(cx, &name, self, rval);
+        if self
+            .extension_manager
+            .init_once(|| self.get_gl_extensions())
+            .is_some()
+        {
+            self.extension_manager
+                .get_or_init_extension(cx, &name, self, rval);
+        }
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.3>

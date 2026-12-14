@@ -6,6 +6,9 @@
 #![deny(clippy::unwrap_used)]
 #![deny(clippy::panic)]
 
+#[cfg(test)]
+use servo_default_resources as _;
+
 #[macro_use]
 mod tracing;
 
@@ -15,7 +18,9 @@ mod constellation;
 mod constellation_webview;
 mod embedder;
 mod event_loop;
+mod local_network;
 mod logging;
+mod messageport;
 mod pipeline;
 #[cfg(feature = "multiprocess")]
 mod process_manager;

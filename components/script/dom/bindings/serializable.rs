@@ -27,12 +27,14 @@ impl StorageKey {
     }
 }
 
-impl<T> From<StorageKey> for NamespaceIndex<T> {
-    fn from(key: StorageKey) -> NamespaceIndex<T> {
-        NamespaceIndex {
+impl<T> TryFrom<StorageKey> for NamespaceIndex<T> {
+    type Error = ();
+
+    fn try_from(key: StorageKey) -> Result<NamespaceIndex<T>, ()> {
+        Ok(NamespaceIndex {
             namespace_id: PipelineNamespaceId(key.name_space),
-            index: Index::new(key.index).expect("Index must not be zero"),
-        }
+            index: Index::new(key.index).map_err(|_| ())?,
+        })
     }
 }
 

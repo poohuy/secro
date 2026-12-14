@@ -15,15 +15,14 @@ use script_bindings::codegen::GenericBindings::EventHandlerBinding::EventHandler
 use script_bindings::codegen::GenericBindings::WebGPUBinding::{
     GPUAdapterMethods, GPUAdapterWrap, GPUDeviceDescriptor,
 };
-use script_bindings::domstring::TracedDOMString;
 use script_bindings::interfaces::{GlobalScopeHelpers, PromiseHelpers};
 use script_bindings::like::Setlike;
 use script_bindings::reflector::{DomGlobalGeneric, Reflector, reflect_dom_object_with_wrap};
 use script_bindings::routed_promise::RoutedPromiseListener;
 use script_bindings::{DomTypes, cformat};
 use webgpu_traits::{
-    AdapterInfo, DeviceDescriptor, DeviceType, Features, Limits, QueueDescriptor,
-    RequestDeviceError, WebGPU, WebGPUAdapter, WebGPUDeviceResponse, WebGPURequest,
+    DeviceDescriptor, Features, Limits, QueueDescriptor, RequestDeviceError, WebGPU, WebGPUAdapter,
+    WebGPUAdapterInfo, WebGPUDeviceResponse, WebGPURequest,
 };
 
 use crate::dom::bindings::error::Error;
@@ -61,7 +60,6 @@ impl Drop for DroppableGPUAdapter {
 #[dom_struct]
 pub struct GPUAdapter<D: DomTypes> {
     reflector_: Reflector,
-    name: TracedDOMString,
     #[ignore_malloc_size_of = "mozjs"]
     extensions: Heap<*mut JSObject>,
     features: Dom<GPUSupportedFeatures<D>>,
@@ -76,7 +74,6 @@ where
 {
     fn new_inherited(
         channel: WebGPU,
-        name: DOMString,
         features: &GPUSupportedFeatures<D>,
         limits: &GPUSupportedLimits<D>,
         info: &GPUAdapterInfo<D>,
@@ -84,7 +81,6 @@ where
     ) -> Self {
         Self {
             reflector_: Reflector::new(),
-            name: name.traced(),
             extensions: Heap::default(),
             features: Dom::from_ref(features),
             limits: Dom::from_ref(limits),
@@ -98,11 +94,10 @@ where
         cx: &mut js::context::JSContext,
         global: &D::GlobalScope,
         channel: WebGPU,
-        name: DOMString,
         extensions: HandleObject,
         features: Features,
         limits: Limits,
-        info: AdapterInfo,
+        info: WebGPUAdapterInfo,
         adapter: WebGPUAdapter,
     ) -> DomRoot<Self> {
         let features = GPUSupportedFeatures::Constructor(cx, global, None, features).unwrap();
@@ -111,7 +106,7 @@ where
         let dom_root = reflect_dom_object_with_wrap::<D, _, _>(
             cx,
             Box::new(GPUAdapter::new_inherited(
-                channel, name, &features, &limits, &info, adapter,
+                channel, &features, &limits, &info, adapter,
             )),
             global,
             GPUAdapterWrap::<D>,
@@ -124,7 +119,7 @@ where
     fn create_adapter_info(
         cx: &mut js::context::JSContext,
         global: &D::GlobalScope,
-        info: AdapterInfo,
+        info: WebGPUAdapterInfo,
         features: &GPUSupportedFeatures<D>,
     ) -> DomRoot<GPUAdapterInfo<D>> {
         // Step 2. If the vendor is known, set adapterInfo.vendor to the name of adapter’s vendor as
@@ -160,7 +155,7 @@ where
         // adapter as reported by the driver. To preserve privacy, the user agent may instead set
         // adapterInfo.description to the empty string or a reasonable approximation of a
         // description.
-        let description = info.name.clone().into();
+        let description = info.name.into();
 
         // Step 6. If "subgroups" is supported, set subgroupMinSize to the smallest supported
         // subgroup size. Otherwise, set this value to 4.
@@ -174,7 +169,7 @@ where
             };
 
         // Step 8. Set adapterInfo.isFallbackAdapter to adapter.[[fallback]].
-        let is_fallback_adapter = info.device_type == DeviceType::Cpu;
+        let is_fallback_adapter = info.is_fallback_adapter;
 
         // Step 1. Let adapterInfo be a new GPUAdapterInfo.
         GPUAdapterInfo::new(
@@ -214,7 +209,9 @@ where
         // Step 2
         let promise = D::Promise::new_in_realm(cx);
 
-        let callback = promise.callback_promise_dom_manipulation_task_source(self);
+        let Some(callback) = promise.callback_promise_dom_manipulation_task_source(self) else {
+            return promise;
+        };
         let mut required_features = Features::empty();
         for &ext in descriptor.requiredFeatures.iter() {
             if let Some(feature) = gpu_to_wgt_feature(ext) {

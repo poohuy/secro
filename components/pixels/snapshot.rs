@@ -486,6 +486,11 @@ impl SharedSnapshot {
         &(&self.data)[self.byte_range.clone()]
     }
 
+    /// Bytes in the mapped IPC segment, which allocator measurements exclude.
+    pub fn mapped_bytes(&self) -> usize {
+        self.data.mapped_bytes()
+    }
+
     pub fn shared_memory(&self) -> GenericSharedMemory {
         (*self.data).clone()
     }

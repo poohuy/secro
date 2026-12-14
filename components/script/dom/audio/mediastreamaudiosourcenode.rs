@@ -68,7 +68,7 @@ impl MediaStreamAudioSourceNodeMethods<crate::DomTypeHolder> for MediaStreamAudi
             .mediaStream
             .get_tracks()
             .iter()
-            .find(|t| t.ty() == MediaStreamType::Audio)
+            .find(|t| t.ty() == MediaStreamType::Audio && !t.ended())
             .ok_or(Error::InvalidState(Some(
                 "MediaStream has no audio track".into(),
             )))?

@@ -89,3 +89,46 @@ fn test_file_urls_are_potentially_trustworthy() {
 
     assert!(url.origin().is_potentially_trustworthy())
 }
+
+#[test]
+fn history_rewrites_keep_the_document_authority_and_scheme_specific_components() {
+    for (current, target, allowed) in [
+        (
+            "https://shop.example/a#x",
+            "https://shop.example/b?q#f",
+            true,
+        ),
+        ("https://shop.example/", "http://shop.example/", false),
+        ("https://shop.example/", "https://news.example/", false),
+        ("https://shop.example/", "https://shop.example:8443/", false),
+        (
+            "https://user:one@shop.example/",
+            "https://user:two@shop.example/",
+            false,
+        ),
+        ("https://shop.example/", "https://user@shop.example/", false),
+        ("file:///a?q", "file:///a?different#x", true),
+        ("file:///a", "file:///b", false),
+        ("about:blank", "about:blank#x", true),
+        ("about:blank", "about:blank?x", false),
+        ("data:text/plain,x", "data:text/plain,y", false),
+        (
+            "blob:https://shop.example/id",
+            "blob:https://shop.example/id#x",
+            true,
+        ),
+        (
+            "blob:https://shop.example/id",
+            "blob:https://shop.example/id?x",
+            false,
+        ),
+    ] {
+        let current = ServoUrl::parse(current).unwrap();
+        let target = ServoUrl::parse(target).unwrap();
+        assert_eq!(
+            current.can_rewrite_for_history(&target),
+            allowed,
+            "{current} -> {target}"
+        );
+    }
+}

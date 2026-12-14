@@ -562,8 +562,7 @@ where
         descriptor: &GPUComputePipelineDescriptor<D>,
     ) -> <<D as script_bindings::DomTypes>::Promise as script_bindings::interfaces::PromiseHelpers<D>>::StackRoot{
         let promise = D::Promise::new_in_realm(cx);
-        let callback =
-            <D::Promise as PromiseHelpers<D>>::StackRoot::callback_promise_dom_manipulation_task_source(&promise, self);
+        let Some(callback) = <D::Promise as PromiseHelpers<D>>::StackRoot::callback_promise_dom_manipulation_task_source(&promise, self) else { return promise };
         GPUComputePipeline::create(self, descriptor, Some(callback));
         promise
     }
@@ -620,9 +619,9 @@ where
     ) -> Fallible<<<D as script_bindings::DomTypes>::Promise as script_bindings::interfaces::PromiseHelpers<D>>::StackRoot>{
         let desc = self.parse_render_pipeline(descriptor)?;
         let promise = D::Promise::new_in_realm(cx);
-        let callback = <D::Promise as PromiseHelpers<D>>::StackRoot::callback_promise_dom_manipulation_task_source(
+        let Some(callback) = <D::Promise as PromiseHelpers<D>>::StackRoot::callback_promise_dom_manipulation_task_source(
             &promise, self,
-        );
+        ) else { return Ok(promise) };
         GPURenderPipeline::create(self, desc, Some(callback))?;
         Ok(promise)
     }
@@ -673,9 +672,9 @@ where
     /// <https://gpuweb.github.io/gpuweb/#dom-gpudevice-poperrorscope>
     fn PopErrorScope(&self, cx: &mut CurrentRealm<'_>) -> <<D as script_bindings::DomTypes>::Promise as script_bindings::interfaces::PromiseHelpers<D>>::StackRoot{
         let promise = D::Promise::new_in_realm(cx);
-        let callback = <D::Promise as PromiseHelpers<D>>::StackRoot::callback_promise_dom_manipulation_task_source(
+        let Some(callback) = <D::Promise as PromiseHelpers<D>>::StackRoot::callback_promise_dom_manipulation_task_source(
             &promise, self,
-        );
+        ) else { return promise };
         if self
             .droppable
             .channel

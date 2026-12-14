@@ -112,6 +112,70 @@ impl Response {
         )
     }
 
+    pub(crate) fn worker_response(
+        &self,
+        cx: &mut js::realm::CurrentRealm,
+        worker: &crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope,
+    ) -> Option<net_traits::service_worker::WorkerResponse> {
+        use std::sync::atomic::Ordering;
+
+        use crate::dom::bindings::codegen::Bindings::TransformerBinding::Transformer;
+        use crate::dom::stream::transformstream::TransformStream;
+        use crate::dom::stream::transformstreamdefaultcontroller::TransformerType;
+
+        let kind = self.Type();
+        if self.is_unusable() ||
+            !matches!(
+                kind,
+                DOMResponseType::Default | DOMResponseType::Basic | DOMResponseType::Cors
+            )
+        {
+            return None;
+        }
+        let body = if let Some(source) = self.body() {
+            // Lock the original synchronously. Only the private readable end is
+            // accessible to the IPC body producer when its first pull arrives.
+            let global = self.global();
+            let pipe = TransformStream::new_with_proto(cx, &global, None);
+            pipe.set_up(
+                cx,
+                &global,
+                TransformerType::new_from_js_transformer(&Transformer::empty()),
+            )
+            .ok()?;
+            source
+                .pipe_to(cx, &global, &pipe.get_writable(), false, false, false, None)
+                .set_promise_is_handled(cx);
+            Some(
+                ExtractedBody {
+                    stream: pipe.get_readable(),
+                    total_bytes: None,
+                    source: crate::fetch::body::BodySource::Null,
+                    content_type: None,
+                }
+                .into_net_request_body(cx)
+                .0,
+            )
+        } else {
+            None
+        };
+        let activity = worker.event_activity().clone();
+        activity.fetch_add(1, Ordering::AcqRel);
+        let finished = servo_base::generic_channel::GenericCallback::new_once(move |_| {
+            activity.fetch_sub(1, Ordering::AcqRel);
+        })
+        .ok()?;
+        Some(net_traits::service_worker::WorkerResponse {
+            status: self.status.borrow().clone(),
+            headers: self.Headers(cx).get_headers_list(),
+            cors: kind == DOMResponseType::Cors,
+            redirected: self.Redirected(),
+            response_url: self.url.borrow().clone(),
+            body,
+            finished,
+        })
+    }
+
     pub(crate) fn error_stream(&self, cx: &mut js::context::JSContext, error: Error) {
         if let Some(body) = self.fetch_body_stream.get() {
             body.error_native(cx, error);

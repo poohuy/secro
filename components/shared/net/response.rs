@@ -79,19 +79,6 @@ pub enum CacheState {
     Partial,
 }
 
-#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
-pub struct ResponseInit {
-    pub url: ServoUrl,
-    #[serde(
-        deserialize_with = "::hyper_serde::deserialize",
-        serialize_with = "::hyper_serde::serialize"
-    )]
-    pub headers: HeaderMap,
-    pub status_code: u16,
-    pub referrer: Option<ServoUrl>,
-    pub location_url: Option<Result<ServoUrl, String>>,
-}
-
 /// A [Response](https://fetch.spec.whatwg.org/#concept-response) as defined by the Fetch spec
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct Response {
@@ -160,15 +147,6 @@ impl Response {
             request_includes_credentials: true,
             redirect_taint: Default::default(),
         }
-    }
-
-    pub fn from_init(init: ResponseInit, resource_timing_type: ResourceTimingType) -> Response {
-        let mut res = Response::new(init.url, ResourceFetchTiming::new(resource_timing_type));
-        res.location_url = init.location_url;
-        res.headers = init.headers;
-        res.referrer = init.referrer;
-        res.status = HttpStatus::new_raw(init.status_code, vec![]);
-        res
     }
 
     pub fn network_error(e: NetworkError) -> Response {
@@ -272,8 +250,8 @@ impl Response {
                     .iter()
                     .filter(|(name, _)| {
                         let name = name.as_str();
-                        !name.eq_ignore_ascii_case("set-cookie") &&
-                            !name.eq_ignore_ascii_case("set-cookie2")
+                        !name.eq_ignore_ascii_case("set-cookie")
+                            && !name.eq_ignore_ascii_case("set-cookie2")
                     })
                     .map(|(n, v)| (n.clone(), v.clone()))
                     .collect();
@@ -285,17 +263,17 @@ impl Response {
                     .iter()
                     .filter(|(name, _)| {
                         let name = name.as_str();
-                        if name.eq_ignore_ascii_case("cache-control") ||
-                            name.eq_ignore_ascii_case("content-language") ||
-                            name.eq_ignore_ascii_case("content-length") ||
-                            name.eq_ignore_ascii_case("content-type") ||
-                            name.eq_ignore_ascii_case("expires") ||
-                            name.eq_ignore_ascii_case("last-modified") ||
-                            name.eq_ignore_ascii_case("pragma")
+                        if name.eq_ignore_ascii_case("cache-control")
+                            || name.eq_ignore_ascii_case("content-language")
+                            || name.eq_ignore_ascii_case("content-length")
+                            || name.eq_ignore_ascii_case("content-type")
+                            || name.eq_ignore_ascii_case("expires")
+                            || name.eq_ignore_ascii_case("last-modified")
+                            || name.eq_ignore_ascii_case("pragma")
                         {
                             true
-                        } else if name.eq_ignore_ascii_case("set-cookie") ||
-                            name.eq_ignore_ascii_case("set-cookie2")
+                        } else if name.eq_ignore_ascii_case("set-cookie")
+                            || name.eq_ignore_ascii_case("set-cookie2")
                         {
                             false
                         } else {

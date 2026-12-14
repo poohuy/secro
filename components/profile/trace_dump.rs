@@ -47,23 +47,30 @@ impl TraceDump {
         category: &(ProfilerCategory, Option<TimerMetadata>),
         start_time: CrossProcessInstant,
         end_time: CrossProcessInstant,
-    ) {
+    ) -> io::Result<()> {
         let entry = TraceEntry {
             category: category.0,
             metadata: category.1.clone(),
             start_time: (start_time - CrossProcessInstant::epoch()).whole_nanoseconds() as u64,
             end_time: (end_time - CrossProcessInstant::epoch()).whole_nanoseconds() as u64,
         };
-        serde_json::to_writer(&mut self.file, &entry).unwrap();
-        writeln!(&mut self.file, ",").unwrap();
+        write_entry(&mut self.file, &entry)
     }
+}
+
+fn write_entry(mut output: impl Write, entry: &TraceEntry) -> io::Result<()> {
+    // The HTML parser sees this text before it is interpreted as JavaScript.
+    let json = serde_json::to_string(entry)?;
+    writeln!(output, "{},", json.replace('<', r"\u003c"))
 }
 
 impl Drop for TraceDump {
     /// Write the epilogue of the trace dump HTML file out to disk on
     /// destruction.
     fn drop(&mut self) {
-        write_epilogue(&mut self.file).unwrap();
+        if let Err(error) = write_epilogue(&mut self.file) {
+            log::warn!("Could not finish the profiling trace: {:?}", error.kind());
+        }
     }
 }
 
@@ -77,4 +84,39 @@ fn write_epilogue(file: &mut fs::File) -> io::Result<()> {
     writeln!(file, "{}", include_str!("./trace-dump-epilogue-1.html"))?;
     writeln!(file, "{}", include_str!("./trace-dump.js"))?;
     writeln!(file, "{}", include_str!("./trace-dump-epilogue-2.html"))
+}
+
+#[cfg(test)]
+mod tests {
+    use profile_traits::time::{TimerMetadataFrameType, TimerMetadataReflowType};
+
+    use super::*;
+
+    #[test]
+    fn embedded_trace_round_trips_labels_as_data_and_returns_write_errors() {
+        let label = "frame <layout> & graphics 🖼";
+        let entry = TraceEntry {
+            category: ProfilerCategory::Painting,
+            metadata: Some(TimerMetadata {
+                url: label.to_owned(),
+                iframe: TimerMetadataFrameType::RootWindow,
+                incremental: TimerMetadataReflowType::FirstReflow,
+            }),
+            start_time: 1,
+            end_time: 2,
+        };
+        let mut output = Vec::new();
+        write_entry(&mut output, &entry).unwrap();
+        let json = std::str::from_utf8(&output)
+            .unwrap()
+            .strip_suffix(",\n")
+            .unwrap();
+        assert!(!json.contains('<'));
+        let parsed: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed["metadata"]["url"], label);
+        assert_eq!(
+            write_entry(&mut [][..], &entry).unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
+    }
 }

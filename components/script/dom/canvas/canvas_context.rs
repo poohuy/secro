@@ -70,8 +70,10 @@ impl From<&HTMLCanvasElementOrOffscreenCanvas> for RootedHTMLCanvasElementOrOffs
 }
 
 pub(crate) trait CanvasContext {
+    #[cfg(any(feature = "webgl", feature = "webgpu"))]
     type ID;
 
+    #[cfg(any(feature = "webgl", feature = "webgpu"))]
     fn context_id(&self) -> Self::ID;
 
     fn canvas(&self) -> Option<RootedHTMLCanvasElementOrOffscreenCanvas>;
@@ -197,8 +199,10 @@ impl RenderingContext {
 }
 
 impl CanvasContext for RenderingContext {
+    #[cfg(any(feature = "webgl", feature = "webgpu"))]
     type ID = ();
 
+    #[cfg(any(feature = "webgl", feature = "webgpu"))]
     fn context_id(&self) -> Self::ID {}
 
     fn canvas(&self) -> Option<RootedHTMLCanvasElementOrOffscreenCanvas> {
@@ -351,8 +355,10 @@ pub(crate) enum OffscreenRenderingContext {
 }
 
 impl CanvasContext for OffscreenRenderingContext {
+    #[cfg(any(feature = "webgl", feature = "webgpu"))]
     type ID = ();
 
+    #[cfg(any(feature = "webgl", feature = "webgpu"))]
     fn context_id(&self) -> Self::ID {}
 
     fn canvas(&self) -> Option<RootedHTMLCanvasElementOrOffscreenCanvas> {

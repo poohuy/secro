@@ -11,10 +11,9 @@ use app_units::Au;
 use bitflags::bitflags;
 use euclid::Rect;
 use layout_api::{
-    ARIA_ROLE_TO_ACCESSKIT_ROLE, AccessibilityDamage, BoxAreaType, LayoutElement, LayoutNode,
-    LayoutNodeType, SUPPORTED_ARIA_ROLES,
+    ARIA_ROLE_TO_ACCESSKIT_ROLE, AccessibilityDamage, BoxAreaType, LayoutElement,
+    LayoutElementType, LayoutNode, LayoutNodeType, SUPPORTED_ARIA_ROLES,
 };
-use log::trace;
 use num_traits::ToPrimitive;
 use rustc_hash::{FxHashMap, FxHashSet};
 use script::layout_dom::{ServoLayoutElement, ServoLayoutNode};
@@ -253,8 +252,8 @@ impl AccessibilityNode {
         // Iterate over existing children and DOM children while they match. No action is necessary
         // for these nodes.
         let mut unchanged_count = 0usize;
-        while let Some(&old_id) = old_child_ids.peek() &&
-            let Some(dom_child) = remaining_dom_children.peek()
+        while let Some(&old_id) = old_child_ids.peek()
+            && let Some(dom_child) = remaining_dom_children.peek()
         {
             if tree.existing_id_for_opaque(dom_child.opaque()) == Some(*old_id) {
                 update.insert_dom_node(*old_id, *dom_child);
@@ -350,15 +349,25 @@ impl AccessibilityNode {
         let html_element_role = HTML_ELEMENT_ROLE_MAPPINGS.get(&local_name).cloned();
 
         match local_name {
+            local_name!("input")
+                if element.type_id()
+                    == Some(LayoutNodeType::Element(LayoutElementType::HTMLInputElement))
+                    && element
+                        .attribute(&ns!(), &local_name!("type"))
+                        .is_some_and(|kind| kind.eq_ignore_ascii_case("password")) =>
+            {
+                // Platform accessibility APIs need the secure-field role even if the page sets role.
+                local_damage.insert(self.set_role(None, Role::PasswordInput));
+            },
             local_name!("a") => {
                 local_damage.insert(self.set_properties_from_anchor_element(element, aria_role));
             },
-            local_name!("h1") |
-            local_name!("h2") |
-            local_name!("h3") |
-            local_name!("h4") |
-            local_name!("h5") |
-            local_name!("h6") => {
+            local_name!("h1")
+            | local_name!("h2")
+            | local_name!("h3")
+            | local_name!("h4")
+            | local_name!("h5")
+            | local_name!("h6") => {
                 local_damage
                     .insert(self.set_properties_from_heading_element(local_name, aria_role));
             },
@@ -368,9 +377,11 @@ impl AccessibilityNode {
             )),
         }
 
-        if NAME_FROM_AUTHOR_ROLES.contains(&self.role()) {
-            local_damage.insert(self.set_name_from_author(name_from_author(element).as_deref()));
-        }
+        let author_name = NAME_FROM_AUTHOR_ROLES
+            .contains(&self.role())
+            .then(|| name_from_author(element))
+            .flatten();
+        local_damage.insert(self.set_name_from_author(author_name.as_deref()));
 
         local_damage
     }
@@ -387,6 +398,8 @@ impl AccessibilityNode {
 
             if self.role() == Role::Link {
                 self.set_url(href);
+            } else {
+                self.clear_url();
             }
 
             // Even if the role was overridden, the element is still intrinsically clickable
@@ -461,8 +474,8 @@ impl AccessibilityNode {
             return local_damage;
         }
 
-        if let Some(dom_element) = dom_node.as_element() &&
-            dom_element.style_data().is_some()
+        if let Some(dom_element) = dom_node.as_element()
+            && dom_element.style_data().is_some()
         {
             let data = dom_element.element_data();
             let style = data.styles.primary();
@@ -473,17 +486,10 @@ impl AccessibilityNode {
                 local_damage.insert(self.clear_hidden());
             }
         } else if dom_node.is_text_node() {
-            if let Some(layout_data) = dom_node.layout_data() &&
-                let Some(rendered_text) = layout_data.rendered_text(RangeAny::new(None, None)) &&
-                !rendered_text.is_empty()
-            {
-                trace!("node text content = {rendered_text:?}");
-                // FIXME: this should take into account editing selection units (grapheme clusters?)
-                local_damage.insert(self.set_value(rendered_text.as_str()));
-                local_damage.insert(self.clear_hidden());
-            } else {
-                local_damage.insert(self.set_hidden());
-            };
+            let text = dom_node
+                .layout_data()
+                .and_then(|data| data.rendered_text(RangeAny::new(None, None)));
+            local_damage.insert(self.update_text_run(text.as_deref()));
 
             return local_damage;
         }
@@ -544,9 +550,9 @@ impl AccessibilityNode {
 
         update.counters.nodes_updated_from_tree += 1;
 
-        if local_damage.contains(LocalAccessibilityDamage::SubtreeChanged) ||
-            local_damage.contains(LocalAccessibilityDamage::RoleChanged) ||
-            local_damage.contains(LocalAccessibilityDamage::LabelCleared)
+        if local_damage.contains(LocalAccessibilityDamage::SubtreeChanged)
+            || local_damage.contains(LocalAccessibilityDamage::RoleChanged)
+            || local_damage.contains(LocalAccessibilityDamage::LabelCleared)
         {
             new_damage
                 .insert(self.set_name_from_contents(self.label_from_descendants().as_deref()));
@@ -556,8 +562,8 @@ impl AccessibilityNode {
     }
 
     fn label_from_descendants(&self) -> Option<String> {
-        if !NAME_FROM_CONTENTS_ROLES.contains(&self.role()) ||
-            self.flags.contains(Flags::GotNameFromAuthor)
+        if !NAME_FROM_CONTENTS_ROLES.contains(&self.role())
+            || self.flags.contains(Flags::GotNameFromAuthor)
         {
             return None;
         }
@@ -721,10 +727,6 @@ impl AccessibilityNode {
         }
     }
 
-    fn label(&self) -> Option<&str> {
-        self.accesskit_node.label()
-    }
-
     fn set_label(&mut self, label: &str) -> LocalAccessibilityDamage {
         if Some(label) == self.accesskit_node.label() {
             return LocalAccessibilityDamage::empty();
@@ -741,10 +743,6 @@ impl AccessibilityNode {
         self.accesskit_node.clear_label();
         self.dirty_state |= DirtyState::Updated;
         LocalAccessibilityDamage::TextChanged
-    }
-
-    fn html_tag(&self) -> Option<&str> {
-        self.accesskit_node.html_tag()
     }
 
     fn set_html_tag(&mut self, html_tag: &str) {
@@ -775,13 +773,22 @@ impl AccessibilityNode {
         self.accesskit_node.value()
     }
 
-    fn set_value(&mut self, value: &str) -> LocalAccessibilityDamage {
-        if Some(value) == self.accesskit_node.value() {
-            return LocalAccessibilityDamage::empty();
+    fn update_text_run(&mut self, text: Option<&str>) -> LocalAccessibilityDamage {
+        let text = text.filter(|text| !text.is_empty());
+        let mut damage = if text.is_some() {
+            self.clear_hidden()
+        } else {
+            self.set_hidden()
+        };
+        if self.value() != text {
+            match text {
+                Some(text) => self.accesskit_node.set_value(text),
+                None => self.accesskit_node.clear_value(),
+            }
+            self.dirty_state |= DirtyState::Updated;
+            damage.insert(LocalAccessibilityDamage::TextChanged);
         }
-        self.accesskit_node.set_value(value);
-        self.dirty_state |= DirtyState::Updated;
-        LocalAccessibilityDamage::TextChanged
+        damage
     }
 
     fn is_hidden(&self) -> bool {
@@ -856,8 +863,8 @@ impl AccessibilityNode {
     }
 
     fn set_url(&mut self, url: &str) {
-        if let Some(existing_url) = self.accesskit_node.url() &&
-            existing_url == url
+        if let Some(existing_url) = self.accesskit_node.url()
+            && existing_url == url
         {
             return;
         }
@@ -942,32 +949,6 @@ impl Debug for AccessibilityNode {
         }
         write!(f, "{:?}: {:?}", self.id, self.role())?;
 
-        let write_truncated = |f: &mut std::fmt::Formatter<'_>, value: &str| {
-            let mut truncated = value.to_string();
-            truncated.truncate(30);
-            let ellipsis = if truncated.len() < value.len() {
-                "…"
-            } else {
-                ""
-            };
-            let truncated = truncated.replace("\n", "↵");
-            write!(f, "\"{truncated}{ellipsis}\"")
-        };
-
-        if let Some(value) = self.value() {
-            write!(f, " ")?;
-            write_truncated(f, value)?;
-        }
-        if let Some(html_tag) = self.html_tag() {
-            write!(f, " (html_tag: {html_tag:?})")?;
-        }
-        if let Some(html_id) = self.accesskit_node.html_id() {
-            write!(f, " (html_id: {html_id:?})")?;
-        }
-        if let Some(label) = self.label() {
-            write!(f, "\nlabel: ")?;
-            write_truncated(f, label)?;
-        }
         if let Some(bounds) = self.bounds() {
             write!(f, "\nbounds: {bounds:?}")?;
         }
@@ -1163,6 +1144,7 @@ static NAME_FROM_AUTHOR_ROLES: LazyLock<FxHashSet<Role>> = LazyLock::new(|| {
         (Role::Link),
         (Role::Main),
         (Role::Navigation),
+        (Role::PasswordInput),
         (Role::Region),
         (Role::Term),
         (Role::Time),
@@ -1170,3 +1152,50 @@ static NAME_FROM_AUTHOR_ROLES: LazyLock<FxHashSet<Role>> = LazyLock::new(|| {
     .into_iter()
     .collect()
 });
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+
+    #[test]
+    fn text_run_clears_removed_text_and_keeps_diagnostics_structural() {
+        let mut node = AccessibilityNode::new_with_role(NodeId(7), Role::TextRun);
+        let text = "private field 🟢 ".repeat(5);
+        assert!(
+            node.set_name_from_author(Some("sample-label"))
+                .contains(LocalAccessibilityDamage::TextChanged)
+        );
+        node.set_html_tag("sample-tag");
+        node.set_html_id("sample-id");
+        node.set_url("https://example.test/sample");
+        assert!(
+            node.update_text_run(Some(&text))
+                .contains(LocalAccessibilityDamage::TextChanged)
+        );
+        assert_eq!(node.value(), Some(text.as_str()));
+        assert!(node.update_text_run(Some(&text)).is_empty());
+        let debug = format!("{node:?}");
+        assert!(debug.contains("TextRun"));
+        for private in [
+            "private field",
+            "sample-label",
+            "sample-id",
+            "sample-tag",
+            "example.test",
+        ] {
+            assert!(!debug.contains(private));
+        }
+        assert!(
+            node.update_text_run(Some(""))
+                .contains(LocalAccessibilityDamage::TextChanged)
+        );
+        assert!(node.is_hidden());
+        assert_eq!(node.value(), None);
+        assert!(node.update_text_run(None).is_empty());
+        assert!(node.update_text_run(Some("new")).contains(
+            LocalAccessibilityDamage::TextChanged | LocalAccessibilityDamage::VisibilityChanged
+        ));
+        assert_eq!(node.value(), Some("new"));
+        assert!(!node.is_hidden());
+    }
+}

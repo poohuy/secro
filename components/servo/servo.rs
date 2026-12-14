@@ -13,18 +13,6 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 pub use embedder_traits::*;
 use env_logger::Builder as EnvLoggerBuilder;
 use fonts::{SystemFontService, SystemFontServiceProxy};
-#[cfg(all(
-    feature = "multiprocess",
-    not(target_os = "windows"),
-    not(target_os = "ios"),
-    not(target_os = "android"),
-    not(target_arch = "arm"),
-    not(target_arch = "aarch64"),
-    not(target_arch = "riscv32"),
-    not(target_arch = "riscv64"),
-    not(target_env = "ohos"),
-))]
-use gaol::sandbox::{ChildSandbox, ChildSandboxMethods};
 #[cfg(feature = "multiprocess")]
 use ipc_channel::ipc::{self, IpcSender};
 use layout::LayoutFactoryImpl;
@@ -36,10 +24,10 @@ use net::embedder::NetToEmbedderMsg;
 #[cfg(feature = "multiprocess")]
 use net::image_cache::ImageCacheFactoryImpl;
 use net::protocols::ProtocolRegistry;
-use net::resource_thread::new_resource_threads;
+use net::resource_thread::new_browser_resource_threads;
+use net_traits::BrowserResourceThreads;
 #[cfg(feature = "multiprocess")]
 use net_traits::FetchThread;
-use net_traits::ResourceThreads;
 use paint::{InitialPaintState, Paint};
 pub use paint_api::rendering_context::RenderingContext;
 use paint_api::{CrossProcessPaintApi, PaintMessage, PaintProxy};
@@ -68,18 +56,6 @@ use servo_config::prefs::{PrefValue, Preferences};
 use servo_config::{opts, pref, prefs};
 #[cfg(feature = "multiprocess")]
 use servo_constellation::UnprivilegedContent;
-#[cfg(all(
-    feature = "multiprocess",
-    not(target_os = "windows"),
-    not(target_os = "ios"),
-    not(target_os = "android"),
-    not(target_arch = "arm"),
-    not(target_arch = "aarch64"),
-    not(target_arch = "riscv32"),
-    not(target_arch = "riscv64"),
-    not(target_env = "ohos"),
-))]
-use servo_constellation::content_process_sandbox_profile;
 use servo_constellation::{
     Constellation, ConstellationToEmbedderMsg, FromEmbedderLogger, InitialConstellationState,
 };
@@ -101,7 +77,6 @@ use style::global_style_data::StyleThreadPool;
 #[cfg(feature = "webxr")]
 use webxr::WebXrRegistry;
 
-use crate::clipboard_delegate::StringRequest;
 #[cfg(feature = "gamepad")]
 use crate::gamepad_delegate::{GamepadHapticEffectRequest, GamepadHapticEffectRequestType};
 use crate::geolocation_delegate::{PositionRequest, PositionWatch};
@@ -159,20 +134,10 @@ mod media_platform {
     }
 }
 
-#[cfg(target_env = "ohos")]
-mod media_platform {
-    use servo_media_ohos::OhosBackend;
-
-    use super::ServoMedia;
-    pub fn init() {
-        ServoMedia::init::<OhosBackend>();
-    }
-}
-
-#[cfg(all(
-    not(target_env = "ohos"),
-    not(all(feature = "media-gstreamer", not(target_os = "android")))
-))]
+#[cfg(not(all(
+    feature = "media-gstreamer",
+    not(any(target_os = "android", target_env = "ohos"))
+)))]
 mod media_platform {
     use super::ServoMedia;
     pub fn init() {
@@ -299,12 +264,28 @@ struct ServoInner {
     geolocation_watches: RefCell<FxHashMap<PipelineId, Vec<GeolocationWatchId>>>,
 }
 
+enum EmbedderMessageTarget {
+    WebView(WebView),
+    ClosedWebView,
+    Engine,
+}
+
 impl ServoInner {
     fn get_webview_handle(&self, id: WebViewId) -> Option<WebView> {
         self.webviews
             .borrow()
             .get(&id)
             .and_then(WebView::from_weak_handle)
+    }
+
+    fn message_target(&self, id: Option<WebViewId>) -> EmbedderMessageTarget {
+        match id {
+            None => EmbedderMessageTarget::Engine,
+            Some(id) => match self.get_webview_handle(id) {
+                Some(view) => EmbedderMessageTarget::WebView(view),
+                None => EmbedderMessageTarget::ClosedWebView,
+            },
+        }
     }
 
     /// Forget a geolocation watch, returning whether we were still tracking it.
@@ -469,45 +450,38 @@ impl ServoInner {
 
     fn handle_net_embedder_message(&self, message: NetToEmbedderMsg) {
         match message {
-            NetToEmbedderMsg::SelectFiles(control_id, file_picker_request, response_sender) => {
-                if file_picker_request.accept_current_paths_for_testing {
-                    let _ = response_sender.send(Some(file_picker_request.current_paths));
-                    return;
-                }
-                if let Some(webview) = self.get_webview_handle(control_id.webview_id) {
-                    webview.delegate().show_embedder_control(
-                        webview,
-                        EmbedderControl::FilePicker(FilePicker {
-                            id: control_id,
-                            file_picker_request,
-                            response_sender: Some(response_sender),
-                        }),
-                    );
-                }
+            NetToEmbedderMsg::LocalNetworkAccess(access, reply) => {
+                self.constellation_proxy
+                    .send(EmbedderToConstellationMessage::CheckLocalNetwork(
+                        access, reply,
+                    ));
+            },
+            NetToEmbedderMsg::SelectFiles(id, token, origin, reply) => {
+                self.constellation_proxy
+                    .send(EmbedderToConstellationMessage::ConfirmFilePicker(
+                        id, origin, token, reply,
+                    ));
             },
             NetToEmbedderMsg::WebResourceRequested(
                 webview_id,
                 web_resource_request,
                 response_sender,
             ) => {
-                if let Some(webview) =
-                    webview_id.and_then(|webview_id| self.get_webview_handle(webview_id))
-                {
-                    let web_resource_load = WebResourceLoad::new(
-                        web_resource_request,
-                        response_sender,
-                        self.servo_errors.sender(),
-                    );
-                    webview
-                        .delegate()
-                        .load_web_resource(webview, web_resource_load);
-                } else {
-                    let web_resource_load = WebResourceLoad::new(
-                        web_resource_request,
-                        response_sender,
-                        self.servo_errors.sender(),
-                    );
-                    self.delegate.borrow().load_web_resource(web_resource_load);
+                let load = WebResourceLoad::new(
+                    web_resource_request,
+                    response_sender,
+                    self.servo_errors.sender(),
+                );
+                match self.message_target(webview_id) {
+                    EmbedderMessageTarget::WebView(view) => {
+                        view.delegate().load_web_resource(view, load)
+                    },
+                    EmbedderMessageTarget::Engine => self.delegate.borrow().load_web_resource(load),
+                    EmbedderMessageTarget::ClosedWebView => {
+                        // No delegate remains to decide this pending request. Its receiver may
+                        // already have gone away during cancellation.
+                        let _ = load.responder.send(WebResourceResponseMsg::CancelLoad);
+                    },
                 }
             },
             NetToEmbedderMsg::RequestAuthentication(
@@ -536,7 +510,15 @@ impl ServoInner {
             },
             NetToEmbedderMsg::EmbedderCookieOperationResponse(operation_id) => {
                 self.site_data_manager
-                    .handle_cookie_response(operation_id, CookieOperationResponse::Done);
+                    .handle_cookie_response(operation_id, CookieOperationResponse::Done(Ok(())));
+            },
+            NetToEmbedderMsg::EmbedderCookiesCleared(operation_id, result) => {
+                self.site_data_manager
+                    .handle_cookie_response(operation_id, CookieOperationResponse::Done(result));
+            },
+            NetToEmbedderMsg::CookieOperationFailed(id, error) => {
+                self.site_data_manager
+                    .handle_cookie_response(id, CookieOperationResponse::Failed(error));
             },
         }
     }
@@ -546,11 +528,6 @@ impl ServoInner {
             EmbedderMsg::Status(webview_id, status_text) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.set_status_text(status_text);
-                }
-            },
-            EmbedderMsg::ChangePageTitle(webview_id, title) => {
-                if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview.set_page_title(title);
                 }
             },
             EmbedderMsg::MoveTo(webview_id, position) => {
@@ -632,31 +609,9 @@ impl ServoInner {
                     }
                 }
             },
-            EmbedderMsg::ClearClipboard(webview_id) => {
-                if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview.clipboard_delegate().clear(webview);
-                }
-            },
-            EmbedderMsg::GetClipboardText(webview_id, result_sender) => {
-                if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview
-                        .clipboard_delegate()
-                        .get_text(webview, StringRequest::from(result_sender));
-                }
-            },
-            EmbedderMsg::SetClipboardText(webview_id, string) => {
-                if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview.clipboard_delegate().set_text(webview, string);
-                }
-            },
             EmbedderMsg::SetCursor(webview_id, cursor) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.set_cursor(cursor);
-                }
-            },
-            EmbedderMsg::SetFavicon(webview_id, image) => {
-                if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview.set_favicon(image);
                 }
             },
             EmbedderMsg::NotifyLoadStatusChanged(webview_id, load_status) => {
@@ -680,9 +635,25 @@ impl ServoInner {
                 }
             },
             EmbedderMsg::PromptPermission(webview_id, requested_feature, response_sender) => {
+                if matches!(
+                    requested_feature,
+                    embedder_traits::PermissionFeature::Notifications
+                        | embedder_traits::PermissionFeature::PersistentStorage
+                        | embedder_traits::PermissionFeature::LocalNetwork
+                        | embedder_traits::PermissionFeature::ClipboardRead
+                        | embedder_traits::PermissionFeature::ClipboardWrite
+                        | embedder_traits::PermissionFeature::Camera
+                        | embedder_traits::PermissionFeature::Microphone
+                        | embedder_traits::PermissionFeature::CameraAndMicrophone
+                ) {
+                    let _ = response_sender.send(AllowOrDeny::Deny);
+                    return;
+                }
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     let permission_request = PermissionRequest {
+                        local_network_target: None,
                         requested_feature,
+                        requesting_origin: None,
                         allow_deny_request: AllowOrDenyRequest::new(
                             response_sender,
                             AllowOrDeny::Deny,
@@ -695,9 +666,24 @@ impl ServoInner {
                 }
             },
             EmbedderMsg::RequestPermission(webview_id, requested_feature, callback) => {
+                if matches!(
+                    requested_feature,
+                    embedder_traits::PermissionFeature::Notifications
+                        | embedder_traits::PermissionFeature::LocalNetwork
+                        | embedder_traits::PermissionFeature::ClipboardRead
+                        | embedder_traits::PermissionFeature::ClipboardWrite
+                        | embedder_traits::PermissionFeature::Camera
+                        | embedder_traits::PermissionFeature::Microphone
+                        | embedder_traits::PermissionFeature::CameraAndMicrophone
+                ) {
+                    let _ = callback.send(AllowOrDeny::Deny);
+                    return;
+                }
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     let permission_request = PermissionRequest {
+                        local_network_target: None,
                         requested_feature,
+                        requesting_origin: None,
                         allow_deny_request: AllowOrDenyRequest::new_from_callback(
                             callback,
                             AllowOrDeny::Deny,
@@ -707,6 +693,8 @@ impl ServoInner {
                     webview
                         .delegate()
                         .request_permission(webview, permission_request);
+                } else {
+                    let _ = callback.send(AllowOrDeny::Deny);
                 }
             },
             EmbedderMsg::RequestGeolocationPosition(webview_id, options, result_sender) => {
@@ -743,14 +731,21 @@ impl ServoInner {
                     .borrow()
                     .notify_error(ServoError::DevtoolsFailedToStart),
             },
-            EmbedderMsg::RequestDevtoolsConnection(response_sender) => {
-                self.delegate
-                    .borrow()
-                    .request_devtools_connection(AllowOrDenyRequest::new(
+            EmbedderMsg::RequestDevtoolsConnection(id, peer, response_sender) => {
+                self.delegate.borrow().show_devtools_connection_prompt(
+                    id,
+                    peer,
+                    AllowOrDenyRequest::new(
                         response_sender,
                         AllowOrDeny::Deny,
                         self.servo_errors.sender(),
-                    ));
+                    ),
+                );
+            },
+            EmbedderMsg::DismissDevtoolsConnection(id) => {
+                self.delegate
+                    .borrow()
+                    .dismiss_devtools_connection_prompt(id);
             },
             #[cfg(feature = "gamepad")]
             EmbedderMsg::PlayGamepadHapticEffect(
@@ -792,17 +787,25 @@ impl ServoInner {
                 }
             },
             EmbedderMsg::ShowNotification(webview_id, notification) => {
-                match webview_id.and_then(|webview_id| self.get_webview_handle(webview_id)) {
-                    Some(webview) => webview.delegate().show_notification(webview, notification),
-                    None => self.delegate.borrow().show_notification(notification),
+                match self.message_target(webview_id) {
+                    EmbedderMessageTarget::WebView(webview) => {
+                        webview.delegate().show_notification(webview, notification)
+                    },
+                    EmbedderMessageTarget::Engine => {
+                        self.delegate.borrow().show_notification(notification)
+                    },
+                    EmbedderMessageTarget::ClosedWebView => {},
                 }
             },
             EmbedderMsg::ShowConsoleApiMessage(webview_id, level, message) => {
-                match webview_id.and_then(|webview_id| self.get_webview_handle(webview_id)) {
-                    Some(webview) => webview
+                match self.message_target(webview_id) {
+                    EmbedderMessageTarget::WebView(webview) => webview
                         .delegate()
                         .show_console_message(webview, level, message),
-                    None => self.delegate.borrow().show_console_message(level, message),
+                    EmbedderMessageTarget::Engine => {
+                        self.delegate.borrow().show_console_message(level, message)
+                    },
+                    EmbedderMessageTarget::ClosedWebView => {},
                 }
             },
             EmbedderMsg::ShowEmbedderControl(control_id, rect, embedder_control_request) => {
@@ -878,6 +881,143 @@ impl ServoInner {
 
     fn handle_constellation_embedder_message(&self, message: ConstellationToEmbedderMsg) {
         match message {
+            ConstellationToEmbedderMsg::PromptDocumentPermission(
+                id,
+                origin,
+                feature,
+                pending,
+                reply,
+            ) => {
+                if let Some(webview) = self
+                    .get_webview_handle(id)
+                    .filter(|v| v.track_document_permission(&pending))
+                {
+                    let allow_deny_request = AllowOrDenyRequest::foreground_permission(
+                        pending,
+                        reply,
+                        self.servo_errors.sender(),
+                    );
+                    webview.delegate().request_permission(
+                        webview,
+                        PermissionRequest {
+                            local_network_target: None,
+                            requested_feature: feature,
+                            requesting_origin: Some(origin),
+                            allow_deny_request,
+                        },
+                    );
+                } else {
+                    pending.store(false, std::sync::atomic::Ordering::Release);
+                }
+            },
+            ConstellationToEmbedderMsg::PromptLocalNetwork(
+                id,
+                token,
+                origin,
+                target,
+                proxy_dns,
+            ) => {
+                let request = PermissionRequest {
+                    requested_feature: embedder_traits::PermissionFeature::LocalNetwork,
+                    requesting_origin: Some(origin),
+                    local_network_target: Some((target, proxy_dns)),
+                    allow_deny_request: AllowOrDenyRequest::local_network(
+                        id,
+                        token,
+                        self.constellation_proxy.clone(),
+                        self.servo_errors.sender(),
+                    ),
+                };
+                if let Some(webview) = self.get_webview_handle(id) {
+                    webview.delegate().request_permission(webview, request);
+                }
+            },
+            ConstellationToEmbedderMsg::PromptClipboard(id, token, origin, requested_feature) => {
+                let request = PermissionRequest {
+                    local_network_target: None,
+                    requested_feature,
+                    requesting_origin: Some(origin),
+                    allow_deny_request: AllowOrDenyRequest::clipboard(
+                        id,
+                        token,
+                        self.constellation_proxy.clone(),
+                        self.servo_errors.sender(),
+                    ),
+                };
+                if let Some(webview) = self.get_webview_handle(id).filter(|view| view.focused()) {
+                    webview.delegate().request_permission(webview, request);
+                }
+            },
+            ConstellationToEmbedderMsg::EditClipboard(id, epoch, edit) => {
+                let Some(view) = self
+                    .get_webview_handle(id)
+                    .filter(|v| v.focused() && epoch.load(std::sync::atomic::Ordering::Acquire))
+                else {
+                    return edit.deny();
+                };
+                match edit {
+                    embedder_traits::ClipboardEdit::Read(callback) => {
+                        view.clipboard_delegate().get_text(
+                            view,
+                            crate::clipboard_delegate::StringRequest::editing(callback, epoch),
+                        )
+                    },
+                    embedder_traits::ClipboardEdit::Write(text) => {
+                        view.clipboard_delegate().set_text(view, text)
+                    },
+                    embedder_traits::ClipboardEdit::Clear => view.clipboard_delegate().clear(view),
+                }
+            },
+            ConstellationToEmbedderMsg::AccessClipboardText(id, epoch, request) => {
+                let Some(webview) = self.get_webview_handle(id).filter(|view| {
+                    view.focused() && epoch.load(std::sync::atomic::Ordering::Acquire)
+                }) else {
+                    return request.deny();
+                };
+                match request {
+                    embedder_traits::ClipboardTextRequest::Read(callback) => {
+                        webview.clipboard_delegate().read_text(
+                            webview,
+                            crate::clipboard_delegate::StringRequest::asynchronous(callback, epoch),
+                        );
+                    },
+                    embedder_traits::ClipboardTextRequest::Write(text, callback) => {
+                        let result = webview
+                            .clipboard_delegate()
+                            .write_text(webview, text)
+                            .map_err(|_| embedder_traits::ClipboardAccessError::Unavailable);
+                        let _ = callback.send(result);
+                    },
+                }
+            },
+            ConstellationToEmbedderMsg::ShowFilePicker(id, request, active, reply) => {
+                let Some(view) = self
+                    .get_webview_handle(id.webview_id)
+                    .filter(|_| active.load(std::sync::atomic::Ordering::Acquire))
+                else {
+                    let _ = reply.send(None);
+                    return;
+                };
+                match request.selection_source {
+                    embedder_traits::FileSelectionSource::Native => {
+                        view.delegate().show_embedder_control(
+                            view,
+                            EmbedderControl::FilePicker(FilePicker {
+                                id,
+                                file_picker_request: request,
+                                active,
+                                response_sender: Some(reply),
+                            }),
+                        );
+                    },
+                    _ => {
+                        let _ = reply.send(Some(embedder_traits::ApprovedFileSelection {
+                            paths: request.current_paths,
+                            active,
+                        }));
+                    },
+                }
+            },
             ConstellationToEmbedderMsg::ShutdownComplete => self.finish_shutting_down(),
             ConstellationToEmbedderMsg::AllowNavigationRequest(
                 webview_id,
@@ -935,6 +1075,16 @@ impl ServoInner {
                     webview
                         .delegate()
                         .notify_traversal_complete(webview.clone(), traversal_id);
+                }
+            },
+            ConstellationToEmbedderMsg::PageTitleChanged(webview_id, title) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.set_page_title(title);
+                }
+            },
+            ConstellationToEmbedderMsg::FaviconChanged(webview_id, image) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.set_favicon(image);
                 }
             },
             ConstellationToEmbedderMsg::HistoryChanged(
@@ -1047,20 +1197,18 @@ impl Servo {
             create_generic_embedder_channel::<NetToEmbedderMsg>(event_loop_waker.clone());
         let (constellation_embedder_proxy, constellation_embedder_receiver) =
             create_generic_embedder_channel::<ConstellationToEmbedderMsg>(event_loop_waker.clone());
-        let time_profiler_chan = profile_time::Profiler::create(
-            &opts.time_profiling,
-            opts.time_profiler_trace_path.clone(),
-        );
+        let (time_profiler_chan, content_time_profiler) =
+            profile_time::Profiler::create_with_reporter(
+                &opts.time_profiling,
+                opts.time_profiler_trace_path.clone(),
+            );
         let mem_profiler_chan = profile_mem::Profiler::create();
 
-        let mut devtools_sender: Option<Sender<DevtoolsMessage>> = None;
         #[cfg(feature = "devtools")]
-        if pref!(devtools_server_enabled) {
-            devtools_sender = Some(devtools::start_server(
-                embedder_proxy.clone(),
-                mem_profiler_chan.clone(),
-            ))
-        }
+        let devtools_sender: Option<Sender<DevtoolsMessage>> = pref!(devtools_server_enabled)
+            .then(|| devtools::start_server(embedder_proxy.clone(), mem_profiler_chan.clone()));
+        #[cfg(not(feature = "devtools"))]
+        let devtools_sender: Option<Sender<DevtoolsMessage>> = None;
 
         // Important that this call is done in a single-threaded fashion, we
         // can't defer it after `create_constellation` has started.
@@ -1098,14 +1246,15 @@ impl Servo {
             None => DataDirectory::temporary_with_fallback(None),
         };
         let private_storage_directory =
-            DataDirectory::temporary_with_fallback(opts.cache_directory.as_deref());
+            DataDirectory::private_session(opts.cache_directory.as_deref())
+                .expect("could not create isolated private storage");
 
         let (public_resource_threads, private_resource_threads, async_runtime) =
-            new_resource_threads(
+            new_browser_resource_threads(
                 devtools_sender.clone(),
                 time_profiler_chan.clone(),
                 mem_profiler_chan.clone(),
-                net_embedder_proxy,
+                net_embedder_proxy.clone(),
                 storage_directory.path(),
                 cache_directory.path(),
                 opts.certificate_path.clone(),
@@ -1125,7 +1274,7 @@ impl Servo {
             embedder_proxy,
             constellation_embedder_proxy,
             paint_proxy,
-            time_profiler_chan,
+            content_time_profiler,
             mem_profiler_chan,
             #[cfg(feature = "devtools")]
             devtools_sender,
@@ -1135,6 +1284,9 @@ impl Servo {
             async_runtime,
             public_storage_threads.clone(),
             private_storage_threads.clone(),
+            Box::new(storage::service_worker::RegistrationStore::new(
+                &storage_directory,
+            )),
         );
 
         net::connector::prewarm_tls();
@@ -1148,15 +1300,18 @@ impl Servo {
             delegate: RefCell::new(Rc::new(DefaultServoDelegate)),
             paint,
             network_manager: Rc::new(RefCell::new(NetworkManager::new(
-                public_resource_threads.clone(),
-                private_resource_threads.clone(),
+                &public_resource_threads,
+                private_resource_threads.browser.clone(),
                 constellation_proxy.clone(),
             ))),
             site_data_manager: SiteDataManager::new(
-                public_resource_threads,
-                private_resource_threads,
+                public_resource_threads.browser,
+                private_resource_threads.browser,
                 public_storage_threads,
                 private_storage_threads,
+                constellation_proxy.clone(),
+                net_embedder_proxy,
+                net::async_runtime::runtime_handle().clone(),
             ),
             _storage_directory: storage_directory,
             _cache_directory: cache_directory,
@@ -1358,11 +1513,12 @@ fn create_constellation(
         Sender<devtools_traits::DevtoolsControlMsg>,
     >,
     protocols: Arc<ProtocolRegistry>,
-    public_resource_threads: ResourceThreads,
-    private_resource_threads: ResourceThreads,
+    public_resource_threads: BrowserResourceThreads,
+    private_resource_threads: BrowserResourceThreads,
     async_runtime: Box<dyn net_traits::AsyncRuntime>,
     public_storage_threads: StorageThreads,
     private_storage_threads: StorageThreads,
+    worker_store: Box<dyn storage_traits::service_worker::WorkerRegistrationStore>,
 ) {
     // Global configuration options, parsed from the command line.
     let opts = opts::get();
@@ -1372,6 +1528,7 @@ fn create_constellation(
         BluetoothThreadFactory::new(embedder_proxy.clone());
 
     let privileged_urls = protocols.privileged_urls();
+    let unprivileged_document_urls = protocols.unprivileged_document_urls();
 
     let system_font_service = SystemFontServiceProxy::new(&SystemFontService::spawn(
         paint_proxy.cross_process_paint_api.clone(),
@@ -1391,6 +1548,7 @@ fn create_constellation(
         private_resource_threads,
         public_storage_threads,
         private_storage_threads,
+        worker_store,
         time_profiler_chan,
         mem_profiler_chan,
         #[cfg(feature = "webxr")]
@@ -1404,6 +1562,7 @@ fn create_constellation(
         wgpu_image_map: paint.webgpu_image_map(),
         async_runtime,
         privileged_urls,
+        unprivileged_document_urls,
         wake_lock_provider: Box::new(DefaultWakeLockDelegate),
     };
 
@@ -1538,33 +1697,45 @@ pub fn run_content_process(token: String) {
 
 #[cfg(all(
     feature = "multiprocess",
-    not(target_os = "windows"),
-    not(target_os = "ios"),
-    not(target_os = "android"),
-    not(target_arch = "arm"),
-    not(target_arch = "aarch64"),
-    not(target_arch = "riscv32"),
-    not(target_arch = "riscv64"),
-    not(target_env = "ohos"),
+    any(
+        target_os = "macos",
+        all(
+            not(target_os = "windows"),
+            not(target_os = "ios"),
+            not(target_os = "android"),
+            not(target_arch = "arm"),
+            not(target_arch = "aarch64"),
+            not(target_arch = "riscv32"),
+            not(target_arch = "riscv64"),
+            not(target_env = "ohos"),
+        )
+    ),
 ))]
 fn create_sandbox() {
+    use gaol::sandbox::{ChildSandbox, ChildSandboxMethods};
+    use servo_constellation::content_process_sandbox_profile;
+
     ChildSandbox::new(content_process_sandbox_profile())
         .activate()
         .expect("Failed to activate sandbox!");
 }
 
-#[cfg(any(
-    target_os = "windows",
-    target_os = "ios",
-    target_os = "android",
-    target_arch = "arm",
-    target_arch = "aarch64",
-    target_arch = "riscv32",
-    target_arch = "riscv64",
-    target_env = "ohos",
+#[cfg(all(
+    feature = "multiprocess",
+    not(target_os = "macos"),
+    any(
+        target_os = "windows",
+        target_os = "ios",
+        target_os = "android",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_env = "ohos",
+    )
 ))]
 fn create_sandbox() {
-    panic!("Sandboxing is not supported on Windows, iOS, ARM, RISC-V targets and android.");
+    panic!("Content process sandboxing is unavailable on this target.");
 }
 
 struct DefaultEventLoopWaker;
@@ -1642,4 +1813,126 @@ fn register_system_memory_reporter_for_event_loop(
             format!("system-content-{}", std::process::id()),
             Reporter(callback),
         ));
+}
+
+#[cfg(test)]
+mod message_routing_tests {
+    use paint_api::rendering_context::{RenderingContext, SoftwareRenderingContext};
+    use servo_url::ServoUrl;
+
+    use super::*;
+    use crate::{WebViewBuilder, WebViewDelegate};
+
+    #[derive(Default)]
+    struct Recorder(RefCell<Vec<&'static str>>);
+
+    impl ServoDelegate for Recorder {
+        fn show_notification(&self, _: Notification) {
+            self.0.borrow_mut().push("notification");
+        }
+        fn show_console_message(&self, _: ConsoleLogLevel, _: String) {
+            self.0.borrow_mut().push("console");
+        }
+        fn load_web_resource(&self, _: WebResourceLoad) {
+            self.0.borrow_mut().push("resource");
+        }
+    }
+
+    impl WebViewDelegate for Recorder {
+        fn show_notification(&self, _: WebView, _: Notification) {
+            self.0.borrow_mut().push("notification");
+        }
+        fn show_console_message(&self, _: WebView, _: ConsoleLogLevel, _: String) {
+            self.0.borrow_mut().push("console");
+        }
+        fn load_web_resource(&self, _: WebView, _: WebResourceLoad) {
+            self.0.borrow_mut().push("resource");
+        }
+    }
+
+    fn deliver_messages(servo: &Servo, owner: Option<WebViewId>) -> WebResourceResponseMsg {
+        let notification = Notification {
+            title: "Local fixture".into(),
+            body: "Body".into(),
+            tag: String::new(),
+            language: String::new(),
+            require_interaction: false,
+            silent: None,
+            icon_url: None,
+            icon_resource: None,
+            badge_url: None,
+            badge_resource: None,
+            image_url: None,
+            image_resource: None,
+            actions: vec![],
+        };
+        servo
+            .0
+            .handle_embedder_message(EmbedderMsg::ShowNotification(owner, notification));
+        servo
+            .0
+            .handle_embedder_message(EmbedderMsg::ShowConsoleApiMessage(
+                owner,
+                ConsoleLogLevel::Info,
+                "local fixture".into(),
+            ));
+        let (send, mut receive) = net::embedder::ResourceResponseSender::channel();
+        let resource = WebResourceRequest {
+            method: http::Method::GET,
+            headers: Default::default(),
+            url: ServoUrl::parse("https://example.test/resource").unwrap(),
+            destination: content_security_policy::Destination::Document,
+            referrer_url: None,
+            is_for_main_frame: false,
+            is_redirect: false,
+        };
+        servo
+            .0
+            .handle_net_embedder_message(NetToEmbedderMsg::WebResourceRequested(
+                owner, resource, send,
+            ));
+        let reply = receive.try_recv().unwrap();
+        assert!(matches!(
+            receive.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+        reply
+    }
+
+    #[test]
+    fn notifications_console_and_pending_loads_stay_with_their_owning_view() {
+        let servo = ServoBuilder::default().build();
+        let engine = Rc::new(Recorder::default());
+        servo.set_delegate(engine.clone());
+        let context =
+            Rc::new(SoftwareRenderingContext::new(dpi::PhysicalSize::new(100, 100)).unwrap());
+        context.make_current().unwrap();
+        let page = Rc::new(Recorder::default());
+        let view = WebViewBuilder::new(&servo, context)
+            .delegate(page.clone())
+            .build();
+        let id = view.id();
+        let expected = ["notification", "console", "resource"];
+        assert!(matches!(
+            deliver_messages(&servo, Some(id)),
+            WebResourceResponseMsg::DoNotIntercept
+        ));
+        assert_eq!(page.0.take(), expected);
+        assert!(engine.0.borrow().is_empty());
+
+        drop(view);
+        assert!(matches!(
+            deliver_messages(&servo, Some(id)),
+            WebResourceResponseMsg::CancelLoad
+        ));
+        assert!(page.0.borrow().is_empty());
+        assert!(engine.0.borrow().is_empty());
+
+        assert!(matches!(
+            deliver_messages(&servo, None),
+            WebResourceResponseMsg::DoNotIntercept
+        ));
+        assert_eq!(engine.0.take(), expected);
+        assert!(page.0.borrow().is_empty());
+    }
 }

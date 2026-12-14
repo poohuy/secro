@@ -453,7 +453,7 @@ pub(crate) trait SpecificInputType {
         &self,
         _cx: &mut JSContext,
         _input: &HTMLInputElement,
-        _test_paths: Option<Vec<DOMString>>,
+        _test_paths: Option<(Vec<DOMString>, embedder_traits::FileSelectionSource)>,
     ) {
     }
 

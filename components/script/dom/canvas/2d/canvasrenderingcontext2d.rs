@@ -8,7 +8,9 @@ use js::context::{JSContext, NoGC};
 use pixels::Snapshot;
 use script_bindings::reflector::{AssociatedMemory, Reflector, reflect_dom_object};
 use servo_base::{Epoch, generic_channel};
-use servo_canvas_traits::canvas::{CanvasCommand, CanvasId};
+use servo_canvas_traits::canvas::CanvasCommand;
+#[cfg(any(feature = "webgl", feature = "webgpu"))]
+use servo_canvas_traits::canvas::CanvasId;
 use webrender_api::ImageKey;
 
 use super::canvas_state::CanvasState;
@@ -153,8 +155,10 @@ impl CanvasRenderingContext2D {
 }
 
 impl CanvasContext for CanvasRenderingContext2D {
+    #[cfg(any(feature = "webgl", feature = "webgpu"))]
     type ID = CanvasId;
 
+    #[cfg(any(feature = "webgl", feature = "webgpu"))]
     fn context_id(&self) -> Self::ID {
         self.canvas_state.get_canvas_id()
     }

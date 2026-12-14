@@ -16,8 +16,8 @@ use script_bindings::callback::RootedCallback;
 use script_bindings::js::JS_NewObject;
 use script_bindings::reflector::reflect_weak_referenceable_dom_object;
 use script_bindings::structuredclone::StructuredData;
-use servo_base::id::{MessagePortId, MessagePortIndex};
-use servo_constellation_traits::{MessagePortImpl, PortMessageTask};
+use servo_base::id::{MessagePortDataId, MessagePortId, MessagePortIndex};
+use servo_constellation_traits::{MessagePortImpl, PortToken};
 
 use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::EventHandlerNonNull;
 use crate::dom::bindings::codegen::Bindings::MessagePortBinding::{
@@ -43,6 +43,8 @@ pub(crate) struct MessagePort {
     #[no_trace]
     entangled_port: RefCell<Option<MessagePortId>>,
     detached: Cell<bool>,
+    #[no_trace]
+    serializing: RefCell<Vec<PortToken>>,
 }
 
 impl MessagePort {
@@ -51,13 +53,14 @@ impl MessagePort {
             eventtarget: EventTarget::new_inherited(),
             entangled_port: RefCell::new(None),
             detached: Cell::new(false),
+            serializing: Default::default(),
             message_port_id,
         }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#create-a-new-messageport-object>
     pub(crate) fn new(cx: &mut JSContext, owner: &GlobalScope) -> DomRoot<MessagePort> {
-        let port_id = MessagePortId::new();
+        let port_id = MessagePortId::allocate();
         reflect_weak_referenceable_dom_object(
             cx,
             Rc::new(MessagePort::new_inherited(port_id)),
@@ -76,9 +79,10 @@ impl MessagePort {
             cx,
             Rc::new(MessagePort {
                 message_port_id: transferred_port,
+                entangled_port: RefCell::new(entangled_port),
                 eventtarget: EventTarget::new_inherited(),
                 detached: Cell::new(false),
-                entangled_port: RefCell::new(entangled_port),
+                serializing: Default::default(),
             }),
             owner,
         )
@@ -96,11 +100,13 @@ impl MessagePort {
         self.entangled_port.borrow_mut().take()
     }
 
-    /// Has the port been disentangled?
-    /// Used when starting the port to fire the `close` event,
-    /// to cover the case of a disentanglement while in transfer.
-    pub(crate) fn disentangled(&self) -> bool {
-        self.entangled_port.borrow().is_none()
+    pub(crate) fn is_detached(&self) -> bool {
+        self.detached.get()
+    }
+
+    pub(crate) fn detach_after_rejected_claim(&self) {
+        self.detached.set(true);
+        self.disentangle();
     }
 
     pub(crate) fn message_port_id(&self) -> &MessagePortId {
@@ -125,13 +131,11 @@ impl MessagePort {
         message: HandleValue,
         transfer: CustomAutoRooterGuard<Vec<*mut JSObject>>,
     ) -> ErrorResult {
-        if self.detached.get() {
-            return Ok(());
-        }
-
-        // Step 1 is the transfer argument.
-
-        let target_port = self.entangled_port.borrow();
+        let target_port = if self.detached.get() {
+            None
+        } else {
+            self.global().port_post_address(*self.message_port_id())
+        };
 
         // Step 3
         let mut doomed = false;
@@ -146,37 +150,33 @@ impl MessagePort {
             }
 
             // Step 4
-            if let Some(target_id) = target_port.as_ref() &&
-                port.message_port_id() == target_id
+            if let Some((_, post)) = target_port.as_ref() &&
+                *port.message_port_id() == post.target
             {
                 doomed = true;
             }
         }
 
-        // Step 5
-        let data = structuredclone::write(cx, message, Some(transfer))?;
-
-        if doomed {
-            // TODO: The spec says to optionally report such a case to a dev console.
-            return Ok(());
+        // Capture the destination before invoking JS, including getters that can transfer this port.
+        let post = target_port.filter(|_| !doomed);
+        if let Some((_, post)) = post {
+            self.serializing.borrow_mut().push(post.operation);
         }
-
-        // Step 6, done in MessagePortImpl.
-
-        let incumbent = match GlobalScope::incumbent() {
-            None => unreachable!("postMessage called with no incumbent global"),
-            Some(incumbent) => incumbent,
-        };
-
-        // Step 7
-        let task = PortMessageTask {
-            origin: incumbent.origin().immutable().clone(),
-            data,
-        };
-
-        // Have the global proxy this call to the corresponding MessagePortImpl.
-        self.global()
-            .post_messageport_msg(*self.message_port_id(), task);
+        let data = structuredclone::write(cx, message, Some(transfer));
+        if let Some((router, post)) = post {
+            self.serializing.borrow_mut().pop();
+            match data {
+                Ok(data) => self.global().post_port_message(router, post, Some(data)),
+                Err(error) => {
+                    if self.detached.get() {
+                        self.global().post_port_message(router, post, None);
+                    }
+                    return Err(error);
+                },
+            }
+        } else {
+            self.global().discard_port_transfers(&data?);
+        }
         Ok(())
     }
 
@@ -251,7 +251,7 @@ impl Transferable for MessagePort {
     fn transfer(
         &self,
         _cx: &mut js::context::JSContext,
-    ) -> Fallible<(MessagePortId, MessagePortImpl)> {
+    ) -> Fallible<(MessagePortDataId, MessagePortImpl)> {
         // <https://html.spec.whatwg.org/multipage/#structuredserializewithtransfer>
         // Step 5.2. If transferable has a [[Detached]] internal slot and
         // transferable.[[Detached]] is true, then throw a "DataCloneError"
@@ -260,31 +260,44 @@ impl Transferable for MessagePort {
             return Err(Error::DataClone(None));
         }
 
-        self.detached.set(true);
         let id = self.message_port_id();
 
         // 1. Run local transfer logic, and return the object to be transferred.
-        let transferred_port = self.global().mark_port_as_transferred(id);
+        let transferred_port = self
+            .global()
+            .mark_port_as_transferred(id, self.serializing.borrow().clone())
+            .ok_or(Error::DataClone(None))?;
+        self.detached.set(true);
+        self.entangled_port.borrow_mut().take();
 
-        Ok((*id, transferred_port))
+        Ok((MessagePortDataId::new(), transferred_port))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#message-ports:transfer-receiving-steps>
     fn transfer_receive(
         cx: &mut js::context::JSContext,
         owner: &GlobalScope,
-        id: MessagePortId,
+        _id: MessagePortDataId,
         port_impl: MessagePortImpl,
     ) -> Result<DomRoot<Self>, ()> {
-        let transferred_port =
-            MessagePort::new_transferred(cx, owner, id, port_impl.entangled_port_id());
-        owner.track_message_port(&transferred_port, Some(port_impl));
-        Ok(transferred_port)
+        if !port_impl.can_receive() {
+            return Err(());
+        }
+        let transferred_port = MessagePort::new_transferred(
+            cx,
+            owner,
+            *port_impl.message_port_id(),
+            port_impl.entangled_port_id(),
+        );
+        owner
+            .track_message_port(&transferred_port, Some(port_impl))
+            .then_some(transferred_port)
+            .ok_or(())
     }
 
     fn serialized_storage<'a>(
         data: StructuredData<'a, '_>,
-    ) -> &'a mut Option<FxHashMap<MessagePortId, Self::Data>> {
+    ) -> &'a mut Option<FxHashMap<MessagePortDataId, Self::Data>> {
         match data {
             StructuredData::Reader(r) => &mut r.port_impls,
             StructuredData::Writer(w) => &mut w.ports,
@@ -300,9 +313,6 @@ impl MessagePortMethods<crate::DomTypeHolder> for MessagePort {
         message: HandleValue,
         transfer: CustomAutoRooterGuard<Vec<*mut JSObject>>,
     ) -> ErrorResult {
-        if self.detached.get() {
-            return Ok(());
-        }
         self.post_message_impl(cx, message, transfer)
     }
 
@@ -313,9 +323,6 @@ impl MessagePortMethods<crate::DomTypeHolder> for MessagePort {
         message: HandleValue,
         options: &StructuredSerializeOptions,
     ) -> ErrorResult {
-        if self.detached.get() {
-            return Ok(());
-        }
         auto_root!(&in(cx) let guard =
             options
                 .transfer
@@ -335,8 +342,9 @@ impl MessagePortMethods<crate::DomTypeHolder> for MessagePort {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-messageport-close>
     fn Close(&self, cx: &mut JSContext) {
-        // Set this's [[Detached]] internal slot value to true.
-        self.detached.set(true);
+        if self.detached.replace(true) {
+            return;
+        }
 
         let global = self.global();
         global.close_message_port(self.message_port_id());

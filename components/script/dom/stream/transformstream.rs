@@ -16,7 +16,7 @@ use script_bindings::callback::ExceptionHandling;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use script_bindings::structuredclone::StructuredData;
-use servo_base::id::{MessagePortId, MessagePortIndex};
+use servo_base::id::{MessagePortDataId, MessagePortIndex};
 use servo_constellation_traits::TransformStreamData;
 
 use super::readablestream::CrossRealmTransformReadable;
@@ -1058,7 +1058,7 @@ impl Transferable for TransformStream {
     type Data = TransformStreamData;
 
     /// <https://streams.spec.whatwg.org/#ref-for-transfer-steps②>
-    fn transfer(&self, cx: &mut JSContext) -> Fallible<(MessagePortId, TransformStreamData)> {
+    fn transfer(&self, cx: &mut JSContext) -> Fallible<(MessagePortDataId, TransformStreamData)> {
         let global = self.global();
         let mut realm = enter_auto_realm(cx, &*global);
         let mut realm = realm.current_realm();
@@ -1111,7 +1111,7 @@ impl Transferable for TransformStream {
         // Step 6. Set dataHolder.[[writable]] to !
         // StructuredSerializeWithTransfer(writable, « writable »).
         Ok((
-            *port1_peer.message_port_id(),
+            MessagePortDataId::new(),
             TransformStreamData {
                 readable: port1_peer.transfer(cx)?,
                 writable: port2_peer.transfer(cx)?,
@@ -1123,7 +1123,7 @@ impl Transferable for TransformStream {
     fn transfer_receive(
         cx: &mut JSContext,
         owner: &GlobalScope,
-        _id: MessagePortId,
+        _id: MessagePortDataId,
         data: TransformStreamData,
     ) -> Result<DomRoot<Self>, ()> {
         let port1 = MessagePort::transfer_receive(cx, owner, data.readable.0, data.readable.1)?;
@@ -1155,7 +1155,7 @@ impl Transferable for TransformStream {
 
     fn serialized_storage<'a>(
         data: StructuredData<'a, '_>,
-    ) -> &'a mut Option<FxHashMap<MessagePortId, Self::Data>> {
+    ) -> &'a mut Option<FxHashMap<MessagePortDataId, Self::Data>> {
         match data {
             StructuredData::Reader(r) => &mut r.transform_streams_port_impls,
             StructuredData::Writer(w) => &mut w.transform_streams_port,

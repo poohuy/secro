@@ -6,7 +6,6 @@ license.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
-repository.workspace = true
 description.workspace = true
 
 [lib]
@@ -15,7 +14,7 @@ path = "lib.rs"
 
 [features]
 default = []
-tracing = ["dep:tracing"]
+tracing = ["dep:tracing", "profile_traits/tracing"]
 webgl = ["dep:webgl"]
 webgpu = ["dep:webgpu"]
 webxr = ["webgl", "dep:webxr", "dep:webxr-api"]

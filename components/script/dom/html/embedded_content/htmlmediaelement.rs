@@ -1690,8 +1690,10 @@ impl HTMLMediaElement {
                             self.fetch_request(cx, None, None);
                         },
                         SrcObject::MediaStream(stream) => {
-                            let tracks = &*stream.get_tracks();
-                            for (pos, track) in tracks.iter().enumerate() {
+                            let tracks = stream.get_tracks();
+                            let mut tracks =
+                                tracks.iter().filter(|track| !track.ended()).peekable();
+                            while let Some(track) = tracks.next() {
                                 if self
                                     .player
                                     .borrow()
@@ -1699,7 +1701,7 @@ impl HTMLMediaElement {
                                     .unwrap()
                                     .lock()
                                     .unwrap()
-                                    .set_stream(&track.id(), pos == tracks.len() - 1)
+                                    .set_stream(&track.id(), tracks.peek().is_none())
                                     .is_err()
                                 {
                                     self.resource_selection_algorithm_failure_steps(cx);

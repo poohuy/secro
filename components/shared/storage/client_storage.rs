@@ -10,8 +10,9 @@ use servo_base::generic_channel::{
     self, GenericCallback, GenericReceiver, GenericSender, SendResult,
 };
 use servo_base::id::WebViewId;
-use servo_url::ImmutableOrigin;
 pub use vedro_types::{BucketMode, StorageIdentifier, StorageType};
+
+use crate::webstorage_thread::WebStorageArea;
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct ClientStorageThreadHandle {
@@ -28,18 +29,37 @@ impl ClientStorageThreadHandle {
         storage_type: StorageType,
         webview: Option<WebViewId>,
         storage_identifier: StorageIdentifier,
-        origin: ImmutableOrigin,
+        origin: impl Into<WebStorageArea>,
     ) -> GenericReceiver<Result<StorageProxyMap, String>> {
         let (sender, receiver) = generic_channel::channel().unwrap();
         let message = ClientStorageThreadMessage::ObtainBottleMap {
             storage_type,
             webview,
             storage_identifier,
-            origin,
+            origin: origin.into(),
             sender,
         };
         self.sender.send(message).unwrap();
         receiver
+    }
+
+    /// Resolve the local bottle within this profile on a trusted storage thread.
+    pub fn local_bottle(
+        &self,
+        storage_identifier: StorageIdentifier,
+        origin: &WebStorageArea,
+    ) -> Result<StorageProxyMap, String> {
+        let (sender, receiver) = generic_channel::channel().ok_or("Storage channel unavailable")?;
+        self.sender
+            .send(ClientStorageThreadMessage::ObtainBottleMap {
+                storage_type: StorageType::Local,
+                webview: None,
+                storage_identifier,
+                origin: origin.clone(),
+                sender,
+            })
+            .map_err(|e| e.to_string())?;
+        receiver.recv().map_err(|e| e.to_string())?
     }
 
     pub fn create_database(
@@ -74,7 +94,7 @@ impl ClientStorageThreadHandle {
 
     pub fn persisted(
         &self,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         sender: GenericCallback<Result<bool, String>>,
     ) -> SendResult {
         self.sender
@@ -83,7 +103,7 @@ impl ClientStorageThreadHandle {
 
     pub fn persist(
         &self,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         permission_granted: bool,
         sender: GenericCallback<Result<bool, String>>,
     ) -> SendResult {
@@ -96,11 +116,24 @@ impl ClientStorageThreadHandle {
 
     pub fn estimate(
         &self,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         sender: GenericCallback<Result<(u64, u64), String>>,
     ) -> SendResult {
         self.sender
             .send(ClientStorageThreadMessage::Estimate { origin, sender })
+    }
+}
+
+impl StorageProxyMap {
+    pub fn databases(&self) -> Result<Vec<(String, PathBuf)>, String> {
+        let (sender, receiver) = generic_channel::channel().ok_or("Storage channel unavailable")?;
+        self.handle
+            .send(ClientStorageThreadMessage::ListDatabases {
+                bottle_id: self.bottle_id,
+                sender,
+            })
+            .map_err(|e| e.to_string())?;
+        receiver.recv().map_err(|e| e.to_string())?
     }
 }
 
@@ -155,8 +188,12 @@ pub enum ClientStorageThreadMessage {
         storage_type: StorageType,
         webview: Option<WebViewId>,
         storage_identifier: StorageIdentifier,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         sender: GenericSender<Result<StorageProxyMap, String>>,
+    },
+    ListDatabases {
+        bottle_id: i64,
+        sender: GenericSender<Result<Vec<(String, PathBuf)>, String>>,
     },
     CreateDatabase {
         bottle_id: i64,
@@ -170,16 +207,16 @@ pub enum ClientStorageThreadMessage {
         sender: GenericSender<Result<(), String>>,
     },
     Persisted {
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         sender: GenericCallback<Result<bool, String>>,
     },
     Persist {
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         permission_granted: bool,
         sender: GenericCallback<Result<bool, String>>,
     },
     Estimate {
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         sender: GenericCallback<Result<(u64, u64), String>>,
     },
     Exit(GenericSender<()>),

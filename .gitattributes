@@ -1,8 +1,7 @@
 * text=auto eol=lf
-tests/blink_perf_tests/** linguist-vendored
-tests/wpt/** linguist-vendored
-support/openharmony/**/*.ets linguist-language=ts
-
-# Denote all files that are truly binary and should not be modified.
 *.png binary
 *.jpg binary
+*.ttf binary
+*.fstmap binary
+tests/wpt/** linguist-vendored
+third_party/** linguist-vendored

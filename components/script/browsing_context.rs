@@ -15,6 +15,7 @@ use script_bindings::str::DOMString;
 use script_traits::{DocumentActivity, WebViewState};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{BrowsingContextId, PipelineId};
+use servo_constellation_traits::ScriptToConstellationMessage;
 use servo_url::ServoUrl;
 
 use crate::dom::bindings::reflector::DomGlobal;
@@ -151,6 +152,7 @@ pub(crate) fn create_a_new_browsing_context_and_document(
             details.frame_element,
         );
 
+        #[cfg(feature = "devtools")]
         script_thread.post_create_realm(cx, details.new_pipeline_id, &window);
 
         Some((window, image_cache))
@@ -191,6 +193,21 @@ pub(crate) fn create_a_new_browsing_context_and_document(
         image_cache,
     );
     window.init_document(&document);
+    let (ready, network) = servo_base::generic_channel::channel().unzip();
+    let _ = window
+        .as_global_scope()
+        .script_to_constellation_chan()
+        .send(ScriptToConstellationMessage::DocumentCreated(
+            document.origin().immutable().clone(),
+            None,
+            None,
+            None,
+            ready,
+            None,
+        ));
+    if let Some(grant) = network.and_then(|rx| rx.recv().ok()).flatten() {
+        document.set_document_grant(grant);
+    }
     window.allow_layout_if_necessary(cx, PerformReflow::Yes);
 
     ScriptThread::track_document(&document);

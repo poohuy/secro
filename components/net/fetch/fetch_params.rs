@@ -5,35 +5,80 @@
 use std::sync::{Arc, Mutex};
 
 use content_security_policy as csp;
-use net_traits::ResourceFetchTimingContainer;
+use http::header::{self, HeaderMap, HeaderName};
 use net_traits::fetch::fetch_controller::{FetchController, FetchControllerState};
-use net_traits::request::{PreloadEntry, PreloadId, PreloadKey, Request, RequestClient};
+use net_traits::request::{
+    MAX_KEEPALIVE_BYTES, NetworkClientContext, NetworkDocumentContext, NetworkDocumentToken,
+    NetworkWorkerToken, Origin, PreloadId, PreloadKey, Request, RequestClient,
+    get_cors_unsafe_header_names,
+};
 use net_traits::response::Response;
+use net_traits::{NetworkError, ResourceFetchTimingContainer};
 use rustc_hash::FxHashMap;
-use tokio::sync::oneshot::Receiver as TokioReceiver;
+use servo_base::id::PipelineId;
+use tokio::sync::oneshot;
 
-/// <https://fetch.spec.whatwg.org/#fetch-params-preloaded-response-candidate>
-pub enum PreloadResponseCandidate {
-    None,
-    Pending(TokioReceiver<Response>, PreloadId),
-    Response(Box<Response>, PreloadId),
+/// Fetch supplies these two defaults after receiving the author's headers. Keep the
+/// author's copy, if present, in CORS checks even after a redirect changes other headers.
+#[derive(Clone, Copy)]
+pub(crate) struct CorsRequestHeaders {
+    author_accept: bool,
+    author_accept_language: bool,
 }
 
-impl PreloadResponseCandidate {
-    /// Part of Step 12 of <https://fetch.spec.whatwg.org/#concept-main-fetch>
-    pub(crate) async fn response(&mut self) -> Option<(Response, PreloadId)> {
-        // Step 3. Return fetchParams’s preloaded response candidate.
-        match self {
-            PreloadResponseCandidate::None => None,
-            // Step 2. Assert: fetchParams’s preloaded response candidate is a response.
-            PreloadResponseCandidate::Response(response, preload_id) => {
-                Some((*response.clone(), preload_id.clone()))
-            },
-            // Step 1. Wait until fetchParams’s preloaded response candidate is not "pending".
-            PreloadResponseCandidate::Pending(receiver, preload_id) => receiver
-                .await
-                .ok()
-                .map(|response| (response, preload_id.clone())),
+impl CorsRequestHeaders {
+    pub(crate) fn unsafe_names(&self, headers: &HeaderMap) -> Vec<HeaderName> {
+        get_cors_unsafe_header_names(headers.iter().filter(|(name, _)| {
+            (*name != header::ACCEPT || self.author_accept)
+                && (*name != header::ACCEPT_LANGUAGE || self.author_accept_language)
+        }))
+    }
+}
+
+/// Byte totals for HTTP keepalive requests in this network profile.
+#[derive(Clone, Default)]
+pub struct InFlightKeepAliveBytes(Arc<parking_lot::Mutex<FxHashMap<PipelineId, u64>>>);
+
+impl InFlightKeepAliveBytes {
+    pub(crate) fn total(&self, pipeline: PipelineId) -> u64 {
+        self.0.lock().get(&pipeline).copied().unwrap_or(0)
+    }
+
+    fn reserve(
+        &self,
+        pipeline: PipelineId,
+        bytes: u64,
+    ) -> Result<KeepAliveReservation, NetworkError> {
+        let mut totals = self.0.lock();
+        let existing = totals.get(&pipeline).copied().unwrap_or(0);
+        if bytes > MAX_KEEPALIVE_BYTES - existing {
+            return Err(NetworkError::TooManyInFlightKeepAliveRequests);
+        }
+        totals.insert(pipeline, existing + bytes);
+        Ok(KeepAliveReservation {
+            totals: self.clone(),
+            pipeline,
+            bytes,
+        })
+    }
+}
+
+/// Released on completion, cancellation or destruction of the fetch future.
+struct KeepAliveReservation {
+    totals: InFlightKeepAliveBytes,
+    pipeline: PipelineId,
+    bytes: u64,
+}
+
+impl Drop for KeepAliveReservation {
+    fn drop(&mut self) {
+        let mut totals = self.totals.0.lock();
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = totals.entry(self.pipeline)
+        {
+            *entry.get_mut() -= self.bytes;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
         }
     }
 }
@@ -42,8 +87,10 @@ impl PreloadResponseCandidate {
 pub struct FetchParams {
     /// <https://fetch.spec.whatwg.org/#fetch-params-request>
     pub request: Request,
+    pub(crate) cors_headers: CorsRequestHeaders,
+    keepalive: Option<KeepAliveReservation>,
     /// <https://fetch.spec.whatwg.org/#fetch-params-preloaded-response-candidate>
-    pub preload_response_candidate: PreloadResponseCandidate,
+    pub preload_response_candidate: Option<oneshot::Receiver<Response>>,
     /// <https://fetch.spec.whatwg.org/#fetch-params-controller>
     pub controller: FetchController,
     /// <https://fetch.spec.whatwg.org/#fetch-params-timing-info>
@@ -53,11 +100,54 @@ pub struct FetchParams {
 impl FetchParams {
     pub fn new(request: Request, timing_info: ResourceFetchTimingContainer) -> FetchParams {
         FetchParams {
+            keepalive: None,
+            cors_headers: CorsRequestHeaders {
+                author_accept: request.headers.contains_key(header::ACCEPT),
+                author_accept_language: request.headers.contains_key(header::ACCEPT_LANGUAGE),
+            },
             request,
             timing_info,
-            preload_response_candidate: PreloadResponseCandidate::None,
+            preload_response_candidate: None,
             controller: Default::default(),
         }
+    }
+
+    /// The HTTP request can acquire credentials and network-only headers. Keep the caller's
+    /// CORS header provenance and quota reservation on the original fetch across redirects.
+    pub(crate) fn copy_for_network(&mut self) -> Self {
+        let mut original = Self::new(self.request.clone(), self.timing_info.clone());
+        original.cors_headers = self.cors_headers;
+        original.keepalive = self.keepalive.take();
+        std::mem::replace(self, original)
+    }
+
+    pub(crate) fn reserve_keepalive_body(
+        &mut self,
+        totals: &InFlightKeepAliveBytes,
+    ) -> Result<(), NetworkError> {
+        if !self.request.keep_alive || self.request.body.is_none() {
+            self.keepalive = None;
+            return Ok(());
+        }
+        let bytes = self
+            .request
+            .body
+            .as_ref()
+            .and_then(|body| body.len())
+            .ok_or_else(|| {
+                NetworkError::ResourceLoadError(
+                    "Keepalive request needs a body of known length".into(),
+                )
+            })? as u64;
+        if bytes == 0 {
+            self.keepalive = None;
+        } else if self.keepalive.is_none() {
+            let pipeline = self.request.pipeline_id.ok_or_else(|| {
+                NetworkError::ResourceLoadError("Keepalive request needs a fetch group".into())
+            })?;
+            self.keepalive = Some(totals.reserve(pipeline, bytes)?);
+        }
+        Ok(())
     }
 
     /// <https://fetch.spec.whatwg.org/#fetch-params-aborted>
@@ -78,80 +168,692 @@ impl FetchParams {
     }
 }
 
-pub type SharedPreloadedResources = Arc<Mutex<FxHashMap<PreloadId, PreloadEntry>>>;
+pub type SharedPreloadedResources = Arc<Mutex<DocumentPreloads>>;
 
-pub trait ConsumePreloadedResources {
-    fn consume_preloaded_resource(
-        &self,
-        request: &Request,
-        preloaded_resources: SharedPreloadedResources,
-    ) -> Option<PreloadResponseCandidate>;
+pub(crate) type WorkerFetchRoute =
+    servo_base::generic_channel::GenericCallback<net_traits::service_worker::WorkerFetch>;
+
+#[derive(Default)]
+pub struct DocumentPreloads {
+    documents: FxHashMap<NetworkDocumentToken, NetworkDocumentContext>,
+    workers: FxHashMap<NetworkWorkerToken, NetworkClientContext>,
+    worker_navigations: FxHashMap<
+        net_traits::request::RequestId,
+        (
+            NetworkWorkerToken,
+            WorkerFetchRoute,
+            tokio::sync::watch::Sender<()>,
+        ),
+    >,
+    file_navigations: FxHashMap<net_traits::request::RequestId, crate::protocols::file::FileScope>,
+    file_documents: FxHashMap<NetworkDocumentToken, crate::protocols::file::FileScope>,
+    controllers:
+        FxHashMap<NetworkDocumentToken, (WorkerFetchRoute, tokio::sync::watch::Sender<()>)>,
+    entries: FxHashMap<PreloadId, PendingPreload>,
 }
 
-impl ConsumePreloadedResources for RequestClient {
-    /// <https://html.spec.whatwg.org/multipage/#consume-a-preloaded-resource>
-    fn consume_preloaded_resource(
-        &self,
-        request: &Request,
-        preloaded_resources: SharedPreloadedResources,
-    ) -> Option<PreloadResponseCandidate> {
-        // Step 1. Let key be a preload key whose URL is url,
-        // destination is destination, mode is mode, and credentials mode is credentialsMode.
-        let key = PreloadKey {
+struct PendingPreload {
+    document: NetworkDocumentToken,
+    key: PreloadKey,
+    integrity: String,
+    response: oneshot::Receiver<Response>,
+}
+
+impl DocumentPreloads {
+    fn key(request: &Request) -> PreloadKey {
+        PreloadKey {
             url: request.url(),
             destination: request.destination,
             mode: request.mode.clone(),
             credentials_mode: request.credentials_mode,
+        }
+    }
+
+    pub(crate) fn set_document(
+        &mut self,
+        token: NetworkDocumentToken,
+        context: Option<NetworkDocumentContext>,
+    ) {
+        if self.documents.get(&token) != context.as_ref() {
+            self.revoke(token);
+            if let Some(context) = context {
+                if let Some(scope) = context
+                    .file_navigation
+                    .and_then(|id| self.file_navigations.remove(&id))
+                {
+                    self.file_documents.insert(token, scope);
+                }
+                self.documents.insert(token, context);
+            }
+        }
+    }
+
+    pub(crate) fn prepare_file_navigation(
+        &mut self,
+        id: net_traits::request::RequestId,
+        url: &servo_url::ServoUrl,
+        source: net_traits::request::LocalNavigationSource,
+    ) {
+        use net_traits::request::LocalNavigationSource;
+        let scope = match source {
+            LocalNavigationSource::Selected => crate::protocols::file::FileScope::selected(url),
+            LocalNavigationSource::FromDocument(token) => self
+                .file_documents
+                .get(&token)
+                .filter(|scope| scope.relative_path(url).is_some())
+                .cloned(),
+            LocalNavigationSource::Denied => None,
         };
-        // Step 2. Let preloads be window's associated Document's map of preloaded resources.
-        // Step 3. If key does not exist in preloads, then return false.
-        let preload_id = self.preloaded_resources.get(&key)?;
+        if let Some(scope) = scope {
+            self.file_navigations.insert(id, scope);
+        }
+    }
 
-        // Step 4. Let entry be preloads[key].
-        let mut preloaded_resources_lock = preloaded_resources.lock();
-        let preloads = preloaded_resources_lock.as_mut().unwrap();
-        let preload_entry = preloads.get_mut(preload_id)?;
+    pub(crate) fn cancel_navigations(&mut self, ids: &[net_traits::request::RequestId]) {
+        for id in ids {
+            self.file_navigations.remove(id);
+            self.worker_navigations.remove(id);
+        }
+    }
 
-        // Step 5. Let consumerIntegrityMetadata be the result of parsing integrityMetadata.
-        let consumer_integrity_metadata =
-            csp::parse_subresource_integrity_metadata(&request.integrity_metadata);
-        // Step 6. Let preloadIntegrityMetadata be the result of parsing entry's integrity metadata.
-        let preload_integrity_metadata =
-            csp::parse_subresource_integrity_metadata(&preload_entry.integrity_metadata);
-        // Step 7. If none of the following conditions apply:
-        if !(
-            // consumerIntegrityMetadata is no metadata;
-            consumer_integrity_metadata == csp::SubresourceIntegrityMetadata::NoMetadata
-            // consumerIntegrityMetadata is equal to preloadIntegrityMetadata; or
-            || consumer_integrity_metadata == preload_integrity_metadata
-        ) {
-            // then return false.
+    pub(crate) fn file_scope(
+        &self,
+        request: &Request,
+    ) -> Option<crate::protocols::file::FileScope> {
+        if request.url_list.len() != 1 {
             return None;
         }
-
-        // Step 8. Remove preloads[key].
-        // Note: `self.preloads` is an immutable copy of the list of preloads
-        //       that is not shared with any other running fetch.
-        //       Instead, we defer removing the associated PreloadId->PreloadEntry
-        //       map entry until the entire response has been preloaded, since
-        //       it stores the Sender which will be used to transmit the complete
-        //       response.
-
-        // Step 10. Otherwise, call onResponseAvailable with entry's response.
-        if let Some(response) = preload_entry.response.as_ref() {
-            Some(PreloadResponseCandidate::Response(
-                Box::new(response.clone()),
-                preload_id.clone(),
-            ))
+        let url = request.current_url();
+        let scope = if request.require_network_client {
+            // All actual file navigations use the browser port. Subresources of a
+            // local document inherit its directory descriptor, never an ambient path.
+            if request.mode == net_traits::request::RequestMode::Navigate {
+                return None;
+            }
+            let (token, _) = self.document_owner(request, request.client.as_ref()?)?;
+            self.file_documents.get(&token)?
+        } else if request.file_navigation {
+            self.file_navigations.get(&request.id)?
         } else {
-            // Step 9. If entry's response is null, then set entry's on response available to onResponseAvailable.
-            let (sender, receiver) = tokio::sync::oneshot::channel();
-            preload_entry.on_response_available = Some(sender);
-            // Step 11. Return true.
-            Some(PreloadResponseCandidate::Pending(
-                receiver,
-                preload_id.clone(),
-            ))
+            return crate::protocols::file::FileScope::selected(&url);
+        };
+        scope.relative_path(&url).map(|_| scope.clone())
+    }
+
+    pub(crate) fn set_controller(
+        &mut self,
+        token: NetworkDocumentToken,
+        route: Option<
+            servo_base::generic_channel::GenericCallback<net_traits::service_worker::WorkerFetch>,
+        >,
+    ) {
+        self.controllers.remove(&token);
+        if self.documents.contains_key(&token)
+            && let Some(route) = route
+        {
+            self.controllers
+                .insert(token, (route, tokio::sync::watch::channel(()).0));
         }
+    }
+
+    pub(crate) fn finish_worker_navigation(&mut self, id: net_traits::request::RequestId) {
+        self.worker_navigations.remove(&id);
+    }
+
+    pub(crate) fn set_navigation_controller(
+        &mut self,
+        request: net_traits::request::RequestId,
+        worker: NetworkWorkerToken,
+        route: WorkerFetchRoute,
+    ) {
+        if self.workers.contains_key(&worker) {
+            self.worker_navigations
+                .insert(request, (worker, route, tokio::sync::watch::channel(()).0));
+        }
+    }
+
+    pub(crate) fn controller(
+        &self,
+        request: &Request,
+    ) -> Option<(WorkerFetchRoute, tokio::sync::watch::Receiver<()>)> {
+        if request.mode == net_traits::request::RequestMode::Navigate {
+            if request.require_network_client || request.url_list.len() != 1 {
+                return None;
+            }
+            let (worker, route, lifetime) = self.worker_navigations.get(&request.id)?;
+            let owner = self.workers.get(worker)?;
+            return (request.current_url().origin() == owner.origin)
+                .then(|| (route.clone(), lifetime.subscribe()));
+        }
+        let client = request.client.as_ref()?;
+        let (token, _) = self.document_for(request, client)?;
+        self.network_client(request)?;
+        self.controllers
+            .get(&token)
+            .map(|(route, lifetime)| (route.clone(), lifetime.subscribe()))
+    }
+
+    fn document_owner(
+        &self,
+        request: &Request,
+        client: &RequestClient,
+    ) -> Option<(NetworkDocumentToken, &NetworkDocumentContext)> {
+        if client.network_worker_token.is_some() {
+            return None;
+        }
+        let token = client.network_document_token?;
+        let context = self.documents.get(&token)?;
+        (request.target_webview_id == Some(context.webview)
+            && request.pipeline_id == Some(context.pipeline))
+        .then_some((token, context))
+    }
+
+    pub(super) fn internal_document_url(&self, request: &Request) -> Option<&servo_url::ServoUrl> {
+        let client = request.client.as_ref()?;
+        let (_, owner) = self.document_owner(request, client)?;
+        owner.internal_document_url.as_ref()
+    }
+
+    fn document_for(
+        &self,
+        request: &Request,
+        client: &RequestClient,
+    ) -> Option<(NetworkDocumentToken, &NetworkDocumentContext)> {
+        self.document_owner(request, client).filter(|(_, context)| {
+            context.client.origin.is_tuple() && Self::matches_client(client, &context.client)
+        })
+    }
+
+    fn matches_client(client: &RequestClient, context: &NetworkClientContext) -> bool {
+        matches!(&client.origin, Origin::Origin(value) if value == &context.origin)
+            && client.network_partition_key.as_ref() == Some(&context.top_level_site)
+    }
+
+    pub(crate) fn blob_owner(
+        &self,
+        client: net_traits::filemanager_thread::BlobClient,
+    ) -> Option<&NetworkClientContext> {
+        use net_traits::filemanager_thread::BlobClient;
+        match client {
+            BlobClient::Document(token) => self.documents.get(&token).map(|d| &d.client),
+            BlobClient::Worker(token) => self.workers.get(&token),
+            BlobClient::Unbound => None,
+        }
+    }
+
+    pub(crate) fn owner(&self, request: &Request) -> Option<&NetworkClientContext> {
+        let client = request.client.as_ref()?;
+        match (client.network_document_token, client.network_worker_token) {
+            (Some(_), None) => self
+                .document_owner(request, client)
+                .map(|(_, owner)| &owner.client),
+            (None, Some(token)) => self.workers.get(&token),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn network_client(&self, request: &Request) -> Option<&NetworkClientContext> {
+        let client = request.client.as_ref()?;
+        let owner = self.owner(request)?;
+        (owner.origin.is_tuple()
+            && request.origin == client.origin
+            && Self::matches_client(client, owner))
+        .then_some(owner)
+    }
+
+    pub(crate) fn has_live_client(&self, request: &Request) -> bool {
+        if request.origin.is_opaque() {
+            self.owner(request).is_some()
+                && request
+                    .client
+                    .as_ref()
+                    .is_some_and(|client| client.origin == request.origin)
+        } else {
+            self.network_client(request).is_some()
+        }
+    }
+
+    pub(crate) fn authorize_network_request(&self, request: &mut Request) -> bool {
+        if !request.origin.is_opaque() {
+            return self.network_client(request).is_some();
+        }
+        // Sandboxed documents and data URL workers can use CORS from an opaque origin.
+        // The token identifies the owner, never a tuple origin for this request.
+        let Some(owner) = self.owner(request) else {
+            return false;
+        };
+        let Some(client) = request
+            .client
+            .as_mut()
+            .filter(|client| client.origin == request.origin)
+        else {
+            return false;
+        };
+        let origin = if owner.origin.is_tuple() {
+            servo_url::ImmutableOrigin::new_opaque()
+        } else {
+            owner.origin.clone()
+        };
+        request.origin = Origin::Origin(origin);
+        client.origin = request.origin.clone();
+        client.network_partition_key = None;
+        client.preloaded_resources.clear();
+        request.preload_id = None;
+        request.credentials_mode = net_traits::request::CredentialsMode::Omit;
+        request.use_url_credentials = false;
+        request.cache_mode = net_traits::request::CacheMode::NoStore;
+        request.referrer = net_traits::request::Referrer::NoReferrer;
+        request.service_workers_mode = net_traits::request::ServiceWorkersMode::None;
+        request.headers.remove(header::AUTHORIZATION);
+        request.headers.remove(header::REFERER);
+        request.headers.remove(header::ORIGIN);
+        if matches!(
+            request.mode,
+            net_traits::request::RequestMode::WebSocket { .. }
+        ) {
+            request
+                .headers
+                .insert(header::ORIGIN, http::HeaderValue::from_static("null"));
+        }
+        true
+    }
+
+    pub(crate) fn set_worker(
+        &mut self,
+        token: NetworkWorkerToken,
+        context: Option<NetworkClientContext>,
+    ) {
+        if let Some(context) = context {
+            self.workers.insert(token, context);
+        } else {
+            self.worker_navigations
+                .retain(|_, (worker, _, _)| *worker != token);
+            self.workers.remove(&token);
+        }
+    }
+
+    pub(crate) fn register(&mut self, request: &Request) -> Option<oneshot::Sender<Response>> {
+        let id = request.preload_id.as_ref()?;
+        let client = request.client.as_ref()?;
+        if request.method != http::Method::GET
+            || request.body.is_some()
+            || request.url_list.len() != 1
+            || !matches!(request.url().scheme(), "http" | "https")
+            || request.origin != client.origin
+        {
+            return None;
+        }
+        let (document, _) = self.document_for(request, client)?;
+        let std::collections::hash_map::Entry::Vacant(slot) = self.entries.entry(id.clone()) else {
+            return None;
+        };
+        let (sender, response) = oneshot::channel();
+        slot.insert(PendingPreload {
+            document,
+            key: Self::key(request),
+            integrity: request.integrity_metadata.clone(),
+            response,
+        });
+        Some(sender)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#consume-a-preloaded-resource>
+    pub(crate) fn take(
+        &mut self,
+        request: &Request,
+        client: &RequestClient,
+    ) -> Option<oneshot::Receiver<Response>> {
+        let (document, _) = self.document_for(request, client)?;
+        let key = Self::key(request);
+        let id = client.preloaded_resources.get(&key)?;
+        if request.preload_id.as_ref() == Some(id) {
+            return None;
+        }
+        let std::collections::hash_map::Entry::Occupied(slot) = self.entries.entry(id.clone())
+        else {
+            return None;
+        };
+        let entry = slot.get();
+        if entry.document != document || entry.key != key {
+            return None;
+        }
+        let integrity = csp::parse_subresource_integrity_metadata(&request.integrity_metadata);
+        if integrity != csp::SubresourceIntegrityMetadata::NoMetadata
+            && integrity != csp::parse_subresource_integrity_metadata(&entry.integrity)
+        {
+            return None;
+        }
+        // Claim the entry once, even when the producer has not finished yet.
+        Some(slot.remove().response)
+    }
+
+    pub(crate) fn revoke(&mut self, token: NetworkDocumentToken) {
+        self.file_documents.remove(&token);
+        self.controllers.remove(&token);
+        self.documents.remove(&token);
+        self.entries.retain(|_, entry| entry.document != token);
+    }
+}
+
+#[cfg(test)]
+mod preload_tests {
+    use net_traits::request::{InsecureRequestsPolicy, Referrer, RequestBuilder};
+    use servo_base::id::{
+        BrowsingContextId, PipelineNamespaceId, TEST_BROWSING_CONTEXT_ID, TEST_PIPELINE_ID,
+        TEST_WEBVIEW_ID, WebViewId,
+    };
+    use servo_url::ServoUrl;
+
+    use super::*;
+
+    #[test]
+    fn internal_document_resources_require_the_live_document_in_this_profile() {
+        let page = ServoUrl::parse("servo:preferences").unwrap();
+        let origin = page.origin();
+        let site = net_traits::pub_domains::Site::from_origin(&origin);
+        let token = NetworkDocumentToken::issue();
+        let client = RequestClient {
+            network_worker_token: None,
+            network_document_token: Some(token),
+            preloaded_resources: Default::default(),
+            policy_container: Default::default(),
+            origin: Origin::Origin(origin.clone()),
+            is_nested_browsing_context: false,
+            insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+            upgrade_insecure_navigations_set: Default::default(),
+            has_trustworthy_ancestor_origin: false,
+            network_partition_key: Some(site.clone()),
+        };
+        let target = ServoUrl::parse("servo:default-user-agent").unwrap();
+        let request = RequestBuilder::new(
+            Some(TEST_WEBVIEW_ID),
+            net_traits::blob_url_store::UrlWithBlobClaim::new(target, None),
+            Referrer::NoReferrer,
+        )
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .client(client)
+        .build();
+        let mut store = DocumentPreloads::default();
+        assert!(store.internal_document_url(&request).is_none());
+        store.set_document(
+            token,
+            Some(NetworkDocumentContext {
+                file_navigation: None,
+                internal_document_url: Some(page.clone()),
+                allows_browser_internals: true,
+                webview: TEST_WEBVIEW_ID,
+                pipeline: TEST_PIPELINE_ID,
+                client: NetworkClientContext {
+                    origin,
+                    top_level_site: site,
+                    cross_site: false,
+                },
+            }),
+        );
+        assert_eq!(store.internal_document_url(&request), Some(&page));
+        let mut wrong = request.clone();
+        wrong.pipeline_id = None;
+        assert!(store.internal_document_url(&wrong).is_none());
+        let mut wrong = request.clone();
+        wrong.target_webview_id = None;
+        assert!(store.internal_document_url(&wrong).is_none());
+        let mut worker = request.clone();
+        worker.client.as_mut().unwrap().network_worker_token = Some(NetworkWorkerToken::issue());
+        assert!(store.internal_document_url(&worker).is_none());
+        assert!(
+            DocumentPreloads::default()
+                .internal_document_url(&request)
+                .is_none()
+        );
+        store.revoke(token);
+        assert!(store.internal_document_url(&request).is_none());
+    }
+
+    #[test]
+    fn ambient_cookies_require_a_live_client_in_the_receiving_profile() {
+        use net_traits::blob_url_store::UrlWithBlobClaim;
+        use net_traits::pub_domains::Site;
+
+        use crate::cookie::{CookieAccess, CookieOperation};
+        let url = ServoUrl::parse("https://worker.test/data").unwrap();
+        let origin = url.origin();
+        let site = Site::from_origin(&origin);
+        let owner = NetworkWorkerToken::issue();
+        let context = NetworkClientContext {
+            origin: origin.clone(),
+            top_level_site: site.clone(),
+            cross_site: false,
+        };
+        let client = RequestClient {
+            network_worker_token: Some(owner),
+            network_document_token: None,
+            preloaded_resources: Default::default(),
+            policy_container: Default::default(),
+            origin: Origin::Origin(origin.clone()),
+            is_nested_browsing_context: false,
+            insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+            upgrade_insecure_navigations_set: Default::default(),
+            has_trustworthy_ancestor_origin: true,
+            network_partition_key: Some(site),
+        };
+        let mut request =
+            RequestBuilder::new(None, UrlWithBlobClaim::new(url, None), Referrer::NoReferrer)
+                .origin(origin)
+                .client(client)
+                .build();
+        request.require_network_client = true;
+        let regular = SharedPreloadedResources::default();
+        let private = SharedPreloadedResources::default();
+        let strict = cookie::Cookie::parse("a=v; Secure; SameSite=Strict").unwrap();
+        let shared = cookie::Cookie::parse("b=v; Secure; SameSite=None").unwrap();
+        let check =
+            |request: &Request, registry: &SharedPreloadedResources, expected: (bool, bool)| {
+                for operation in [CookieOperation::Send, CookieOperation::Store] {
+                    let access = CookieAccess::http(request, operation, registry);
+                    assert_eq!((access.permits(&strict), access.permits(&shared)), expected);
+                }
+            };
+        regular
+            .lock()
+            .unwrap()
+            .set_worker(owner, Some(context.clone()));
+        check(&request, &regular, (true, true));
+        check(&request, &private, (false, false));
+        let mut unbound = request.clone();
+        unbound.client = None;
+        check(&unbound, &regular, (false, false));
+        let mut missing = request.clone();
+        missing.client.as_mut().unwrap().network_worker_token = None;
+        check(&missing, &regular, (false, false));
+        let mut wrong_origin = request.clone();
+        wrong_origin.origin =
+            Origin::Origin(ServoUrl::parse("https://other.test/").unwrap().origin());
+        check(&wrong_origin, &regular, (false, false));
+        let mut wrong_site = request.clone();
+        wrong_site.client.as_mut().unwrap().network_partition_key = None;
+        check(&wrong_site, &regular, (false, false));
+        regular.lock().unwrap().set_worker(
+            owner,
+            Some(NetworkClientContext {
+                cross_site: true,
+                ..context
+            }),
+        );
+        check(&request, &regular, (false, true));
+        regular.lock().unwrap().set_worker(owner, None);
+        check(&request, &regular, (false, false));
+    }
+
+    #[test]
+    fn navigation_cookie_partition_follows_target_and_parent_ancestry() {
+        use net_traits::CookiePartitionKey;
+        use net_traits::blob_url_store::UrlWithBlobClaim;
+        use net_traits::pub_domains::Site;
+        use net_traits::request::{Destination, RequestMode};
+
+        use crate::cookie::{CookieAccess, CookieOperation};
+
+        let frame = ServoUrl::parse("https://frame.test/path").unwrap();
+        let site = Site::from_origin(&frame.origin());
+        let other = Site::from_origin(&ServoUrl::parse("https://parent.test/").unwrap().origin());
+        let mut request = RequestBuilder::new(
+            None,
+            UrlWithBlobClaim::new(frame, None),
+            Referrer::NoReferrer,
+        )
+        .mode(RequestMode::Navigate)
+        .destination(Destination::IFrame)
+        .build();
+        request.navigation_cookie_site = Some(site.clone());
+        let documents = SharedPreloadedResources::default();
+        let check = |request: &Request, expected: Option<CookiePartitionKey>| {
+            for operation in [CookieOperation::Send, CookieOperation::Store] {
+                assert_eq!(
+                    CookieAccess::http(request, operation, &documents).partition,
+                    expected
+                );
+            }
+        };
+        check(&request, None);
+        for (parent, crossed, expected) in [
+            (&site, false, false),
+            (&site, true, true),
+            (&other, false, true),
+        ] {
+            request.navigation_cookie_partition = CookiePartitionKey::new(parent, crossed);
+            check(&request, CookiePartitionKey::new(parent, expected));
+        }
+        request.destination = Destination::Document;
+        check(&request, CookiePartitionKey::new(&site, false));
+    }
+
+    #[test]
+    fn preload_belongs_to_one_document_request_and_consumer() {
+        let url = ServoUrl::parse("https://assets.example/resource").unwrap();
+        let owner = NetworkDocumentToken::issue();
+        let origin = url.origin();
+        let site = net_traits::pub_domains::Site::from_origin(&origin);
+        let client = RequestClient {
+            network_worker_token: None,
+            network_document_token: Some(owner),
+            preloaded_resources: Default::default(),
+            policy_container: Default::default(),
+            origin: Origin::Origin(url.origin()),
+            is_nested_browsing_context: false,
+            insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+            upgrade_insecure_navigations_set: Default::default(),
+            has_trustworthy_ancestor_origin: true,
+            network_partition_key: Some(site.clone()),
+        };
+        let id = PreloadId::default();
+        let producer = RequestBuilder::new(
+            Some(TEST_WEBVIEW_ID),
+            net_traits::blob_url_store::UrlWithBlobClaim::new(url, None),
+            Referrer::NoReferrer,
+        )
+        .origin(origin.clone())
+        .client(client.clone())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .preload_id(id.clone())
+        .build();
+        let mut consumer = producer.clone();
+        consumer.preload_id = None;
+        let mut client = client;
+        client
+            .preloaded_resources
+            .insert(DocumentPreloads::key(&producer), id.clone());
+        let mut store = DocumentPreloads::default();
+        assert!(store.register(&producer).is_none());
+        store.set_document(
+            owner,
+            Some(NetworkDocumentContext {
+                file_navigation: None,
+                internal_document_url: None,
+                allows_browser_internals: false,
+                webview: TEST_WEBVIEW_ID,
+                pipeline: TEST_PIPELINE_ID,
+                client: NetworkClientContext {
+                    origin,
+                    top_level_site: site,
+                    cross_site: false,
+                },
+            }),
+        );
+        let mut foreign_view = producer.clone();
+        foreign_view.target_webview_id = Some(WebViewId::mock_for_testing(BrowsingContextId {
+            namespace_id: PipelineNamespaceId(17),
+            ..TEST_BROWSING_CONTEXT_ID
+        }));
+        let mut foreign_pipeline = producer.clone();
+        foreign_pipeline.pipeline_id = Some(PipelineId {
+            namespace_id: PipelineNamespaceId(17),
+            ..TEST_PIPELINE_ID
+        });
+        assert!(store.register(&foreign_view).is_none());
+        assert!(store.register(&foreign_pipeline).is_none());
+        let mut post = producer.clone();
+        post.method = http::Method::POST;
+        assert!(store.register(&post).is_none());
+        let mut wrong_partition = client.clone();
+        wrong_partition.network_partition_key = None;
+        let sender = store.register(&producer).unwrap();
+        foreign_view.preload_id = None;
+        foreign_pipeline.preload_id = None;
+        assert!(store.take(&foreign_view, &client).is_none());
+        assert!(store.take(&foreign_pipeline, &client).is_none());
+        assert!(store.take(&consumer, &wrong_partition).is_none());
+        assert!(store.register(&producer).is_none());
+        assert!(store.take(&producer, &client).is_none());
+        let mut stranger = client.clone();
+        stranger.network_document_token = Some(NetworkDocumentToken::issue());
+        assert!(store.take(&consumer, &stranger).is_none());
+        stranger.network_document_token = Some(owner);
+        stranger.origin =
+            Origin::Origin(ServoUrl::parse("https://other.example/").unwrap().origin());
+        assert!(store.take(&consumer, &stranger).is_none());
+        let mut different = consumer.clone();
+        different.credentials_mode = net_traits::request::CredentialsMode::Include;
+        let mut map = client.clone();
+        map.preloaded_resources
+            .insert(DocumentPreloads::key(&different), id);
+        assert!(store.take(&different, &map).is_none());
+        let mut first = store.take(&consumer, &client).unwrap();
+        assert!(store.take(&consumer, &client).is_none());
+        let reused = store.register(&producer).unwrap();
+        assert!(
+            sender
+                .send(Response::network_error(NetworkError::LoadCancelled))
+                .is_ok()
+        );
+        assert!(first.try_recv().unwrap().is_network_error());
+        store.revoke(owner);
+        assert!(reused.is_closed());
+        assert!(store.take(&consumer, &client).is_none());
+    }
+}
+
+#[cfg(test)]
+mod keepalive_tests {
+    use servo_base::id::TEST_PIPELINE_ID;
+
+    use super::*;
+
+    #[test]
+    fn simultaneous_reservations_share_one_budget_and_release_it() {
+        let totals = InFlightKeepAliveBytes::default();
+        let reservation = totals
+            .reserve(TEST_PIPELINE_ID, MAX_KEEPALIVE_BYTES - 1)
+            .unwrap();
+        let concurrent = totals.clone();
+        let last = std::thread::spawn(move || concurrent.reserve(TEST_PIPELINE_ID, 1).unwrap())
+            .join()
+            .unwrap();
+        assert!(totals.reserve(TEST_PIPELINE_ID, 1).is_err());
+        assert!(totals.reserve(TEST_PIPELINE_ID, u64::MAX).is_err());
+        assert_eq!(totals.total(TEST_PIPELINE_ID), MAX_KEEPALIVE_BYTES);
+        drop(reservation);
+        assert_eq!(totals.total(TEST_PIPELINE_ID), 1);
+        drop(last);
+        assert!(totals.0.lock().is_empty());
     }
 }

@@ -7,37 +7,41 @@
 //! A memory cache implementing the logic specified in <http://tools.ietf.org/html/rfc7234>
 //! and <http://tools.ietf.org/html/rfc7232>.
 
-use std::ops::Bound;
+use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::Arc as StdArc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc as StdArc, Weak};
 use std::time::{Duration, SystemTime};
 
 use headers::{
-    CacheControl, ContentRange, ContentType, Expires, HeaderMapExt, LastModified, Pragma, Range,
+    CacheControl, ContentRange, ContentType, Date, Expires, HeaderMapExt, LastModified, Pragma,
     Vary,
 };
-use http::{HeaderMap, Method, StatusCode, header};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use hyper_serde::Serde;
 use log::{debug, error, info};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::http_status::HttpStatus;
-use net_traits::request::{CacheMode, Request};
+use net_traits::pub_domains::Site;
+use net_traits::request::{CacheMode, Request, RequestId};
 use net_traits::response::{Response, ResponseBody};
-use net_traits::{CacheEntryDescriptor, Metadata, ResourceFetchTiming};
+use net_traits::{CacheClearError, CacheEntryDescriptor, Metadata, ResourceFetchTiming};
 use parking_lot::{Mutex as ParkingLotMutex, RwLock as ParkingLotRwLock};
 use quick_cache::sync::{Cache, PlaceholderGuard};
 use quick_cache::{DefaultHashBuilder, Lifecycle, UnitWeighter};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use servo_arc::Arc;
+use servo_base::id::PipelineId;
 use servo_config::pref;
 use servo_url::ServoUrl;
 use tokio::sync::mpsc::{UnboundedSender as TokioSender, unbounded_channel as unbounded};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock as TokioRwLock};
 
-use crate::disk_cache::DiskCache;
+use crate::disk_cache::{DISK_KEY_PREFIX, DiskCache};
 use crate::fetch::methods::{Data, DoneChannel};
+use crate::http_loader::has_credentials;
 
 /// A duration in seconds.
 ///
@@ -81,22 +85,6 @@ impl From<Duration> for ApproxDuration {
     }
 }
 
-impl std::ops::Add for ApproxDuration {
-    type Output = Self;
-
-    fn add(self, rhs: Self) -> Self::Output {
-        Self(self.0 + rhs.0)
-    }
-}
-
-impl std::ops::Sub for ApproxDuration {
-    type Output = Self;
-
-    fn sub(self, rhs: Self) -> Self::Output {
-        Self(self.0 - rhs.0)
-    }
-}
-
 impl std::ops::Div<u64> for ApproxDuration {
     type Output = Self;
 
@@ -109,25 +97,55 @@ impl std::ops::Div<u64> for ApproxDuration {
 #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
 pub struct CacheKey {
     url: ServoUrl,
+    partition: CachePartition,
 }
 
-impl AsRef<str> for CacheKey {
-    fn as_ref(&self) -> &str {
-        self.url.as_str()
-    }
+#[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
+enum CachePartition {
+    Site(Site),
+    Pipeline(PipelineId),
+    Request(RequestId),
 }
 
 impl CacheKey {
     /// Create a cache-key from a request.
     pub fn new(request: &Request) -> CacheKey {
-        CacheKey {
-            url: request.current_url(),
-        }
+        let url = request.current_url();
+        let partition = request
+            .network_partition_key()
+            .map(CachePartition::Site)
+            .unwrap_or_else(|| {
+                request.pipeline_id.map_or(
+                    CachePartition::Request(request.id),
+                    CachePartition::Pipeline,
+                )
+            });
+        Self::for_url(url, partition)
     }
 
-    /// Create a cache-key from a resolved URL.
-    pub fn from_url(url: ServoUrl) -> CacheKey {
-        CacheKey { url }
+    fn for_url(mut url: ServoUrl, partition: CachePartition) -> Self {
+        // Fragments are never part of the HTTP request target.
+        if url.fragment().is_some() {
+            url.set_fragment(None);
+        }
+        if has_credentials(&url) {
+            let url = url.as_mut_url();
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+        }
+        Self { url, partition }
+    }
+
+    pub(crate) fn disk_key(&self) -> Option<String> {
+        let CachePartition::Site(Site::Tuple { scheme, host }) = &self.partition else {
+            return None;
+        };
+        if self.url.as_str().len() > 8192 {
+            return None;
+        }
+        // A scheme and a URL host cannot contain '|'. Older unpartitioned keys
+        // never match the versioned format.
+        Some(format!("{DISK_KEY_PREFIX}{scheme}|{host}|{}", self.url))
     }
 }
 
@@ -159,6 +177,64 @@ impl CachedResource {
         self.body.lock().is_done()
     }
 
+    pub(crate) fn can_store_on_disk(&self) -> bool {
+        if !self.is_done() || self.aborted.load(Ordering::Acquire) {
+            return false;
+        }
+        // Only persist representations whose complete headers can go on disk.
+        // Removing individual fields could change Vary matching or strip
+        // security policy from the response returned after a restart.
+        let response_headers = self.metadata.headers.read();
+        // Header serialization groups repeated values before encoding them.
+        // Limit this scratch space even during the postcard size preflight.
+        let within_budget = |headers: &HeaderMap| {
+            headers.len() <= 128
+                && headers.iter().fold(0usize, |size, (name, value)| {
+                    size.saturating_add(name.as_str().len())
+                        .saturating_add(value.as_bytes().len())
+                }) <= 64 * 1024
+        };
+        if !within_budget(&self.request_headers) || !within_budget(&response_headers) {
+            return false;
+        }
+        self.request_headers.keys().all(|name| {
+            matches!(
+                name.as_str(),
+                "accept"
+                    | "accept-encoding"
+                    | "accept-language"
+                    | "cache-control"
+                    | "connection"
+                    | "host"
+                    | "pragma"
+                    | "range"
+                    | "sec-fetch-dest"
+                    | "sec-fetch-mode"
+                    | "sec-fetch-site"
+                    | "sec-fetch-user"
+                    | "upgrade-insecure-requests"
+                    | "user-agent"
+            )
+        }) && response_headers.keys().all(|name| {
+            matches!(
+                name.as_str(),
+                "accept-ranges"
+                    | "age"
+                    | "cache-control"
+                    | "content-encoding"
+                    | "content-language"
+                    | "content-length"
+                    | "content-range"
+                    | "content-type"
+                    | "date"
+                    | "etag"
+                    | "expires"
+                    | "last-modified"
+                    | "vary"
+            )
+        })
+    }
+
     /// Whether this [`CachedResource`] can be used to answer the given `Request`. This
     /// is true if:
     ///
@@ -173,7 +249,7 @@ impl CachedResource {
         if !self.vary_header_matches(&request.headers) {
             return false;
         }
-        if request.headers.typed_get::<Range>().is_some() {
+        if request.headers.contains_key(header::RANGE) {
             return true;
         }
 
@@ -205,22 +281,22 @@ impl CachedResource {
     /// > to be stored).
     fn vary_header_matches(&self, request_headers: &HeaderMap) -> bool {
         let cached_headers = self.metadata.headers.read();
-        let Some(vary_value) = cached_headers.typed_get::<Vary>() else {
-            return true;
-        };
-
-        if vary_value.is_any() {
+        if response_forbids_storage(&cached_headers) {
             return false;
         }
+        let Some(vary_value) = cached_headers.typed_get::<Vary>() else {
+            return !cached_headers.contains_key(header::VARY);
+        };
 
-        for vary_header_field in vary_value.iter_strs() {
-            if request_headers.get(vary_header_field) != self.request_headers.get(vary_header_field)
-            {
-                return false;
-            }
-        }
-
-        true
+        !vary_value.is_any()
+            && vary_value.iter_strs().all(|field| {
+                HeaderName::from_bytes(field.as_bytes()).is_ok_and(|field| {
+                    request_headers
+                        .get_all(&field)
+                        .iter()
+                        .eq(self.request_headers.get_all(&field).iter())
+                })
+            })
     }
 }
 
@@ -245,6 +321,8 @@ struct CachedMetadata {
 pub enum ValidationStatus {
     /// The response is fresh and can be used without any revalidation.
     Valid,
+    /// A request or response directive requires validation before reuse.
+    RequiresValidation,
     /// The response is stale.
     Stale {
         /// Whether the stale response can be served immediately, leaving the
@@ -292,7 +370,35 @@ pub enum HttpCacheAssignment {
 pub struct HttpCache {
     /// cached responses.
     entries: QuickCache,
+    in_flight_writes: InFlightCacheWrites,
     disk_cache: Option<std::sync::Arc<DiskCache>>,
+}
+
+type InFlightCacheWrites = ParkingLotMutex<FxHashMap<CacheKey, Weak<AtomicBool>>>;
+
+pub(crate) struct CacheWriteGuard<'a> {
+    pending: &'a InFlightCacheWrites,
+    key: CacheKey,
+    valid: StdArc<AtomicBool>,
+}
+
+impl CacheWriteGuard<'_> {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.valid.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for CacheWriteGuard<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.pending.lock();
+        if StdArc::strong_count(&self.valid) == 1
+            && pending
+                .get(&self.key)
+                .is_some_and(|current| current.as_ptr() == StdArc::as_ptr(&self.valid))
+        {
+            pending.remove(&self.key);
+        }
+    }
 }
 
 impl std::fmt::Debug for HttpCache {
@@ -306,8 +412,9 @@ impl MallocSizeOf for HttpCache {
         self.entries
             .iter()
             .map(|(_key, entry)| entry.blocking_read().size_of(ops))
-            .sum::<usize>() +
-            self.disk_cache
+            .sum::<usize>()
+            + self
+                .disk_cache
                 .as_ref()
                 .map(|data| data.size_of(ops))
                 .unwrap_or(0)
@@ -321,8 +428,8 @@ impl HttpCache {
             .try_into()
             .expect("http_cache_size needs to fit into u64");
 
-        let disk_cache = if pref!(network_http_disk_cache_enabled) &&
-            let HttpCacheAssignment::Public(cache_directory) = assignment
+        let disk_cache = if pref!(network_http_disk_cache_enabled)
+            && let HttpCacheAssignment::Public(cache_directory) = assignment
         {
             DiskCache::new(cache_directory)
         } else {
@@ -339,6 +446,7 @@ impl HttpCache {
 
         Self {
             entries: memory_cache,
+            in_flight_writes: Default::default(),
             disk_cache,
         }
     }
@@ -353,9 +461,14 @@ impl HttpCache {
     pub async fn drain_to_disk(&self) {
         if let Some(disk_cache) = &self.disk_cache {
             log::info!("Storing http cache to disk");
-            let entries: Vec<_> = self.entries.drain().collect();
-            for (key, entry) in entries {
-                disk_cache.store(key, entry).await;
+            let generation = disk_cache.generation();
+            let writes: Vec<_> = self
+                .entries
+                .drain()
+                .filter_map(|(key, entry)| Some((disk_cache.queue_write(key, generation)?, entry)))
+                .collect();
+            for (write, entry) in writes {
+                write.store(entry).await;
             }
         }
     }
@@ -390,9 +503,10 @@ impl Lifecycle<CacheKey, CacheEntry> for MemoryCacheLifecycle {
 
     fn on_evict(&self, _state: &mut Self::RequestState, key: CacheKey, value: CacheEntry) {
         info!("Evicting {key:?} from memory cache");
-        if let Some(disk_cache_data) = &self.disk_cache {
-            let disk_cache_data = disk_cache_data.clone();
-            tokio::spawn(async move { disk_cache_data.store(key, value).await });
+        if let Some(disk_cache) = &self.disk_cache
+            && let Some(write) = disk_cache.queue_write(key, disk_cache.generation())
+        {
+            tokio::spawn(write.store(value));
         }
     }
 }
@@ -416,9 +530,9 @@ fn response_is_cacheable(metadata: &Metadata) -> bool {
     // Resources with `Vary: '*'` can never be returned as cache results, so
     // do not store them in the cache.
     let headers = metadata.headers.as_ref().unwrap();
-    if headers
-        .typed_get::<Vary>()
-        .is_some_and(|vary| vary.is_any())
+    if response_forbids_storage(headers)
+        || (headers.contains_key(header::VARY)
+            && headers.typed_get::<Vary>().is_none_or(|vary| vary.is_any()))
     {
         return false;
     }
@@ -427,27 +541,20 @@ fn response_is_cacheable(metadata: &Metadata) -> bool {
     // 1. check for absence of private response directive <https://tools.ietf.org/html/rfc7234#section-5.2.2.6>
     // 2. check for absence of the Authorization header field.
     let mut is_cacheable = false;
-    if headers.contains_key(header::EXPIRES) ||
-        headers.contains_key(header::LAST_MODIFIED) ||
-        headers.contains_key(header::ETAG)
+    if headers.contains_key(header::EXPIRES)
+        || headers.contains_key(header::LAST_MODIFIED)
+        || headers.contains_key(header::ETAG)
     {
         is_cacheable = true;
     }
-    if let Some(ref directive) = headers.typed_get::<CacheControl>() {
-        if directive.no_store() {
-            return false;
-        }
-        if directive.public() ||
-            directive.s_max_age().is_some() ||
-            directive.max_age().is_some() ||
-            directive.no_cache()
-        {
-            // If cache-control is understood, we can use it and ignore pragma.
-            return true;
-        }
+    if let Some(directive) = headers.typed_get::<CacheControl>()
+        && (directive.public() || directive.max_age().is_some() || directive.no_cache())
+    {
+        // If cache-control is understood, we can use it and ignore pragma.
+        return true;
     }
-    if let Some(pragma) = headers.typed_get::<Pragma>() &&
-        pragma.is_no_cache()
+    if let Some(pragma) = headers.typed_get::<Pragma>()
+        && pragma.is_no_cache()
     {
         return false;
     }
@@ -457,10 +564,9 @@ fn response_is_cacheable(metadata: &Metadata) -> bool {
 
 /// Calculating Age
 /// <https://tools.ietf.org/html/rfc7234#section-4.2.3>
-fn calculate_response_age(response: &Response) -> ApproxDuration {
+fn response_age_header(headers: &HeaderMap) -> ApproxDuration {
     // TODO: follow the spec more closely (Date headers, request/response lag, ...)
-    response
-        .headers
+    headers
         .get(header::AGE)
         .and_then(|age_header| age_header.to_str().ok())
         .and_then(|age_string| age_string.parse::<u64>().ok())
@@ -468,21 +574,18 @@ fn calculate_response_age(response: &Response) -> ApproxDuration {
         .unwrap_or_default()
 }
 
+fn response_max_age(headers: &HeaderMap) -> Option<u64> {
+    cache_directive_seconds(headers, "max-age").min()
+}
+
 /// Determine the expiry date from relevant headers,
 /// or uses a heuristic if none are present.
 fn get_response_expiry(response: &Response) -> ApproxDuration {
     // Calculating Freshness Lifetime <https://tools.ietf.org/html/rfc7234#section-4.2.1>
-    let age = calculate_response_age(response);
+    let age = response_age_header(&response.headers);
     let now = SystemTime::now();
-    if let Some(directives) = response.headers.typed_get::<CacheControl>() {
-        if directives.no_cache() {
-            // Requires validation on first use.
-            return ApproxDuration::zero();
-        }
-        if let Some(max_age) = directives.max_age().or(directives.s_max_age()) {
-            let max_age: ApproxDuration = max_age.into();
-            return max_age.saturating_sub(age);
-        }
+    if let Some(max_age) = response_max_age(&response.headers) {
+        return ApproxDuration::from_secs(max_age).saturating_sub(age);
     }
     match response.headers.typed_get::<Expires>() {
         Some(expiry) => {
@@ -533,8 +636,8 @@ fn get_response_expiry(response: &Response) -> ApproxDuration {
             return heuristic_freshness;
         }
         // Other status codes can only use heuristic freshness if the public cache directive is present.
-        if let Some(ref directives) = response.headers.typed_get::<CacheControl>() &&
-            directives.public()
+        if let Some(ref directives) = response.headers.typed_get::<CacheControl>()
+            && directives.public()
         {
             return heuristic_freshness;
         }
@@ -547,87 +650,129 @@ fn get_response_expiry(response: &Response) -> ApproxDuration {
 /// so we need to parse the raw `Cache-Control` header values.
 /// <https://datatracker.ietf.org/doc/html/rfc5861#section-3>
 fn get_stale_while_revalidate(headers: &HeaderMap) -> ApproxDuration {
-    for value in headers.get_all(header::CACHE_CONTROL) {
-        let Ok(value) = value.to_str() else {
-            continue;
-        };
-        for directive in value.split(',') {
-            let directive = directive.trim();
-            let Some((name, argument)) = directive.split_once('=') else {
-                continue;
-            };
-            if !name.trim().eq_ignore_ascii_case("stale-while-revalidate") {
-                continue;
-            }
-            // The argument is a number of seconds, optionally quoted.
-            let argument = argument.trim().trim_matches('"');
-            if let Ok(seconds) = argument.parse::<u64>() {
-                return ApproxDuration::from_secs(seconds);
-            }
-        }
-    }
-    ApproxDuration::zero()
+    cache_directive_seconds(headers, "stale-while-revalidate")
+        .min()
+        .map(ApproxDuration::from_secs)
+        .unwrap_or_default()
 }
 
-/// Determine whether the request itself demands revalidation.
-/// <https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.1>
-fn request_demands_revalidation(request: &Request) -> bool {
-    if matches!(
-        request.cache_mode,
-        CacheMode::NoCache | CacheMode::Reload | CacheMode::NoStore
-    ) {
-        return true;
-    }
-    if let Some(directive) = request.headers.typed_get::<CacheControl>() {
-        // The request's `no-store` directive is deliberately *not* treated as
-        // demanding revalidation: https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.1.5
-        // > "does not apply to the already stored response".
-        if directive.no_cache() {
-            return true;
-        }
-
-        if directive.max_age() == Some(Duration::ZERO) {
-            return true;
-        }
-    }
-    false
+/// Iterate over Cache-Control directives without splitting quoted arguments.
+fn cache_control_directives(headers: &HeaderMap) -> impl Iterator<Item = (&str, Option<&str>)> {
+    headers
+        .get_all(header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| {
+            let mut quoted = false;
+            let mut escaped = false;
+            value.split(move |character| {
+                if escaped {
+                    escaped = false;
+                    return false;
+                }
+                match character {
+                    '\\' if quoted => escaped = true,
+                    '"' => quoted = !quoted,
+                    ',' if !quoted => return true,
+                    _ => {},
+                }
+                false
+            })
+        })
+        .map(|directive| {
+            let (name, value) = directive.split_once('=').unzip();
+            (name.unwrap_or(directive).trim(), value.map(str::trim))
+        })
 }
 
-/// Request Cache-Control Directives
-/// <https://tools.ietf.org/html/rfc7234#section-5.2.1>
-fn get_expiry_adjustment_from_request_headers(
+fn has_cache_directive(headers: &HeaderMap, name: &str) -> bool {
+    cache_control_directives(headers).any(|(directive, _)| directive.eq_ignore_ascii_case(name))
+}
+
+pub(crate) fn response_forbids_storage(headers: &HeaderMap) -> bool {
+    has_cache_directive(headers, "no-store")
+}
+
+pub(crate) fn request_forbids_storage(request: &Request) -> bool {
+    request.cache_mode == CacheMode::NoStore || has_cache_directive(&request.headers, "no-store")
+}
+
+fn has_origin_authentication(request: &Request) -> bool {
+    has_credentials(&request.current_url()) || request.headers.contains_key(header::AUTHORIZATION)
+}
+
+fn cache_directive_seconds<'a>(
+    headers: &'a HeaderMap,
+    name: &'a str,
+) -> impl Iterator<Item = u64> + 'a {
+    cache_control_directives(headers)
+        .filter(move |(directive, _)| directive.eq_ignore_ascii_case(name))
+        .filter_map(move |(_, value)| match value {
+            Some(value) => value.trim_matches('"').parse().ok(),
+            None if name == "max-stale" => Some(u64::MAX),
+            None => None,
+        })
+}
+
+/// Evaluate request limits against the current age and remaining freshness.
+fn validation_status(
     request: &Request,
+    cached_headers: &HeaderMap,
     expires: ApproxDuration,
-) -> ApproxDuration {
-    let Some(directive) = request.headers.typed_get::<CacheControl>() else {
-        return expires;
-    };
-
-    if let Some(max_age) = directive.max_stale() {
-        let max_age: ApproxDuration = max_age.into();
-        return expires + max_age;
-    };
-
-    let max_age: Option<ApproxDuration> = directive.max_age().map(|max_age| max_age.into());
-    match max_age {
-        Some(max_age) if expires > max_age => return ApproxDuration::zero(),
-        Some(max_age) => return expires - max_age,
-        None => {},
-    };
-
-    if let Some(min_fresh) = directive.min_fresh() {
-        let min_fresh: ApproxDuration = min_fresh.into();
-        if expires < min_fresh {
-            return ApproxDuration::zero();
-        };
-        return expires - min_fresh;
+    stale_while_revalidate: ApproxDuration,
+    last_validated: SystemTime,
+    now: SystemTime,
+) -> Option<(ValidationStatus, ApproxDuration)> {
+    let elapsed: ApproxDuration = now.duration_since(last_validated).ok()?.into();
+    let apparent_age = cached_headers
+        .typed_get::<Date>()
+        .and_then(|date| now.duration_since(SystemTime::from(date)).ok())
+        .map(ApproxDuration::from)
+        .unwrap_or_default();
+    let age = apparent_age.max(ApproxDuration(
+        response_age_header(cached_headers)
+            .0
+            .saturating_add(elapsed.0),
+    ));
+    let mut remaining = expires.saturating_sub(elapsed).0;
+    let mut stale_for = elapsed.saturating_sub(expires).0;
+    if let Some(limit) = response_max_age(cached_headers) {
+        remaining = remaining.min(limit.saturating_sub(age.0));
+        stale_for = stale_for.max(age.0.saturating_sub(limit));
+    } else if let Some(expiry) = cached_headers.typed_get::<Expires>() {
+        let expiry = SystemTime::from(expiry);
+        if let Ok(overdue) = now.duration_since(expiry) {
+            remaining = 0;
+            stale_for = stale_for.max(overdue.as_secs());
+        }
     }
+    let expired = remaining == 0;
+    let max_age = cache_directive_seconds(&request.headers, "max-age").min();
+    let min_fresh = cache_directive_seconds(&request.headers, "min-fresh").max();
+    let requires_validation = request.cache_mode == CacheMode::NoCache
+        || has_cache_directive(&request.headers, "no-cache")
+        || has_cache_directive(cached_headers, "no-cache")
+        || (expired && has_cache_directive(cached_headers, "must-revalidate"))
+        || max_age.is_some_and(|limit| limit == 0 || age.0 > limit)
+        || min_fresh.is_some_and(|minimum| remaining < minimum);
 
-    if directive.no_cache() || directive.no_store() {
-        return ApproxDuration::zero();
+    if requires_validation {
+        return Some((ValidationStatus::RequiresValidation, age));
     }
-
-    expires
+    if !expired
+        || cache_directive_seconds(&request.headers, "max-stale")
+            .min()
+            .is_some_and(|limit| stale_for <= limit)
+    {
+        return Some((ValidationStatus::Valid, age));
+    }
+    Some((
+        ValidationStatus::Stale {
+            revalidate_in_background: !stale_while_revalidate.is_zero()
+                && stale_for <= stale_while_revalidate.0,
+        },
+        age,
+    ))
 }
 
 /// Create a CachedResponse from a request and a CachedResource.
@@ -637,20 +782,33 @@ fn create_cached_response(
     cached_headers: &HeaderMap,
     done_chan: &mut DoneChannel,
 ) -> Option<CachedResponse> {
-    debug!("creating a cached response for {:?}", request.url());
+    debug!("creating a cached response");
+    let body = cached_resource.body.lock();
     if cached_resource.aborted.load(Ordering::Acquire) {
         return None;
     }
+    let (validation_status, age) = validation_status(
+        request,
+        cached_headers,
+        cached_resource.expires,
+        cached_resource.stale_while_revalidate,
+        cached_resource.last_validated,
+        SystemTime::now(),
+    )?;
     let resource_timing = ResourceFetchTiming::new(request.timing_type());
     let mut response = Response::new(cached_resource.metadata.final_url.clone(), resource_timing);
     response.headers = cached_headers.clone();
+    response
+        .headers
+        .insert(header::AGE, HeaderValue::from(age.0.min(1 << 31)));
     response.body = cached_resource.body.clone();
-    if let ResponseBody::Receiving(_) = *cached_resource.body.lock() {
+    if let ResponseBody::Receiving(_) = *body {
         debug!("existing body is in progress");
         let (done_sender, done_receiver) = unbounded();
         *done_chan = Some((done_sender.clone(), done_receiver));
         cached_resource.awaiting_body.lock().push(done_sender);
     }
+    drop(body);
     response
         .location_url
         .clone_from(&cached_resource.location_url);
@@ -659,35 +817,6 @@ fn create_cached_response(
     response.referrer = request.referrer.to_url().cloned();
     response.referrer_policy = request.referrer_policy;
     response.aborted = cached_resource.aborted.clone();
-
-    let expires = cached_resource.expires;
-    let adjusted_expires = get_expiry_adjustment_from_request_headers(request, expires);
-    let Ok(time_since_validated) = SystemTime::now().duration_since(cached_resource.last_validated)
-    else {
-        return None;
-    };
-
-    let time_since_validated: ApproxDuration = time_since_validated.into();
-    // TODO: take must-revalidate into account <https://tools.ietf.org/html/rfc7234#section-5.2.2.1>
-    // TODO: if this cache is to be considered shared, take proxy-revalidate into account
-    // <https://tools.ietf.org/html/rfc7234#section-5.2.2.7>
-    let has_expired = adjusted_expires <= time_since_validated;
-
-    // - fresh: return immediately, no validation.
-    // - stale:
-    //    - within the stale-while-revalidate window: return immediately + revalidate in the background
-    //    - beyond the stale-while-revalidate window: synchronous validation is required.
-    let stale_for = time_since_validated.saturating_sub(adjusted_expires);
-    let within_stale_while_revalidate_window = stale_for <= cached_resource.stale_while_revalidate;
-    let validation_status = if !has_expired {
-        ValidationStatus::Valid
-    } else {
-        ValidationStatus::Stale {
-            revalidate_in_background: within_stale_while_revalidate_window &&
-                !cached_resource.stale_while_revalidate.is_zero() &&
-                !request_demands_revalidation(request),
-        }
-    };
 
     let cached_response = CachedResponse {
         response,
@@ -719,171 +848,125 @@ fn create_resource_with_bytes_from_resource(
     }
 }
 
-/// Support for range requests <https://tools.ietf.org/html/rfc7233>.
+/// A single HTTP byte range. Other kinds of requests go to the network.
+#[derive(Clone, Copy)]
+enum RequestedRange {
+    Offset { first: u64, last: Option<u64> },
+    Suffix(u64),
+}
+
+impl RequestedRange {
+    fn from_headers(headers: &HeaderMap) -> Option<Self> {
+        let values = headers.get_all(header::RANGE);
+        let mut values = values.iter();
+        let value = values.next()?.to_str().ok()?.trim();
+        let (unit, bounds) = value.split_once('=')?;
+        if !unit.eq_ignore_ascii_case("bytes") || values.next().is_some() {
+            return None;
+        }
+        let (first, last) = bounds.split_once('-')?;
+        if !first
+            .bytes()
+            .chain(last.bytes())
+            .all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        if first.is_empty() {
+            return Some(Self::Suffix(last.parse().ok()?));
+        }
+        Some(Self::Offset {
+            first: first.parse().ok()?,
+            last: if last.is_empty() {
+                None
+            } else {
+                Some(last.parse().ok()?)
+            },
+        })
+    }
+
+    fn resolve(self, total: u64) -> Option<Range<u64>> {
+        let (start, end) = match self {
+            Self::Offset { first, last } => (
+                first,
+                last.map_or(total, |last| last.saturating_add(1).min(total)),
+            ),
+            Self::Suffix(count) => (total.saturating_sub(count), total),
+        };
+        (start < end).then_some(start..end)
+    }
+}
+
 fn handle_range_request(
     request: &Request,
     candidates: &[&CachedResource],
-    range_spec: &Range,
+    range: RequestedRange,
     done_chan: &mut DoneChannel,
 ) -> Option<CachedResponse> {
-    let mut complete_cached_resources = candidates
-        .iter()
-        .filter(|resource| resource.status == StatusCode::OK);
-    let partial_cached_resources = candidates
-        .iter()
-        .filter(|resource| resource.status == StatusCode::PARTIAL_CONTENT);
-    if let Some(complete_resource) = complete_cached_resources.next() {
-        // TODO: take the full range spec into account.
-        // If we have a complete resource, take the request range from the body.
-        // When there isn't a complete resource available, we loop over cached partials,
-        // and see if any individual partial response can fulfill the current request for a bytes range.
-        // TODO: combine partials that in combination could satisfy the requested range?
-        // see <https://tools.ietf.org/html/rfc7233#section-4.3>.
-        // TODO: add support for complete and partial resources,
-        // whose body is in the ResponseBody::Receiving state.
-        let body_len = match *complete_resource.body.lock() {
-            ResponseBody::Done(ref body) => body.len(),
-            _ => 0,
+    for resource in candidates.iter().rev().copied() {
+        let Some(status @ (StatusCode::OK | StatusCode::PARTIAL_CONTENT)) =
+            resource.status.try_code()
+        else {
+            continue;
         };
-        let bound = range_spec
-            .satisfiable_ranges(body_len.try_into().unwrap())
-            .next()
-            .unwrap();
-        match bound {
-            (Bound::Included(beginning), Bound::Included(end)) => {
-                if let ResponseBody::Done(ref body) = *complete_resource.body.lock() {
-                    if end == u64::MAX {
-                        // Prevent overflow on the addition below.
-                        return None;
-                    }
-                    let b = beginning as usize;
-                    let e = end as usize + 1;
-                    let requested = body.get(b..e);
-                    if let Some(bytes) = requested {
-                        let new_resource =
-                            create_resource_with_bytes_from_resource(bytes, complete_resource);
-                        let cached_headers = new_resource.metadata.headers.read();
-                        let cached_response = create_cached_response(
-                            request,
-                            &new_resource,
-                            &cached_headers,
-                            done_chan,
-                        );
-                        if let Some(cached_response) = cached_response {
-                            return Some(cached_response);
-                        }
-                    }
-                }
-            },
-            (Bound::Included(beginning), Bound::Unbounded) => {
-                if let ResponseBody::Done(ref body) = *complete_resource.body.lock() {
-                    let b = beginning as usize;
-                    let requested = body.get(b..);
-                    if let Some(bytes) = requested {
-                        let new_resource =
-                            create_resource_with_bytes_from_resource(bytes, complete_resource);
-                        let cached_headers = new_resource.metadata.headers.read();
-                        let cached_response = create_cached_response(
-                            request,
-                            &new_resource,
-                            &cached_headers,
-                            done_chan,
-                        );
-                        if let Some(cached_response) = cached_response {
-                            return Some(cached_response);
-                        }
-                    }
-                }
-            },
-            _ => return None,
-        }
-    } else {
-        for partial_resource in partial_cached_resources {
-            let headers = partial_resource.metadata.headers.read();
-            let content_range = headers.typed_get::<ContentRange>();
+        let headers = resource.metadata.headers.read();
 
-            let Some(body_len) = content_range.as_ref().and_then(|range| range.bytes_len()) else {
+        // The decoder can change the byte offsets of an encoded representation.
+        if headers.contains_key(header::CONTENT_ENCODING) {
+            continue;
+        }
+
+        let body = resource.body.lock();
+        let ResponseBody::Done(bytes) = &*body else {
+            continue;
+        };
+        let body_len = bytes.len() as u64;
+        let (stored_start, total) = if status == StatusCode::OK {
+            (0, body_len)
+        } else {
+            let Some(content_range) = headers.typed_get::<ContentRange>() else {
                 continue;
             };
-            match range_spec.satisfiable_ranges(body_len - 1).next().unwrap() {
-                (Bound::Included(beginning), Bound::Included(end)) => {
-                    let (res_beginning, res_end) = match content_range {
-                        Some(range) => {
-                            if let Some(bytes_range) = range.bytes_range() {
-                                bytes_range
-                            } else {
-                                continue;
-                            }
-                        },
-                        _ => continue,
-                    };
-                    if res_beginning <= beginning && res_end >= end {
-                        let resource_body = &*partial_resource.body.lock();
-                        let requested = match resource_body {
-                            ResponseBody::Done(body) => {
-                                let b = beginning as usize - res_beginning as usize;
-                                let e = end as usize - res_beginning as usize + 1;
-                                body.get(b..e)
-                            },
-                            _ => continue,
-                        };
-                        if let Some(bytes) = requested {
-                            let new_resource =
-                                create_resource_with_bytes_from_resource(bytes, partial_resource);
-                            let cached_response =
-                                create_cached_response(request, &new_resource, &headers, done_chan);
-                            if let Some(cached_response) = cached_response {
-                                return Some(cached_response);
-                            }
-                        }
-                    }
-                },
-
-                (Bound::Included(beginning), Bound::Unbounded) => {
-                    let (res_beginning, res_end, total) = if let Some(range) = content_range {
-                        match (range.bytes_range(), range.bytes_len()) {
-                            (Some(bytes_range), Some(total)) => {
-                                (bytes_range.0, bytes_range.1, total)
-                            },
-                            _ => continue,
-                        }
-                    } else {
-                        continue;
-                    };
-                    if total == 0 {
-                        // Prevent overflow in the below operations from occuring.
-                        continue;
-                    };
-                    if res_beginning <= beginning && res_end == total - 1 {
-                        let resource_body = &*partial_resource.body.lock();
-                        let requested = match resource_body {
-                            ResponseBody::Done(body) => {
-                                let from_byte = beginning as usize - res_beginning as usize;
-                                body.get(from_byte..)
-                            },
-                            _ => continue,
-                        };
-                        if let Some(bytes) = requested {
-                            if bytes.len() as u64 + beginning < total - 1 {
-                                // Requested range goes beyond the available range.
-                                continue;
-                            }
-                            let new_resource =
-                                create_resource_with_bytes_from_resource(bytes, partial_resource);
-                            let cached_response =
-                                create_cached_response(request, &new_resource, &headers, done_chan);
-                            if let Some(cached_response) = cached_response {
-                                return Some(cached_response);
-                            }
-                        }
-                    }
-                },
-
-                _ => continue,
+            let (Some((start, end)), Some(total)) =
+                (content_range.bytes_range(), content_range.bytes_len())
+            else {
+                continue;
+            };
+            if start > end || end >= total || end - start + 1 != body_len {
+                continue;
             }
+            (start, total)
+        };
+
+        let Some(requested) = range.resolve(total) else {
+            continue;
+        };
+        let Some(start) = requested.start.checked_sub(stored_start) else {
+            continue;
+        };
+        let end = requested.end - stored_start;
+        let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else {
+            continue;
+        };
+        let Some(bytes) = bytes.get(start..end) else {
+            continue;
+        };
+
+        let mut range_headers = headers.clone().into_inner();
+        range_headers.typed_insert(ContentRange::bytes(requested, total).ok()?);
+        range_headers.insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from(bytes.len() as u64),
+        );
+        range_headers.remove(header::TRANSFER_ENCODING);
+        range_headers.remove(header::TRAILER);
+        range_headers.remove("content-digest");
+
+        let partial = create_resource_with_bytes_from_resource(bytes, resource);
+        if let Some(cached) = create_cached_response(request, &partial, &range_headers, done_chan) {
+            return Some(cached);
         }
     }
-
     None
 }
 
@@ -894,12 +977,15 @@ pub(crate) fn construct_response(
     done_chan: &mut DoneChannel,
     cache_result: &[CachedResource],
 ) -> Option<CachedResponse> {
-    if !pref!(network_http_cache_enabled) {
+    if !request.method.is_safe()
+        || !pref!(network_http_cache_enabled)
+        || has_origin_authentication(request)
+    {
         return None;
     }
 
     // TODO: generate warning headers as appropriate <https://tools.ietf.org/html/rfc7234#section-5.5>
-    debug!("trying to construct cache response for {:?}", request.url());
+    debug!("trying to construct a cache response");
     if request.method != Method::GET {
         // Only Get requests are cached, avoid a url based match for others.
         debug!("non-GET method, not caching");
@@ -911,15 +997,26 @@ pub(crate) fn construct_response(
         .filter(|resource| resource.can_be_used_to_answer(request))
         .collect();
 
+    // Select the most recent suitable response by its origin date, regardless
+    // of the order in which competing requests completed locally.
+    if candidates.len() > 1 {
+        candidates.sort_by_cached_key(|resource| {
+            let headers = resource.metadata.headers.read();
+            let date = headers.typed_get::<Date>().map(SystemTime::from);
+            (
+                date.unwrap_or(resource.last_validated),
+                resource.last_validated,
+            )
+        });
+    }
+
     // Support for range requests
-    if let Some(range_spec) = request.headers.typed_get::<Range>() {
-        return handle_range_request(request, candidates.as_slice(), &range_spec, done_chan);
+    if request.headers.contains_key(header::RANGE) {
+        let range = RequestedRange::from_headers(&request.headers)?;
+        return handle_range_request(request, candidates.as_slice(), range, done_chan);
     }
 
     while let Some(cached_resource) = candidates.pop() {
-        // Returning a response that can be constructed
-        // TODO: select the most appropriate one, using a known mechanism from a selecting header field,
-        // or using the Date header to return the most recent one.
         let cached_headers = cached_resource.metadata.headers.read();
         let cached_response =
             create_cached_response(request, cached_resource, &cached_headers, done_chan);
@@ -934,27 +1031,40 @@ pub(crate) fn construct_response(
 
 /// Freshening Stored Responses upon Validation.
 /// <https://httpwg.org/specs/rfc9111.html#freshening.responses>
-pub fn refresh(
+pub(crate) fn refresh(
     request: &Request,
-    response: Response,
+    mut response: Response,
     done_chan: &mut DoneChannel,
     cached_resources: &mut [CachedResource],
+    validated_resource: &StdArc<AtomicBool>,
 ) -> Option<Response> {
     assert_eq!(response.status, StatusCode::NOT_MODIFIED);
+    if request_forbids_storage(request) || response_forbids_storage(&response.headers) {
+        return None;
+    }
 
-    // Refresh the last cached resource that can be used to answer the request.
-    // TODO: This should follow the rules specified in
-    // <https://httpwg.org/specs/rfc9111.html#freshening.responses> more closely.
-    let cached_resource_index = cached_resources
-        .iter()
-        .rposition(|resource| resource.can_be_used_to_answer(request))?;
+    let cached_resource_index = cached_resources.iter().position(|resource| {
+        StdArc::ptr_eq(&resource.revalidating, validated_resource)
+            && !resource.aborted.load(Ordering::Acquire)
+    })?;
+    let cached_resource = &cached_resources[cached_resource_index];
+    if let Some(validator) = response.headers.get(header::ETAG) {
+        let headers = cached_resource.metadata.headers.read();
+        let stored = headers.get(header::ETAG)?.as_bytes();
+        let validator = validator.as_bytes();
+        let matches = match validator.strip_prefix(b"W/") {
+            Some(weak) => weak == stored.strip_prefix(b"W/").unwrap_or(stored),
+            None => validator == stored,
+        };
+        if !matches {
+            return None;
+        }
+    }
 
-    let mut constructed_response = if let Some(range_spec) = request.headers.typed_get::<Range>() {
-        let cached_resources: Vec<_> = cached_resources
-            .iter()
-            .filter(|resource| resource.can_be_used_to_answer(request))
-            .collect();
-        handle_range_request(request, &cached_resources, &range_spec, done_chan)
+    let range_request = request.headers.contains_key(header::RANGE);
+    let mut constructed_response = if range_request {
+        let range = RequestedRange::from_headers(&request.headers)?;
+        handle_range_request(request, &[cached_resource], range, done_chan)
             .map(|cached_response| cached_response.response)
     } else {
         // done_chan will have been set to Some(..) by http_network_fetch.
@@ -962,17 +1072,18 @@ pub fn refresh(
         // Otherwise, create a new dedicated channel to update the consumer.
         // The response constructed here will replace the 304 one from the network.
         let cached_resource = &mut cached_resources[cached_resource_index];
-        let in_progress_channel = match &*cached_resource.body.lock() {
-            ResponseBody::Receiving(..) => Some(unbounded()),
-            ResponseBody::Empty | ResponseBody::Done(..) => None,
-        };
-        match in_progress_channel {
-            Some((done_sender, done_receiver)) => {
-                *done_chan = Some((done_sender.clone(), done_receiver));
-                cached_resource.awaiting_body.lock().push(done_sender);
-            },
-            None => *done_chan = None,
+        let body = cached_resource.body.lock();
+        if cached_resource.aborted.load(Ordering::Acquire) {
+            return None;
         }
+        if matches!(*body, ResponseBody::Receiving(_)) {
+            let (done_sender, done_receiver) = unbounded();
+            *done_chan = Some((done_sender.clone(), done_receiver));
+            cached_resource.awaiting_body.lock().push(done_sender);
+        } else {
+            *done_chan = None;
+        }
+        drop(body);
         // Received a response with 304 status code, in response to a request that matches a cached resource.
         // 1. update the headers of the cached resource.
         // 2. return a response, constructed from the cached resource.
@@ -996,6 +1107,19 @@ pub fn refresh(
         Some(constructed_response)
     };
 
+    // These fields describe the bytes retained in the cache, not the 304
+    // message. In particular a 304 may carry a different or empty length.
+    for name in [
+        header::CONTENT_LENGTH,
+        header::CONTENT_ENCODING,
+        header::CONTENT_RANGE,
+        header::CONTENT_TYPE,
+        header::TRANSFER_ENCODING,
+        header::TRAILER,
+        HeaderName::from_static("content-digest"),
+    ] {
+        response.headers.remove(name);
+    }
     // Update cached Resource with response and constructed response.
     if let Some(constructed_response) = constructed_response.as_mut() {
         let cached_resource = &mut cached_resources[cached_resource_index];
@@ -1003,8 +1127,20 @@ pub fn refresh(
         // Bracket is to minimize lock duration.
         {
             let mut stored_headers = cached_resource.metadata.headers.write();
+            stored_headers.remove(header::AGE);
             stored_headers.extend(response.headers);
-            constructed_response.headers = stored_headers.clone().into_inner();
+            let mut outgoing = stored_headers.clone().into_inner();
+            if range_request {
+                for name in [header::CONTENT_LENGTH, header::CONTENT_RANGE] {
+                    if let Some(value) = constructed_response.headers.get(&name) {
+                        outgoing.insert(name, value.clone());
+                    }
+                }
+                outgoing.remove(header::TRANSFER_ENCODING);
+                outgoing.remove(header::TRAILER);
+                outgoing.remove("content-digest");
+            }
+            constructed_response.headers = outgoing;
         }
         cached_resource.expires = get_response_expiry(constructed_response);
         cached_resource.stale_while_revalidate =
@@ -1015,69 +1151,40 @@ pub fn refresh(
     constructed_response
 }
 
-pub(crate) fn invalidate_cached_resources(cached_resources: &mut [CachedResource]) {
-    for cached_resource in cached_resources.iter_mut() {
-        cached_resource.expires = ApproxDuration::zero();
-    }
-}
-
 fn resolve_location_url(
     request: &Request,
     response: &Response,
     header_name: header::HeaderName,
 ) -> Option<ServoUrl> {
+    let request_url = request.current_url();
     response
         .headers
         .get(header_name)
         .and_then(|value| value.to_str().ok())
-        .and_then(|location| request.current_url().join(location).ok())
+        .and_then(|location| request_url.join(location).ok())
+        .filter(|location| location.origin() == request_url.origin())
 }
 
 impl HttpCache {
     /// Wake-up consumers of cached resources
     /// whose response body was still receiving data when the resource was constructed,
     /// and whose response has now either been completed or cancelled.
-    pub(crate) async fn update_awaiting_consumers(&self, request: &Request, response: &Response) {
-        let entry_key = CacheKey::new(request);
-
-        let cached_resources = match self.entries.get(&entry_key) {
-            None => return,
-            Some(resources) => resources,
+    pub(crate) async fn update_awaiting_consumers(
+        &self,
+        key: &CacheKey,
+        body: &Arc<ParkingLotMutex<ResponseBody>>,
+        completion: &Data,
+    ) {
+        let Some(resources) = self.entries.get(key) else {
+            return;
         };
-
-        let actual_response = response.actual_response();
-
-        // Ensure we only wake-up consumers of relevant resources,
-        // ie we don't want to wake-up 200 awaiting consumers with a 206.
-        let lock = cached_resources.read().await;
-        let relevant_cached_resources = lock.iter().filter(|resource| {
-            if actual_response.is_network_error() {
-                return *resource.body.lock() == ResponseBody::Empty;
-            }
-            resource.status == actual_response.status
-        });
-
-        for cached_resource in relevant_cached_resources {
-            let mut awaiting_consumers = cached_resource.awaiting_body.lock();
-            if awaiting_consumers.is_empty() {
-                continue;
-            }
-            let to_send = if cached_resource.aborted.load(Ordering::Acquire) {
-                // In the case of an aborted fetch,
-                // wake-up all awaiting consumers.
-                // Each will then start a new network request.
-                // TODO: Wake-up only one consumer, and make it the producer on which others wait.
-                Data::Cancelled
-            } else {
-                match *cached_resource.body.lock() {
-                    ResponseBody::Done(_) | ResponseBody::Empty => Data::Done,
-                    ResponseBody::Receiving(_) => {
-                        continue;
-                    },
-                }
-            };
-            for done_sender in awaiting_consumers.drain(..) {
-                let _ = done_sender.send(to_send.clone());
+        let resources = resources.read().await;
+        for resource in resources
+            .iter()
+            .filter(|resource| std::ptr::eq(&*resource.body, &**body))
+        {
+            for sender in resource.awaiting_body.lock().drain(..) {
+                let _ = sender.send(completion.clone());
             }
         }
     }
@@ -1090,12 +1197,41 @@ impl HttpCache {
             .collect()
     }
 
-    /// Clear the contents of this cache.
-    pub(crate) fn clear(&self) {
-        self.entries.clear();
-        if let Some(disk_cache) = &self.disk_cache {
-            disk_cache.clear();
+    pub(crate) fn track_write(&self, key: CacheKey) -> CacheWriteGuard<'_> {
+        let mut pending = self.in_flight_writes.lock();
+        let pending_write = pending.entry(key.clone()).or_default();
+        let valid = pending_write.upgrade().unwrap_or_else(|| {
+            let valid = StdArc::new(AtomicBool::new(true));
+            *pending_write = StdArc::downgrade(&valid);
+            valid
+        });
+        CacheWriteGuard {
+            pending: &self.in_flight_writes,
+            key,
+            valid,
         }
+    }
+
+    /// Clear the contents of this cache.
+    pub(crate) fn clear(&self) -> Result<(), CacheClearError> {
+        let clear_memory = || {
+            let mut pending = self.in_flight_writes.lock();
+            for (_, write) in pending.drain() {
+                if let Some(write) = write.upgrade() {
+                    write.store(false, Ordering::Release);
+                }
+            }
+            self.entries.clear();
+        };
+        if let Some(disk_cache) = &self.disk_cache {
+            disk_cache.clear(clear_memory).map_err(|err| {
+                error!("Could not clear disk cache: {err}");
+                CacheClearError::DiskCache
+            })?;
+        } else {
+            clear_memory();
+        }
+        Ok(())
     }
 
     /// Insert a response for `request` into the cache (used by tests that need direct access).
@@ -1140,7 +1276,7 @@ impl HttpCache {
         for header_name in &[header::LOCATION, header::CONTENT_LOCATION] {
             if let Some(location_url) = resolve_location_url(request, response, header_name.clone())
             {
-                let location_key = CacheKey::from_url(location_url);
+                let location_key = CacheKey::for_url(location_url, skip_key.partition.clone());
                 if &location_key != skip_key {
                     self.invalidate_entry(&location_key).await;
                 }
@@ -1148,16 +1284,24 @@ impl HttpCache {
         }
     }
 
-    async fn invalidate_entry(&self, key: &CacheKey) {
-        if let Some(entry) = self.entries.get(key) {
-            let mut guarded_resources = entry.write().await;
-            invalidate_cached_resources(guarded_resources.as_mut_slice());
+    pub(crate) async fn invalidate_entry(&self, key: &CacheKey) {
+        let remove_from_memory = || {
+            let mut pending = self.in_flight_writes.lock();
+            if let Some(write) = pending.remove(key).and_then(|write| write.upgrade()) {
+                write.store(false, Ordering::Release);
+            }
+            self.entries.remove(key);
+        };
+        if let Some(disk_cache) = &self.disk_cache {
+            disk_cache.invalidate(key, remove_from_memory).await;
+        } else {
+            remove_from_memory();
         }
     }
 
     /// If the value exist in the cache, return it. If the value does not exist, return a guard you can use to insert values in the cache.
     /// If the guard is alive, all other accesses to this function will block.
-    #[servo_tracing::instrument(skip(self))]
+    #[servo_tracing::instrument(skip(self, entry_key))]
     pub async fn get_or_guard(&self, entry_key: CacheKey) -> CachedResourcesOrGuard<'_> {
         let guard_or_value = self.entries.get_value_or_guard_async(&entry_key).await;
         if let Ok(value) = guard_or_value {
@@ -1166,16 +1310,28 @@ impl HttpCache {
         let guard = guard_or_value.unwrap_err();
 
         if let Some(disk_cache) = &self.disk_cache {
-            if let Some(response) = disk_cache.get(entry_key).await {
-                if guard.insert(response.clone()).is_err() {
-                    error!(
-                        "Cache guard is invalid. This should not happen. Cache will be in inconsistent state."
-                    );
-                }
-                let response = response.write_owned().await;
-                CachedResourcesOrGuard::Value(response)
-            } else {
+            let mut guard = Some(guard);
+            let restored = disk_cache
+                .get(&entry_key, |response| {
+                    guard
+                        .take()
+                        .expect("cache placeholder")
+                        .insert(response.clone())
+                        .ok()
+                        .map(|()| response)
+                })
+                .await
+                .flatten();
+            if let Some(response) = restored {
+                CachedResourcesOrGuard::Value(response.write_owned().await)
+            } else if let Some(guard) = guard {
                 CachedResourcesOrGuard::Guard(guard)
+            } else {
+                // A clear invalidated the placeholder while this lookup waited.
+                match self.entries.get_value_or_guard_async(&entry_key).await {
+                    Ok(value) => CachedResourcesOrGuard::Value(value.write_owned().await),
+                    Err(guard) => CachedResourcesOrGuard::Guard(guard),
+                }
             }
         } else {
             CachedResourcesOrGuard::Guard(guard)
@@ -1195,7 +1351,10 @@ pub enum CachedResourcesOrGuard<'a> {
 impl<'a> CachedResourcesOrGuard<'a> {
     /// Insert into the cache according to http spec
     pub fn insert(self, request: &Request, response: &Response) {
-        if !pref!(network_http_cache_enabled) {
+        if !pref!(network_http_cache_enabled)
+            || request_forbids_storage(request)
+            || has_origin_authentication(request)
+        {
             return;
         }
 
@@ -1203,15 +1362,6 @@ impl<'a> CachedResourcesOrGuard<'a> {
             // Only Get requests are cached.
             return;
         }
-        if request.headers.contains_key(header::AUTHORIZATION) {
-            // https://tools.ietf.org/html/rfc7234#section-3.1
-            // A shared cache MUST NOT use a cached response
-            // to a request with an Authorization header field
-            //
-            // TODO: unless a cache directive that allows such
-            // responses to be stored is present in the response.
-            return;
-        };
         let Ok(metadata): Result<Metadata, _> = response.metadata().map(Into::into) else {
             return;
         };
@@ -1249,9 +1399,9 @@ impl<'a> CachedResourcesOrGuard<'a> {
                 // named in the `Vary` header.
                 if response.status == StatusCode::OK {
                     cached_resources.retain(|cached_resource| {
-                        cached_resource.status != StatusCode::OK ||
-                            !cached_resource.is_done() ||
-                            !cached_resource.vary_header_matches(&request.headers)
+                        cached_resource.status != StatusCode::OK
+                            || !cached_resource.is_done()
+                            || !cached_resource.vary_header_matches(&request.headers)
                     });
                 }
 
@@ -1278,3 +1428,7 @@ impl<'a> CachedResourcesOrGuard<'a> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/disk_cache_lifecycle.rs"]
+mod disk_cache_lifecycle;

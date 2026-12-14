@@ -168,6 +168,8 @@ impl MallocSizeOf for RegisteredActor {
 // reentrantly on the same thread before the previous write guard is dropped.
 #[cfg(debug_assertions)]
 thread_local! {
+    #[cfg_attr(target_os = "android", expect(clippy::missing_const_for_thread_local,
+        reason = "Android std uses a lazy TLS key even for this const initializer"))]
     static REENTRANCY_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -260,7 +262,7 @@ impl ActorRegistry {
         stream_id: StreamId,
     ) -> Result<(), ()> {
         let Some(actor_name) = msg.get("to").and_then(|value| value.as_str()) else {
-            warn!("Received unexpected message: {msg:?}");
+            warn!("DevTools request is missing its destination actor");
             return Err(());
         };
 
@@ -286,10 +288,11 @@ impl ActorRegistry {
                     actor.handle_message(req, self, msg_type, msg, stream_id)
                 }) {
                     // <https://firefox-source-docs.mozilla.org/devtools/backend/protocol.html#error-packets>
+                    let error_name = error.name();
                     let error = json!({
-                        "from": actor.name(), "error": error.name()
+                        "from": actor.name(), "error": error_name
                     });
-                    warn!("Sending devtools protocol error: error={error:?} request={msg:?}");
+                    warn!("Sending DevTools protocol error: {error_name}");
                     let _ = stream.write_json_packet(&error);
                 }
             },

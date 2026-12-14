@@ -2,12 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cmp::{max, min};
 use std::ops::Range;
 
-use embedder_traits::{EmbedderControlId, EmbedderControlResponse, FilePickerRequest};
+use embedder_traits::{EmbedderControlId, EmbedderControlResponse};
 use malloc_size_of_derive::MallocSizeOf;
-use num_traits::ToPrimitive;
 use profile_traits::generic_callback::GenericCallback;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::GenericSender;
@@ -16,6 +14,27 @@ use uuid::Uuid;
 
 use crate::CoreResourceMsg;
 use crate::blob_url_store::{BlobBuf, BlobURLStoreError};
+
+/// Browser-issued identity of a Blob URL store client in one network profile.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub enum BlobClient {
+    Document(crate::request::NetworkDocumentToken),
+    Worker(crate::request::NetworkWorkerToken),
+    Unbound,
+}
+
+impl BlobClient {
+    pub fn from_tokens(
+        document: Option<crate::request::NetworkDocumentToken>,
+        worker: Option<crate::request::NetworkWorkerToken>,
+    ) -> Self {
+        match (document, worker) {
+            (Some(token), None) => Self::Document(token),
+            (None, Some(token)) => Self::Worker(token),
+            _ => Self::Unbound,
+        }
+    }
+}
 
 /// A token modulating access to a file for a blob URL.
 #[derive(Clone, Debug)]
@@ -63,58 +82,22 @@ impl RelativePos {
         }
     }
 
-    /// Slice the inner sliced range by repositioning
-    pub fn slice_inner(&self, rel_pos: &RelativePos) -> RelativePos {
-        RelativePos {
-            start: self.start + rel_pos.start,
-            end: match (self.end, rel_pos.end) {
-                (Some(old_end), Some(rel_end)) => Some(old_end + rel_end),
-                (old, None) => old,
-                (None, rel) => rel,
-            },
-        }
-    }
-
-    /// Compute absolute range by giving the total size
-    /// <https://w3c.github.io/FileAPI/#slice-method-algo>
-    pub fn to_abs_range(&self, size: usize) -> Range<usize> {
-        let size = size as i64;
-
-        let start = {
-            if self.start < 0 {
-                max(size + self.start, 0)
+    /// The exclusive range of Blob.slice(), measured within its immediate parent.
+    pub fn byte_range(&self, size: u64) -> Range<u64> {
+        let offset = |position: i64| {
+            if position < 0 {
+                size.saturating_sub(position.unsigned_abs())
             } else {
-                min(self.start, size)
+                size.min(position as u64)
             }
         };
-
-        let end = match self.end {
-            Some(rel_end) => {
-                if rel_end < 0 {
-                    max(size + rel_end, 0)
-                } else {
-                    min(rel_end, size)
-                }
-            },
-            None => size,
-        };
-
-        let span: i64 = max(end - start, 0);
-
-        Range {
-            start: start.to_usize().unwrap(),
-            end: (start + span).to_usize().unwrap(),
-        }
+        let start = offset(self.start);
+        start..self.end.map_or(size, offset).max(start)
     }
 
-    // Per <https://fetch.spec.whatwg.org/#concept-scheme-fetch> step 3.blob.14.8:
-    // "A range header denotes an inclusive byte range, while the slice blob algorithm input range does not.
-    // To use the slice blob algorithm, we have to increment rangeEnd."
-    pub fn to_abs_blob_range(&self, size: usize) -> Range<usize> {
-        let orig_range = self.to_abs_range(size);
-        let start = orig_range.start;
-        let end = usize::min(orig_range.end + 1, size);
-        Range { start, end }
+    pub fn to_abs_range(&self, size: usize) -> Range<usize> {
+        let bytes = self.byte_range(size as u64);
+        bytes.start as usize..bytes.end as usize
     }
 }
 
@@ -123,7 +106,8 @@ pub enum FileManagerThreadMsg {
     /// Select a file or files.
     SelectFiles(
         EmbedderControlId,
-        FilePickerRequest,
+        embedder_traits::FileSelectionToken,
+        ImmutableOrigin,
         GenericCallback<EmbedderControlResponse>,
     ),
 
@@ -167,8 +151,24 @@ pub enum FileManagerThreadMsg {
         GenericSender<Result<(), BlobURLStoreError>>,
     ),
 
-    GetTokenForFile(Uuid, GenericSender<GetTokenForFileReply>),
+    GetTokenForFile(Uuid, ImmutableOrigin, GenericSender<GetTokenForFileReply>),
     RevokeTokenForFile(Uuid, Uuid),
+}
+
+impl FileManagerThreadMsg {
+    pub fn origin(&self) -> Option<&ImmutableOrigin> {
+        match self {
+            Self::SelectFiles(_, _, origin, _) |
+            Self::ReadFile(_, _, origin) |
+            Self::PromoteMemory(_, _, _, origin) |
+            Self::AddSlicedURLEntry(_, _, _, origin) |
+            Self::ActivateBlobURL(_, _, origin) |
+            Self::DecRef(_, origin, _) |
+            Self::RevokeBlobURL(_, origin, _) |
+            Self::GetTokenForFile(_, origin, _) => Some(origin),
+            Self::RevokeTokenForFile(..) => None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]

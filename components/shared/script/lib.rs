@@ -40,8 +40,8 @@ use servo_base::Epoch;
 use servo_base::generic_channel::GenericCallback;
 use servo_base::generic_channel::{GenericReceiver, GenericSender};
 use servo_base::id::{
-    BrowsingContextId, HistoryStateId, LCPCandidateID, PipelineId, PipelineNamespaceId,
-    PipelineNamespaceRequest, ScriptEventLoopId, ServiceWorkerId, WebViewId,
+    BrowsingContextId, LCPCandidateID, PipelineId, PipelineNamespaceId, PipelineNamespaceRequest,
+    ScriptEventLoopId, ServiceWorkerId, WebViewId,
 };
 #[cfg(feature = "bluetooth")]
 use servo_bluetooth_traits::BluetoothRequest;
@@ -54,7 +54,6 @@ use servo_constellation_traits::{
     TargetSnapshotParams, WindowSizeType,
 };
 use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
-use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::WebStorageType;
 use strum::IntoStaticStr;
 use style_traits::{CSSPixel, SpeculativePainter};
@@ -93,6 +92,8 @@ pub struct NewPipelineInfo {
     pub opener: Option<BrowsingContextId>,
     /// Network request data which will be initiated by the script thread.
     pub load_data: LoadData,
+    /// Single-use identifier for a browser-prepared HTTP navigation.
+    pub navigation_request: Option<net_traits::request::RequestId>,
     /// Initial [`ViewportDetails`] for this layout.
     pub viewport_details: ViewportDetails,
     /// The ID of the `UserContentManager` associated with this new pipeline's `WebView`.
@@ -158,12 +159,18 @@ pub enum UpdatePipelineIdReason {
 /// now) `Layout`.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum ScriptThreadMessage {
+    /// Detach the service worker from this document after profile data has been cleared.
+    ClearWorkerController(PipelineId, net_traits::request::NetworkDocumentToken),
+    /// Invalidate proxies retained by the previous browsing context group.
+    DiscardWindowProxies(WebViewId),
     /// Update the state of a service worker.
     UpdateServiceWorkerState {
         /// The identity of the service worker.
         worker_id: ServiceWorkerId,
         /// The new state of the service worker.
         state: ServiceWorkerState,
+        /// The webview of the target pipeline.
+        webview_id: WebViewId,
         /// The pipeline.
         pipeline_id: PipelineId,
     },
@@ -197,9 +204,6 @@ pub enum ScriptThreadMessage {
     RefreshCursor(PipelineId),
     /// Requests that the script thread immediately send the constellation the title of a pipeline.
     GetTitle(PipelineId),
-    /// Retrieve the origin of a document for a pipeline, in case a child needs to retrieve the
-    /// origin of a parent in a different script thread.
-    GetDocumentOrigin(PipelineId, GenericSender<Option<OriginSnapshot>>),
     /// Retrieve the origin and internal ancestor origin objects list of a
     /// `Document` for a given `PipelineId`, in case a child needs to retrieve
     /// the origin of a parent in a different event loop.
@@ -247,9 +251,12 @@ pub enum ScriptThreadMessage {
         UpdatePipelineIdReason,
     ),
     /// Updates the history state and url of a given pipeline.
-    UpdateHistoryState(PipelineId, Option<HistoryStateId>, ServoUrl),
-    /// Removes inaccesible history states.
-    RemoveHistoryStates(PipelineId, Vec<HistoryStateId>),
+    UpdateHistoryState(
+        PipelineId,
+        Option<Box<servo_constellation_traits::SerializedHistoryState>>,
+        ServoUrl,
+    ),
+
     /// Focus a `Document` as part of the focusing steps which focuses all parent `Document`s of a
     /// newly focused `<iframe>`. Note that this is not used for the `Document` and `Element` that
     /// is gaining focus as that is handled locally in the originating `ScriptThread`.
@@ -492,8 +499,6 @@ pub struct InitialScriptState {
     pub system_font_service: SystemFontServiceProxySender,
     /// A channel to the resource manager thread.
     pub resource_threads: ResourceThreads,
-    /// A channel to the storage manager thread.
-    pub storage_threads: StorageThreads,
     /// A channel to the bluetooth thread.
     #[cfg(feature = "bluetooth")]
     pub bluetooth_sender: GenericSender<BluetoothRequest>,
@@ -515,8 +520,6 @@ pub struct InitialScriptState {
     pub cross_process_paint_api: CrossProcessPaintApi,
     /// Application window's GL Context for Media player
     pub player_context: WindowGLContext,
-    /// A list of URLs that can access privileged internal APIs.
-    pub privileged_urls: Vec<ServoUrl>,
     /// A copy of constellation's `UserContentManagerId` to `UserContents` map.
     pub user_contents_for_manager_id: FxHashMap<UserContentManagerId, UserContents>,
     /// Whether or not the embedder has indicated that networking is online.

@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 
+pub use net_traits::CacheClearError;
 use net_traits::ResourceThreads;
 use servo_base::generic_channel;
 use servo_constellation_traits::EmbedderToConstellationMessage;
@@ -38,12 +39,12 @@ pub struct NetworkManager {
 
 impl NetworkManager {
     pub(crate) fn new(
-        public_resource_threads: ResourceThreads,
+        public: &net_traits::BrowserResourceThreads,
         private_resource_threads: ResourceThreads,
         constellation_proxy: ConstellationProxy,
     ) -> Self {
         Self {
-            public_resource_threads,
+            public_resource_threads: public.browser.clone(),
             private_resource_threads,
             constellation_proxy,
         }
@@ -77,11 +78,11 @@ impl NetworkManager {
     /// This removes all cached network responses maintained by the networking
     /// layer for both public and private browsing contexts.
     ///
-    /// Note: The networking layer currently only implements an in-memory HTTP
-    /// cache. Support for an on-disk cache is under development.
-    pub fn clear_cache(&self) {
-        self.public_resource_threads.clear_cache();
-        self.private_resource_threads.clear_cache();
+    /// Returns an error if the network layer cannot confirm the clear in either context.
+    pub fn clear_cache(&self) -> Result<(), CacheClearError> {
+        let public = self.public_resource_threads.clear_cache();
+        let private = self.private_resource_threads.clear_cache();
+        public.and(private)
     }
 
     /// Set the network online state. This controls the value of [`navigator.onLine`]

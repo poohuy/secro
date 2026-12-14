@@ -6,7 +6,6 @@ license.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
-repository.workspace = true
 description.workspace = true
 autotests = false # Inhibit lookup for tests/*.rs without [[test]] sections
 
@@ -15,6 +14,7 @@ name = "storage"
 path = "lib.rs"
 
 [dependencies]
+cap-std = { workspace = true }
 indexmap = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
@@ -35,6 +35,9 @@ storage_traits = { workspace = true }
 tempfile = { workspace = true }
 uuid = { workspace = true }
 vedro = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["user"] }
 
 [dev-dependencies]
 profile = { workspace = true }

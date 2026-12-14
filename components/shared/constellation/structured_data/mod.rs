@@ -15,14 +15,17 @@ use serde::{Deserialize, Serialize};
 pub use serializable::*;
 use servo_base::id::{
     BlobId, CryptoKeyId, DomExceptionId, DomMatrixId, DomPointId, DomQuadId, DomRectId, FileId,
-    FileListId, ImageBitmapId, ImageDataId, MessagePortId, OffscreenCanvasId, QuotaExceededErrorId,
+    FileListId, ImageBitmapId, ImageDataId, MessagePortDataId, MessagePortId, OffscreenCanvasId,
+    QuotaExceededErrorId,
 };
 use strum::IntoEnumIterator;
 pub use transferable::*;
 
+use crate::PortToken;
+
 /// A data-holder for serialized data and transferred objects.
 /// <https://html.spec.whatwg.org/multipage/#structuredserializewithtransfer>
-#[derive(Debug, Default, Deserialize, MallocSizeOf, Serialize)]
+#[derive(Default, Deserialize, MallocSizeOf, Serialize)]
 pub struct StructuredSerializedData {
     /// Data serialized by SpiderMonkey.
     pub serialized: Vec<u8>,
@@ -46,9 +49,9 @@ pub struct StructuredSerializedData {
     pub quota_exceeded_errors:
         Option<FxHashMap<QuotaExceededErrorId, SerializableQuotaExceededError>>,
     /// Transferred objects.
-    pub ports: Option<FxHashMap<MessagePortId, MessagePortImpl>>,
+    pub ports: Option<FxHashMap<MessagePortDataId, MessagePortImpl>>,
     /// Transform streams transferred objects.
-    pub transform_streams: Option<FxHashMap<MessagePortId, TransformStreamData>>,
+    pub transform_streams: Option<FxHashMap<MessagePortDataId, TransformStreamData>>,
     /// Serialized image bitmap objects.
     pub image_bitmaps: Option<FxHashMap<ImageBitmapId, SerializableImageBitmap>>,
     /// Transferred image bitmap objects.
@@ -61,7 +64,49 @@ pub struct StructuredSerializedData {
     pub crypto_keys: Option<FxHashMap<CryptoKeyId, SerializableCryptoKey>>,
 }
 
+// Structured clones can include private history, file contents and cryptographic keys.
+impl std::fmt::Debug for StructuredSerializedData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StructuredSerializedData")
+            .finish_non_exhaustive()
+    }
+}
+
 impl StructuredSerializedData {
+    /// Credentials held by a clone, including the two ports of a transform stream.
+    pub fn port_transfers(&self) -> impl Iterator<Item = (MessagePortId, PortToken)> + '_ {
+        self.ports
+            .iter()
+            .flat_map(|ports| ports.values())
+            .chain(
+                self.transform_streams
+                    .iter()
+                    .flat_map(|streams| streams.values())
+                    .flat_map(|stream| [&stream.readable.1, &stream.writable.1]),
+            )
+            .filter_map(|port| Some((*port.message_port_id(), port.transfer_token?)))
+    }
+
+    /// Retained heap plus mapped bitmap storage. The main byte buffer requires no traversal.
+    pub fn queued_bytes(&mut self) -> usize {
+        use malloc_size_of::MallocSizeOf;
+        let serialized = std::mem::take(&mut self.serialized);
+        let mut bytes = serialized.capacity();
+        profile_traits::mem::perform_memory_report(|ops| {
+            bytes = bytes.saturating_add(self.size_of(ops));
+        });
+        self.serialized = serialized;
+        for bitmap in self
+            .image_bitmaps
+            .iter()
+            .chain(&self.transferred_image_bitmaps)
+            .flat_map(|table| table.values())
+        {
+            bytes = bytes.saturating_add(bitmap.bitmap_data.mapped_bytes());
+        }
+        bytes
+    }
+
     fn is_empty(&self, val: Transferrable) -> bool {
         fn is_field_empty<K, V>(field: &Option<FxHashMap<K, V>>) -> bool {
             field.as_ref().is_none_or(|h| h.is_empty())
@@ -72,8 +117,12 @@ impl StructuredSerializedData {
             Transferrable::OffscreenCanvas => is_field_empty(&self.offscreen_canvases),
             Transferrable::ReadableStream => is_field_empty(&self.ports),
             Transferrable::WritableStream => is_field_empty(&self.ports),
-            Transferrable::TransformStream => is_field_empty(&self.ports),
+            Transferrable::TransformStream => is_field_empty(&self.transform_streams),
         }
+    }
+
+    pub fn contains_transferables(&self) -> bool {
+        Transferrable::iter().any(|kind| !self.is_empty(kind))
     }
 
     /// Clone all values of the same type stored in this StructuredSerializedData
@@ -104,6 +153,11 @@ impl StructuredSerializedData {
             }
         }
 
+        self.clone_serializable_data()
+    }
+
+    /// Clone a structured value without transferring ownership of any objects.
+    pub fn clone_serializable_data(&self) -> Self {
         let serialized = self.serialized.clone();
 
         let mut cloned = StructuredSerializedData {

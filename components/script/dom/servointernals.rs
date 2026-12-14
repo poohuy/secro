@@ -19,11 +19,12 @@ use servo_config::prefs::{self, PrefValue, Preferences};
 use servo_constellation_traits::ScriptToConstellationMessage;
 
 use crate::dom::bindings::codegen::Bindings::ServoInternalsBinding::ServoInternalsMethods;
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::{Promise, RootedPromise};
-use crate::event_loop::script_thread::ScriptThread;
+use crate::dom::window::Window;
 use crate::routed_promise::{RoutedPromiseListener, callback_promise};
 
 fn pref_to_jsval(cx: &mut js::context::JSContext, pref: &PrefValue, rval: MutableHandleValue) {
@@ -67,13 +68,19 @@ impl ServoInternalsMethods<crate::DomTypeHolder> for ServoInternals {
     fn ReportMemory(&self, cx: &mut CurrentRealm) -> RootedPromise {
         let promise = Promise::new_in_realm(cx);
         let global = self.global();
+        let Some(token) = global.network_document_token() else {
+            promise.reject_error(cx, Error::Security(None));
+            return promise;
+        };
         let task_manager = global.task_manager();
         let task_source = task_manager.dom_manipulation_task_source();
-        let callback = callback_promise(&promise, self, task_source);
+        let Some(callback) = callback_promise(&promise, self, task_source) else {
+            return promise;
+        };
 
         let script_to_constellation_chan = global.script_to_constellation_chan();
         if script_to_constellation_chan
-            .send(ScriptToConstellationMessage::ReportMemory(callback))
+            .send(ScriptToConstellationMessage::ReportMemory(token, callback))
             .is_err()
         {
             promise.reject_error(cx, Error::Operation(None));
@@ -84,10 +91,14 @@ impl ServoInternalsMethods<crate::DomTypeHolder> for ServoInternals {
     /// <https://servo.org/internal-no-spec>
     fn GarbageCollectAllContexts(&self) {
         let global = &self.global();
+        let Some(token) = global.network_document_token() else {
+            return;
+        };
 
         let script_to_constellation_chan = global.script_to_constellation_chan();
-        let _ = script_to_constellation_chan
-            .send(ScriptToConstellationMessage::TriggerGarbageCollection);
+        let _ = script_to_constellation_chan.send(
+            ScriptToConstellationMessage::TriggerGarbageCollection(token),
+        );
     }
 
     /// <https://servo.org/internal-no-spec>
@@ -206,14 +217,12 @@ impl RoutedPromiseListener<crate::DomTypeHolder, MemoryReportResult> for ServoIn
 }
 
 impl ServoInternalsHelpers for ServoInternals {
-    /// The navigator.servo api is exposed to about: pages except about:blank, as
-    /// well as any URLs provided by embedders that register new protocol handlers.
+    /// The browser decides which committed document can use the internal API.
     fn is_servo_internal(cx: &mut JSContext, _global: HandleObject) -> bool {
         let mut realm = CurrentRealm::assert(cx);
         let global_scope = GlobalScope::from_current_realm(&mut realm);
-        let url = global_scope.get_url();
-        (url.scheme() == "about" && url.path() == "memory") ||
-            ScriptThread::is_servo_privileged(url) ||
-            prefs::get().expose_servointernals_globally
+        global_scope
+            .downcast::<Window>()
+            .is_some_and(Window::allows_browser_internals)
     }
 }

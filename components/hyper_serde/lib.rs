@@ -74,7 +74,7 @@ use std::ops::{Deref, DerefMut};
 use std::str::FromStr;
 use std::{cmp, fmt, str};
 
-use cookie::Cookie;
+use cookie::{Cookie, SameSite};
 use headers::ContentType;
 use http::HeaderMap;
 use hyper::header::{HeaderName, HeaderValue};
@@ -337,6 +337,21 @@ impl Serialize for Ser<'_, Cookie<'_>> {
     where
         S: Serializer,
     {
+        // cookie-rs formats outgoing Set-Cookie headers with an implicit Secure flag.
+        // IPC and persisted data must preserve the attributes received for validation.
+        let partitioned = self.v.partitioned() == Some(true);
+        if self.v.secure() != Some(true) &&
+            (partitioned || self.v.same_site() == Some(SameSite::None))
+        {
+            let mut cookie = self.v.clone();
+            cookie.set_secure(false);
+            cookie.set_partitioned(false);
+            let mut value = cookie.to_string();
+            if partitioned {
+                value.push_str("; Partitioned");
+            }
+            return serializer.serialize_str(&value);
+        }
         serializer.serialize_str(&self.v.to_string())
     }
 }

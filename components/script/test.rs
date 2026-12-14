@@ -29,6 +29,8 @@ pub mod size_of {
     use crate::dom::node::Node;
     use crate::dom::text::Text;
 
+    pub const WEBGPU_ENABLED: bool = cfg!(feature = "webgpu");
+
     pub fn CharacterData() -> usize {
         size_of::<CharacterData>()
     }

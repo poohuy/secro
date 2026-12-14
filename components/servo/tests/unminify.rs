@@ -22,9 +22,11 @@ use common::{ServoTest, WebViewDelegateImpl, evaluate_javascript};
 fn test_unminify_script() {
     let temp_dir = TempDir::new().unwrap();
     let servo_test = ServoTest::new_with_builder(|builder| {
-        let mut opts = opts::Opts::default();
-        opts.unminify_js = true;
-        opts.unminification_output_directory = Some(temp_dir.path().to_owned());
+        let opts = opts::Opts {
+            unminify_js: true,
+            unminification_output_directory: Some(temp_dir.path().to_owned()),
+            ..Default::default()
+        };
         builder.opts(opts)
     });
 

@@ -20,7 +20,6 @@ use script_bindings::interfaces::{GlobalScopeHelpers, PromiseHelpers};
 use script_bindings::reflector::{DomGlobalGeneric, Reflector, reflect_dom_object_with_wrap};
 use script_bindings::root::DomRoot;
 use script_bindings::routed_promise::RoutedPromiseListener;
-use script_bindings::str::DOMString;
 use servo_constellation_traits::ScriptToConstellationMessage;
 use webgpu_traits::{PowerPreference, RequestAdapterOptions, WebGPUAdapterResponse};
 
@@ -72,7 +71,9 @@ where
         let global = self.global_from_reflector();
         // 1. Let promise be a new promise.
         let promise = D::Promise::new_in_realm(cx);
-        let callback = promise.callback_promise_dom_manipulation_task_source(self);
+        let Some(callback) = promise.callback_promise_dom_manipulation_task_source(self) else {
+            return promise;
+        };
 
         let power_preference = match options.powerPreference {
             Some(GPUPowerPreference::Low_power) => PowerPreference::LowPower,
@@ -161,10 +162,6 @@ where
                     cx,
                     &self.global_from_reflector(),
                     adapter.channel,
-                    DOMString::from(format!(
-                        "{} ({:?})",
-                        adapter.adapter_info.name, adapter.adapter_id.0
-                    )),
                     HandleObject::null(),
                     adapter.features,
                     adapter.limits,

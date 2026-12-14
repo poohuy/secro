@@ -17,7 +17,9 @@ use log::warn;
 use malloc_size_of::MallocSizeOfOps;
 use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
-use servo_base::generic_channel::{GenericCallback, GenericSender};
+use servo_base::generic_channel::{
+    self, GenericCallback, GenericReceiver, GenericSender, SendError,
+};
 
 /// A trait to abstract away the various kinds of message senders we use.
 pub trait OpaqueSender<T> {
@@ -85,6 +87,16 @@ impl Drop for ProfilerRegistration {
 }
 
 impl ProfilerChan {
+    /// Create an endpoint whose registrations belong to one content event loop.
+    pub fn reporter_channel(&self, is_private: bool) -> Result<Self, SendError> {
+        let (sender, receiver) = generic_channel::channel().ok_or(SendError::Disconnected)?;
+        self.0.send(ProfilerMsg::AttachReporters {
+            receiver,
+            is_private,
+        })?;
+        Ok(Self(sender))
+    }
+
     /// Send `msg` on this `IpcSender`.
     ///
     /// Warns if the send fails.
@@ -110,8 +122,10 @@ impl ProfilerChan {
         // Register the memory reporter.
         let callback = GenericCallback::new(move |message| {
             // Just injects an appropriate event into the paint thread's queue.
-            let request: ReporterRequest = message.unwrap();
-            channel_for_reporter.send(msg(request.reports_channel));
+            if let Ok(request) = message {
+                let request: ReporterRequest = request;
+                channel_for_reporter.send(msg(request.reports_channel));
+            }
         })
         .expect("Could not create memory reporting callback");
         self.send(ProfilerMsg::RegisterReporter(
@@ -217,9 +231,9 @@ pub struct ReportsChan(pub GenericSender<ProcessReports>);
 impl ReportsChan {
     /// Send `report` on this `IpcSender`.
     ///
-    /// Panics if the send fails.
+    /// A collector may have finished or timed out before the measurement was ready.
     pub fn send(&self, reports: ProcessReports) {
-        self.0.send(reports).unwrap();
+        let _ = self.0.send(reports);
     }
 }
 
@@ -241,9 +255,9 @@ pub struct ReporterRequest {
 pub struct Reporter(pub GenericCallback<ReporterRequest>);
 
 impl Reporter {
-    /// Collect one or more memory reports. Returns true on success, and false on failure.
+    /// Ask the reporter for measurements. A closed reporter releases the reply channel.
     pub fn collect_reports(&self, reports_channel: ReportsChan) {
-        self.0.send(ReporterRequest { reports_channel }).unwrap()
+        let _ = self.0.send(ReporterRequest { reports_channel });
     }
 }
 
@@ -275,24 +289,41 @@ pub struct MemoryReport {
     pub reports: Vec<Report>,
 }
 
+/// Which browser-owned reporter ports may contribute measurements.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ReportScope {
+    /// Include shared services and all profiles for the embedder.
+    Browser,
+    /// Include only reporters assigned to this browsing profile.
+    Profile {
+        /// Whether the requesting profile uses private browsing.
+        is_private: bool,
+    },
+}
+
 /// Messages that can be sent to the memory profiler thread.
 #[derive(Debug, Deserialize, Serialize)]
 pub enum ProfilerMsg {
+    /// Attach a registration-only endpoint. Only the browser control port may attach endpoints.
+    AttachReporters {
+        /// Input from the event loop's reporters.
+        receiver: GenericReceiver<ProfilerMsg>,
+        /// Browsing mode assigned by the browser when it creates the event loop.
+        is_private: bool,
+    },
     /// Register a Reporter with the memory profiler. The String is only used to identify the
-    /// reporter so it can be unregistered later. The String must be distinct from that used by any
-    /// other registered reporter otherwise a panic will occur.
+    /// reporter so it can be unregistered later. Names are local to the sending port.
     RegisterReporter(String, Reporter),
 
     /// Unregister a Reporter with the memory profiler. The String must match the name given when
-    /// the reporter was registered. If the String does not match the name of a registered reporter
-    /// a panic will occur.
+    /// the reporter was registered on the same port.
     UnregisterReporter(String),
 
     /// Tells the memory profiler to shut down.
     Exit,
 
     /// Triggers sending back the memory profiling metrics,
-    Report(GenericCallback<MemoryReportResult>),
+    Report(ReportScope, GenericCallback<MemoryReportResult>),
 }
 
 thread_local!(static SEEN_POINTERS: LazyCell<RefCell<HashSet<*const c_void>>> = const {

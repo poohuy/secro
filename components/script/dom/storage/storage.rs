@@ -6,11 +6,9 @@ use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
 use profile_traits::generic_channel;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
-use servo_base::generic_channel::{GenericSend, SendResult};
-use servo_base::id::WebViewId;
 use servo_constellation_traits::ScriptToConstellationMessage;
 use servo_url::{ImmutableOrigin, ServoUrl};
-use storage_traits::webstorage_thread::{WebStorageThreadMsg, WebStorageType};
+use storage_traits::webstorage_thread::{WebStorageOperation, WebStorageType};
 
 use crate::dom::bindings::codegen::Bindings::StorageBinding::StorageMethods;
 use crate::dom::bindings::error::{Error, ErrorResult};
@@ -46,10 +44,6 @@ impl Storage {
         reflect_dom_object(cx, Box::new(Storage::new_inherited(storage_type)), global)
     }
 
-    fn webview_id(&self) -> WebViewId {
-        self.global().as_window().window_proxy().webview_id()
-    }
-
     fn get_url(&self) -> ServoUrl {
         self.global().get_url()
     }
@@ -58,8 +52,14 @@ impl Storage {
         self.global().origin().immutable().clone()
     }
 
-    fn send_storage_msg(&self, msg: WebStorageThreadMsg) -> SendResult {
-        GenericSend::send(self.global().storage_threads(), msg)
+    fn send_storage_msg(&self, operation: WebStorageOperation) {
+        let _ = self.global().script_to_constellation_chan().send(
+            ScriptToConstellationMessage::WebStorage(
+                self.storage_type,
+                self.get_immutable_origin(),
+                operation,
+            ),
+        );
     }
 }
 
@@ -69,14 +69,8 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
         let (sender, receiver) =
             generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
 
-        self.send_storage_msg(WebStorageThreadMsg::Length(
-            sender,
-            self.storage_type,
-            self.webview_id(),
-            self.get_immutable_origin(),
-        ))
-        .unwrap();
-        receiver.recv().unwrap() as u32
+        self.send_storage_msg(WebStorageOperation::Length(sender));
+        receiver.recv().unwrap_or_default() as u32
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-storage-key>
@@ -84,15 +78,8 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
         let (sender, receiver) =
             generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
 
-        self.send_storage_msg(WebStorageThreadMsg::Key(
-            sender,
-            self.storage_type,
-            self.webview_id(),
-            self.get_immutable_origin(),
-            index,
-        ))
-        .unwrap();
-        receiver.recv().unwrap().map(DOMString::from)
+        self.send_storage_msg(WebStorageOperation::Key(sender, index));
+        receiver.recv().unwrap_or_default().map(DOMString::from)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-storage-getitem>
@@ -101,15 +88,9 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
             generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
         let name = String::from(name);
 
-        let msg = WebStorageThreadMsg::GetItem(
-            sender,
-            self.storage_type,
-            self.webview_id(),
-            self.get_immutable_origin(),
-            name,
-        );
-        self.send_storage_msg(msg).unwrap();
-        receiver.recv().unwrap().map(DOMString::from)
+        let msg = WebStorageOperation::GetItem(sender, name);
+        self.send_storage_msg(msg);
+        receiver.recv().unwrap_or_default().map(DOMString::from)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-storage-setitem>
@@ -119,16 +100,9 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
         let name = String::from(name);
         let value = String::from(value);
 
-        let msg = WebStorageThreadMsg::SetItem(
-            sender,
-            self.storage_type,
-            self.webview_id(),
-            self.get_immutable_origin(),
-            name.clone(),
-            value.clone(),
-        );
-        self.send_storage_msg(msg).unwrap();
-        match receiver.recv().unwrap() {
+        let msg = WebStorageOperation::SetItem(sender, name.clone(), value.clone());
+        self.send_storage_msg(msg);
+        match receiver.recv().map_err(|_| Error::Security(None))? {
             Err(_) => Err(Error::QuotaExceeded {
                 quota: None,
                 requested: None,
@@ -148,15 +122,9 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
             generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
         let name = String::from(name);
 
-        let msg = WebStorageThreadMsg::RemoveItem(
-            sender,
-            self.storage_type,
-            self.webview_id(),
-            self.get_immutable_origin(),
-            name.clone(),
-        );
-        self.send_storage_msg(msg).unwrap();
-        if let Some(old_value) = receiver.recv().unwrap() {
+        let msg = WebStorageOperation::RemoveItem(sender, name.clone());
+        self.send_storage_msg(msg);
+        if let Some(old_value) = receiver.recv().unwrap_or_default() {
             self.broadcast_change_notification(Some(name), Some(old_value), None);
         }
     }
@@ -166,14 +134,8 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
         let (sender, receiver) =
             generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
 
-        self.send_storage_msg(WebStorageThreadMsg::Clear(
-            sender,
-            self.storage_type,
-            self.webview_id(),
-            self.get_immutable_origin(),
-        ))
-        .unwrap();
-        if receiver.recv().unwrap() {
+        self.send_storage_msg(WebStorageOperation::Clear(sender));
+        if receiver.recv().unwrap_or_default() {
             self.broadcast_change_notification(None, None, None);
         }
     }
@@ -183,16 +145,10 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
         let time_profiler = self.global().time_profiler_chan().clone();
         let (sender, receiver) = generic_channel::channel(time_profiler).unwrap();
 
-        self.send_storage_msg(WebStorageThreadMsg::Keys(
-            sender,
-            self.storage_type,
-            self.webview_id(),
-            self.get_immutable_origin(),
-        ))
-        .unwrap();
+        self.send_storage_msg(WebStorageOperation::Keys(sender));
         receiver
             .recv()
-            .unwrap()
+            .unwrap_or_default()
             .into_iter()
             .map(DOMString::from)
             .collect()
@@ -225,10 +181,7 @@ impl Storage {
         let msg = ScriptToConstellationMessage::BroadcastStorageEvent(
             storage, url, key, old_value, new_value,
         );
-        self.global()
-            .script_to_constellation_chan()
-            .send(msg)
-            .unwrap();
+        let _ = self.global().script_to_constellation_chan().send(msg);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#send-a-storage-notification>

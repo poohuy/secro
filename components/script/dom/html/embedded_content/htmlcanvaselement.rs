@@ -388,6 +388,7 @@ impl HTMLCanvasElement {
         }
     }
 
+    #[cfg(feature = "webgpu")]
     pub(crate) fn is_valid(&self) -> bool {
         self.Height() != 0 && self.Width() != 0
     }

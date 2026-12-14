@@ -49,6 +49,7 @@ impl URLPattern {
         let input = bindings_to_third_party::map_urlpattern_input(input);
         let options = urlpattern::UrlPatternOptions {
             ignore_case: options.ignoreCase,
+            ..Default::default()
         };
 
         // Parse and initialize the URL pattern.
@@ -218,10 +219,10 @@ mod bindings_to_third_party {
 
     pub(super) fn map_urlpattern_input(
         input: USVStringOrURLPatternInit,
-    ) -> urlpattern::quirks::StringOrInit {
+    ) -> urlpattern::quirks::StringOrInit<'static> {
         match input {
             USVStringOrURLPatternInit::USVString(usv_string) => {
-                urlpattern::quirks::StringOrInit::String(usv_string.0)
+                urlpattern::quirks::StringOrInit::String(usv_string.0.into())
             },
             USVStringOrURLPatternInit::URLPatternInit(pattern_init) => {
                 urlpattern::quirks::StringOrInit::Init(map_urlpatterninit(pattern_init))
@@ -277,11 +278,11 @@ mod third_party_to_bindings {
 
     pub(super) fn map_urlpattern_result(
         result: urlpattern::UrlPatternResult,
-        (string_or_init, base_url): urlpattern::quirks::Inputs,
+        (string_or_init, base_url): urlpattern::quirks::Inputs<'_>,
     ) -> URLPatternResult {
         let string_or_init = match string_or_init {
             urlpattern::quirks::StringOrInit::String(string) => {
-                USVStringOrURLPatternInit::USVString(USVString(string))
+                USVStringOrURLPatternInit::USVString(USVString(string.into_owned()))
             },
             urlpattern::quirks::StringOrInit::Init(pattern_init) => {
                 USVStringOrURLPatternInit::URLPatternInit(map_urlpatterninit(pattern_init))

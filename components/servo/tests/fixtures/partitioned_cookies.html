@@ -1,0 +1,61 @@
+<!doctype html><meta charset="utf-8"><body><script>
+const storage = "https://storage.test";
+const first = "https://first.test";
+const step = location.search.slice(1);
+
+function frame(origin, action) {
+    return new Promise((resolve, reject) => {
+        const child = document.createElement("iframe");
+        addEventListener("message", function listener(event) {
+            if (event.origin !== origin || event.source !== child.contentWindow) return;
+            removeEventListener("message", listener);
+            child.remove();
+            if (event.data === "WPT PASS") resolve();
+            else reject(Error(String(event.data)));
+        });
+        child.src = origin + "/partitioned-cookies?" + action;
+        document.body.append(child);
+    });
+}
+
+async function check(expected) {
+    const found = await cookieStore.get("id");
+    const pairs = document.cookie.split("; ").filter(pair => pair.startsWith("id="));
+    if ((found?.value ?? null) !== expected ||
+        JSON.stringify(pairs) !== JSON.stringify(expected === null ? [] : ["id=" + expected]))
+        throw Error(step + " expected " + expected + ", got " + JSON.stringify(found) + " and " + pairs);
+}
+
+async function run() {
+    if (step === "bounce") return frame(first, "relay");
+    if (step === "relay") return frame(storage, "embedded-nested");
+    if (location.origin !== storage) return frame(storage, "embedded-" + step);
+    if (step === "verify") {
+        await check("seed");
+        await cookieStore.delete({name: "id", partitioned: true});
+        return check(null);
+    }
+    if (step === "embedded-verify-two") return check("two");
+    if (step === "embedded-delete") {
+        await check("one");
+        document.cookie = "id=; Max-Age=0; Path=/; Secure; SameSite=None; Partitioned";
+        return check(null);
+    }
+    await check(null);
+    const value = step.replace("embedded-", "");
+    if (value === "two")
+        document.cookie = "id=two; Path=/; Secure; SameSite=None; Partitioned";
+    else
+        await cookieStore.set({name: "id", value, partitioned: true, sameSite: "none"});
+    await check(value);
+}
+function report(value) {
+    if (self === top) document.title = value;
+    else {
+        const target = step === "relay" ? storage :
+            step.endsWith("two") ? "https://second.test" : first;
+        parent.postMessage(value, target);
+    }
+}
+run().then(() => report("WPT PASS"), error => report("WPT FAIL " + error));
+</script>

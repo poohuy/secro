@@ -2,15 +2,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::RefCell;
-use std::collections::VecDeque;
-
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::root::DomRoot;
-use servo_base::generic_channel::{GenericCallback, GenericSend};
+use servo_base::generic_channel::GenericCallback;
 use servo_url::ServoUrl;
 use storage_traits::cache_storage::{CacheStorageThreadMessage, CacheStorageThreadResponse};
 
@@ -18,12 +15,12 @@ use crate::dom::bindings::codegen::Bindings::CacheBinding::CacheMethods;
 use crate::dom::bindings::codegen::GenericBindings::CacheBinding::CacheQueryOptions;
 use crate::dom::bindings::codegen::UnionTypes::RequestOrUSVString;
 use crate::dom::bindings::error::Error;
-use crate::dom::bindings::refcounted::Trusted;
+use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::fetch::request::Request;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::{Promise, RootedPromise, TracedPromise};
+use crate::dom::{Promise, RootedPromise};
 
 /// <https://w3c.github.io/ServiceWorker/#cache>
 #[dom_struct]
@@ -33,12 +30,6 @@ pub(crate) struct Cache {
     /// The name used to identify
     /// <https://w3c.github.io/ServiceWorker/#dfn-relevant-request-response-list>
     name: TracedDOMString,
-
-    #[no_trace]
-    callback: RefCell<Option<GenericCallback<CacheStorageThreadResponse>>>,
-
-    // Dequeue of pending promises for backend operations.
-    pending_promises: RefCell<VecDeque<TracedPromise>>,
 }
 
 impl Cache {
@@ -46,8 +37,6 @@ impl Cache {
         Cache {
             reflector_: Reflector::new(),
             name: name.traced(),
-            callback: Default::default(),
-            pending_promises: Default::default(),
         }
     }
 
@@ -55,53 +44,35 @@ impl Cache {
         reflect_dom_object(cx, Box::new(Cache::new_inherited(name)), global)
     }
 
-    /// Setup the callback to the backend service, if this hasn't been done already.
-    pub(crate) fn get_or_setup_callback(&self) -> GenericCallback<CacheStorageThreadResponse> {
-        if let Some(cb) = self.callback.borrow().as_ref() {
-            return cb.clone();
-        }
-
-        let global = self.global();
-        let response_listener = Trusted::new(self);
-
-        let task_source = global
+    fn response_callback(
+        &self,
+        promise: &RootedPromise,
+    ) -> GenericCallback<CacheStorageThreadResponse> {
+        let listener = Trusted::new(self);
+        let promise = TrustedPromise::from(promise);
+        let source = self
+            .global()
             .task_manager()
             .dom_manipulation_task_source()
             .to_sendable();
-        let callback = GenericCallback::new(move |message| {
-            let response_listener = response_listener.clone();
-            let response = match message {
-                Ok(inner) => Some(inner),
-                Err(err) => {
-                    error!("Error in Cache callback {:?}.", err);
-                    None
-                },
-            };
-            task_source.queue(task!(set_request_result_to_database: move |cx| {
-                let cache = response_listener.root();
-                cache.handle_response(cx, response)
+        GenericCallback::new_once(move |message| {
+            source.queue(task!(cache_response: move |cx| {
+                let promise = promise.root(cx);
+                listener.root().handle_response(cx, &promise, message.ok());
             }));
         })
-        .expect("Could not create Cache callback");
-
-        *self.callback.borrow_mut() = Some(callback.clone());
-
-        callback
+        .expect("Could not create cache response channel")
     }
 
-    fn handle_response(&self, cx: &mut JSContext, response: Option<CacheStorageThreadResponse>) {
+    fn handle_response(
+        &self,
+        cx: &mut JSContext,
+        promise: &RootedPromise,
+        response: Option<CacheStorageThreadResponse>,
+    ) {
         let response = match response {
             Some(response) => response,
             None => {
-                let Some(promise) = self
-                    .pending_promises
-                    .borrow_mut()
-                    .pop_front()
-                    .map(|promise| promise.root(cx))
-                else {
-                    error!("No pending promise for Cache response.");
-                    return;
-                };
                 promise.reject_error(
                     cx,
                     Error::Operation(Some("No response from Cache backend.".to_string())),
@@ -120,20 +91,14 @@ impl Cache {
                 // Step 5.4.1: Let requestList be a list.
                 let mut request_list: Vec<DomRoot<Request>> = Vec::new();
 
-                let Some(promise) = self
-                    .pending_promises
-                    .borrow_mut()
-                    .pop_front()
-                    .map(|promise| promise.root(cx))
-                else {
-                    debug_assert!(false, "No pending promise for Cache KeysResult response.");
-                    return;
-                };
-
                 // Step 5.4.2: For each request of requests:
                 // Step 5.4.2.1: Add a new Request object associated with request
                 // and a new associated Headers object whose guard is "immutable" to requestList.
-                for url in results.unwrap_or_default() {
+                let Ok(urls) = results else {
+                    promise.reject_error(cx, Error::Operation(results.err()));
+                    return;
+                };
+                for url in urls {
                     let Ok(url) = ServoUrl::parse(&url) else {
                         promise.reject_error(cx, Error::Type(c"Invalid URL".to_owned()));
                         return;
@@ -212,10 +177,10 @@ impl CacheMethods<crate::DomTypeHolder> for Cache {
         let _ = r;
 
         // Step 5: Run these substeps in parallel:
-        let callback = self.get_or_setup_callback();
+        let callback = self.response_callback(&promise);
         if global
-            .storage_threads()
-            .send(CacheStorageThreadMessage::Keys {
+            .script_to_constellation_chan()
+            .send_cache(CacheStorageThreadMessage::Keys {
                 cache_name: self.name.to_string(),
                 callback,
                 origin: global.origin().immutable().clone(),
@@ -228,10 +193,6 @@ impl CacheMethods<crate::DomTypeHolder> for Cache {
             );
             return promise;
         }
-
-        self.pending_promises
-            .borrow_mut()
-            .push_back(promise.to_traced());
 
         promise
     }

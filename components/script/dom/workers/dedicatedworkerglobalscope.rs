@@ -28,7 +28,9 @@ use net_traits::request::{
 };
 use script_bindings::cell::DomRefCell;
 use script_bindings::interfaces::HasOrigin;
-use servo_base::generic_channel::{self, GenericReceiver, GenericSender, RoutedReceiver};
+#[cfg(feature = "devtools")]
+use servo_base::generic_channel::GenericReceiver;
+use servo_base::generic_channel::{self, GenericSender, RoutedReceiver};
 use servo_base::id::{BrowsingContextId, PipelineId, ScriptEventLoopId, WebViewId};
 use servo_constellation_traits::{
     ScriptToConstellationMessage, WorkerAnimationFrameTick, WorkerGlobalScopeInit,
@@ -463,6 +465,7 @@ impl DedicatedWorkerGlobalScope {
 
                 let WorkerScriptLoadOrigin {
                     referrer_url,
+                    #[cfg(feature = "devtools")]
                     pipeline_id,
                     ..
                 } = worker_load_origin;
@@ -470,6 +473,8 @@ impl DedicatedWorkerGlobalScope {
                 let referrer = referrer_url.map(Referrer::ReferrerUrl).unwrap_or(referrer);
 
                 let request_client = RequestClient {
+                    network_worker_token: init.resource_threads.worker_token,
+                    network_document_token: init.network_document_token,
                     preloaded_resources: PreloadedResources::default(),
                     policy_container,
                     origin: Origin::Origin(origin.clone()),
@@ -477,7 +482,7 @@ impl DedicatedWorkerGlobalScope {
                     insecure_requests_policy,
                     upgrade_insecure_navigations_set,
                     has_trustworthy_ancestor_origin: current_global_ancestor_trustworthy,
-                    network_partition_key: None,
+                    network_partition_key: init.network_partition_key.clone(),
                 };
 
                 let event_loop_sender = ScriptEventLoopSender::DedicatedWorker {
@@ -505,7 +510,6 @@ impl DedicatedWorkerGlobalScope {
                     &init.script_to_constellation_chan,
                     &init.script_to_embedder_chan,
                     &init.resource_threads,
-                    &init.storage_threads,
                     #[cfg(feature = "webgpu")]
                     &gpu_id_hub,
                 );
@@ -751,8 +755,8 @@ impl DedicatedWorkerGlobalScope {
     }
 
     fn has_animation_frame_callbacks(&self) -> bool {
-        !self.animation_frame_list.borrow().is_empty() ||
-            !self.current_animation_frame_list.borrow().is_empty()
+        !self.animation_frame_list.borrow().is_empty()
+            || !self.current_animation_frame_list.borrow().is_empty()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-animationframeprovider-requestanimationframe>
@@ -812,8 +816,8 @@ impl DedicatedWorkerGlobalScope {
 
     /// <https://html.spec.whatwg.org/multipage/#run-the-animation-frame-callbacks>
     pub(crate) fn run_the_animation_frame_callbacks(&self, cx: &mut JSContext) {
-        if !self.animation_frame_provider_supported() ||
-            self.upcast::<WorkerGlobalScope>().is_closing()
+        if !self.animation_frame_provider_supported()
+            || self.upcast::<WorkerGlobalScope>().is_closing()
         {
             return;
         }

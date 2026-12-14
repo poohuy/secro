@@ -28,7 +28,7 @@ use js::context::{JSContext, NoGC};
 use markup5ever::TokenizerResult;
 use mime::{self, Mime};
 use net_traits::mime_classifier::{ApacheBugFlag, MediaType, MimeClassifier, NoSniffFlag};
-use net_traits::policy_container::PolicyContainer;
+use net_traits::policy_container::{PolicyContainer, parse_csp_list_from_metadata};
 use net_traits::response::RedirectTaint;
 use net_traits::{
     FetchMetadata, LoadContext, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
@@ -46,6 +46,7 @@ use servo_config::pref;
 use servo_constellation_traits::TargetSnapshotParams;
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use style::context::QuirksMode as ServoQuirksMode;
+use stylo_atoms::Atom;
 use tendril::stream::LossyDecoder;
 use tendril::{ByteTendril, TendrilSink};
 
@@ -68,7 +69,6 @@ use crate::dom::bindings::settings_stack::is_execution_stack_empty;
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::characterdata::CharacterData;
 use crate::dom::comment::Comment;
-use crate::dom::csp::parse_csp_list_from_metadata;
 use crate::dom::customelementregistry::{CustomElementReactionStack, CustomElementRegistry};
 use crate::dom::document::{
     AbortReason, Document, HasBrowsingContext, IsHTMLDocument, SetParserReason,
@@ -86,6 +86,7 @@ use crate::dom::html::htmlformelement::{FormControlElementHelpers, HTMLFormEleme
 use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult};
 use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
+use crate::dom::htmlbuttonelement::HTMLButtonElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::vtable_for;
@@ -93,7 +94,7 @@ use crate::dom::performance::performanceentry::PerformanceEntry;
 use crate::dom::performance::performancenavigationtiming::PerformanceNavigationTiming;
 use crate::dom::processinginstruction::ProcessingInstruction;
 use crate::dom::reporting::reportingendpoint::ReportingEndpoint;
-use crate::dom::security::csp::CspReporting;
+use crate::dom::security::csp::{CspReporting, GlobalCspReporting};
 use crate::dom::security::xframeoptions::check_a_navigation_response_adherence_to_x_frame_options;
 use crate::dom::shadowroot::IsUserAgentWidget;
 use crate::dom::text::Text;
@@ -546,8 +547,8 @@ impl ServoParser {
         // and we are parsing for a document load (not just things like innerHTML).
         // TODO: check if a devtools client is actually connected and/or wants the sources?
         #[cfg(feature = "devtools")]
-        let content_for_devtools = (document.global().devtools_chan().is_some() &&
-            document.has_browsing_context())
+        let content_for_devtools = (document.global().devtools_chan().is_some()
+            && document.has_browsing_context())
         .then_some(DomRefCell::new(String::new()));
 
         ServoParser {
@@ -599,12 +600,12 @@ impl ServoParser {
         )
     }
 
-    fn push_tendril_input_chunk(&self, no_gc: &NoGC, chunk: StrTendril) {
+    fn push_tendril_input_chunk(&self, _no_gc: &NoGC, chunk: StrTendril) {
         #[cfg(feature = "devtools")]
         if let Some(mut content_for_devtools) = self
             .content_for_devtools
             .as_ref()
-            .map(|content| content.safe_borrow_mut(no_gc))
+            .map(|content| content.safe_borrow_mut(_no_gc))
         {
             // TODO: append these chunks more efficiently
             content_for_devtools.push_str(chunk.as_ref());
@@ -967,6 +968,9 @@ struct NavigationParams {
 /// The context required for asynchronously fetching a document
 /// and parsing it progressively.
 pub(crate) struct ParserContext {
+    /// The browser prepared the fetch and net checked its framing policy.
+    pub(crate) framing_checked_by_network: bool,
+    pub(crate) frame_violations: Vec<content_security_policy::Violation>,
     /// The parser that initiated the request.
     parser: Option<Trusted<ServoParser>>,
     /// Is this a synthesized document
@@ -1004,6 +1008,8 @@ impl ParserContext {
         source_origin: Option<MutableOrigin>,
     ) -> ParserContext {
         ParserContext {
+            framing_checked_by_network: false,
+            frame_violations: vec![],
             parser: None,
             is_synthesized_document: false,
             has_loaded_document: false,
@@ -1058,7 +1064,7 @@ impl ParserContext {
         // Step 7. Return result.
         PolicyContainer {
             // Step 3. Set result's CSP list to the result of parsing a response's Content Security Policies given response.
-            csp_list: parse_csp_list_from_metadata(&metadata.headers),
+            csp_list: parse_csp_list_from_metadata(metadata.headers.as_deref()),
             // TODO Step 4. If environment is non-null, then set result's embedder policy to the
             // result of obtaining an embedder policy given response and environment.
             // Otherwise, set it to "unsafe-none".
@@ -1441,18 +1447,20 @@ impl ParserContext {
         // Step 21.10. Set finalSandboxFlags to the union of targetSnapshotParams's
         // sandboxing flags and responsePolicyContainer's CSP list's CSP-derived
         // sandboxing flags.
-        let final_sandboxing_flag_set = policy_container
-            .csp_list
-            .as_ref()
-            .and_then(|csp| csp.get_sandboxing_flag_set_for_document())
-            .unwrap_or(SandboxingFlagSet::empty())
-            .union(self.target_snapshot_params.sandboxing_flags);
+        let final_sandboxing_flag_set = net_traits::policy_container::response_sandboxing_flags(
+            policy_container.csp_list.as_ref(),
+        )
+        .union(self.navigation_params.final_sandboxing_flag_set)
+        .union(self.target_snapshot_params.sandboxing_flags);
 
         // Step 21.11. Set responseOrigin to the result of determining the origin
         // given response's URL, finalSandboxFlags, and entry's document state's
         // initiator origin.
         let origin = determine_the_origin(
-            metadata.as_ref().map(|metadata| &metadata.final_url),
+            metadata
+                .as_ref()
+                .filter(|_| error.is_none())
+                .map(|metadata| &metadata.final_url),
             final_sandboxing_flag_set,
             self.source_origin.clone(),
         );
@@ -1479,37 +1487,34 @@ impl ParserContext {
         let mut realm = enter_auto_realm(cx, &*document);
         let cx = &mut realm;
         let window = document.window();
+        if !self.frame_violations.is_empty() {
+            window.as_global_scope().report_csp_violations(
+                cx,
+                std::mem::take(&mut self.frame_violations),
+                None,
+                None,
+            );
+        }
 
-        // https://html.spec.whatwg.org/multipage/#attempt-to-populate-the-history-entry%27s-document
-        // Step 4. Otherwise, if any of the following are true:
-        if
-        // navigationParams is null;
-        // TODO
-        // the result of should navigation response to navigation request of
-        // type in target be blocked by Content Security Policy? given
-        // navigationParams's request, navigationParams's response, navigationParams's policy container's CSP list,
-        // cspNavigationType, and navigable is "Blocked";
-        policy_container.csp_list.should_navigation_response_to_navigation_request_be_blocked(
-            cx,
-            window,
-            self.url.clone().into_url(),
-            &origin.immutable().clone().into_url_origin(),
-        )
-        // navigationParams's reserved environment is non-null and the result of
-        // checking a navigation response's adherence to its embedder policy given navigationParams's response,
-        // navigable, and navigationParams's policy container's embedder policy is false; or
-        // TODO
-        // the result of checking a navigation response's adherence to `X-Frame-Options`
-        // given navigationParams's response, navigable, navigationParams's policy container's CSP list,
-        // and navigationParams's origin is false,
-        || !check_a_navigation_response_adherence_to_x_frame_options(
-            window,
-            policy_container.csp_list.as_ref(),
-            &origin,
-            metadata
-                .as_ref()
-                .and_then(|metadata| metadata.headers.as_ref()),
-        ) {
+        // HTTP responses were checked against the browser's ancestor snapshot before delivery.
+        let response_url = metadata.as_ref().map_or(&self.url, |meta| &meta.final_url);
+        if !self.framing_checked_by_network
+            && (policy_container
+                .csp_list
+                .should_navigation_response_to_navigation_request_be_blocked(
+                    cx,
+                    window,
+                    response_url.clone().into_url(),
+                )
+                || !check_a_navigation_response_adherence_to_x_frame_options(
+                    window,
+                    policy_container.csp_list.as_ref(),
+                    &origin,
+                    metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.headers.as_ref()),
+                ))
+        {
             // Step 4.1. Set entry's document state's document to the result of creating a document for inline content
             // that doesn't have a DOM, given navigable, null, navTimingType, and userInvolvement.
             // The inline content should indicate to the user the sort of error that occurred.
@@ -1554,58 +1559,60 @@ impl ParserContext {
         // navigationParams's navigable, navigationParams's id, navigationParams's navigation timing type,
         // and navigationParams's user involvement.
         if let Some(error) = error {
+            let mut certificate_decision = None;
             let page = match error {
-                NetworkError::SslValidation(reason, bytes) => {
+                NetworkError::SslValidation(reason, bytes, decision) => {
+                    certificate_decision = decision;
                     let bytes_resource = resources::read_bytes(Resource::BadCertHTML);
                     let page = str::from_utf8(bytes_resource.as_ref())
                         .expect("BadCertHTML Resource not valid utf8");
-                    let page = page.replace("${reason}", &reason);
                     let encoded_bytes = general_purpose::STANDARD_NO_PAD.encode(bytes);
                     let page = page.replace("${bytes}", encoded_bytes.as_str());
-                    page.replace("${secret}", &net_traits::PRIVILEGED_SECRET.to_string())
+                    resources::render_error_text(&page, "${reason}", &reason)
                 },
-                NetworkError::BlobURLStoreError(reason) |
-                NetworkError::WebsocketConnectionFailure(reason) |
-                NetworkError::HttpError(reason) |
-                NetworkError::ResourceLoadError(reason) |
-                NetworkError::MimeType(reason) => {
+                NetworkError::BlobURLStoreError(reason)
+                | NetworkError::WebsocketConnectionFailure(reason)
+                | NetworkError::HttpError(reason)
+                | NetworkError::ResourceLoadError(reason)
+                | NetworkError::MimeType(reason) => {
                     let resource_bytes = resources::read_bytes(Resource::NetErrorHTML);
                     let page = str::from_utf8(resource_bytes.as_ref())
                         .expect("NetErrorHTML Resource not valid utf8");
-                    page.replace("${reason}", &reason)
+                    resources::render_error_text(page, "${reason}", &reason)
                 },
                 NetworkError::Crash(details) => {
                     let resource_bytes = resources::read_bytes(Resource::CrashHTML);
                     let page = str::from_utf8(resource_bytes.as_ref())
                         .expect("CrashHTML Resource not valid utf8");
-                    page.replace("${details}", &details)
+                    resources::render_error_text(page, "${details}", &details)
                 },
-                NetworkError::UnsupportedScheme |
-                NetworkError::CorsGeneral |
-                NetworkError::CrossOriginResponse |
-                NetworkError::CorsCredentials |
-                NetworkError::CorsAllowMethods |
-                NetworkError::CorsAllowHeaders |
-                NetworkError::CorsMethod |
-                NetworkError::CorsAuthorization |
-                NetworkError::CorsHeaders |
-                NetworkError::ConnectionFailure |
-                NetworkError::RedirectError |
-                NetworkError::TooManyRedirects |
-                NetworkError::TooManyInFlightKeepAliveRequests |
-                NetworkError::InvalidMethod |
-                NetworkError::ContentSecurityPolicy |
-                NetworkError::Nosniff |
-                NetworkError::SubresourceIntegrity |
-                NetworkError::MixedContent |
-                NetworkError::CacheError |
-                NetworkError::InvalidPort |
-                NetworkError::LocalDirectoryError |
-                NetworkError::PartialResponseToNonRangeRequestError |
-                NetworkError::ProtocolHandlerSubstitutionError |
-                NetworkError::DecompressionError => {
+                NetworkError::LocalNetworkAccessDenied
+                | NetworkError::UnsupportedScheme
+                | NetworkError::CorsGeneral
+                | NetworkError::CrossOriginResponse
+                | NetworkError::CorsCredentials
+                | NetworkError::CorsAllowMethods
+                | NetworkError::CorsAllowHeaders
+                | NetworkError::CorsMethod
+                | NetworkError::CorsAuthorization
+                | NetworkError::CorsHeaders
+                | NetworkError::ConnectionFailure
+                | NetworkError::RedirectError
+                | NetworkError::TooManyRedirects
+                | NetworkError::TooManyInFlightKeepAliveRequests
+                | NetworkError::InvalidMethod
+                | NetworkError::ContentSecurityPolicy
+                | NetworkError::Nosniff
+                | NetworkError::SubresourceIntegrity
+                | NetworkError::MixedContent
+                | NetworkError::CacheError
+                | NetworkError::InvalidPort
+                | NetworkError::LocalDirectoryError
+                | NetworkError::PartialResponseToNonRangeRequestError
+                | NetworkError::ProtocolHandlerSubstitutionError
+                | NetworkError::DecompressionError => {
                     let page = resources::read_string(Resource::NetErrorHTML);
-                    page.replace("${reason}", &format!("{:?}", error))
+                    resources::render_error_text(&page, "${reason}", &format!("{:?}", error))
                 },
                 NetworkError::LoadCancelled => {
                     // The next load will show a page
@@ -1616,6 +1623,12 @@ impl ParserContext {
                 .get_current_parser()
                 .expect("Must have a parser for errors");
             self.load_inline_unknown_content(cx, &parser, page);
+            if let Some(token) = certificate_decision
+                && let Some(element) = document.get_element_by_id(cx.no_gc(), &Atom::from("allow"))
+                && let Some(button) = element.downcast::<HTMLButtonElement>()
+            {
+                button.enable_certificate_decision(cx, token);
+            }
         }
     }
 
@@ -1656,8 +1669,8 @@ impl ParserContext {
         timing: ResourceFetchTiming,
     ) {
         let parser = self.parser.as_ref().map(|parser| parser.root());
-        if parser.as_ref().is_some_and(|parser| parser.aborted.get()) ||
-            self.is_synthesized_document
+        if parser.as_ref().is_some_and(|parser| parser.aborted.get())
+            || self.is_synthesized_document
         {
             return;
         }
@@ -2134,8 +2147,8 @@ impl TreeSink for Sink {
         let elem = handle.downcast::<Element>().unwrap();
         elem.get_attribute_string_value(&local_name!("encoding"))
             .is_some_and(|value| {
-                value.eq_ignore_ascii_case("text/html") ||
-                    value.eq_ignore_ascii_case("application/xhtml+xml")
+                value.eq_ignore_ascii_case("text/html")
+                    || value.eq_ignore_ascii_case("application/xhtml+xml")
             })
     }
 
@@ -2300,9 +2313,9 @@ fn create_element_for_token(
     // Step 14. If element is a resettable element and not a form-associated custom
     // element, then invoke its reset algorithm. (This initializes the element's value and
     // checkedness based on the element's attributes.)
-    if let Some(html_element) = element.downcast::<HTMLElement>() &&
-        element.is_resettable() &&
-        !html_element.is_form_associated_custom_element()
+    if let Some(html_element) = element.downcast::<HTMLElement>()
+        && element.is_resettable()
+        && !html_element.is_form_associated_custom_element()
     {
         element.reset(cx);
     }

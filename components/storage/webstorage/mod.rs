@@ -14,19 +14,21 @@ use std::thread;
 use log::warn;
 use malloc_size_of::MallocSizeOf;
 use malloc_size_of_derive::MallocSizeOf;
-use net_traits::pub_domains::registered_domain_name;
+use net_traits::pub_domains::{Site, registered_domain_name};
 use profile_traits::mem::{
     ProcessReports, ProfilerChan as MemProfilerChan, Report, ReportKind, perform_memory_report,
 };
 use profile_traits::path;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
 use servo_base::id::WebViewId;
 use servo_base::threadpool::ThreadPool;
-use servo_base::{read_json_from_file, write_json_to_file};
-use servo_url::{ImmutableOrigin, ServoUrl};
-use storage_traits::webstorage_thread::{OriginDescriptor, WebStorageThreadMsg, WebStorageType};
+use servo_base::{read_bounded_json, try_write_bounded_json_to_file};
+use servo_url::ServoUrl;
+use storage_traits::webstorage_thread::{
+    OriginDescriptor, WebStorageArea, WebStorageOperation, WebStorageThreadMsg, WebStorageType,
+};
 use uuid::Uuid;
 
 use crate::webstorage::engines::WebStorageEngine;
@@ -67,23 +69,61 @@ impl WebStorageThreadFactory for GenericSender<WebStorageThreadMsg> {
 
 #[derive(Default, Deserialize, MallocSizeOf, Serialize)]
 pub struct StorageOrigins {
-    // TODO: Consider grouping by eTLD+1
-    // TODO: Consider ImmutableOrigin instead of String for tracking origins
+    // Keep the original first-party index readable by existing profiles.
     origin_descriptors: FxHashMap<String, OriginDescriptor>,
+    #[serde(default, skip_serializing_if = "FxHashSet::is_empty")]
+    partitions: FxHashSet<(String, String)>,
+    #[serde(skip)]
+    transient: FxHashSet<WebStorageArea>,
+}
+
+fn site_name(site: &Site) -> Option<String> {
+    match site {
+        Site::Tuple { scheme, host } => Some(format!("{scheme}://{host}")),
+        Site::Opaque(_) => None,
+    }
+}
+
+fn matches_site(origin: &str, sites: &[String]) -> bool {
+    ServoUrl::parse(origin)
+        .ok()
+        .and_then(|url| registered_domain_name(&url))
+        .is_some_and(|domain| sites.contains(&domain.to_string()))
+}
+
+// Listing and clearing must agree about which entries in a restored index identify an area.
+fn indexed_descriptor(key: &str, descriptor: &OriginDescriptor) -> Option<ServoUrl> {
+    if descriptor.name != key {
+        return None;
+    }
+    let url = ServoUrl::parse(key).ok()?;
+    (url.origin().ascii_serialization() == key).then_some(url)
+}
+
+fn indexed_partition(site: &str, origin: &str) -> Option<WebStorageArea> {
+    let owner = Site::from_origin(&ServoUrl::parse(site).ok()?.origin());
+    let parsed = ServoUrl::parse(origin).ok()?.origin();
+    if site_name(&owner).as_deref() != Some(site) || parsed.ascii_serialization() != origin {
+        return None;
+    }
+    Some(WebStorageArea {
+        origin: parsed,
+        top_level_site: Some(owner),
+    })
 }
 
 impl StorageOrigins {
-    fn new() -> Self {
-        StorageOrigins {
-            origin_descriptors: FxHashMap::default(),
+    fn ensure_origin_descriptor(&mut self, area: &WebStorageArea) -> bool {
+        let origin = &area.origin;
+        if let Some(site) = &area.top_level_site {
+            if let Some(owner) = site_name(site) {
+                return self
+                    .partitions
+                    .insert((owner, origin.ascii_serialization().into_owned()));
+            }
+            self.transient.insert(area.clone());
+            return false;
         }
-    }
-
-    /// Ensures that an origin descriptor exists for the given origin.
-    ///
-    /// Returns `true` if a new origin descriptor was created, or `false` if
-    /// one already existed.
-    fn ensure_origin_descriptor(&mut self, origin: &ImmutableOrigin) -> bool {
         let origin = origin.ascii_serialization().into_owned();
         match self.origin_descriptors.entry(origin.clone()) {
             Entry::Occupied(_) => false,
@@ -94,33 +134,83 @@ impl StorageOrigins {
         }
     }
 
-    fn origin_descriptors(&self) -> Vec<OriginDescriptor> {
-        self.origin_descriptors.values().cloned().collect()
+    fn forget_descriptor(&mut self, area: &WebStorageArea) {
+        let origin = area.origin.ascii_serialization();
+        match &area.top_level_site {
+            None => {
+                self.origin_descriptors.remove(origin.as_ref());
+            },
+            Some(site) => {
+                if let Some(owner) = site_name(site) {
+                    self.partitions.remove(&(owner, origin.into_owned()));
+                } else {
+                    self.transient.remove(area);
+                }
+            },
+        }
     }
 
-    fn take_origins_for_sites(&mut self, sites: &[String]) -> Vec<ImmutableOrigin> {
-        // TODO: This can use `extract_if` once MSVR is bumbed (>=1.88)
+    fn origin_descriptors(&self) -> Vec<OriginDescriptor> {
+        let mut names: FxHashSet<_> = self
+            .origin_descriptors
+            .iter()
+            .filter(|(key, descriptor)| indexed_descriptor(key, descriptor).is_some())
+            .map(|(key, _)| key.clone())
+            .collect();
+        for (site, origin) in &self.partitions {
+            if indexed_partition(site, origin).is_some() {
+                names.insert(site.clone());
+                names.insert(origin.clone());
+            }
+        }
+        names.extend(
+            self.transient
+                .iter()
+                .map(|area| area.origin.ascii_serialization().into_owned()),
+        );
+        names.into_iter().map(OriginDescriptor::new).collect()
+    }
 
+    fn take_origins_for_sites(&mut self, sites: &[String]) -> Vec<WebStorageArea> {
         let mut result = Vec::new();
 
-        self.origin_descriptors.retain(|_, descriptor| {
-            let url =
-                ServoUrl::parse(&descriptor.name).expect("Should always be able to parse origins.");
-
+        self.origin_descriptors.retain(|stored_name, descriptor| {
+            // Profiles may contain interrupted or manually restored metadata. A malformed
+            // descriptor must never select another origin or stop the cleanup thread.
+            let Some(url) = indexed_descriptor(stored_name, descriptor) else {
+                return true;
+            };
             let Some(domain) = registered_domain_name(&url) else {
-                warn!("Failed to get a registered domain name for: {url}");
                 return true;
             };
             let domain = domain.to_string();
 
             if sites.contains(&domain) {
-                result.push(url.origin());
+                result.push(url.origin().into());
                 false
             } else {
                 true
             }
         });
 
+        self.partitions.retain(|(site, origin)| {
+            if !matches_site(site, sites) && !matches_site(origin, sites) {
+                return true;
+            }
+            let Some(area) = indexed_partition(site, origin) else {
+                return true;
+            };
+            result.push(area);
+            false
+        });
+        self.transient.retain(|area| {
+            if matches_site(&area.origin.ascii_serialization(), sites) {
+                result.push(area.clone());
+                false
+            } else {
+                true
+            }
+        });
         result
     }
 }
@@ -177,42 +267,15 @@ impl<E: WebStorageEngine> MallocSizeOf for WebStorageEnvironment<E> {
     }
 }
 
-impl<E: WebStorageEngine> WebStorageEnvironment<E> {
-    fn new(engine: E) -> Self {
-        WebStorageEnvironment {
-            data: engine.load().unwrap_or_default(),
-            engine,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.data.clear();
-        let _ = self.engine.clear();
-    }
-
-    fn delete(&mut self, key: &str) {
-        let _ = self.engine.delete(key);
-    }
-
-    fn set(&mut self, key: &str, value: &str) {
-        let _ = self.engine.set(key, value);
-    }
-}
-
-impl<E: WebStorageEngine> Drop for WebStorageEnvironment<E> {
-    fn drop(&mut self) {
-        self.engine.save(&self.data);
-    }
-}
-
 struct WebStorageManager {
     port: GenericReceiver<WebStorageThreadMsg>,
     session_storage_origins: StorageOrigins,
     local_storage_origins: StorageOrigins,
-    session_data: FxHashMap<WebViewId, FxHashMap<ImmutableOrigin, OriginEntry>>,
+    local_index_loaded: bool,
+    session_data: FxHashMap<WebViewId, FxHashMap<WebStorageArea, OriginEntry>>,
     storage_directory: Option<PathBuf>,
     thread_pool: Arc<ThreadPool>,
-    environments: FxHashMap<ImmutableOrigin, WebStorageEnvironment<SqliteEngine>>,
+    environments: FxHashMap<WebStorageArea, WebStorageEnvironment<SqliteEngine>>,
 }
 
 impl WebStorageManager {
@@ -220,17 +283,11 @@ impl WebStorageManager {
         port: GenericReceiver<WebStorageThreadMsg>,
         storage_directory: Option<PathBuf>,
     ) -> WebStorageManager {
-        let local_storage_origins = storage_directory
-            .as_ref()
-            .and_then(|storage_directory| {
-                read_json_from_file(storage_directory, "localstorage.json").ok()
-            })
-            .unwrap_or_default();
-
         WebStorageManager {
             port,
-            session_storage_origins: StorageOrigins::new(),
-            local_storage_origins,
+            session_storage_origins: StorageOrigins::default(),
+            local_storage_origins: StorageOrigins::default(),
+            local_index_loaded: storage_directory.is_none(),
             session_data: FxHashMap::default(),
             storage_directory,
             thread_pool: ThreadPool::global(),
@@ -243,55 +300,36 @@ impl WebStorageManager {
     fn start(&mut self) {
         loop {
             match self.port.recv().unwrap() {
-                WebStorageThreadMsg::Length(sender, storage_type, webview_id, url) => {
-                    self.length(sender, storage_type, webview_id, url)
+                WebStorageThreadMsg::Access(storage, view, area, operation) => match operation {
+                    WebStorageOperation::Length(sender) => self.length(sender, storage, view, area),
+                    WebStorageOperation::Key(sender, index) => {
+                        self.key(sender, storage, view, area, index)
+                    },
+                    WebStorageOperation::Keys(sender) => self.keys(sender, storage, view, area),
+                    WebStorageOperation::SetItem(sender, name, value) => {
+                        self.set_item(sender, storage, view, area, name, value)
+                    },
+                    WebStorageOperation::GetItem(sender, name) => {
+                        self.request_item(sender, storage, view, area, name)
+                    },
+                    WebStorageOperation::RemoveItem(sender, name) => {
+                        self.remove_item(sender, storage, view, area, name)
+                    },
+                    WebStorageOperation::Clear(sender) => self.clear(sender, storage, view, area),
                 },
-                WebStorageThreadMsg::Key(sender, storage_type, webview_id, url, index) => {
-                    self.key(sender, storage_type, webview_id, url, index)
-                },
-                WebStorageThreadMsg::Keys(sender, storage_type, webview_id, url) => {
-                    self.keys(sender, storage_type, webview_id, url)
-                },
-                WebStorageThreadMsg::SetItem(
-                    sender,
-                    storage_type,
-                    webview_id,
-                    url,
-                    name,
-                    value,
-                ) => {
-                    self.set_item(sender, storage_type, webview_id, url, name, value);
-                },
-                WebStorageThreadMsg::GetItem(sender, storage_type, webview_id, url, name) => {
-                    self.request_item(sender, storage_type, webview_id, url, name)
-                },
-                WebStorageThreadMsg::RemoveItem(sender, storage_type, webview_id, url, name) => {
-                    self.remove_item(sender, storage_type, webview_id, url, name);
-                },
-                WebStorageThreadMsg::Clear(sender, storage_type, webview_id, url) => {
-                    self.clear(sender, storage_type, webview_id, url);
-                },
-                WebStorageThreadMsg::Clone {
-                    sender,
-                    src: src_webview_id,
-                    dest: dest_webview_id,
-                } => {
-                    self.clone(src_webview_id, dest_webview_id);
-                    let _ = sender.send(());
-                },
+                WebStorageThreadMsg::Clone { src, dest } => self.clone(src, dest),
                 WebStorageThreadMsg::ListOrigins(sender, storage_type) => {
                     let _ = sender.send(self.origin_descriptors(storage_type));
                 },
                 WebStorageThreadMsg::ClearDataForSites(sender, storage_type, sites) => {
-                    self.clear_data_for_sites(storage_type, &sites);
-                    let _ = sender.send(());
+                    let _ = sender.send(self.clear_data_for_sites(storage_type, &sites));
                 },
                 WebStorageThreadMsg::CollectMemoryReport(sender) => {
                     let reports = self.collect_memory_reports();
                     sender.send(ProcessReports::new(reports));
                 },
                 WebStorageThreadMsg::Exit(sender) => {
-                    // Nothing to do since we save localstorage set eagerly.
+                    self.environments.clear();
                     let _ = sender.send(());
                     break;
                 },
@@ -317,175 +355,116 @@ impl WebStorageManager {
         reports
     }
 
-    fn save_local_storage_origins(&self) {
-        if let Some(ref storage_directory) = self.storage_directory {
-            write_json_to_file(
-                &self.local_storage_origins,
-                storage_directory,
-                "localstorage.json",
-            );
+    const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
+
+    fn ensure_local_index(&mut self) -> Result<(), net_traits::SiteDataError> {
+        if self.local_index_loaded {
+            return Ok(());
         }
-    }
-
-    fn get_origin_location(&self, origin: &ImmutableOrigin) -> Option<PathBuf> {
-        match &self.storage_directory {
-            Some(storage_directory) => {
-                const NAMESPACE_SERVO_WEBSTORAGE: &uuid::Uuid = &Uuid::from_bytes([
-                    0x37, 0x9e, 0x56, 0xb0, 0x1a, 0x76, 0x44, 0xc5, 0xa4, 0xdb, 0xe2, 0x18, 0xc5,
-                    0xc8, 0xa3, 0x5d,
-                ]);
-                let origin_uuid = Uuid::new_v5(
-                    NAMESPACE_SERVO_WEBSTORAGE,
-                    origin.ascii_serialization().as_bytes(),
-                );
-                Some(
-                    storage_directory
-                        .join("webstorage")
-                        .join(origin_uuid.to_string()),
-                )
-            },
-            None => None,
+        if let Some(directory) = &self.storage_directory {
+            match std::fs::File::open(directory.join("localstorage.json"))
+                .and_then(|file| read_bounded_json(file, Self::MAX_INDEX_BYTES))
+            {
+                Ok(origins) => self.local_storage_origins = origins,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                Err(_) => return Err(net_traits::SiteDataError::Storage),
+            }
         }
-    }
-
-    fn add_new_environment(&mut self, origin: &ImmutableOrigin) -> Result<(), rusqlite::Error> {
-        let origin_location = self.get_origin_location(origin);
-
-        let engine = SqliteEngine::new(&origin_location, self.thread_pool.clone())?;
-        let environment = WebStorageEnvironment::new(engine);
-        self.environments.insert(origin.clone(), environment);
+        self.local_index_loaded = true;
         Ok(())
     }
 
-    fn get_environment(
-        &mut self,
-        origin: &ImmutableOrigin,
-    ) -> Result<&WebStorageEnvironment<SqliteEngine>, rusqlite::Error> {
-        if self.environments.contains_key(origin) {
-            return Ok(self
-                .environments
-                .get(origin)
-                .expect("environment should exist after contains_key check"));
+    fn save_local_storage_origins(&self) -> std::io::Result<()> {
+        if let Some(directory) = &self.storage_directory {
+            try_write_bounded_json_to_file(
+                &self.local_storage_origins,
+                directory,
+                "localstorage.json",
+                Self::MAX_INDEX_BYTES,
+            )?;
         }
-
-        self.add_new_environment(origin)?;
-
-        Ok(self
-            .environments
-            .get(origin)
-            .expect("environment should exist after add_new_environment"))
+        Ok(())
     }
 
-    fn get_environment_mut(
-        &mut self,
-        origin: &ImmutableOrigin,
-    ) -> Result<&mut WebStorageEnvironment<SqliteEngine>, rusqlite::Error> {
-        if self.environments.contains_key(origin) {
-            return Ok(self
-                .environments
-                .get_mut(origin)
-                .expect("environment should exist after contains_key check"));
-        }
-
-        self.add_new_environment(origin)?;
-
-        Ok(self
-            .environments
-            .get_mut(origin)
-            .expect("environment should exist after add_new_environment"))
-    }
-
-    fn select_data(
-        &mut self,
-        storage_type: WebStorageType,
-        webview_id: WebViewId,
-        origin: ImmutableOrigin,
-    ) -> Option<&OriginEntry> {
-        match storage_type {
-            WebStorageType::Session => self
-                .session_data
-                .get(&webview_id)
-                .and_then(|origin_map| origin_map.get(&origin)),
-            WebStorageType::Local => {
-                // FIXME: Selecting data for read only operations should not
-                // create a new origin descriptor. However, this currently
-                // needs to happen because get_environment always creates an
-                // environment, even for read only operations.
-                if self.local_storage_origins.ensure_origin_descriptor(&origin) {
-                    self.save_local_storage_origins();
-                }
-                match self.get_environment(&origin) {
-                    Ok(env) => Some(&env.data),
-                    Err(e) => {
-                        warn!("Failed to get storage environment: {:?}", e);
-                        None
-                    },
-                }
-            },
+    fn get_origin_location(&self, area: &WebStorageArea) -> Option<PathBuf> {
+        const NAMESPACE: Uuid = Uuid::from_bytes([
+            0x37, 0x9e, 0x56, 0xb0, 0x1a, 0x76, 0x44, 0xc5, 0xa4, 0xdb, 0xe2, 0x18, 0xc5, 0xc8,
+            0xa3, 0x5d,
+        ]);
+        let root = self.storage_directory.as_ref()?.join("webstorage");
+        let origin = area.origin.ascii_serialization();
+        if let Some(site) = &area.top_level_site {
+            // Opaque top-level sites have no persistent identifier.
+            let owner = site_name(site)?;
+            let key = format!("{owner}\0{origin}");
+            let id = Uuid::new_v5(&NAMESPACE, key.as_bytes());
+            Some(root.join("partitioned").join(id.to_string()))
+        } else {
+            let id = Uuid::new_v5(&NAMESPACE, origin.as_bytes());
+            Some(root.join(id.to_string()))
         }
     }
 
-    fn select_data_mut(
+    /// Return the cached data together with the database that must commit before
+    /// a local change becomes visible. Reads of unused areas do not create a file.
+    fn entry(
         &mut self,
-        storage_type: WebStorageType,
-        webview_id: WebViewId,
-        origin: ImmutableOrigin,
-    ) -> Option<&mut OriginEntry> {
-        match storage_type {
-            WebStorageType::Session => self
-                .session_data
-                .get_mut(&webview_id)
-                .and_then(|origin_map| origin_map.get_mut(&origin)),
-            WebStorageType::Local => {
-                // FIXME: Selecting data for read only operations should not
-                // create a new origin descriptor. However, this currently
-                // needs to happen because get_environment always creates an
-                // environment, even for read only operations.
-                if self.local_storage_origins.ensure_origin_descriptor(&origin) {
-                    self.save_local_storage_origins();
-                }
-                match self.get_environment_mut(&origin) {
-                    Ok(env) => Some(&mut env.data),
-                    Err(e) => {
-                        warn!("Failed to get storage environment: {:?}", e);
-                        None
-                    },
-                }
-            },
+        storage: WebStorageType,
+        view: WebViewId,
+        area: &WebStorageArea,
+        create: bool,
+    ) -> Option<(&mut OriginEntry, Option<&mut SqliteEngine>)> {
+        if storage == WebStorageType::Session {
+            let entry = if create {
+                self.session_storage_origins.ensure_origin_descriptor(area);
+                self.session_data
+                    .entry(view)
+                    .or_default()
+                    .entry(area.clone())
+                    .or_default()
+            } else {
+                self.session_data.get_mut(&view)?.get_mut(area)?
+            };
+            return Some((entry, None));
         }
-    }
 
-    fn ensure_data_mut(
-        &mut self,
-        storage_type: WebStorageType,
-        webview_id: WebViewId,
-        origin: ImmutableOrigin,
-    ) -> Option<&mut OriginEntry> {
-        match storage_type {
-            WebStorageType::Session => {
-                self.session_storage_origins
-                    .ensure_origin_descriptor(&origin);
-                Some(
-                    self.session_data
-                        .entry(webview_id)
-                        .or_default()
-                        .entry(origin)
-                        .or_default(),
-                )
-            },
-            WebStorageType::Local => {
-                if self.local_storage_origins.ensure_origin_descriptor(&origin) {
-                    self.save_local_storage_origins();
-                }
-                match self.get_environment_mut(&origin) {
-                    Ok(env) => Some(&mut env.data),
-                    Err(e) => {
-                        warn!("Failed to get storage environment: {:?}", e);
-                        None
-                    },
-                }
-            },
+        self.ensure_local_index().ok()?;
+        if !self.environments.contains_key(area) {
+            let location = self.get_origin_location(area);
+            if !create &&
+                !location
+                    .as_ref()
+                    .is_some_and(|p| p.join("webstorage.sqlite").is_file())
+            {
+                return None;
+            }
+            // Publish the area in the cleanup index before creating its database.
+            if self.local_storage_origins.ensure_origin_descriptor(area) &&
+                let Err(error) = self.save_local_storage_origins()
+            {
+                self.local_storage_origins.forget_descriptor(area);
+                warn!("Could not index local storage: {:?}", error.kind());
+                return None;
+            }
+            let environment =
+                SqliteEngine::new(&location, self.thread_pool.clone()).and_then(|engine| {
+                    Ok(WebStorageEnvironment {
+                        data: engine.load()?,
+                        engine,
+                    })
+                });
+            match environment {
+                Ok(env) => {
+                    self.environments.insert(area.clone(), env);
+                },
+                Err(error) => {
+                    warn!("Could not open local storage: {error}");
+                    return None;
+                },
+            }
         }
+        let env = self.environments.get_mut(area)?;
+        Some((&mut env.data, Some(&mut env.engine)))
     }
 
     fn length(
@@ -493,12 +472,12 @@ impl WebStorageManager {
         sender: GenericSender<usize>,
         storage_type: WebStorageType,
         webview_id: WebViewId,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
     ) {
-        let data = self.select_data(storage_type, webview_id, origin);
-        sender
-            .send(data.map_or(0, |entry| entry.inner().len()))
-            .unwrap();
+        let data = self
+            .entry(storage_type, webview_id, &origin, false)
+            .map(|(entry, _)| entry);
+        let _ = sender.send(data.map_or(0, |entry| entry.inner().len()));
     }
 
     fn key(
@@ -506,14 +485,16 @@ impl WebStorageManager {
         sender: GenericSender<Option<String>>,
         storage_type: WebStorageType,
         webview_id: WebViewId,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         index: u32,
     ) {
-        let data = self.select_data(storage_type, webview_id, origin);
+        let data = self
+            .entry(storage_type, webview_id, &origin, false)
+            .map(|(entry, _)| entry);
         let key = data
             .and_then(|entry| entry.inner().keys().nth(index as usize))
             .cloned();
-        sender.send(key).unwrap();
+        let _ = sender.send(key);
     }
 
     fn keys(
@@ -521,12 +502,14 @@ impl WebStorageManager {
         sender: GenericSender<Vec<String>>,
         storage_type: WebStorageType,
         webview_id: WebViewId,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
     ) {
-        let data = self.select_data(storage_type, webview_id, origin);
+        let data = self
+            .entry(storage_type, webview_id, &origin, false)
+            .map(|(entry, _)| entry);
         let keys = data.map_or(vec![], |entry| entry.inner().keys().cloned().collect());
 
-        sender.send(keys).unwrap();
+        let _ = sender.send(keys);
     }
 
     /// Sends Ok(changed, Some(old_value)) in case there was a previous
@@ -538,12 +521,16 @@ impl WebStorageManager {
         sender: GenericSender<Result<(bool, Option<String>), ()>>,
         storage_type: WebStorageType,
         webview_id: WebViewId,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         name: String,
         value: String,
     ) {
-        let Some(entry) = self.ensure_data_mut(storage_type, webview_id, origin.clone()) else {
-            sender.send(Err(())).unwrap();
+        if name.len().saturating_add(value.len()) > QUOTA_SIZE_LIMIT {
+            let _ = sender.send(Err(()));
+            return;
+        }
+        let Some((entry, db)) = self.entry(storage_type, webview_id, &origin, true) else {
+            let _ = sender.send(Err(()));
             return;
         };
         let total_size = entry.size();
@@ -551,7 +538,7 @@ impl WebStorageManager {
         let mut new_total_size = total_size + value.len();
         if let Some(old_value) = entry.inner().get(&name) {
             if old_value == &value {
-                sender.send(Ok((false, None))).unwrap();
+                let _ = sender.send(Ok((false, None)));
                 return;
             }
             new_total_size -= old_value.len();
@@ -559,18 +546,14 @@ impl WebStorageManager {
             new_total_size += name.len();
         }
 
-        let message = if new_total_size > QUOTA_SIZE_LIMIT {
+        let message = if new_total_size > QUOTA_SIZE_LIMIT ||
+            db.is_some_and(|db| db.set(&name, &value).is_err())
+        {
             Err(())
-        } else if storage_type == WebStorageType::Local {
-            let old_value = entry.insert(name.clone(), value.clone());
-            if let Ok(env) = self.get_environment_mut(&origin) {
-                env.set(&name, &value);
-            }
-            Ok((true, old_value))
         } else {
             Ok((true, entry.insert(name, value)))
         };
-        sender.send(message).unwrap();
+        let _ = sender.send(message);
     }
 
     fn request_item(
@@ -578,13 +561,13 @@ impl WebStorageManager {
         sender: GenericSender<Option<String>>,
         storage_type: WebStorageType,
         webview_id: WebViewId,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         name: String,
     ) {
-        let data = self.select_data(storage_type, webview_id, origin);
-        sender
-            .send(data.and_then(|entry| entry.inner().get(&name)).cloned())
-            .unwrap();
+        let data = self
+            .entry(storage_type, webview_id, &origin, false)
+            .map(|(entry, _)| entry);
+        let _ = sender.send(data.and_then(|entry| entry.inner().get(&name)).cloned());
     }
 
     /// Sends Some(old_value) in case there was a previous value with the key name, otherwise sends None
@@ -593,17 +576,18 @@ impl WebStorageManager {
         sender: GenericSender<Option<String>>,
         storage_type: WebStorageType,
         webview_id: WebViewId,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
         name: String,
     ) {
-        let data = self.select_data_mut(storage_type, webview_id, origin.clone());
-        let old_value = data.and_then(|entry| entry.remove(&name));
-        sender.send(old_value).unwrap();
-        if storage_type == WebStorageType::Local &&
-            let Ok(env) = self.get_environment_mut(&origin)
-        {
-            env.delete(&name);
-        }
+        let old = self
+            .entry(storage_type, webview_id, &origin, false)
+            .and_then(|(entry, db)| {
+                if db.is_some_and(|db| db.delete(&name).is_err()) {
+                    return None;
+                }
+                entry.remove(&name)
+            });
+        let _ = sender.send(old);
     }
 
     fn clear(
@@ -611,24 +595,18 @@ impl WebStorageManager {
         sender: GenericSender<bool>,
         storage_type: WebStorageType,
         webview_id: WebViewId,
-        origin: ImmutableOrigin,
+        origin: WebStorageArea,
     ) {
-        let data = self.select_data_mut(storage_type, webview_id, origin.clone());
-        sender
-            .send(data.is_some_and(|entry| {
-                if !entry.inner().is_empty() {
-                    entry.clear();
-                    true
-                } else {
-                    false
+        let changed = self
+            .entry(storage_type, webview_id, &origin, false)
+            .is_some_and(|(entry, db)| {
+                if entry.inner().is_empty() || db.is_some_and(|db| db.clear().is_err()) {
+                    return false;
                 }
-            }))
-            .unwrap();
-        if storage_type == WebStorageType::Local &&
-            let Ok(env) = self.get_environment_mut(&origin)
-        {
-            env.clear();
-        }
+                entry.clear();
+                true
+            });
+        let _ = sender.send(changed);
     }
 
     fn clone(&mut self, src_webview_id: WebViewId, dest_webview_id: WebViewId) {
@@ -641,14 +619,25 @@ impl WebStorageManager {
             .insert(dest_webview_id, dest_origin_entries);
     }
 
-    fn origin_descriptors(&mut self, storage_type: WebStorageType) -> Vec<OriginDescriptor> {
-        match storage_type {
+    fn origin_descriptors(
+        &mut self,
+        storage_type: WebStorageType,
+    ) -> Result<Vec<OriginDescriptor>, net_traits::SiteDataError> {
+        Ok(match storage_type {
             WebStorageType::Session => self.session_storage_origins.origin_descriptors(),
-            WebStorageType::Local => self.local_storage_origins.origin_descriptors(),
-        }
+            WebStorageType::Local => {
+                self.ensure_local_index()?;
+                self.local_storage_origins.origin_descriptors()
+            },
+        })
     }
 
-    fn clear_data_for_sites(&mut self, storage_type: WebStorageType, sites: &[String]) {
+    fn clear_data_for_sites(
+        &mut self,
+        storage_type: WebStorageType,
+        sites: &[String],
+    ) -> Result<(), net_traits::SiteDataError> {
+        let mut result = Ok(());
         match storage_type {
             WebStorageType::Session => {
                 let origins = self.session_storage_origins.take_origins_for_sites(sites);
@@ -661,29 +650,29 @@ impl WebStorageManager {
                 });
             },
             WebStorageType::Local => {
+                self.ensure_local_index()?;
                 let origins = self.local_storage_origins.take_origins_for_sites(sites);
 
-                if self.storage_directory.is_some() {
-                    for origin in origins {
-                        self.environments.remove(&origin);
-
-                        let origin_location = self
-                            .get_origin_location(&origin)
-                            .expect("Should always be able to get origin location.");
-
-                        if let Err(error) = std::fs::remove_dir_all(&origin_location) {
-                            warn!("Failed to delete origin location: {:?}", error);
-                            self.local_storage_origins.ensure_origin_descriptor(&origin);
-                        }
+                for origin in origins {
+                    self.environments.remove(&origin);
+                    if let Some(path) = self.get_origin_location(&origin) &&
+                        let Err(error) = std::fs::remove_dir_all(path) &&
+                        error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        warn!("Failed to delete origin location: {:?}", error);
+                        self.local_storage_origins.ensure_origin_descriptor(&origin);
+                        result = Err(net_traits::SiteDataError::Storage);
                     }
-
-                    self.save_local_storage_origins();
-                } else {
-                    for origin in origins {
-                        self.environments.remove(&origin);
-                    }
+                }
+                if let Err(error) = self.save_local_storage_origins() {
+                    result = Err(net_traits::SiteDataError::Storage);
+                    warn!(
+                        "Could not update the local storage cleanup index: {:?}",
+                        error.kind()
+                    );
                 }
             },
         }
+        result
     }
 }

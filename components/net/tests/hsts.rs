@@ -55,9 +55,7 @@ fn test_hsts_entry_cant_be_created_with_ipv4_address_as_host() {
 fn test_base_domain_in_entries_map() {
     let entries_map = HashMap::new();
 
-    let mut list = HstsList {
-        entries_map: entries_map,
-    };
+    let mut list = HstsList { entries_map };
 
     list.push(
         HstsEntry::new(
@@ -102,9 +100,7 @@ fn test_push_entry_with_0_max_age_is_not_secure() {
             .unwrap(),
         ],
     );
-    let mut list = HstsList {
-        entries_map: entries_map,
-    };
+    let mut list = HstsList { entries_map };
 
     list.push(
         HstsEntry::new(
@@ -115,7 +111,7 @@ fn test_push_entry_with_0_max_age_is_not_secure() {
         .unwrap(),
     );
 
-    assert_eq!(list.is_host_secure("example.com"), false)
+    assert!(!list.is_host_secure("example.com"))
 }
 
 fn test_push_entry_with_0_max_age_evicts_entry_from_list() {
@@ -131,9 +127,7 @@ fn test_push_entry_with_0_max_age_evicts_entry_from_list() {
             .unwrap(),
         ],
     );
-    let mut list = HstsList {
-        entries_map: entries_map,
-    };
+    let mut list = HstsList { entries_map };
 
     assert_eq!(list.entries_map.get("example.com").unwrap().len(), 1);
 
@@ -155,9 +149,7 @@ fn test_push_entry_to_hsts_list_should_not_add_subdomains_whose_superdomain_is_a
         "example.com".to_owned(),
         vec![HstsEntry::new("example.com".to_owned(), IncludeSubdomains::Included, None).unwrap()],
     );
-    let mut list = HstsList {
-        entries_map: entries_map,
-    };
+    let mut list = HstsList { entries_map };
 
     list.push(
         HstsEntry::new(
@@ -185,9 +177,7 @@ fn test_push_entry_to_hsts_list_should_add_subdomains_whose_superdomain_doesnt_i
             .unwrap(),
         ],
     );
-    let mut list = HstsList {
-        entries_map: entries_map,
-    };
+    let mut list = HstsList { entries_map };
 
     list.push(
         HstsEntry::new(
@@ -208,9 +198,7 @@ fn test_push_entry_to_hsts_list_should_update_existing_domain_entrys_include_sub
         "example.com".to_owned(),
         vec![HstsEntry::new("example.com".to_owned(), IncludeSubdomains::Included, None).unwrap()],
     );
-    let mut list = HstsList {
-        entries_map: entries_map,
-    };
+    let mut list = HstsList { entries_map };
 
     assert!(list.is_host_secure("servo.example.com"));
 
@@ -240,9 +228,7 @@ fn test_push_entry_to_hsts_list_should_not_create_duplicate_entry() {
             .unwrap(),
         ],
     );
-    let mut list = HstsList {
-        entries_map: entries_map,
-    };
+    let mut list = HstsList { entries_map };
 
     list.push(
         HstsEntry::new(
@@ -303,11 +289,11 @@ fn test_parse_hsts_preload_should_decode_host_and_includes_subdomains() {
     let hsts_list =
         HstsPreloadList::from_preload(ResourceBytes::from_vec(mock_preload_content)).unwrap();
 
-    assert_eq!(hsts_list.is_host_secure("derp"), false);
-    assert_eq!(hsts_list.is_host_secure("example.com"), true);
-    assert_eq!(hsts_list.is_host_secure("servo.example.com"), false);
-    assert_eq!(hsts_list.is_host_secure("example.org"), true);
-    assert_eq!(hsts_list.is_host_secure("servo.example.org"), true);
+    assert!(!hsts_list.is_host_secure("derp"));
+    assert!(hsts_list.is_host_secure("example.com"));
+    assert!(!hsts_list.is_host_secure("servo.example.com"));
+    assert!(hsts_list.is_host_secure("example.org"));
+    assert!(hsts_list.is_host_secure("servo.example.org"));
 }
 
 #[test]
@@ -334,9 +320,7 @@ fn test_hsts_list_with_exact_domain_entry_is_is_host_secure() {
         ],
     );
 
-    let hsts_list = HstsList {
-        entries_map: entries_map,
-    };
+    let hsts_list = HstsList { entries_map };
 
     assert!(hsts_list.is_host_secure("example.com"));
 }
@@ -348,9 +332,7 @@ fn test_hsts_list_with_subdomain_when_include_subdomains_is_true_is_is_host_secu
         "example.com".to_owned(),
         vec![HstsEntry::new("example.com".to_owned(), IncludeSubdomains::Included, None).unwrap()],
     );
-    let hsts_list = HstsList {
-        entries_map: entries_map,
-    };
+    let hsts_list = HstsList { entries_map };
 
     assert!(hsts_list.is_host_secure("servo.example.com"));
 }
@@ -369,9 +351,7 @@ fn test_hsts_list_with_subdomain_when_include_subdomains_is_false_is_not_is_host
             .unwrap(),
         ],
     );
-    let hsts_list = HstsList {
-        entries_map: entries_map,
-    };
+    let hsts_list = HstsList { entries_map };
 
     assert!(!hsts_list.is_host_secure("servo.example.com"));
 }
@@ -383,9 +363,7 @@ fn test_hsts_list_with_subdomain_when_host_is_not_a_subdomain_is_not_is_host_sec
         "example.com".to_owned(),
         vec![HstsEntry::new("example.com".to_owned(), IncludeSubdomains::Included, None).unwrap()],
     );
-    let hsts_list = HstsList {
-        entries_map: entries_map,
-    };
+    let hsts_list = HstsList { entries_map };
 
     assert!(!hsts_list.is_host_secure("servo-example.com"));
 }
@@ -397,9 +375,7 @@ fn test_hsts_list_with_subdomain_when_host_is_exact_match_is_is_host_secure() {
         "example.com".to_owned(),
         vec![HstsEntry::new("example.com".to_owned(), IncludeSubdomains::Included, None).unwrap()],
     );
-    let hsts_list = HstsList {
-        entries_map: entries_map,
-    };
+    let hsts_list = HstsList { entries_map };
 
     assert!(hsts_list.is_host_secure("example.com"));
 }
@@ -415,9 +391,7 @@ fn test_hsts_list_with_expired_entry_is_not_is_host_secure() {
             expires_at: Some(NonZeroU64::new(1).unwrap()),
         }],
     );
-    let hsts_list = HstsList {
-        entries_map: entries_map,
-    };
+    let hsts_list = HstsList { entries_map };
 
     assert!(!hsts_list.is_host_secure("example.com"));
 }

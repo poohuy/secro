@@ -98,8 +98,36 @@ impl WebGPU {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+pub struct WebGPUAdapterInfo {
+    pub vendor: u32,
+    pub device: u32,
+    pub name: String,
+    pub subgroup_min_size: u32,
+    pub subgroup_max_size: u32,
+    pub is_fallback_adapter: bool,
+}
+
+impl WebGPUAdapterInfo {
+    pub fn for_script(info: AdapterInfo, diagnostics: bool) -> Self {
+        let (vendor, device, name) = if diagnostics {
+            (info.vendor, info.device, info.name)
+        } else {
+            (0, 0, String::new())
+        };
+        Self {
+            vendor,
+            device,
+            name,
+            subgroup_min_size: info.subgroup_min_size,
+            subgroup_max_size: info.subgroup_max_size,
+            is_fallback_adapter: info.device_type == DeviceType::Cpu,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Adapter {
-    pub adapter_info: AdapterInfo,
+    pub adapter_info: WebGPUAdapterInfo,
     pub adapter_id: WebGPUAdapter,
     pub features: Features,
     pub limits: Limits,
