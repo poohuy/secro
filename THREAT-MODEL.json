@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "model_version": "2.3.0",
+  "model_version": "2.3.1",
   "baseline_version": "v1",
   "baseline_tag": "threat-model-baseline-v1",
   "baseline_date": "2026-12-14",
@@ -217,7 +217,7 @@
       "boundary": "Content/iframe → Embedder permission prompt and Permissions-Policy delegation boundary.",
       "attacker_capability": "A malicious site or iframe requests privileges without the user's or parent's knowledge; a worker/iframe bypasses policy delegation; a prompt comes from a background or unfocused context.",
       "attack_path": "An iframe without allow requests a policy-controlled feature; a prompt without a verified origin; a request executes after focus loss/hiding; legacy EmbedderMsg::PromptPermission/RequestPermission without attribution; StorageManager.persist() or fullscreen bypasses the new policy container.",
-      "mitigation": "Default deny and document-bound prompts via constellation with a verified foreground origin, reserve_document_permission, and cancellation of foreground operations; legacy PromptPermission/RequestPermission always receive Deny; hard-deny and secure-context checks; PermissionsPolicy from header/iframe allow/intersection and Document checks; constellation checks capture, notifications, geolocation, screen-wake-lock, and persistent-storage; storage persist is policy-gated in script and constellation before any prompt; fullscreen uses the policy container and intersects legacy allowfullscreen with explicit delegation; notification prompts require a focused top-level browsing context; pending document permissions are invalidated on focus loss, hiding, navigation/history changes, and pipeline closure; workers cannot issue document-bound permission prompts. T-20 and T-29 gaps are closed.",
+      "mitigation": "Default deny and document-bound prompts via constellation with a verified foreground origin, reserve_document_permission, and cancellation of foreground operations; legacy PromptPermission/RequestPermission always receive Deny; hard-deny and secure-context checks; PermissionsPolicy from header/iframe allow/intersection and Document checks; constellation checks capture, notifications, geolocation, screen-wake-lock, and persistent-storage; storage persist is policy-gated in script and constellation before any prompt; fullscreen uses the policy container and intersects legacy allowfullscreen with explicit delegation; notification prompts require focus on the source document or one of its same-origin ancestors and the active top-level pipeline; pending document permissions are invalidated on focus loss, hiding, navigation/history changes, and pipeline closure; workers cannot issue document-bound permission prompts. T-20 and T-29 gaps are closed.",
       "test_ref": [
         "components/shared/net/policy_container.rs::response_headers_narrow_features_and_deny_malformed_headers",
         "components/shared/net/policy_container.rs::iframe_allow_intersects_parent_policy_and_defaults_to_self",
@@ -228,10 +228,10 @@
         "components/constellation/constellation_webview.rs::capture_prompts_are_single_and_revoke_on_focus_change"
       ],
       "status": "mitigated",
-      "status_commit": "76167642ec",
+      "status_commit": "b006fe3e17",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The embedder denies by default, shows the requested origin, and does not auto-allow per webview. Document-bound prompts are issued only for the verified focused foreground origin; pending prompts are invalidated on focus loss, hiding, navigation/history changes, and pipeline closure. Workers cannot invoke document-bound permission prompts."
+      "assumption": "The embedder denies by default, shows the requested origin, and does not auto-allow per webview. Document-bound prompts are issued only for the verified foreground origin; pending prompts are invalidated on focus loss, hiding, navigation/history changes, and pipeline closure. Notification prompts require focus within the source document's same-origin ancestor chain and the active top-level pipeline. Workers cannot invoke document-bound permission prompts."
     },
     {
       "threat_id": "T-06",
@@ -505,7 +505,7 @@
       "boundary": "Parent document/iframe allow policy → child document and worker.",
       "attacker_capability": "An embedded cross-origin or third-party iframe or worker requests a policy-controlled feature without receiving delegation from the parent.",
       "attack_path": "PermissionsPolicy is partially implemented: the list of 16 features is hardcoded, a missing feature in policy is treated as allowed; there is no default directive; the script check in permissions.rs applies only to Window; workers skip the policy check; pipeline_allows_feature returns true when load_data.policy_container is absent; StorageManager.persist() does not check persistent-storage; fullscreen still uses allowfullscreen/FIXME; clipboard/speaker/device-info/background-sync/bluetooth/persistent-storage are not wired uniformly.",
-      "mitigation": "Permissions-Policy uses a closed 16-feature allowlist: unknown queried features are denied, malformed headers are deny_all, duplicate header fields and duplicate iframe allow declarations intersect, a present header applies each feature's default self allowlist to omitted features, and an absent header keeps the implicit delegation default so iframe allow delegation still requires the iframe boundary. Inherited policy is preserved to the renderer for child HTTP frames and intersected with response headers; browser-side effective policy intersects child and every active ancestor response/inherited policy and fails closed when a nested policy container is absent. Missing serialized permissions_policy fields deserialize to deny_all. Workers inherit the creator document's policy, intersect an explicit worker response policy, clamp shared/service worker policy in constellation, and restored service workers start deny_all. StorageManager.persist is policy-gated in script and constellation; fullscreen and legacy allowfullscreen are wired to the policy feature; Bluetooth request/query checks policy and fails closed for workers; clipboard/speaker/device-info/background-sync/persistent-storage all route through the policy checks.",
+      "mitigation": "Permissions-Policy uses a closed 16-feature allowlist: unknown queried features are denied, malformed headers are deny_all, duplicate header fields, duplicate keys within a single header field, and duplicate iframe allow declarations intersect, a present (including empty) header applies each feature's default self allowlist to omitted features, and an absent header keeps the implicit delegation default so iframe allow delegation still requires the iframe boundary. Inherited policy is preserved to the renderer for child HTTP frames and intersected with response headers; browser-side effective policy verifies each pipeline is the current pipeline of its browsing context in the same webview, intersects child and every active ancestor response/inherited policy, and fails closed when a nested policy container is absent or stale. Missing serialized permissions_policy fields deserialize to deny_all. Workers inherit the creator document's policy, intersect an explicit worker response policy, clamp shared/service worker policy in constellation, and restored service workers start deny_all with secure-context trust flags derived from their stored origin. StorageManager.persist is policy-gated in script and constellation; fullscreen and legacy allowfullscreen are wired to the policy feature; Bluetooth request/query checks policy and fails closed for workers; clipboard/speaker/device-info/background-sync/persistent-storage all route through the policy checks.",
       "test_ref": [
         "components/shared/net/policy_container.rs::response_headers_narrow_features_and_deny_malformed_headers",
         "components/shared/net/policy_container.rs::iframe_allow_intersects_parent_policy_and_defaults_to_self",
@@ -520,10 +520,10 @@
         "components/constellation/pipeline.rs::final_http_renderer_receives_document_creation_state_without_the_initiators_request"
       ],
       "status": "mitigated",
-      "status_commit": "76167642ec",
+      "status_commit": "b006fe3e17",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The embedder denies by default and checks requesting_origin. The effective policy is a closed 16-feature allowlist; a present header applies the feature default allowlist (self) to omitted features, an absent header keeps the implicit delegation default, and missing nested/serialized policy state fails closed. Iframe allow attributes are parsed renderer-side and intersected with browser-side ancestor policies; a shared worker's policy is fixed by its creating document."
+      "assumption": "The embedder denies by default and checks requesting_origin. The effective policy is a closed 16-feature allowlist; a present header applies the feature default allowlist (self) to omitted features, an absent header keeps the implicit delegation default, and missing nested/serialized policy state fails closed. Iframe allow attributes are parsed renderer-side and intersected with browser-side ancestor policies, which must resolve to active pipelines in the same webview; a shared worker's policy is fixed by its creating document."
     },
     {
       "threat_id": "T-21",
@@ -661,7 +661,7 @@
       "boundary": "Web content/iframe/worker → Permissions API and Permissions-Policy.",
       "attacker_capability": "A page, iframe, or worker calls navigator.permissions.query() and checks feature availability/state to infer the parent policy, build configuration, and distinguish environments.",
       "attack_path": "Differences in policy container, iframe allow, and workers lead to different PermissionState values (Denied vs Prompt/Granted) or SecurityError; absence of policy_container is treated as allow, unknown features are allowed, and workers skip document policy. dom_permissions_enabled is enforced by a WebIDL pref and defaults to false, hiding the Permissions API.",
-      "mitigation": "descriptor_permission_state applies the effective Permissions-Policy to both Window and WorkerGlobalScope globals before secure-context or store checks, and policy denial is checked even when dom_permissions_testing_allowed_in_nonsecure_contexts is enabled. Unknown features are denied; missing nested/serialized policy state fails closed; duplicate declarations intersect; a present header defaults omitted features to self; pipeline_allows_feature uses the browser-side effective policy; Bluetooth worker queries/requests return Denied without invoking Window-only state; prompts are reached only after policy allows the feature. Policy-denied results are consistent between window, iframe, and worker Permissions API calls.",
+      "mitigation": "descriptor_permission_state applies the effective Permissions-Policy to both Window and WorkerGlobalScope globals before secure-context or store checks, and policy denial is checked even when dom_permissions_testing_allowed_in_nonsecure_contexts is enabled. Unknown features are denied; missing nested/serialized policy state fails closed; duplicate header fields, duplicate keys within a field line, and duplicate iframe allow declarations intersect; a present header defaults omitted features to self; pipeline_allows_feature uses the browser-side effective policy; Bluetooth worker queries/requests return Denied without invoking Window-only state; prompts are reached only after policy allows the feature. Policy-denied results are consistent between window, iframe, and worker Permissions API calls.",
       "test_ref": [
         "components/shared/net/policy_container.rs::response_headers_narrow_features_and_deny_malformed_headers",
         "components/shared/net/policy_container.rs::iframe_allow_intersects_parent_policy_and_defaults_to_self",
@@ -673,7 +673,7 @@
         "components/servo/tests/notifications.rs::disabled_notifications_cannot_prompt_through_permissions_api"
       ],
       "status": "mitigated",
-      "status_commit": "76167642ec",
+      "status_commit": "b006fe3e17",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
       "assumption": "Policy-denied features report Denied consistently in Window and Worker Permissions API queries and requests before any prompt; dom_permissions_enabled remains false by default. Per-global permission storage keyed by feature name and the availability of optional features or prompt paths may still differ between builds, but policy denial state itself is not bypassed."
