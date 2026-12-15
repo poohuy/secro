@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
-  "model_version": "2.5.3",
+  "model_version": "2.5.4",
   "baseline_version": "v2",
   "baseline_tag": "threat-model-baseline-v2",
   "baseline_date": "2026-12-15",
   "updated_at": "2026-12-15",
   "base_commit": "a6945993ff",
-  "reviewed_ref": "working tree on 9569b2b677 (threat model 2.5.3; current-kernel/GrapheneOS Landlock ABI v4+ support, legacy unsupported)",
+  "reviewed_ref": "working tree on 8db1b47351 (threat model 2.5.4; Android 17 API 37 emulator Landlock verification, legacy unsupported)",
   "source_document": "SECURITY-AUDIT.md (legacy); legacy THREAT-MODEL.md removed",
   "status_definitions": {
     "open": "Threat is active; protection is missing or incomplete.",
@@ -435,7 +435,7 @@
       "status_commit": "10922812c5",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-15",
-      "assumption": "A production embedder uses a supported platform with a working backend or provides external isolation; sandbox activation is never ignored; the profile does not enable allow_network; platform Seatbelt/Landlock/seccomp were not independently re-audited. Runtime verification was performed on kernel 6.8 (Landlock ABI v4) in Docker; legacy kernels 5.13-6.6 / Landlock ABI v1-v3 are unsupported and fail closed. Android 16 API 36 emulator tests verified the strict fail-closed path because the emulator kernel lacks CONFIG_SECURITY_LANDLOCK; GrapheneOS 6.12/6.18 kernel configs enable Landlock ABI v4+ and Android 16+ app seccomp policy permits the syscalls, but final on-device GrapheneOS runtime validation is still required. Legacy kernels, Windows, FreeBSD, Android without Landlock (including Android <16 and GrapheneOS 6.1/6.6 kernels), Linux without Landlock ABI v4+, and unsupported architectures are unsupported and fail closed. Landlock only enforces at open time: seccomp denies truncation and metadata mutation, but a writable host descriptor inherited before activation (beyond controlled stdio) would still allow write(); the embedder must not pass untrusted writable descriptors. On supported Android/Linux systems, AF_UNIX abstract sockets remain reachable by local services."
+      "assumption": "A production embedder uses a supported platform with a working backend or provides external isolation; sandbox activation is never ignored; the profile does not enable allow_network; platform Seatbelt/Landlock/seccomp were not independently re-audited. Runtime verification was performed on kernel 6.8 (Landlock ABI v4) in Docker; legacy kernels 5.13-6.6 / Landlock ABI v1-v3 are unsupported and fail closed. Android 17 API 37.0 emulator (kernel 6.12.81, CONFIG_SECURITY_LANDLOCK=y) passed the full Landlock/seccomp unit and policy probes; Android 16 API 36 emulator (kernel without CONFIG_SECURITY_LANDLOCK) verified the strict fail-closed path. Emulator runs used the adb root/shell context. GrapheneOS 6.12/6.18 kernel configs enable Landlock ABI v4+ and Android 16+ app seccomp policy permits the syscalls, but final on-device GrapheneOS app-process validation is still required. Legacy kernels, Windows, FreeBSD, Android without Landlock (including Android <16 and GrapheneOS 6.1/6.6 kernels), Linux without Landlock ABI v4+, and unsupported architectures are unsupported and fail closed. Landlock only enforces at open time: seccomp denies truncation and metadata mutation, but a writable host descriptor inherited before activation (beyond controlled stdio) would still allow write(); the embedder must not pass untrusted writable descriptors. On supported Android/Linux systems, AF_UNIX abstract sockets remain reachable by local services."
     },
     {
       "threat_id": "T-15",

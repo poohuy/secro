@@ -15,7 +15,7 @@ and fail closed.
 | --- | --- | --- |
 | macOS | Seatbelt | **Supported** (`components/sandbox/macos.rs`) |
 | Linux 6.7+ | Landlock ABI v4+ and seccomp | **Supported** (`components/sandbox/linux.rs`, `linux/seccomp.rs`); legacy ABI v1–v3 rejected; seccomp denies truncation/fallocate and VFS metadata mutation on every supported ABI |
-| GrapheneOS (Android 16+) | Landlock ABI v4+ and seccomp | **Supported only with a Landlock ABI v4+ kernel and permitted Landlock syscalls**; checked-in 6.12/6.18 kernel defconfigs enable Landlock (runtime device validation pending); kernels without Landlock ABI v4 fail closed |
+| GrapheneOS (Android 16+) | Landlock ABI v4+ and seccomp | **Supported only with a Landlock ABI v4+ kernel and permitted Landlock syscalls**; checked-in 6.12/6.18 kernel defconfigs enable Landlock and Android 17 API 37 emulator runtime verified; device validation pending; kernels without Landlock ABI v4 fail closed |
 | Android (other / legacy / without Landlock) | No supported backend | **Unsupported, fail closed**; Android <16, GrapheneOS 6.1/6.6 kernels, and kernels with Landlock ABI <4 fail closed; only GrapheneOS is the supported Android target |
 | Windows | AppContainer (not implemented) | **Unsupported, fail closed** placeholder (`components/sandbox/windows.rs`); blockers below retained for reference |
 | FreeBSD | Capsicum (not implemented) | **Unsupported, fail closed** placeholder (`components/sandbox/freebsd.rs`); blockers below retained for reference |
@@ -250,15 +250,20 @@ seccomp + application-sandbox fallback.
   allowed. Embedder resources and native libraries (including GStreamer
   plugins) must be returned by `ResourceReader::sandbox_access_files*` so they
   enter `SandboxProfile`.
-- **Testing status.** The Android 16 API 36 emulator kernel
-  (`6.6.66-android15`) has `# CONFIG_SECURITY_LANDLOCK is not set`; on it the
-  unit tests (7) and policy tests (2) passed and verified that
-  `is_supported()` is false and `activate_in_child()` fails closed with
-  `Unsupported`; the Android probe honors `SECRO_SANDBOX_PROBE_ROOT` so an
-  instrumented app test can use an app-writable directory. The Landlock
-  success path is runtime-verified on Linux 6.8 (ABI v4) in Docker; final
-  on-device validation on a GrapheneOS 6.12/6.18 device is still required. The
-  same Linux residual limits apply: inherited
+- **Emulator verification.** On the Android 17 API 37.0 default arm64-v8a
+  emulator (`system-images;android-37.0;default;arm64-v8a`, kernel
+  `6.12.81-android16-6`, `CONFIG_SECURITY_LANDLOCK=y`, `CONFIG_LSM` starting
+  with `landlock`), the full suite passed: 7 unit tests and 2 policy tests,
+  including real Landlock activation and the child probe (secret reads,
+  writes, `O_TRUNC`, `ftruncate`, metadata, network, fork/exec, signals,
+  threads, `/dev/urandom`). On the Android 16 API 36 default emulator (kernel
+  `6.6.66-android15`, `# CONFIG_SECURITY_LANDLOCK is not set`), the same 7+2
+  tests passed and verified strict fail-closed (`is_supported() == false`,
+  `activate_in_child() -> Unsupported`). The Android probe honors
+  `SECRO_SANDBOX_PROBE_ROOT` so an instrumented app test can use an
+  app-writable directory; emulator runs used the adb root/shell context, so
+  final on-device validation on a GrapheneOS 6.12/6.18 device in an app
+  process is still required. The same Linux residual limits apply: inherited
   writable file descriptors require the embedder not to pass them, and AF_UNIX
   abstract sockets remain reachable.
 
