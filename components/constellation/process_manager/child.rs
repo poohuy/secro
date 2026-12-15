@@ -120,7 +120,8 @@ impl Process {
     }
 
     /// Forcibly terminate the content process, for example after a permanent hang.
-    pub(crate) fn kill(&mut self) {
+    /// Returns true when the process was signalled or had already exited.
+    pub(crate) fn kill(&mut self) -> bool {
         #[cfg(unix)]
         {
             if let Some(child) = self.child.as_ref() {
@@ -130,16 +131,22 @@ impl Process {
                     error != Errno::ESRCH
                 {
                     log::warn!("Failed to kill hung content process pid={}: {error}", self.pid());
+                    return false;
                 }
+                return true;
             }
+            false
         }
         #[cfg(not(unix))]
         {
-            if let Some(child) = self.child.as_mut() &&
-                let Err(error) = child.kill()
-            {
-                log::warn!("Failed to kill hung content process pid={}: {error}", self.pid());
+            if let Some(child) = self.child.as_mut() {
+                if let Err(error) = child.kill() {
+                    log::warn!("Failed to kill hung content process pid={}: {error}", self.pid());
+                    return false;
+                }
+                return true;
             }
+            false
         }
     }
 }

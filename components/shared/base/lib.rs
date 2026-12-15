@@ -11,6 +11,7 @@
 
 pub mod cross_process_instant;
 pub mod generic_channel;
+pub mod panic_hook;
 #[macro_use]
 pub mod id;
 pub mod print_tree;

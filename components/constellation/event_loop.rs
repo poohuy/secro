@@ -166,6 +166,9 @@ impl EventLoop {
         is_private: bool,
         group: Rc<RefCell<crate::constellation::BrowsingContextGroup>>,
     ) -> Result<Self, SendError> {
+        if !constellation.process_manager.has_capacity() {
+            return Err(SendError::Disconnected);
+        }
         let script_chan = initial_script_state.constellation_to_script_sender.clone();
         let id = initial_script_state.id;
 

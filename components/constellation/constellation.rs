@@ -97,7 +97,8 @@ use std::{process, thread};
 
 use accesskit::{ActionRequest, TreeId};
 use background_hang_monitor_api::{
-    BackgroundHangMonitorControlMsg, BackgroundHangMonitorRegister, HangAlert,
+    BackgroundHangMonitorControlMsg, BackgroundHangMonitorRegister, HangAlert, HangAnnotation,
+    ResourceLimitKind,
 };
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::{Receiver, Select, Sender, unbounded};
@@ -890,6 +891,8 @@ pub struct Constellation<STF, SWF> {
 
     /// A map of origin to sender to a Service worker manager.
     sw_managers: HashMap<DocumentStorageKey, WorkerManagerConnection<ServiceWorkerMsg>>,
+    /// Maps service worker manager storage keys to their content-process monitoring ids.
+    sw_manager_process_ids: HashMap<DocumentStorageKey, ScriptEventLoopId>,
     worker_scopes:
         HashMap<DocumentStorageKey, HashMap<ServoUrl, servo_base::id::ServiceWorkerRegistrationId>>,
 
@@ -1189,7 +1192,7 @@ where
                     namespace_receiver,
                     namespace_ipc_sender,
                     script_sender,
-                    background_hang_monitor_sender: background_hang_monitor_ipc_sender,
+                    background_hang_monitor_sender: background_hang_monitor_ipc_sender.clone(),
                     background_hang_monitor_receiver,
                     background_monitor_register,
                     background_monitor_register_join_handle,
@@ -1214,6 +1217,7 @@ where
                     private_storage_threads: state.private_storage_threads,
                     system_font_service: state.system_font_service,
                     sw_managers: Default::default(),
+                    sw_manager_process_ids: Default::default(),
                     worker_scopes: Default::default(),
                     message_ports: Default::default(),
                     broadcast_channels: Default::default(),
@@ -1255,7 +1259,9 @@ where
                     #[cfg(feature = "multiprocess")]
                     broken_image_icon_data: broken_image_icon_data.clone(),
                     #[cfg(feature = "multiprocess")]
-                    process_manager: crate::process_manager::ProcessManager::new(),
+                    process_manager: crate::process_manager::ProcessManager::new(
+                        background_hang_monitor_ipc_sender.clone(),
+                    ),
                     async_runtime: state.async_runtime,
                     event_loop_join_handles: Default::default(),
                     privileged_urls: state.privileged_urls,
@@ -2064,6 +2070,12 @@ where
                         SharedWorkerManagerHost::Process(process) => {
                             self.process_manager.reap(process)
                         },
+                        #[cfg(feature = "multiprocess")]
+                        SharedWorkerManagerHost::RegisteredProcess => {
+                            if let Some(process) = self.process_manager.remove_named(manager_id) {
+                                self.process_manager.reap(process);
+                            }
+                        },
                     }
                 }
             },
@@ -2106,20 +2118,66 @@ where
     #[servo_tracing::instrument(skip_all)]
     fn handle_request_from_background_hang_monitor(&mut self, message: HangAlert) {
         warn!("Component hang alert: {:?}", message);
-        if let HangAlert::Permanent(component_id, _, _) = message {
-            #[cfg(feature = "multiprocess")]
+        let HangAlert::Permanent(component_id, annotation, _) = message else {
+            return;
+        };
+        let reason = match annotation {
+            HangAnnotation::ResourceLimit(ResourceLimitKind::Memory) => {
+                "Content process exceeded its memory resource limit and was terminated".to_owned()
+            },
+            HangAnnotation::ResourceLimit(ResourceLimitKind::Cpu) => {
+                "Content process exceeded its CPU resource limit and was terminated".to_owned()
+            },
+            HangAnnotation::Script(_) => "Content process hung and was terminated".to_owned(),
+        };
+        #[cfg(feature = "multiprocess")]
+        {
             let event_loop_id = component_id.0;
-            #[cfg(feature = "multiprocess")]
             if self.process_manager.kill_event_loop(event_loop_id) {
-                self.handle_panic(
-                    Some(event_loop_id),
-                    "Content process hung and was terminated".to_owned(),
-                    None,
-                );
+                self.handle_terminated_content_process(event_loop_id, reason);
             }
-            #[cfg(not(feature = "multiprocess"))]
-            let _ = component_id;
         }
+        #[cfg(not(feature = "multiprocess"))]
+        let _ = (component_id, reason);
+    }
+
+    #[cfg(feature = "multiprocess")]
+    fn handle_terminated_content_process(
+        &mut self,
+        event_loop_id: ScriptEventLoopId,
+        reason: String,
+    ) {
+        if let Some(key) = self
+            .sw_manager_process_ids
+            .iter()
+            .find_map(|(key, id)| (*id == event_loop_id).then(|| key.clone()))
+        {
+            self.drop_sw_manager(&key);
+            return;
+        }
+        if self.shared_worker_manager_hosts.contains_key(&event_loop_id) {
+            self.shared_worker_managers
+                .retain(|_, (id, _)| *id != event_loop_id);
+            if let Some(host) = self.shared_worker_manager_hosts.remove(&event_loop_id) {
+                match host {
+                    SharedWorkerManagerHost::Thread(handle) => {
+                        if handle.join().is_err() {
+                            error!("Failed to join SharedWorker manager");
+                        }
+                    },
+                    SharedWorkerManagerHost::Process(process) => {
+                        self.process_manager.reap(process);
+                    },
+                    SharedWorkerManagerHost::RegisteredProcess => {
+                        if let Some(process) = self.process_manager.remove_named(event_loop_id) {
+                            self.process_manager.reap(process);
+                        }
+                    },
+                }
+            }
+            return;
+        }
+        self.handle_panic(Some(event_loop_id), reason, None);
     }
 
     fn handle_request_from_service_worker_manager(
@@ -4434,6 +4492,14 @@ where
                     return;
                 },
             };
+            let host = match host {
+                #[cfg(feature = "multiprocess")]
+                SharedWorkerManagerHost::Process(process) => {
+                    self.process_manager.add_named(manager_id, process);
+                    SharedWorkerManagerHost::RegisteredProcess
+                },
+                host => host,
+            };
             let browser = if is_private {
                 &self.private_resource_threads
             } else {
@@ -4860,6 +4926,7 @@ where
     }
 
     fn drop_sw_manager(&mut self, key: &DocumentStorageKey) {
+        self.sw_manager_process_ids.remove(key);
         if let Some(manager) = self.sw_managers.remove(key) {
             let _ = manager.sender.send(ServiceWorkerMsg::Exit);
         }
@@ -4923,6 +4990,11 @@ where
             }) else {
                 return None;
             };
+            #[cfg(feature = "multiprocess")]
+            if !self.process_manager.has_capacity() && opts::get().multiprocess {
+                warn!("Content process limit reached; refusing to spawn SW manager.");
+                return None;
+            }
             let sw_senders = SWManagerSenders {
                 namespace: self.next_pipeline_namespace_id(),
                 namespace_request_sender: self.namespace_ipc_sender.clone(),
@@ -4939,11 +5011,15 @@ where
             #[cfg(feature = "multiprocess")]
             if opts::get().multiprocess {
                 let (sender, receiver) = generic_channel::channel()?;
+                let manager_id = ScriptEventLoopId::new();
                 let content = ServiceWorkerUnprivilegedContent::new(sw_senders, Some(sender));
 
                 if let Ok(process) = content.spawn_multiprocess() {
                     let crossbeam_receiver = receiver.route_preserving_errors();
-                    self.process_manager.add(crossbeam_receiver, process);
+                    self.process_manager
+                        .add_event_loop(manager_id, crossbeam_receiver, process);
+                    self.sw_manager_process_ids
+                        .insert(manager_key.clone(), manager_id);
                 } else {
                     warn!("Failed to spawn process for SW manager.");
                     return None;

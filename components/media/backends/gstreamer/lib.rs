@@ -69,14 +69,20 @@ pub struct GStreamerBackend {
 
 #[derive(Debug)]
 #[allow(dead_code)]
-pub struct ErrorLoadingPlugins<'a>(Vec<&'a str>);
+pub enum ErrorLoadingPlugins<'a> {
+    InitFailed(String),
+    LoadingPlugins(Vec<&'a str>),
+    ThreadSpawnFailed(String),
+}
 
 impl GStreamerBackend {
     pub fn init_with_plugins<'a, T: AsRef<str>>(
         plugin_dir: PathBuf,
         plugins: &'a [T],
     ) -> Result<Box<dyn Backend>, ErrorLoadingPlugins<'a>> {
-        gstreamer::init().unwrap();
+        if let Err(error) = gstreamer::init() {
+            return Err(ErrorLoadingPlugins::InitFailed(format!("{error:?}")));
+        }
 
         // GStreamer between 1.19.1 and 1.22.7 will not send messages like "end of stream"
         // to GstPlayer unless there is a GLib main loop running somewhere. We should remove
@@ -137,7 +143,7 @@ impl GStreamerBackend {
         }
 
         if !errors.is_empty() {
-            return Err(ErrorLoadingPlugins(errors));
+            return Err(ErrorLoadingPlugins::LoadingPlugins(errors));
         }
 
         type MediaInstancesVec = Vec<(usize, Weak<Mutex<dyn MediaInstance>>)>;
@@ -149,25 +155,26 @@ impl GStreamerBackend {
         thread::Builder::new()
             .name("GStreamerBackend ShutdownThread".to_owned())
             .spawn(move || {
-                match recvr.recv().unwrap() {
-                    BackendMsg::Shutdown {
-                        context,
-                        id,
-                        tx_ack,
-                    } => {
-                        let mut instances_ = instances_.lock().unwrap();
-                        if let Some(vec) = instances_.get_mut(&context) {
-                            vec.retain(|m| m.0 != id);
-                            if vec.is_empty() {
-                                instances_.remove(&context);
-                            }
+                if let Ok(BackendMsg::Shutdown {
+                    context,
+                    id,
+                    tx_ack,
+                }) = recvr.recv()
+                {
+                    let mut instances_ = instances_
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if let Some(vec) = instances_.get_mut(&context) {
+                        vec.retain(|m| m.0 != id);
+                        if vec.is_empty() {
+                            instances_.remove(&context);
                         }
-                        // tell caller we are done removing this instance
-                        let _ = tx_ack.send(());
-                    },
-                };
+                    }
+                    // tell caller we are done removing this instance
+                    let _ = tx_ack.send(());
+                }
             })
-            .unwrap();
+            .map_err(|error| ErrorLoadingPlugins::ThreadSpawnFailed(error.to_string()))?;
 
         Ok(Box::new(GStreamerBackend {
             capture_mocking: AtomicBool::new(false),
@@ -182,11 +189,18 @@ impl GStreamerBackend {
         id: &ClientContextId,
         cb: &dyn Fn(&dyn MediaInstance) -> Result<(), MediaInstanceError>,
     ) {
-        let mut instances = self.instances.lock().unwrap();
+        let mut instances = self
+            .instances
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         match instances.get_mut(id) {
             Some(vec) => vec.retain(|(_, weak)| match weak.upgrade() {
                 Some(instance) => {
-                    if cb(&*(instance.lock().unwrap())).is_err() {
+                    if cb(&*(instance
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())))
+                        .is_err()
+                    {
                         warn!("Error executing media instance action");
                     }
                     true
@@ -222,7 +236,10 @@ impl Backend for GStreamerBackend {
             audio_renderer,
             gl_context,
         )));
-        let mut instances = self.instances.lock().unwrap();
+        let mut instances = self
+            .instances
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let entry = instances.entry(*context_id).or_default();
         entry.push((id, Arc::downgrade(&player).clone()));
         player
@@ -240,7 +257,10 @@ impl Backend for GStreamerBackend {
 
         let audio_context = Arc::new(Mutex::new(audio_context));
 
-        let mut instances = self.instances.lock().unwrap();
+        let mut instances = self
+            .instances
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let entry = instances.entry(*client_context_id).or_default();
         entry.push((id, Arc::downgrade(&audio_context).clone()));
 

@@ -69,6 +69,7 @@ webgpu_traits = { workspace = true, optional = true }
 webxr-api = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
 nix = { workspace = true, features = ["process", "signal"], optional = true }
 
 [dev-dependencies]

@@ -132,7 +132,10 @@ pub(crate) fn run_worker_event_loop<T, WorkerMsg, Event>(
     if !scope.wait_until_resumed() {
         return;
     }
-    scope.timer_scheduler().dispatch_completed_timers();
+    {
+        let _script_budget = scope.begin_script_execution_budget();
+        scope.timer_scheduler().dispatch_completed_timers();
+    }
 
     let mut sequential = vec![event];
 
@@ -163,6 +166,7 @@ pub(crate) fn run_worker_event_loop<T, WorkerMsg, Event>(
         if !scope.wait_until_resumed() {
             return;
         }
+        let _script_budget = scope.begin_script_execution_budget();
         let mut realm = enter_auto_realm(cx, worker_scope);
         let cx = &mut realm.current_realm();
         let _ar = match worker {

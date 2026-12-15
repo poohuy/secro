@@ -7392,6 +7392,7 @@ dependencies = [
  "euclid",
  "ipc-channel",
  "keyboard-types",
+ "libc",
  "log",
  "nix",
  "parking_lot",
@@ -7854,7 +7855,10 @@ dependencies = [
 name = "servo-media"
 version = "0.9.0"
 dependencies = [
+ "log",
+ "malloc_size_of_derive",
  "servo-base",
+ "servo-malloc-size-of",
  "servo-media-audio",
  "servo-media-player",
  "servo-media-streams",

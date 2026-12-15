@@ -2,13 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::{Cell, OnceCell};
+use std::cell::OnceCell;
 use std::cmp::min;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::{mem, thread_local};
+use std::mem;
 
 use embedder_traits::resources::ResourceBytes;
 use imsz::imsz_from_reader;
@@ -33,6 +33,7 @@ use resvg::usvg::{self, fontdb};
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, WebViewId};
+use servo_base::panic_hook::PanicHookSuppressionGuard;
 use servo_base::threadpool::ThreadPool;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use uuid::Uuid;
@@ -43,20 +44,14 @@ use crate::image_cache::KeyCacheState::PipelineClosed;
 
 const MAX_SVG_DEPTH: u32 = 500;
 
-thread_local! {
-    #[cfg_attr(target_os = "android", expect(clippy::missing_const_for_thread_local,
-        reason = "Android std uses a lazy TLS key even for this const initializer"))]
-    pub static SUPPRESS_ABORT_IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
-}
-
 /// Returns `true` if embedder's custom panic hook handler should *not* treat the panic
 /// as a fatal error that requires termination of the engine.
 ///
-/// This is needed to catch and silence panics in `resvg` crate. `servoshell
+/// This is needed to catch and silence panics in `resvg` crate. `servoshell`
 /// registers a custom panic hook that aborts the process in `hard_fail` mode
 /// even when using `catch_unwind`.
 pub fn should_panic_hook_suppress_termination() -> bool {
-    SUPPRESS_ABORT_IN_PANIC_HOOK.get()
+    servo_base::panic_hook::should_panic_hook_suppress_termination()
 }
 
 // We bake in rippy.png as a fallback, in case the embedder does not provide a broken
@@ -1158,52 +1153,65 @@ impl ImageCache for ImageCacheImpl {
                 tinyskia_requested_size.width() as f32 / natural_size.width() as f32,
                 tinyskia_requested_size.height() as f32 / natural_size.height() as f32,
             );
-            let mut pixmap = tiny_skia::Pixmap::new(
+            let Some(mut pixmap) = tiny_skia::Pixmap::new(
                 tinyskia_requested_size.width(),
                 tinyskia_requested_size.height(),
-            )
-            .unwrap();
+            ) else {
+                warn!(
+                    "Failed to allocate SVG pixmap for {image_id:?} at {requested_size:?}"
+                );
+                let mut store = store.lock();
+                store
+                    .svg_rasterization_task_store
+                    .remove_being_rasterized(image_id, requested_size);
+                store
+                    .rasterized_vector_images
+                    .remove(&(image_id, requested_size));
+                store.vector_images.remove(&image_id);
+                return;
+            };
 
             // Some SVG documents, primarily ones created by fuzzers, can cause resvg to fail
             // assertions and panic. We catch any panics in `resvg::render` here so that we don't
             // crash the whole engine for such cases. In case of a panic, the completion listeners
             // added for this request will never get called.
             //
-            // We also need to set `SUPPRESS_ABORT_IN_PANIC_HOOK` for the duration of the call
-            // because servoshell registers a custom hook that intercepts the panic and crashes
-            // the process when run in hard_fail mode.
+            // Suppress the embedder panic hook for the duration of the call because
+            // servoshell registers a custom hook that intercepts the panic and crashes
+            // the process when run in hard_fail mode even with `catch_unwind`.
             //
             // `AssertUnwindSafe` should be safe here since we will remove the `vector_image`
             // from `store.vector_images` and won't use it again. This assumes `resvg::render`
             // doesn't use internal global state that could become invalid after the panic.
-            SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
-            let resvg_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                resvg::render(&vector_image.svg_tree, transform, &mut pixmap.as_mut());
+            let resvg_result = {
+                let _panic_hook_guard = PanicHookSuppressionGuard::new();
+                std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    resvg::render(&vector_image.svg_tree, transform, &mut pixmap.as_mut());
 
-                let bytes = pixmap.take();
-                let frame = ImageFrame {
-                    delay: None,
-                    byte_range: 0..bytes.len(),
-                    width: tinyskia_requested_size.width(),
-                    height: tinyskia_requested_size.height(),
-                };
-
-                RasterImage {
-                    metadata: ImageMetadata {
+                    let bytes = pixmap.take();
+                    let frame = ImageFrame {
+                        delay: None,
+                        byte_range: 0..bytes.len(),
                         width: tinyskia_requested_size.width(),
                         height: tinyskia_requested_size.height(),
-                    },
-                    format: PixelFormat::RGBA8,
-                    frames: vec![frame],
-                    bytes: Arc::new(bytes),
-                    id: None,
-                    cors_status: vector_image.cors_status,
-                    load_time: None,
-                    is_opaque: false,
-                    loop_count: None,
-                }
-            }));
-            SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
+                    };
+
+                    RasterImage {
+                        metadata: ImageMetadata {
+                            width: tinyskia_requested_size.width(),
+                            height: tinyskia_requested_size.height(),
+                        },
+                        format: PixelFormat::RGBA8,
+                        frames: vec![frame],
+                        bytes: Arc::new(bytes),
+                        id: None,
+                        cors_status: vector_image.cors_status,
+                        load_time: None,
+                        is_opaque: false,
+                        loop_count: None,
+                    }
+                }))
+            };
 
             match resvg_result {
                 Ok(rasterized_image) => {
@@ -1357,9 +1365,9 @@ impl ImageCache for ImageCacheImpl {
                             // Decoder and SVG parser panics must not crash the
                             // content process. Suppress the embedder's hard-fail
                             // panic hook for the duration of the decode task.
-                            SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
-                            let msg = std::panic::catch_unwind(
-                                std::panic::AssertUnwindSafe(|| {
+                            let msg = {
+                                let _panic_hook_guard = PanicHookSuppressionGuard::new();
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     decode_bytes_sync(
                                         key,
                                         &bytes,
@@ -1367,13 +1375,12 @@ impl ImageCache for ImageCacheImpl {
                                         content_type,
                                         usvg_options,
                                     )
-                                }),
-                            )
-                            .unwrap_or_else(|_| {
-                                warn!("Image decoder panicked for {key:?}");
-                                DecoderMsg { key, image: None }
-                            });
-                            SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
+                                }))
+                                .unwrap_or_else(|_| {
+                                    warn!("Image decoder panicked for {key:?}");
+                                    DecoderMsg { key, image: None }
+                                })
+                            };
                             local_store.lock().handle_decoder(msg);
                         });
                     },

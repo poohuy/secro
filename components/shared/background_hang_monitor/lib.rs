@@ -48,9 +48,16 @@ pub enum ScriptHangAnnotation {
     WebGPUMsg,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ResourceLimitKind {
+    Memory,
+    Cpu,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum HangAnnotation {
     Script(ScriptHangAnnotation),
+    ResourceLimit(ResourceLimitKind),
 }
 
 /// Hang-alerts are sent by the monitor to the constellation.

@@ -31,6 +31,8 @@ pub(crate) enum SharedWorkerManagerHost {
     Thread(JoinHandle<()>),
     #[cfg(feature = "multiprocess")]
     Process(Process),
+    #[cfg(feature = "multiprocess")]
+    RegisteredProcess,
 }
 
 struct ManagerExit {
@@ -94,6 +96,9 @@ impl SharedWorkerUnprivilegedContent {
         };
         #[cfg(feature = "multiprocess")]
         if opts::get().multiprocess {
+            if !constellation.process_manager.has_capacity() {
+                return Err(SendError::Disconnected);
+            }
             let process = spawn_multiprocess(UnprivilegedContent::SharedWorker(content))?;
             return Ok((sender, SharedWorkerManagerHost::Process(process)));
         }

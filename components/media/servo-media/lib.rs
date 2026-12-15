@@ -26,6 +26,9 @@ use streams::{MediaOutput, MediaSocket, MediaStreamType};
 pub use traits::*;
 use webrtc::{WebRtcController, WebRtcSignaller};
 
+mod fallback_backend;
+use fallback_backend::FallbackBackend;
+
 pub struct ServoMedia(Box<dyn Backend>);
 
 static INSTANCE: OnceLock<Arc<ServoMedia>> = OnceLock::new();
@@ -97,18 +100,65 @@ pub enum SupportsMediaType {
 
 impl ServoMedia {
     pub fn init<B: BackendInit>() {
-        thread::spawn(|| INSTANCE.get_or_init(|| Arc::new(ServoMedia(B::init()))));
+        Self::init_with_backend(|| B::init());
     }
 
     pub fn init_with_backend<F>(backend_factory: F)
     where
-        F: Fn() -> Box<dyn Backend> + Send + 'static,
+        F: FnOnce() -> Box<dyn Backend> + Send + 'static,
     {
-        thread::spawn(move || INSTANCE.get_or_init(|| Arc::new(ServoMedia(backend_factory()))));
+        if INSTANCE.get().is_some() {
+            log::warn!("ServoMedia is already initialized; ignoring duplicate initialization");
+            return;
+        }
+
+        let spawn_result = thread::Builder::new()
+            .name("ServoMediaInit".to_owned())
+            .spawn(move || {
+                let _panic_hook_guard =
+                    servo_base::panic_hook::PanicHookSuppressionGuard::new();
+                let initialized = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let backend =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(backend_factory))
+                            .unwrap_or_else(|_| {
+                                log::error!(
+                                    "Media backend initialization panicked; using fail-closed fallback backend"
+                                );
+                                Box::new(FallbackBackend)
+                            });
+                    INSTANCE.get_or_init(|| Arc::new(ServoMedia(backend)));
+                }));
+                if initialized.is_err() {
+                    log::error!(
+                        "Media backend initialization failed after panic; using fail-closed fallback backend"
+                    );
+                    INSTANCE.get_or_init(|| Arc::new(ServoMedia(Box::new(FallbackBackend))));
+                }
+            });
+        if let Err(error) = spawn_result {
+            log::error!(
+                "Failed to start media backend initialization thread: {error}; using fail-closed fallback backend"
+            );
+            INSTANCE.get_or_init(|| Arc::new(ServoMedia(Box::new(FallbackBackend))));
+        }
     }
 
     pub fn get() -> Arc<ServoMedia> {
         INSTANCE.wait().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panicking_backend_initialization_falls_back_without_hanging() {
+        ServoMedia::init_with_backend(|| -> Box<dyn Backend> {
+            panic!("test media backend panic");
+        });
+        let media = ServoMedia::get();
+        assert_eq!(media.can_play_type("video/mp4"), SupportsMediaType::No);
     }
 }
 

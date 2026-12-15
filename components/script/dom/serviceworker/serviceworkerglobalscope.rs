@@ -625,6 +625,7 @@ impl ServiceWorkerGlobalScope {
                 }
 
                 let started = {
+                    let _script_budget = worker_global_scope.begin_script_execution_budget();
                     // TODO: use AutoWorkerReset as in dedicated worker?
                     let mut realm = enter_auto_realm(cx, worker_global_scope);
                     let mut realm = realm.current_realm();
@@ -832,9 +833,16 @@ unsafe extern "C" fn interrupt_callback(cx: *mut RawJSContext) -> bool {
     let mut realm = CurrentRealm::assert(&mut cx);
 
     let global = GlobalScope::from_current_realm(&mut realm);
-    let worker =
-        DomRoot::downcast::<WorkerGlobalScope>(global).expect("global is not a worker scope");
-    assert!(worker.is::<ServiceWorkerGlobalScope>());
+    let Some(worker) = DomRoot::downcast::<WorkerGlobalScope>(global) else {
+        return false;
+    };
+    if !worker.is::<ServiceWorkerGlobalScope>() {
+        return false;
+    }
+
+    if worker.check_script_execution_timeout() {
+        return false;
+    }
 
     // A false response causes the script to terminate
     !worker.is_closing()

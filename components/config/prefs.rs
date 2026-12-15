@@ -138,6 +138,16 @@ pub struct Preferences {
     /// If this value is less than or equal to zero, then caret blink is disabled.
     pub editing_caret_blink_time: u64,
     pub css_animations_testing_enabled: bool,
+    /// Maximum resident memory for a single content process in MiB.
+    pub content_process_memory_limit_mb: u64,
+    /// Maximum total resident memory across all content processes in MiB.
+    pub content_process_total_memory_limit_mb: u64,
+    /// Maximum sustained aggregate CPU usage of content processes as a percentage of one core.
+    pub content_process_cpu_limit_percent: u64,
+    /// Maximum initial CPU burst for content processes in milliseconds of CPU time.
+    pub content_process_cpu_burst_ms: u64,
+    /// Maximum number of concurrently live content processes.
+    pub content_process_max_count: u64,
     /// Start the devtools server at startup
     pub devtools_server_enabled: bool,
     /// The address:port the devtools server listens to, default to 127.0.0.1:7000.
@@ -294,6 +304,8 @@ pub struct Preferences {
     pub dom_worklet_blockingsleep_enabled: bool,
     pub dom_worklet_testing_enabled: bool,
     pub dom_worklet_timeout_ms: u64,
+    /// Maximum continuous JavaScript execution time before a worker is terminated.
+    pub dom_worker_script_timeout_ms: u64,
     /// <https://drafts.csswg.org/cssom-view/#the-visualviewport-interface>
     // feature: VisualViewport | #41341 | Web/API/VisualViewport
     pub dom_visual_viewport_enabled: bool,
@@ -482,6 +494,11 @@ impl Preferences {
     const fn const_default() -> Self {
         Self {
             css_animations_testing_enabled: false,
+            content_process_memory_limit_mb: 1024,
+            content_process_total_memory_limit_mb: 4096,
+            content_process_cpu_limit_percent: 200,
+            content_process_cpu_burst_ms: 5000,
+            content_process_max_count: 32,
             editing_caret_blink_time: 600,
             devtools_server_enabled: false,
             devtools_server_listen_address: String::new(),
@@ -577,6 +594,7 @@ impl Preferences {
             dom_worklet_enabled: false,
             dom_worklet_testing_enabled: false,
             dom_worklet_timeout_ms: 10,
+            dom_worker_script_timeout_ms: 5000,
             dom_visual_viewport_enabled: false,
             accessibility_enabled: false,
             expensive_accessibility_test_assertions_enabled: false,
@@ -696,6 +714,20 @@ fn privacy_sensitive_device_and_network_prefs_default_off() {
     assert!(!preferences.dom_gamepad_enabled);
     assert!(!preferences.dom_webxr_enabled);
     assert!(!preferences.dom_network_online_state_enabled);
+}
+
+#[test]
+fn content_process_resource_limits_default_bounded() {
+    let preferences = Preferences::default();
+    assert!(preferences.content_process_memory_limit_mb > 0);
+    assert!(
+        preferences.content_process_total_memory_limit_mb >=
+            preferences.content_process_memory_limit_mb
+    );
+    assert!(preferences.content_process_cpu_limit_percent > 0);
+    assert!(preferences.content_process_cpu_burst_ms > 0);
+    assert!(preferences.content_process_max_count > 0);
+    assert!(preferences.dom_worker_script_timeout_ms > 0);
 }
 
 impl Default for Preferences {

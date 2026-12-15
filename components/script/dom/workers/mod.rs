@@ -8,6 +8,7 @@ pub(crate) mod dedicatedworkerglobalscope;
 pub(crate) mod sharedworker;
 pub(crate) mod sharedworkerglobalscope;
 pub(crate) mod worker;
+pub(crate) mod worker_watchdog;
 pub(crate) mod workerglobalscope;
 pub(crate) mod workerlocation;
 pub(crate) mod workernavigator;

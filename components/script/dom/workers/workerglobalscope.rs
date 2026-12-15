@@ -10,7 +10,7 @@ use std::default::Default;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use content_security_policy::CspList;
@@ -104,6 +104,7 @@ use crate::dom::types::{EventTarget, ImageBitmap};
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
 use crate::dom::window::{base64_atob, base64_btoa};
+use crate::dom::worker_watchdog::ScriptTimeoutRegistration;
 use crate::dom::workerlocation::WorkerLocation;
 use crate::dom::workernavigator::WorkerNavigator;
 use crate::event_loop::timers::{IsInterval, OneshotTimers, TimerCallback};
@@ -116,7 +117,9 @@ use crate::fetch::network_listener::{
 use crate::messaging::{CommonScriptMsg, ScriptEventLoopReceiver, ScriptEventLoopSender};
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::{MicrotaskRunnable, UserMicrotask, job_queue_microtask_checkpoint};
-use crate::runtime::script_runtime::{IntroductionType, Runtime, get_reports};
+use crate::runtime::script_runtime::{
+    IntroductionType, Runtime, ThreadSafeJSContext, get_reports,
+};
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::script_execution::{RethrowErrors, ScriptOptions};
 use crate::scripting::script_module::{ModuleRequest, ModuleStatus};
@@ -352,6 +355,15 @@ pub(crate) struct WorkerGlobalScope {
     worker_url: DomRefCell<ServoUrl>,
     #[conditional_malloc_size_of]
     closing: Arc<AtomicBool>,
+    #[no_trace = "Instant contains no JS-managed data"]
+    #[ignore_malloc_size_of = "Script execution deadline"]
+    script_execution_deadline: Cell<Option<Instant>>,
+    #[no_trace = "Timeout flag contains no JS-managed data"]
+    #[ignore_malloc_size_of = "Script execution timeout flag"]
+    script_execution_timeout_triggered: Cell<bool>,
+    #[no_trace = "ThreadSafeJSContext is only a thread-safe interrupt handle"]
+    #[ignore_malloc_size_of = "mozjs"]
+    script_execution_context: ThreadSafeJSContext,
     execution_ready: AtomicBool,
     #[ignore_malloc_size_of = "Defined in js"]
     runtime: DomRefCell<Option<Runtime>>,
@@ -503,6 +515,7 @@ impl WorkerGlobalScope {
     ) -> Self {
         // Install a pipeline-namespace in the current thread.
         PipelineNamespace::auto_install();
+        let script_execution_context = runtime.thread_safe_js_context();
 
         #[cfg(feature = "devtools")]
         let devtools_receiver = init.from_devtools_sender.as_ref().and(_devtools_receiver);
@@ -535,6 +548,9 @@ impl WorkerGlobalScope {
             worker_type,
             worker_url: DomRefCell::new(worker_url),
             closing: closing.clone(),
+            script_execution_deadline: Cell::new(None),
+            script_execution_timeout_triggered: Cell::new(false),
+            script_execution_context,
             execution_ready: AtomicBool::new(false),
             runtime: DomRefCell::new(Some(runtime)),
             location: Default::default(),
@@ -677,6 +693,55 @@ impl WorkerGlobalScope {
 
     pub(crate) fn is_closing(&self) -> bool {
         self.closing.load(Ordering::SeqCst)
+    }
+
+    /// Starts a bounded JavaScript execution window. Nested guards inherit the
+    /// outer deadline instead of extending it, so `importScripts()` cannot reset
+    /// the budget.
+    pub(crate) fn begin_script_execution_budget(&self) -> ScriptExecutionBudget<'_> {
+        let timeout_ms = servo_config::pref!(dom_worker_script_timeout_ms).clamp(1, 600_000);
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(timeout_ms))
+            .unwrap_or_else(Instant::now);
+        let previous = self.script_execution_deadline.get();
+        let watchdog = if previous.is_none() {
+            self.script_execution_deadline.set(Some(deadline));
+            Some(ScriptTimeoutRegistration::new(
+                deadline,
+                self.script_execution_context.clone(),
+            ))
+        } else {
+            None
+        };
+        ScriptExecutionBudget {
+            scope: self,
+            previous,
+            watchdog,
+        }
+    }
+
+    pub(crate) fn script_execution_timed_out(&self) -> bool {
+        self.script_execution_deadline
+            .get()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    fn terminate_for_script_timeout(&self) {
+        warn!(
+            "Worker {:?} exceeded the JavaScript execution timeout and is being terminated",
+            self.worker_id
+        );
+        self.close();
+    }
+
+    /// Called from the SpiderMonkey interrupt callback. Keep this side-effect
+    /// light: `close()` is performed after the script unwinds.
+    pub(crate) fn check_script_execution_timeout(&self) -> bool {
+        if self.script_execution_timeout_triggered.get() || self.script_execution_timed_out() {
+            self.script_execution_timeout_triggered.set(true);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn is_execution_ready(&self) -> bool {
@@ -866,6 +931,7 @@ impl WorkerGlobalScope {
         }
 
         {
+            let _script_budget = self.begin_script_execution_budget();
             let mut realm = enter_auto_realm(cx, self);
             let cx = &mut realm.current_realm();
             define_all_exposed_interfaces(cx, self.upcast());
@@ -1028,6 +1094,7 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
             );
 
             // Run the classic script script, with rethrow errors set to true.
+            let _script_budget = self.begin_script_execution_budget();
             let result = self.globalscope.run_a_classic_script(
                 cx,
                 script,
@@ -1414,8 +1481,30 @@ unsafe extern "C" fn interrupt_callback(cx: *mut RawJSContext) -> bool {
         return false;
     };
 
+    if worker.check_script_execution_timeout() {
+        return false;
+    }
+
     // A false response causes the script to terminate.
     worker.wait_until_resumed()
+}
+
+pub(crate) struct ScriptExecutionBudget<'a> {
+    scope: &'a WorkerGlobalScope,
+    previous: Option<Instant>,
+    watchdog: Option<ScriptTimeoutRegistration>,
+}
+
+impl Drop for ScriptExecutionBudget<'_> {
+    fn drop(&mut self) {
+        self.watchdog.take();
+        self.scope.script_execution_deadline.set(self.previous);
+        if self.previous.is_none() &&
+            self.scope.script_execution_timeout_triggered.replace(false)
+        {
+            self.scope.terminate_for_script_timeout();
+        }
+    }
 }
 
 pub(crate) struct ClassicWorkerScript {

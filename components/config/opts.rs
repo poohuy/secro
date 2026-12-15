@@ -48,7 +48,8 @@ pub struct Opts {
     /// nothing in multiprocess mode.
     pub force_ipc: bool,
 
-    /// Whether we want background hang monitor enabled or not
+    /// Whether background hang monitoring is enabled. Enabled by default so
+    /// permanently hung content processes are terminated fail-closed.
     pub background_hang_monitor: bool,
 
     /// Whether the OS content-process sandbox is activated.
@@ -267,7 +268,7 @@ impl Default for Opts {
             hard_fail: true,
             multiprocess: cfg!(not(target_os = "ios")),
             force_ipc: false,
-            background_hang_monitor: false,
+            background_hang_monitor: true,
             random_pipeline_closure_probability: None,
             random_pipeline_closure_seed: None,
             sandbox: cfg!(not(target_os = "ios")),
@@ -346,6 +347,7 @@ fn defaults_request_process_isolation() {
     let opts = Opts::default();
     assert_eq!(opts.multiprocess, cfg!(not(target_os = "ios")));
     assert_eq!(opts.sandbox, cfg!(not(target_os = "ios")));
+    assert!(opts.background_hang_monitor);
     let fallback = uninitialized_fallback_options();
     assert!(!fallback.multiprocess);
     assert!(!fallback.sandbox);
