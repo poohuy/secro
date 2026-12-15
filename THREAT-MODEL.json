@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "model_version": "2.2.1",
+  "model_version": "2.3.0",
   "baseline_version": "v1",
   "baseline_tag": "threat-model-baseline-v1",
   "baseline_date": "2026-12-14",
@@ -105,9 +105,9 @@
     "Validate C API inputs (null/UTF-8/indices/types/callbacks); do not use the builder after passing it to servo_builder_build and do not free it twice; the engine may panic when the contract is violated where catch_unwind_or does not wrap the entry point.",
     "Update vendored dependencies and system libraries; monitor CVEs in SpiderMonkey/GStreamer/fonts/images.",
     "For every release run cargo check --locked -p servo -p servo-capi, cargo test --locked -p servo-system-resolver -p servo-storage -p vedro, cargo test -p servo-sandbox, cargo test --locked -p servo-net -- --test-threads=1 and (if cargo-c is available) tests/capi; check git status and review the diff.",
-    "For the privacy-specific integration tests run cargo test -p servo --test window_name_privacy --test network_online_privacy -- --test-threads=1 and cargo test -p servo --test device_api_privacy --features gamepad,webxr -- --test-threads=1.",
+    "For the privacy and permission integration tests run cargo test -p servo --test window_name_privacy --test network_online_privacy --test permissions_policy -- --test-threads=1 and cargo test -p servo --test device_api_privacy --features gamepad,webxr -- --test-threads=1; also run cargo check -p servo --features bluetooth when the optional Bluetooth feature is shipped.",
     "WebIDL [Pref] guards enforce dom_permissions_enabled, dom_fontface_enabled, dom_offscreen_canvas_enabled, dom_gamepad_enabled, dom_webxr_enabled, dom_webgl2_enabled, dom_webgpu_enabled, and dom_canvas_text_enabled when interface objects are created. Keep privacy-sensitive prefs off by default and treat enabling them as an explicit embedder decision.",
-    "If anti-fingerprinting is required beyond the default hardening, the embedder must restrict canvas/fonts/navigator/hardware/WebGL/WebGPU and history itself (T-24–T-27, T-29); WebXR/gamepad APIs are hidden by default (T-30), window.name is cleared on cross-origin navigation (T-31), and network online state is normalized by default (T-33)."
+    "If anti-fingerprinting is required beyond the default hardening, the embedder must restrict canvas/fonts/navigator/hardware/WebGL/WebGPU itself (T-24–T-27); permission APIs are gated by dom_permissions_enabled=false (T-05, T-20, and T-29 are mitigated), WebXR/gamepad are hidden by default (T-30), window.name is cleared on cross-origin navigation (T-31), and network online state is normalized by default (T-33)."
   ],
   "limitations": [
     "Internal memory and correctness of SpiderMonkey, Stylo, WebRender, gaol, surfman, ipc-channel, crossfont, resvg, SQLite, GStreamer, system TLS/font/GPU libraries, and WebCrypto crates were not audited.",
@@ -121,11 +121,11 @@
     "Live private SQLite stores remain on disk until Drop/sweep; engine-level profile encryption is not implemented.",
     "A full ICE/STUN/DTLS network policy for WebRTC is not implemented; network WebRTC remains disabled by default.",
     "There are no global CPU/memory limits for JS/layout/media; WebCrypto CPU/script-thread fallback remains a DoS vector (T-19). The HOST_FILE/host_file path is bounded and no longer overridable by environment (T-18).",
-    "Permissions-Policy is partially implemented and has open delegation gaps (T-20).",
+    "Permissions-Policy enforcement is fail-closed for the 16 tracked features: unknown features and missing nested or serialized policy state are denied, and inherited/ancestor policies are intersected. Residual limits: iframe allow attributes are parsed renderer-side (browser checks intersect ancestor response policies), shared-worker policy is fixed at creation, and the supported feature list is closed (T-20 mitigated).",
     "Parts of the C API documentation diverge from the code (panics on invalid UTF-8), and catch_unwind is not wrapped around every extern C entry; violating ownership contracts remains UB.",
     "External components and vendored dependencies are outside the static audit and require separate updates/fuzzing.",
     "The working tree at review time contains uncommitted changes; review and commit are required before release.",
-    "No built-in anti-fingerprinting protection exists for canvas, fonts, navigator attributes, hardware, or GPU surfaces; open sub-threats T-24, T-25, T-26, T-27, and T-29 cover canvas/OffscreenCanvas, WebGL/WebGPU, fonts, navigator/locale/timezone/screen/hardwareConcurrency, and Permissions API/Policy. WebXR/gamepad are hidden by default prefs (T-30), window.name is cleared across cross-origin navigation (T-31), and network state is normalized by default (T-33).",
+    "No built-in anti-fingerprinting protection exists for canvas, fonts, navigator attributes, hardware, or GPU surfaces; open sub-threats T-24, T-25, T-26, and T-27 cover canvas/OffscreenCanvas, WebGL/WebGPU, fonts, and navigator/locale/timezone/screen/hardwareConcurrency. Permissions-Policy and permission-prompt boundaries are hardened (T-05, T-20, T-29); WebXR/gamepad are hidden by default (T-30), window.name is cleared across cross-origin navigation (T-31), and network state is normalized by default (T-33).",
     "window.name is cleared on cross-origin navigation (T-31); Referer defaults to strict-origin-when-cross-origin, and :visited styles are disabled.",
     "WebIDL [Pref] guards are evaluated when interface objects are created for a realm; toggling a pref at runtime does not retrofit already-created realms. Defaults for dom_gamepad_enabled, dom_webxr_enabled, and dom_network_online_state_enabled are off."
   ],
@@ -217,19 +217,21 @@
       "boundary": "Content/iframe → Embedder permission prompt and Permissions-Policy delegation boundary.",
       "attacker_capability": "A malicious site or iframe requests privileges without the user's or parent's knowledge; a worker/iframe bypasses policy delegation; a prompt comes from a background or unfocused context.",
       "attack_path": "An iframe without allow requests a policy-controlled feature; a prompt without a verified origin; a request executes after focus loss/hiding; legacy EmbedderMsg::PromptPermission/RequestPermission without attribution; StorageManager.persist() or fullscreen bypasses the new policy container.",
-      "mitigation": "Default deny and document-bound prompts via constellation with a verified foreground origin, reserve_document_permission, and cancellation of foreground operations; legacy PromptPermission/RequestPermission always receive Deny; hard-deny and secure-context checks; PermissionsPolicy from header/iframe allow/intersection and Document checks; constellation checks capture, notifications, geolocation, and screen-wake-lock. Remaining gaps are tracked in T-20.",
+      "mitigation": "Default deny and document-bound prompts via constellation with a verified foreground origin, reserve_document_permission, and cancellation of foreground operations; legacy PromptPermission/RequestPermission always receive Deny; hard-deny and secure-context checks; PermissionsPolicy from header/iframe allow/intersection and Document checks; constellation checks capture, notifications, geolocation, screen-wake-lock, and persistent-storage; storage persist is policy-gated in script and constellation before any prompt; fullscreen uses the policy container and intersects legacy allowfullscreen with explicit delegation; notification prompts require a focused top-level browsing context; pending document permissions are invalidated on focus loss, hiding, navigation/history changes, and pipeline closure; workers cannot issue document-bound permission prompts. T-20 and T-29 gaps are closed.",
       "test_ref": [
         "components/shared/net/policy_container.rs::response_headers_narrow_features_and_deny_malformed_headers",
         "components/shared/net/policy_container.rs::iframe_allow_intersects_parent_policy_and_defaults_to_self",
         "components/shared/net/policy_container.rs::wildcard_intersections_keep_the_narrower_allowlist",
         "components/shared/net/lib.rs::capture_permissions_follow_the_committed_response",
-        "components/servo/tests/notifications.rs::disabled_notifications_cannot_prompt_through_permissions_api"
+        "components/servo/tests/notifications.rs::disabled_notifications_cannot_prompt_through_permissions_api",
+        "components/servo/tests/permissions_policy.rs::permissions_policy_applies_to_documents_workers_iframes_and_storage",
+        "components/constellation/constellation_webview.rs::capture_prompts_are_single_and_revoke_on_focus_change"
       ],
-      "status": "open",
-      "status_commit": null,
+      "status": "mitigated",
+      "status_commit": "76167642ec",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The embedder denies by default, shows the requested origin, and does not auto-allow per webview. Until T-20 is closed, iframe/worker protection relies on constellation checks and is not a complete spec-compliant Permissions-Policy."
+      "assumption": "The embedder denies by default, shows the requested origin, and does not auto-allow per webview. Document-bound prompts are issued only for the verified focused foreground origin; pending prompts are invalidated on focus loss, hiding, navigation/history changes, and pipeline closure. Workers cannot invoke document-bound permission prompts."
     },
     {
       "threat_id": "T-06",
@@ -367,7 +369,7 @@
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The umbrella category is split into sub-threats T-21–T-33, each audited separately. T-12 itself is out_of_scope; historical state is preserved in git history. Lack of anti-fingerprinting was previously treated as accepted; concrete exposures are tracked in T-24–T-27 and T-29, while T-30, T-31, and T-33 have since been mitigated; network WebRTC remains disabled until a dedicated ICE/STUN/DTLS policy exists (T-23)."
+      "assumption": "The umbrella category is split into sub-threats T-21–T-33, each audited separately. T-12 itself is out_of_scope; historical state is preserved in git history. Lack of anti-fingerprinting was previously treated as accepted; concrete exposures still open are tracked in T-24–T-27, while T-29 and T-30, T-31, and T-33 have since been mitigated; network WebRTC remains disabled until a dedicated ICE/STUN/DTLS policy exists (T-23)."
     },
     {
       "threat_id": "T-13",
@@ -503,19 +505,25 @@
       "boundary": "Parent document/iframe allow policy → child document and worker.",
       "attacker_capability": "An embedded cross-origin or third-party iframe or worker requests a policy-controlled feature without receiving delegation from the parent.",
       "attack_path": "PermissionsPolicy is partially implemented: the list of 16 features is hardcoded, a missing feature in policy is treated as allowed; there is no default directive; the script check in permissions.rs applies only to Window; workers skip the policy check; pipeline_allows_feature returns true when load_data.policy_container is absent; StorageManager.persist() does not check persistent-storage; fullscreen still uses allowfullscreen/FIXME; clipboard/speaker/device-info/background-sync/bluetooth/persistent-storage are not wired uniformly.",
-      "mitigation": "Partial: PolicyContainer and PermissionsPolicy parse the header, iframe allow, intersection, and inheritance; Document::allowed_to_use_policy_feature and allowed_to_use_feature check some features; constellation checks capture, notifications, geolocation, screen-wake-lock; the embedder denies by default. Gaps must be closed before status mitigated.",
+      "mitigation": "Permissions-Policy uses a closed 16-feature allowlist: unknown queried features are denied, malformed headers are deny_all, duplicate header fields and duplicate iframe allow declarations intersect, a present header applies each feature's default self allowlist to omitted features, and an absent header keeps the implicit delegation default so iframe allow delegation still requires the iframe boundary. Inherited policy is preserved to the renderer for child HTTP frames and intersected with response headers; browser-side effective policy intersects child and every active ancestor response/inherited policy and fails closed when a nested policy container is absent. Missing serialized permissions_policy fields deserialize to deny_all. Workers inherit the creator document's policy, intersect an explicit worker response policy, clamp shared/service worker policy in constellation, and restored service workers start deny_all. StorageManager.persist is policy-gated in script and constellation; fullscreen and legacy allowfullscreen are wired to the policy feature; Bluetooth request/query checks policy and fails closed for workers; clipboard/speaker/device-info/background-sync/persistent-storage all route through the policy checks.",
       "test_ref": [
         "components/shared/net/policy_container.rs::response_headers_narrow_features_and_deny_malformed_headers",
         "components/shared/net/policy_container.rs::iframe_allow_intersects_parent_policy_and_defaults_to_self",
         "components/shared/net/policy_container.rs::wildcard_intersections_keep_the_narrower_allowlist",
         "components/shared/net/policy_container.rs::ipv6_origins_match_and_do_not_panic",
-        "components/shared/net/lib.rs::capture_permissions_follow_the_committed_response"
+        "components/shared/net/policy_container.rs::absent_header_keeps_delegation_default_and_unknown_features_are_denied",
+        "components/shared/net/policy_container.rs::duplicate_iframe_allow_declarations_intersect",
+        "components/shared/net/policy_container.rs::duplicate_header_fields_intersect_and_deny_feature_is_narrow",
+        "components/shared/net/policy_container.rs::missing_serialized_permissions_policy_fails_closed",
+        "components/shared/net/lib.rs::capture_permissions_follow_the_committed_response",
+        "components/servo/tests/permissions_policy.rs::permissions_policy_applies_to_documents_workers_iframes_and_storage",
+        "components/constellation/pipeline.rs::final_http_renderer_receives_document_creation_state_without_the_initiators_request"
       ],
-      "status": "open",
-      "status_commit": null,
+      "status": "mitigated",
+      "status_commit": "76167642ec",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "The embedder denies by default and checks requesting_origin; a feature absent from policy is treated as allowed until default is implemented; prompts for affected features only use the document-bound flow, but iframe delegation and some APIs remain incomplete."
+      "assumption": "The embedder denies by default and checks requesting_origin. The effective policy is a closed 16-feature allowlist; a present header applies the feature default allowlist (self) to omitted features, an absent header keeps the implicit delegation default, and missing nested/serialized policy state fails closed. Iframe allow attributes are parsed renderer-side and intersected with browser-side ancestor policies; a shared worker's policy is fixed by its creating document."
     },
     {
       "threat_id": "T-21",
@@ -653,18 +661,22 @@
       "boundary": "Web content/iframe/worker → Permissions API and Permissions-Policy.",
       "attacker_capability": "A page, iframe, or worker calls navigator.permissions.query() and checks feature availability/state to infer the parent policy, build configuration, and distinguish environments.",
       "attack_path": "Differences in policy container, iframe allow, and workers lead to different PermissionState values (Denied vs Prompt/Granted) or SecurityError; absence of policy_container is treated as allow, unknown features are allowed, and workers skip document policy. dom_permissions_enabled is enforced by a WebIDL pref and defaults to false, hiding the Permissions API.",
-      "mitigation": "Partial: PermissionsPolicy parses Permissions-Policy and iframe allow, performs intersection, and treats malformed input as deny_all (tests); Document::allowed_to_use_policy_feature checks browsing context and fully active; constellation checks camera/microphone/geolocation/notifications/screen-wake-lock; embedder prompts are document-bound; dom_permissions_enabled defaults to false via WebIDL pref. Gaps: only 16 features, no default directive, unknown features are allowed, workers skip policy, and pipeline_allows_feature returns true when policy_container is absent; T-20 must be closed.",
+      "mitigation": "descriptor_permission_state applies the effective Permissions-Policy to both Window and WorkerGlobalScope globals before secure-context or store checks, and policy denial is checked even when dom_permissions_testing_allowed_in_nonsecure_contexts is enabled. Unknown features are denied; missing nested/serialized policy state fails closed; duplicate declarations intersect; a present header defaults omitted features to self; pipeline_allows_feature uses the browser-side effective policy; Bluetooth worker queries/requests return Denied without invoking Window-only state; prompts are reached only after policy allows the feature. Policy-denied results are consistent between window, iframe, and worker Permissions API calls.",
       "test_ref": [
         "components/shared/net/policy_container.rs::response_headers_narrow_features_and_deny_malformed_headers",
         "components/shared/net/policy_container.rs::iframe_allow_intersects_parent_policy_and_defaults_to_self",
+        "components/shared/net/policy_container.rs::absent_header_keeps_delegation_default_and_unknown_features_are_denied",
+        "components/shared/net/policy_container.rs::duplicate_iframe_allow_declarations_intersect",
+        "components/shared/net/policy_container.rs::missing_serialized_permissions_policy_fails_closed",
         "components/shared/net/lib.rs::capture_permissions_follow_the_committed_response",
+        "components/servo/tests/permissions_policy.rs::permissions_policy_applies_to_documents_workers_iframes_and_storage",
         "components/servo/tests/notifications.rs::disabled_notifications_cannot_prompt_through_permissions_api"
       ],
-      "status": "open",
-      "status_commit": null,
+      "status": "mitigated",
+      "status_commit": "76167642ec",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-14",
-      "assumption": "Until T-20 is closed, policy handling is inconsistent and observable from iframes/workers; dom_permissions_enabled hides the Permissions API by default via WebIDL pref but policy checks remain required when it is enabled."
+      "assumption": "Policy-denied features report Denied consistently in Window and Worker Permissions API queries and requests before any prompt; dom_permissions_enabled remains false by default. Per-global permission storage keyed by feature name and the availability of optional features or prompt paths may still differ between builds, but policy denial state itself is not bypassed."
     },
     {
       "threat_id": "T-30",
