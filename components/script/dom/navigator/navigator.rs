@@ -72,8 +72,23 @@ use crate::fetch::network_listener::{
     FetchResponseListener, ResourceTimingListener, submit_timing,
 };
 
+const DEFAULT_HARDWARE_CONCURRENCY_CAP: u64 = 4;
+
+fn effective_hardware_concurrency(host_value: u64, configured: u64) -> u64 {
+    if configured > 0 {
+        configured
+    } else {
+        host_value.clamp(1, DEFAULT_HARDWARE_CONCURRENCY_CAP)
+    }
+}
+
 pub(crate) fn hardware_concurrency() -> u64 {
-    static CPUS: LazyLock<u64> = LazyLock::new(|| num_cpus::get().try_into().unwrap_or(1));
+    static CPUS: LazyLock<u64> = LazyLock::new(|| {
+        effective_hardware_concurrency(
+            num_cpus::get().try_into().unwrap_or(1),
+            pref!(dom_hardware_concurrency_override),
+        )
+    });
 
     *CPUS
 }
@@ -740,5 +755,20 @@ impl FetchResponseListener for BeaconFetchListener {
 impl ResourceTimingListener for BeaconFetchListener {
     fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
         (InitiatorType::Beacon, self.url.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_hardware_concurrency;
+
+    #[test]
+    fn hardware_concurrency_is_capped_by_default_and_honors_override() {
+        assert_eq!(effective_hardware_concurrency(0, 0), 1);
+        assert_eq!(effective_hardware_concurrency(1, 0), 1);
+        assert_eq!(effective_hardware_concurrency(4, 0), 4);
+        assert_eq!(effective_hardware_concurrency(64, 0), 4);
+        assert_eq!(effective_hardware_concurrency(64, 2), 2);
+        assert_eq!(effective_hardware_concurrency(8, 16), 16);
     }
 }

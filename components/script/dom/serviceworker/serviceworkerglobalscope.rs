@@ -346,6 +346,7 @@ impl ServiceWorkerGlobalScope {
             &scope.origin(),
             scope,
         );
+        crate::realms::apply_realm_intl_overrides(&*scope);
         #[cfg(feature = "devtools")]
         scope
             .upcast::<WorkerGlobalScope>()

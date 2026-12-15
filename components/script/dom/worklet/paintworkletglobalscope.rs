@@ -122,7 +122,13 @@ impl PaintWorkletGlobalScope {
                 missing_image_urls: Vec::new(),
             }),
         });
-        PaintWorkletGlobalScopeBinding::Wrap::<crate::DomTypeHolder>(cx, &global.origin(), global)
+        let global = PaintWorkletGlobalScopeBinding::Wrap::<crate::DomTypeHolder>(
+            cx,
+            &global.origin(),
+            global,
+        );
+        crate::realms::apply_realm_intl_overrides(&*global);
+        global
     }
 
     pub(crate) fn image_cache(&self) -> Arc<dyn ImageCache> {

@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
-  "model_version": "2.5.5",
+  "model_version": "2.5.6",
   "baseline_version": "v2",
   "baseline_tag": "threat-model-baseline-v2",
   "baseline_date": "2026-12-15",
   "updated_at": "2026-12-15",
   "base_commit": "a6945993ff",
-  "reviewed_ref": "working tree on 57e2d26dd3 (threat model 2.5.5; Android 17 API 37 emulator Landlock verification, legacy unsupported; residual fingerprinting threats T-24-T-27 accepted)",
+  "reviewed_ref": "working tree on 103c4e9eaf (threat model 2.5.6; Vanadium-style privacy reductions for T-27; residual fingerprinting threats T-24-T-27 accepted)",
   "source_document": "SECURITY-AUDIT.md (legacy); legacy THREAT-MODEL.md removed",
   "status_definitions": {
     "open": "Threat is active; protection is missing or incomplete.",
@@ -107,7 +107,7 @@
     "For every release run cargo check --locked -p servo -p servo-capi, cargo test --locked -p servo-system-resolver -p servo-storage -p vedro, cargo test -p servo-sandbox, cargo test --locked -p servo-net -- --test-threads=1 and (if cargo-c is available) tests/capi; check git status and review the diff.",
     "For the privacy and permission integration tests run cargo test -p servo --test window_name_privacy --test network_online_privacy --test permissions_policy -- --test-threads=1 and cargo test -p servo --test device_api_privacy --features gamepad,webxr -- --test-threads=1; also run cargo check -p servo --features bluetooth when the optional Bluetooth feature is shipped.",
     "WebIDL [Pref] guards enforce dom_permissions_enabled, dom_fontface_enabled, dom_offscreen_canvas_enabled, dom_gamepad_enabled, dom_webxr_enabled, dom_webgl2_enabled, dom_webgpu_enabled, and dom_canvas_text_enabled when interface objects are created. Keep privacy-sensitive prefs off by default and treat enabling them as an explicit embedder decision.",
-    "Anti-fingerprinting residual risks T-24–T-27 are consciously accepted; if stricter anti-fingerprinting is required beyond the default hardening, the embedder must restrict canvas/fonts/navigator/hardware/WebGL/WebGPU itself; permission APIs are gated by dom_permissions_enabled=false (T-05, T-20, and T-29 are mitigated), WebXR/gamepad are hidden by default (T-30), window.name is cleared on cross-origin navigation (T-31), and network online state is normalized by default (T-33).",
+    "Anti-fingerprinting residual risks T-24–T-27 are consciously accepted; for profile-level normalization use user_agent, intl_locale_override, intl_timezone_override (when matching a proxy/VPN region), and dom_hardware_concurrency_override, and if stricter anti-fingerprinting is required beyond the default hardening, the embedder must restrict canvas/fonts/navigator/hardware/WebGL/WebGPU itself; permission APIs are gated by dom_permissions_enabled=false (T-05, T-20, and T-29 are mitigated), WebXR/gamepad are hidden by default (T-30), window.name is cleared on cross-origin navigation (T-31), and network online state is normalized by default (T-33).",
     "Provide outer CPU, memory, and process-count limits when running single-process or on platforms without content-process resource sampling; keep multiprocess enabled so decoder processes and resource quotas are enforced.",
     "Embedder panic hooks must consult servo::should_panic_hook_suppress_termination() before terminating the process, otherwise panic-contained image/media decoding cannot prevent hard-fail aborts."
   ],
@@ -127,7 +127,7 @@
     "Parts of the C API documentation diverge from the code (panics on invalid UTF-8), and catch_unwind is not wrapped around every extern C entry; violating ownership contracts remains UB.",
     "External components and vendored dependencies are outside the static audit and require separate updates/fuzzing.",
     "The working tree at review time contains uncommitted changes; review and commit are required before release.",
-    "No built-in anti-fingerprinting protection exists for canvas, fonts, navigator attributes, hardware, or GPU surfaces; the residual sub-threats T-24, T-25, T-26, and T-27 covering canvas/OffscreenCanvas, WebGL/WebGPU, fonts, and navigator/locale/timezone/screen/hardwareConcurrency are consciously accepted because complete profiling elimination is not achievable in 2026 without breaking site functionality. Permissions-Policy and permission-prompt boundaries are hardened (T-05, T-20, T-29); WebXR/gamepad are hidden by default (T-30), window.name is cleared across cross-origin navigation (T-31), and network state is normalized by default (T-33).",
+    "No general anti-fingerprinting noise/spoofing exists for canvas, fonts, or GPU surfaces; the residual sub-threats T-24, T-25, T-26, and T-27 are consciously accepted because complete profiling elimination is not achievable in 2026 without breaking site functionality. Vanadium-style reductions are implemented for T-27 (reduced default user agent, single-language Accept-Language/navigator.languages, normalized locale applied consistently to Intl/Date across realms, optional intl_timezone_override, hardwareConcurrency capped at 4 with dom_hardware_concurrency_override) and privacy-sensitive features are default off or absent (no Battery API, Client Hints, Sensors or Privacy Sandbox; WebGPU/WebGL2/OffscreenCanvas/FontFace/Gamepad/WebXR/WebRTC default off). Permissions-Policy and permission-prompt boundaries are hardened (T-05, T-20, T-29); WebXR/gamepad are hidden by default (T-30), window.name is cleared across cross-origin navigation (T-31), and network state is normalized by default (T-33).",
     "window.name is cleared on cross-origin navigation (T-31); Referer defaults to strict-origin-when-cross-origin, and :visited styles are disabled.",
     "WebIDL [Pref] guards are evaluated when interface objects are created for a realm; toggling a pref at runtime does not retrofit already-created realms. Defaults for dom_gamepad_enabled, dom_webxr_enabled, and dom_network_online_state_enabled are off."
   ],
@@ -619,7 +619,9 @@
       "attacker_capability": "A script draws fixed scenes and text, reads getImageData/toDataURL/toBlob/ImageBitmap, and obtains a stable rendering, font, and platform fingerprint.",
       "attack_path": "Drawing identical primitives and text and then extracting pixels; differences in anti-aliasing, vello_cpu, fonts, text shaping, and platform yield an identifier; OffscreenCanvas provides the same surface outside the visible page.",
       "mitigation": "Only an origin-clean check exists: a tainted canvas with cross-origin images cannot be read via toDataURL/toBlob (SecurityError), which protects data but not fingerprinting. dom_offscreen_canvas_enabled=false hides OffscreenCanvas by default and dom_canvas_text_enabled (default true) gates canvas text methods via WebIDL prefs. There is no randomization, noise, metric normalization, or restriction on reading same-origin canvas pixels; there are no anti-fingerprinting tests.",
-      "test_ref": [],
+      "test_ref": [
+        "components/config/prefs.rs::privacy_sensitive_device_and_network_prefs_default_off"
+      ],
       "status": "accepted",
       "status_commit": null,
       "first_seen": "2026-12-14",
@@ -635,7 +637,8 @@
       "mitigation": "gpu_renderer_diagnostics_enabled=false blocks UNMASKED_VENDOR_WEBGL/UNMASKED_RENDERER_WEBGL and hides vendor/device/name in WebGPU (tests); dom_webgl2_enabled=false and dom_webgpu_enabled=false by default; compile-time features webgl/webgpu are not in the default features of the `servo` crate. However, with webgl enabled, WebGL1 remains with parameters/extensions and pixel output; with WebGPU enabled, limits/features/subgroup/is_fallback_adapter remain; WebGL2 is gated by a pref.",
       "test_ref": [
         "components/webgl/webgl_thread.rs::native_gpu_strings_require_explicit_diagnostics",
-        "components/webgpu/lib.rs::adapter_identity_is_filtered_before_the_script_reply"
+        "components/webgpu/lib.rs::adapter_identity_is_filtered_before_the_script_reply",
+        "components/config/prefs.rs::privacy_sensitive_device_and_network_prefs_default_off"
       ],
       "status": "accepted",
       "status_commit": null,
@@ -650,7 +653,9 @@
       "attacker_capability": "A site iterates font-family values, measures text width/height via DOM or canvas measureText, draws text to canvas, and uses the FontFace API to determine the installed font set and versions.",
       "attack_path": "CSS font-family with fallback and metric/screenshot measurement; canvas measureText; FontFace/font loading; differences in fallback fonts, fontconfig, and system font libraries.",
       "mitigation": "dom_fontface_enabled=false hides the CSS Font Loading API/FontFace interface by default via WebIDL pref; CSS @font-face and system fonts remain available and are not isolated; canvas measureText and text rendering are available (dom_canvas_text_enabled defaults to true); there is no randomization, metric normalization, or noise; there are no anti-fingerprinting tests.",
-      "test_ref": [],
+      "test_ref": [
+        "components/config/prefs.rs::privacy_sensitive_device_and_network_prefs_default_off"
+      ],
       "status": "accepted",
       "status_commit": null,
       "first_seen": "2026-12-14",
@@ -662,14 +667,20 @@
       "asset": "System and browser attributes: User-Agent/platform, language/locale, timezone, screen/viewport/devicePixelRatio, hardwareConcurrency, and feature detection.",
       "boundary": "Web content → DOM/Navigator/JS environment.",
       "attacker_capability": "A script collects navigator.userAgent/platform/language/languages, Intl/Date timezone, screen/devicePixelRatio, hardwareConcurrency, and probes API/option availability to build a fingerprint.",
-      "attack_path": "Combining standard APIs yields high entropy: hardwareConcurrency returns num_cpus::get() (including in workers), the default User-Agent depends on the platform, language and timezone come from the system locale/SpiderMonkey, and screen/viewport/DPR and the set of available features depend on the environment and build.",
-      "mitigation": "Partial: user_agent is configurable by the embedder and intl_locale_override exists; WebGPU/WebGL2/WebRTC are disabled by default, dom_gamepad_enabled and dom_webxr_enabled default to false (WebIDL prefs hide Gamepad/XR APIs), and webgl/webgpu/webxr/gamepad are not in the default features of the `servo` crate. However, there is no normalization/randomization of navigator, locale, timezone, screen, or hardwareConcurrency; there are no anti-fingerprinting tests.",
-      "test_ref": [],
+      "attack_path": "Combining standard APIs yields entropy: hardwareConcurrency reveals a coarse CPU count (capped at 4 by default unless overridden), the reduced User-Agent retains platform family and architecture, language and timezone come from the system unless profile overrides are applied, and screen/viewport/DPR and the set of available features depend on the environment and build.",
+      "mitigation": "Vanadium-style partial reductions: default user_agent is reduced to a major Servo version placeholder, frozen platform versions, and iPhone OS 18_0; Client Hints, Battery Status API, Sensors, and Privacy Sandbox are absent/not implemented; intl_locale_override is normalized and applied consistently to navigator.language/languages, Accept-Language, and SpiderMonkey Intl/Date across windows, workers, service workers, and worklets via per-realm overrides; intl_timezone_override can normalize the JS timezone per realm; hardwareConcurrency is capped at min(host, 4) by default with dom_hardware_concurrency_override; WebGPU/WebGL2/WebRTC/Gamepad/WebXR/FontFace/OffscreenCanvas default off and webgl/webgpu/webxr/gamepad are absent from default crate features. Residual: timezone defaults to the system timezone unless intl_timezone_override is configured; navigator.platform, screen/viewport/DPR, feature detection, and other navigator attributes remain environment-revealing; no randomization/noise.",
+      "test_ref": [
+        "components/config/prefs.rs::privacy_sensitive_device_and_network_prefs_default_off",
+        "components/config/prefs.rs::default_user_agents_use_reduced_placeholders",
+        "components/script/dom/navigator/navigator.rs::hardware_concurrency_is_capped_by_default_and_honors_override",
+        "components/shared/net/lib.rs::navigator_language_and_http_header_agree",
+        "components/servo/tests/navigator_privacy.rs::locale_timezone_and_hardware_concurrency_are_normalized_across_realms"
+      ],
       "status": "accepted",
       "status_commit": null,
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-15",
-      "assumption": "Accepted on 2026-12-15: the embedder can set user_agent and intl_locale_override, and WebXR/Gamepad are hidden by default, but navigator attributes, locale/timezone, screen/DPR, hardwareConcurrency, and feature detection remain platform-revealing; normalizing them in 2026 cannot be done without breaking localization, responsive layout, feature-gated sites, or general browser compatibility, and complete profiling elimination is not achievable. The residual risk is consciously accepted; embedders or separate policies requiring stricter privacy must override or normalize these attributes themselves."
+      "assumption": "Accepted on 2026-12-15: Vanadium-style reductions (reduced UA, single language, consistent locale/Intl, optional timezone override, capped hardwareConcurrency, absent Battery/Client Hints/Sensors/Privacy Sandbox, default-off GPU/XR/Gamepad/FontFace/OffscreenCanvas/WebRTC) reduce entropy, but navigator attributes, screen/DPR, platform, feature detection, and the system timezone by default remain platform-revealing; complete profiling elimination is not achievable in 2026 without breaking localization, responsive layout, feature-gated sites, or browser compatibility. The residual risk is consciously accepted; embedders requiring stricter privacy must set profile overrides and restrict remaining surfaces themselves."
     },
     {
       "threat_id": "T-28",

@@ -60,7 +60,13 @@ impl TestWorkletGlobalScope {
             ),
             lookup_table: Default::default(),
         });
-        TestWorkletGlobalScopeBinding::Wrap::<crate::DomTypeHolder>(cx, &global.origin(), global)
+        let global = TestWorkletGlobalScopeBinding::Wrap::<crate::DomTypeHolder>(
+            cx,
+            &global.origin(),
+            global,
+        );
+        crate::realms::apply_realm_intl_overrides(&*global);
+        global
     }
 
     /// Get the value associated with the given key.

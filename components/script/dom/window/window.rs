@@ -4407,7 +4407,9 @@ impl Window {
             close_watcher_manager: CloseWatcherManager::new(),
         });
 
-        WindowBinding::Wrap::<crate::DomTypeHolder>(cx, &origin, win)
+        let window = WindowBinding::Wrap::<crate::DomTypeHolder>(cx, &origin, win);
+        crate::realms::apply_realm_intl_overrides(&*window);
+        window
     }
 
     pub(crate) fn task_manager(&self) -> Rc<TaskManager> {

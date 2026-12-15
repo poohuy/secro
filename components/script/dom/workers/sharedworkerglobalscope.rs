@@ -249,7 +249,13 @@ impl SharedWorkerGlobalScope {
             #[cfg(feature = "devtools")]
             debugger_global: _debugger_global.map(Dom::from_ref),
         });
-        SharedWorkerGlobalScopeBinding::Wrap::<crate::DomTypeHolder>(cx, &scope.origin(), scope)
+        let scope = SharedWorkerGlobalScopeBinding::Wrap::<crate::DomTypeHolder>(
+            cx,
+            &scope.origin(),
+            scope,
+        );
+        crate::realms::apply_realm_intl_overrides(&*scope);
+        scope
     }
 
     /// <https://html.spec.whatwg.org/multipage/#run-a-worker>

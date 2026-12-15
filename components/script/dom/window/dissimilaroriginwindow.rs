@@ -90,7 +90,10 @@ impl DissimilarOriginWindow {
             pipeline_id: PipelineId::new(),
             origin: opaque_origin.clone(),
         });
-        DissimilarOriginWindowBinding::Wrap::<crate::DomTypeHolder>(cx, &opaque_origin, win)
+        let window =
+            DissimilarOriginWindowBinding::Wrap::<crate::DomTypeHolder>(cx, &opaque_origin, win);
+        crate::realms::apply_realm_intl_overrides(&*window);
+        window
     }
 
     pub(crate) fn origin(&self) -> MutableOrigin {

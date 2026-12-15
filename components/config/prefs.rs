@@ -199,6 +199,9 @@ pub struct Preferences {
     pub dom_fullscreen_test: bool,
     // feature: Gamepad API | #10977 | Web/API/Gamepad_API
     pub dom_gamepad_enabled: bool,
+    /// Override the value reported by `navigator.hardwareConcurrency`.
+    /// A value of 0 uses the default cap of 4 logical processors.
+    pub dom_hardware_concurrency_override: u64,
     // feature: Geolocation API | #38903 | Web/API/Geolocation_API
     pub dom_geolocation_enabled: bool,
     /// Make the built-in geolocation backend report a fixed position instead of reporting that
@@ -324,10 +327,14 @@ pub struct Preferences {
     pub image_key_batch_size: u64,
     /// Whether or not the DOM inspector should show shadow roots of user-agent shadow trees
     pub inspector_show_servo_internal_shadow_roots: bool,
-    /// A locale tag (eg. es-ES) to use for language negotiation instead of the system locale.
+    /// A locale tag (eg. es-ES) to use for language negotiation, navigator language,
+    /// and the JavaScript Intl/date default locale instead of the system locale.
     /// An empty string represents no override.
     /// TODO: Option<> support in PrefValue
     pub intl_locale_override: String,
+    /// An IANA timezone name (eg. UTC) to use for JavaScript date/time APIs instead of
+    /// the system timezone. An empty string represents no override.
+    pub intl_timezone_override: String,
     pub js_asmjs_enabled: bool,
     pub js_baseline_interpreter_enabled: bool,
     /// Whether to disable the jit within SpiderMonkey
@@ -524,6 +531,7 @@ impl Preferences {
             dom_fontface_enabled: false,
             dom_fullscreen_test: false,
             dom_gamepad_enabled: false,
+            dom_hardware_concurrency_override: 0,
             dom_geolocation_enabled: false,
             dom_geolocation_test_position_enabled: false,
             dom_geolocation_test_accuracy: 0.0,
@@ -611,6 +619,7 @@ impl Preferences {
             image_key_batch_size: 10,
             inspector_show_servo_internal_shadow_roots: false,
             intl_locale_override: String::new(),
+            intl_timezone_override: String::new(),
             js_asmjs_enabled: true,
             js_baseline_interpreter_enabled: true,
             js_baseline_jit_enabled: true,
@@ -714,6 +723,37 @@ fn privacy_sensitive_device_and_network_prefs_default_off() {
     assert!(!preferences.dom_gamepad_enabled);
     assert!(!preferences.dom_webxr_enabled);
     assert!(!preferences.dom_network_online_state_enabled);
+    assert!(!preferences.dom_webgl2_enabled);
+    assert!(!preferences.dom_webgpu_enabled);
+    assert!(!preferences.dom_webrtc_enabled);
+    assert!(!preferences.dom_webrtc_network_enabled);
+    assert!(!preferences.dom_webrtc_transceiver_enabled);
+    assert!(!preferences.dom_fontface_enabled);
+    assert!(!preferences.dom_offscreen_canvas_enabled);
+    assert!(!preferences.gpu_renderer_diagnostics_enabled);
+    assert_eq!(preferences.dom_hardware_concurrency_override, 0);
+    assert!(preferences.intl_timezone_override.is_empty());
+}
+
+#[test]
+fn default_user_agents_use_reduced_placeholders() {
+    let reduced_servo = format!("Servo/{}.0.0", env!("CARGO_PKG_VERSION_MAJOR"));
+    for platform in [
+        UserAgentPlatform::Desktop,
+        UserAgentPlatform::Android,
+        UserAgentPlatform::OpenHarmony,
+        UserAgentPlatform::Ios,
+    ] {
+        let user_agent = platform.to_user_agent_string();
+        assert!(user_agent.contains(&reduced_servo), "{user_agent}");
+        let full_servo = format!("Servo/{}", env!("CARGO_PKG_VERSION"));
+        if full_servo != reduced_servo {
+            assert!(!user_agent.contains(&full_servo), "{user_agent}");
+        }
+    }
+    let ios = UserAgentPlatform::Ios.to_user_agent_string();
+    assert!(ios.contains("iPhone OS 18_0"));
+    assert!(!ios.contains("18_6"));
 }
 
 #[test]
@@ -780,35 +820,37 @@ impl UserAgentPlatform {
     /// Convert this [`UserAgentPlatform`] into its corresponding `String` value, ie the
     /// default user-agent to use for this platform.
     pub fn to_user_agent_string(&self) -> String {
-        const SERVO_VERSION: &str = env!("CARGO_PKG_VERSION");
+        // Vanadium-style reduced UA: keep only the major browser version and
+        // frozen platform placeholders instead of the precise build version.
+        const SERVO_MAJOR_VERSION: &str = env!("CARGO_PKG_VERSION_MAJOR");
         match self {
             UserAgentPlatform::Desktop
                 if cfg!(all(target_os = "windows", target_arch = "x86_64")) =>
             {
                 format!(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; {ARCH}; rv:153.0) Servo/{SERVO_VERSION} Firefox/153.0"
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; {ARCH}; rv:153.0) Servo/{SERVO_MAJOR_VERSION}.0.0 Firefox/153.0"
                 )
             },
             UserAgentPlatform::Desktop if cfg!(target_os = "macos") => {
                 format!(
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:153.0) Servo/{SERVO_VERSION} Firefox/153.0"
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:153.0) Servo/{SERVO_MAJOR_VERSION}.0.0 Firefox/153.0"
                 )
             },
             UserAgentPlatform::Desktop => {
                 format!(
-                    "Mozilla/5.0 (X11; Linux {ARCH}; rv:153.0) Servo/{SERVO_VERSION} Firefox/153.0"
+                    "Mozilla/5.0 (X11; Linux {ARCH}; rv:153.0) Servo/{SERVO_MAJOR_VERSION}.0.0 Firefox/153.0"
                 )
             },
             UserAgentPlatform::Android => {
                 format!(
-                    "Mozilla/5.0 (Android 10; Mobile; rv:153.0) Servo/{SERVO_VERSION} Firefox/153.0"
+                    "Mozilla/5.0 (Android 10; Mobile; rv:153.0) Servo/{SERVO_MAJOR_VERSION}.0.0 Firefox/153.0"
                 )
             },
             UserAgentPlatform::OpenHarmony => format!(
-                "Mozilla/5.0 (OpenHarmony; Mobile; rv:153.0) Servo/{SERVO_VERSION} Firefox/153.0"
+                "Mozilla/5.0 (OpenHarmony; Mobile; rv:153.0) Servo/{SERVO_MAJOR_VERSION}.0.0 Firefox/153.0"
             ),
             UserAgentPlatform::Ios => format!(
-                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X; rv:153.0) Servo/{SERVO_VERSION} Firefox/153.0"
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X; rv:153.0) Servo/{SERVO_MAJOR_VERSION}.0.0 Firefox/153.0"
             ),
         }
     }
