@@ -2385,6 +2385,41 @@ impl GlobalScope {
         unreachable!();
     }
 
+    /// Whether this global's effective Permissions-Policy allows `feature`.
+    pub(crate) fn allowed_to_use_policy_feature(&self, feature: &str) -> bool {
+        if let Some(window) = self.downcast::<Window>() {
+            return window.Document().allowed_to_use_policy_feature(feature);
+        }
+        let Some(worker) = self.downcast::<WorkerGlobalScope>() else {
+            return false;
+        };
+        let origin = self.origin().snapshot();
+        worker
+            .policy_container()
+            .permissions_policy
+            .allows(feature, origin.immutable())
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#allowed-to-use>
+    pub(crate) fn allowed_to_use_feature(&self, feature: PermissionName) -> bool {
+        let feature = match feature {
+            PermissionName::Geolocation => "geolocation",
+            PermissionName::Notifications => "notifications",
+            PermissionName::Push => "push",
+            PermissionName::Midi => "midi",
+            PermissionName::Camera => "camera",
+            PermissionName::Microphone => "microphone",
+            PermissionName::Speaker => "speaker",
+            PermissionName::Device_info => "device-info",
+            PermissionName::Background_sync => "background-sync",
+            PermissionName::Bluetooth => "bluetooth",
+            PermissionName::Persistent_storage => "persistent-storage",
+            PermissionName::Screen_wake_lock => "screen-wake-lock",
+            PermissionName::Gamepad => "gamepad",
+        };
+        self.allowed_to_use_policy_feature(feature)
+    }
+
     /// Get the [base url](https://html.spec.whatwg.org/multipage/#api-base-url)
     /// for this global scope.
     pub(crate) fn api_base_url(&self) -> ServoUrl {

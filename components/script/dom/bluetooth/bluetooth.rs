@@ -752,6 +752,14 @@ impl PermissionAlgorithm for Bluetooth {
             return promise.reject_error(cx, Error::Type(OPTIONS_ERROR.to_owned()));
         }
 
+        // Policy or prior state may settle the request without entering the
+        // embedder device chooser.
+        let state = descriptor_permission_state(PermissionName::Bluetooth, Some(&status.global()));
+        if state != PermissionState::Prompt {
+            status.set_state(state);
+            return promise.resolve_native(cx, status);
+        }
+
         // Step 2.
         let sender = response_async(promise, status);
         let bluetooth = status.get_bluetooth(cx);

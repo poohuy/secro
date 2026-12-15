@@ -407,16 +407,34 @@ impl HTMLIFrameElement {
         } else {
             url.origin()
         };
-        let allow = self
+        let mut allow = self
             .upcast::<Element>()
             .get_string_attribute(&local_name!("allow"))
             .str()
             .to_string();
-        policy.permissions_policy = policy.permissions_policy.apply_iframe_allow(
+        if self
+            .upcast::<Element>()
+            .has_attribute(&local_name!("allowfullscreen"))
+        {
+            allow.push_str("; fullscreen");
+        }
+        let declares_fullscreen = allow.split(';').any(|declaration| {
+            declaration
+                .split_whitespace()
+                .next()
+                .is_some_and(|feature| feature.eq_ignore_ascii_case("fullscreen"))
+        });
+        let mut permissions_policy = policy.permissions_policy.apply_iframe_allow(
             Some(allow.as_str()),
             container_origin.immutable(),
             &child_origin,
         );
+        // Legacy `allowfullscreen` and explicit `allow="fullscreen"` are the
+        // only delegation paths for subframes.
+        if !declares_fullscreen {
+            permissions_policy.deny_feature("fullscreen");
+        }
+        policy.permissions_policy = permissions_policy;
         Arc::new(policy)
     }
 

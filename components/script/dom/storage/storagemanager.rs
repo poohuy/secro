@@ -10,6 +10,7 @@ use servo_base::generic_channel::GenericCallback;
 use servo_constellation_traits::{ScriptToConstellationMessage, StorageRequest};
 
 use crate::dom::RootedPromise;
+use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::PermissionName;
 use crate::dom::bindings::codegen::Bindings::StorageManagerBinding::{
     StorageEstimate, StorageManagerMethods,
 };
@@ -178,6 +179,13 @@ impl StorageManagerMethods<crate::DomTypeHolder> for StorageManager {
                 cx,
                 Error::Type(c"Storage is unavailable for opaque origins".to_owned()),
             );
+            return promise;
+        }
+
+        // Step 5.1. A policy-denied `persistent-storage` request fails without
+        // prompting or contacting the storage service.
+        if !global.allowed_to_use_feature(PermissionName::Persistent_storage) {
+            promise.resolve_native(cx, &false);
             return promise;
         }
 

@@ -28,7 +28,9 @@ use js::realm::CurrentRealm;
 use js::rust::{HandleValue, MutableHandleValue, ParentRuntime};
 use mime::Mime;
 use net_traits::blob_url_store::UrlWithBlobClaim;
-use net_traits::policy_container::{PolicyContainer, parse_csp_list_from_metadata};
+use net_traits::policy_container::{
+    PermissionsPolicy, PolicyContainer, parse_csp_list_from_metadata,
+};
 use net_traits::request::{
     CacheMode, CredentialsMode, Destination, InsecureRequestsPolicy, NetworkPartitionKey,
     ParserMetadata, RequestBuilder, RequestId, ServiceWorkersMode,
@@ -723,6 +725,11 @@ impl WorkerGlobalScope {
         Arc::make_mut(&mut *self.policy_container.borrow_mut()).set_csp_list(csp_list);
     }
 
+    pub(crate) fn set_permissions_policy(&self, permissions_policy: PermissionsPolicy) {
+        Arc::make_mut(&mut *self.policy_container.borrow_mut()).permissions_policy =
+            permissions_policy;
+    }
+
     pub(crate) fn set_referrer_policy(&self, referrer_policy: ReferrerPolicy) {
         Arc::make_mut(&mut *self.policy_container.borrow_mut())
             .set_referrer_policy(referrer_policy);
@@ -795,6 +802,7 @@ impl WorkerGlobalScope {
         //
         // Note that we also allow for blob here, as the parent_policy_container is in both cases
         // the container that we need to clone.
+        let parent_permissions_policy = parent_policy_container.permissions_policy.clone();
         if metadata.final_url.is_local_scheme() {
             // Step 1.2. Set workerGlobalScope's policy container to a clone of workerGlobalScope's
             // owner set[0]'s relevant settings object's policy container.
@@ -803,8 +811,16 @@ impl WorkerGlobalScope {
             // blob URL entry's environment's policy container.
             self.set_csp_list(parent_policy_container.csp_list.clone());
             self.set_referrer_policy(parent_policy_container.get_referrer_policy());
+            self.set_permissions_policy(parent_permissions_policy);
             return;
         }
+        // Workers inherit the creating document's Permissions-Policy; an explicit
+        // Permissions-Policy header on the worker script can only narrow it.
+        let response_permissions_policy =
+            PermissionsPolicy::from_headers(metadata.headers.as_deref(), &metadata.final_url);
+        self.set_permissions_policy(
+            parent_permissions_policy.intersect(&response_permissions_policy),
+        );
         // Step 3. Set result's CSP list to the result of parsing a response's Content Security Policies given response.
         self.set_csp_list(parse_csp_list_from_metadata(metadata.headers.as_deref()));
         // Step 5. Set result's referrer policy to the result of parsing the `Referrer-Policy`

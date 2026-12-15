@@ -21,7 +21,6 @@ use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
     PermissionDescriptor, PermissionName, PermissionState, PermissionStatusMethods,
 };
 use crate::dom::bindings::codegen::Bindings::PermissionsBinding::PermissionsMethods;
-use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
@@ -113,6 +112,23 @@ impl Permissions {
 
         // (Query, Request) Step 5.
         let status = PermissionStatus::new(cx, &self.global(), &root_desc);
+
+        #[cfg(feature = "bluetooth")]
+        if root_desc.name == PermissionName::Bluetooth
+            && self.global().downcast::<Window>().is_none()
+        {
+            // The Bluetooth permission descriptor is only supported for
+            // Window globals; workers receive a consistent denied state.
+            if matches!(&op, Operation::Revoke) {
+                self.global()
+                    .permission_state_invocation_results()
+                    .borrow_mut()
+                    .remove(&root_desc.name);
+            }
+            status.set_state(PermissionState::Denied);
+            p.resolve_native(cx, &status);
+            return p;
+        }
 
         // (Query, Request, Revoke) Step 2.
         match root_desc.name {
@@ -318,24 +334,18 @@ pub(crate) fn descriptor_permission_state(
         return PermissionState::Denied;
     }
 
+    // Step 4. If there exists a policy-controlled feature for feature and settings'
+    // relevant global object has an associated Document or WorkerGlobalScope,
+    // check its effective Permissions-Policy before returning a state.
+    if !global_scope.allowed_to_use_feature(feature) {
+        return PermissionState::Denied;
+    }
+
     // Step 2. If settings is a non-secure context, return "denied".
     if !global_scope.is_secure_context() {
         if pref!(dom_permissions_testing_allowed_in_nonsecure_contexts) {
             return PermissionState::Granted;
         }
-        return PermissionState::Denied;
-    }
-
-    // Step 3. Let feature be descriptor's name.
-    // The caller has already converted the descriptor into a name.
-
-    // Step 4. If there exists a policy-controlled feature for feature and settings'
-    // relevant global object has an associated Document run the following step:
-    //   1. Let document be settings' relevant global object's associated Document.
-    //   2. If document is not allowed to use feature, return "denied".
-    if let Some(window) = global_scope.downcast::<Window>() &&
-        !window.Document().allowed_to_use_feature(feature)
-    {
         return PermissionState::Denied;
     }
 
@@ -431,6 +441,10 @@ fn prompt_user_from_embedder(
     name: PermissionName,
     global_scope: &GlobalScope,
 ) -> Option<PermissionState> {
+    if global_scope.downcast::<Window>().is_none() {
+        warn!("Requesting document permissions from a non-Window global scope");
+        return None;
+    }
     if global_scope.webview_id().is_none() {
         warn!("Requesting permissions from non-webview-associated global scope");
         return None;
@@ -481,6 +495,10 @@ pub(crate) fn request_permission_to_use_async(
         return AsyncPermissionRequest::Settled(state);
     }
 
+    if global_scope.downcast::<Window>().is_none() {
+        warn!("Requesting document permissions from a non-Window global scope");
+        return AsyncPermissionRequest::Settled(PermissionState::Denied);
+    }
     if global_scope.webview_id().is_none() {
         warn!("Requesting permissions from non-webview-associated global scope");
         return AsyncPermissionRequest::Settled(PermissionState::Denied);

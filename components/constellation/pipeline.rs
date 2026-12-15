@@ -422,6 +422,10 @@ fn http_document_load(
     document.inherited_upgrade_insecure_navigations_set =
         load.inherited_upgrade_insecure_navigations_set.clone();
     document.has_trustworthy_ancestor_origin = load.has_trustworthy_ancestor_origin;
+    // Preserve the inherited Permissions-Policy container so the renderer can
+    // intersect it with the response header instead of treating the final
+    // response as an unrestricted top-level policy.
+    document.policy_container = load.policy_container.clone();
     if same_origin_parent {
         document.container_document_encoding = load.container_document_encoding;
     }
@@ -874,7 +878,11 @@ mod service_worker_partition_tests {
             delivered.referrer,
             net_traits::request::Referrer::NoReferrer
         ));
-        assert!(delivered.about_base_url.is_none() && delivered.policy_container.is_none());
+        assert!(delivered.about_base_url.is_none());
+        assert!(
+            delivered.policy_container.is_some(),
+            "inherited Permissions-Policy must survive navigation delivery"
+        );
         assert!(delivered.srcdoc.is_empty() && delivered.crash.is_none());
         assert!(initial.headers.contains_key("authorization") && initial.data.is_some());
     }

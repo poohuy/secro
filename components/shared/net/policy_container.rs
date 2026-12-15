@@ -50,7 +50,7 @@ pub struct PolicyContainer {
     pub referrer_policy: ReferrerPolicy,
     /// Intersected `Permissions-Policy` header, iframe `allow` attribute and
     /// inherited parent policy for this document.
-    #[serde(default)]
+    #[serde(default = "PermissionsPolicy::deny_all")]
     pub permissions_policy: PermissionsPolicy,
 }
 
@@ -176,9 +176,10 @@ pub struct FeatureAllowlist {
 
 /// Intersected Permissions-Policy state for a Document.
 ///
-/// An absent feature is allowed for every origin; explicit responses and
-/// iframe allow attributes narrow that allowlist. Malformed headers are
-/// fail-closed.
+/// Known features not present in a parsed policy inherit their default allowlist
+/// (`self` when a Permissions-Policy header is present, or `*` when the header is
+/// absent so iframe `allow` delegation still works). Unknown feature names are
+/// denied. Malformed headers are fail-closed.
 #[derive(Clone, Debug, Default, Deserialize, MallocSizeOf, Serialize)]
 pub struct PermissionsPolicy {
     deny_all: bool,
@@ -193,8 +194,23 @@ impl PermissionsPolicy {
         }
     }
 
+    /// Disable a single feature while keeping the rest of the policy intact.
+    pub fn deny_feature(&mut self, feature: &str) {
+        if !PERMISSION_POLICY_FEATURES.contains(&feature) {
+            return;
+        }
+        if let Some(entry) = self.features.iter_mut().find(|entry| entry.feature == feature) {
+            entry.allowlist = PolicyAllowlist::Origins(Vec::new());
+        } else {
+            self.features.push(FeatureAllowlist {
+                feature: feature.to_owned(),
+                allowlist: PolicyAllowlist::Origins(Vec::new()),
+            });
+        }
+    }
+
     pub fn allows(&self, feature: &str, origin: &ImmutableOrigin) -> bool {
-        if self.deny_all {
+        if self.deny_all || !PERMISSION_POLICY_FEATURES.contains(&feature) {
             return false;
         }
         match self.features.iter().find(|entry| entry.feature == feature) {
@@ -225,9 +241,11 @@ impl PermissionsPolicy {
             return Self::default();
         };
         let origin = url.origin();
-        let document_origin = origin.ascii_serialization();
+        let document_origin = origin.ascii_serialization().into_owned();
         let mut policy = Self::default();
+        let mut saw_policy_field = false;
         for field in headers.get_all("permissions-policy") {
+            saw_policy_field = true;
             let Ok(dictionary) = sfv::Parser::new(field.as_bytes()).parse::<sfv::Dictionary>()
             else {
                 return Self::deny_all();
@@ -251,6 +269,18 @@ impl PermissionsPolicy {
                     },
                 };
                 policy.add_feature(feature, allowlist);
+            }
+        }
+        if saw_policy_field {
+            // A present Permissions-Policy header uses each feature's default
+            // allowlist (`self`) for features it does not mention.
+            for feature in PERMISSION_POLICY_FEATURES {
+                if !policy.features.iter().any(|entry| entry.feature == *feature) {
+                    policy.features.push(FeatureAllowlist {
+                        feature: (*feature).to_owned(),
+                        allowlist: PolicyAllowlist::Origins(vec![document_origin.clone()]),
+                    });
+                }
             }
         }
         policy
@@ -324,7 +354,11 @@ impl PermissionsPolicy {
                 } else if !any {
                     allowlist = PolicyAllowlist::Origins(vec![child.clone()]);
                 }
-                declared.push((feature, allowlist));
+                if let Some(existing) = declared.iter_mut().find(|(name, _)| *name == feature) {
+                    existing.1 = existing.1.intersect(&allowlist);
+                } else {
+                    declared.push((feature, allowlist));
+                }
             }
         }
         let mut result = Self::default();
@@ -608,7 +642,11 @@ mod permissions_policy_tests {
         assert!(policy.allows("camera", &origin("https://parent.example/")));
         assert!(policy.allows("camera", &origin("https://child.example/")));
         assert!(!policy.allows("camera", &origin("https://other.example/")));
-        assert!(policy.allows("microphone", &origin("https://other.example/")));
+        // A present header uses the feature default allowlist (`self`) when a
+        // feature is omitted.
+        assert!(policy.allows("microphone", &origin("https://parent.example")));
+        assert!(!policy.allows("microphone", &origin("https://other.example/")));
+        assert!(!policy.allows("unknown-feature", &origin("https://parent.example")));
 
         headers.insert("permissions-policy", "camera=( ".parse().unwrap());
         let malformed = PermissionsPolicy::from_headers(Some(&headers), &url);
@@ -722,6 +760,70 @@ mod permissions_policy_tests {
         );
         assert!(policy.allows("geolocation", &child));
         assert!(!policy.allows("geolocation", &origin("https://evil.example.com")));
+    }
+
+    #[test]
+    fn absent_header_keeps_delegation_default_and_unknown_features_are_denied() {
+        let url = ServoUrl::parse("https://parent.example/page").unwrap();
+        let no_header = PermissionsPolicy::from_headers(None, &url);
+        assert!(no_header.allows("geolocation", &origin("https://other.example")));
+        assert!(!no_header.allows("unknown-feature", &origin("https://parent.example")));
+
+        let mut headers = HeaderMap::new();
+        headers.insert("permissions-policy", "geolocation=()".parse().unwrap());
+        let present_header = PermissionsPolicy::from_headers(Some(&headers), &url);
+        assert!(!present_header.allows("geolocation", &origin("https://parent.example")));
+        assert!(present_header.allows("camera", &origin("https://parent.example")));
+        assert!(!present_header.allows("camera", &origin("https://other.example")));
+    }
+
+    #[test]
+    fn missing_serialized_permissions_policy_fails_closed() {
+        let mut value = serde_json::to_value(PolicyContainer::default()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("permissions_policy");
+        let container: PolicyContainer = serde_json::from_value(value).unwrap();
+        assert!(!container
+            .permissions_policy
+            .allows("geolocation", &origin("https://parent.example")));
+    }
+
+    #[test]
+    fn duplicate_iframe_allow_declarations_intersect() {
+        let parent = origin("https://parent.example");
+        let child = origin("https://child.example");
+        let policy = PermissionsPolicy::default().apply_iframe_allow(
+            Some("geolocation *; geolocation 'none'"),
+            &parent,
+            &child,
+        );
+        assert!(!policy.allows("geolocation", &child));
+
+        let policy = PermissionsPolicy::default().apply_iframe_allow(
+            Some("geolocation *; geolocation https://child.example"),
+            &parent,
+            &child,
+        );
+        assert!(policy.allows("geolocation", &child));
+        assert!(!policy.allows("geolocation", &origin("https://other.example")));
+    }
+
+    #[test]
+    fn duplicate_header_fields_intersect_and_deny_feature_is_narrow() {
+        let url = ServoUrl::parse("https://parent.example/").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append("permissions-policy", "geolocation=*".parse().unwrap());
+        headers.append("permissions-policy", "geolocation=()".parse().unwrap());
+        let policy = PermissionsPolicy::from_headers(Some(&headers), &url);
+        assert!(!policy.allows("geolocation", &origin("https://parent.example")));
+        assert!(policy.allows("camera", &origin("https://parent.example")));
+
+        let mut policy = PermissionsPolicy::default();
+        policy.deny_feature("fullscreen");
+        assert!(!policy.allows("fullscreen", &origin("https://parent.example")));
+        assert!(policy.allows("camera", &origin("https://other.example")));
     }
 
     #[test]

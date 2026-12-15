@@ -749,7 +749,7 @@ pub struct NavigationResponse {
     pub origin_sandboxed: bool,
     #[serde(default)]
     pub capture_policy: CapturePolicy,
-    #[serde(default)]
+    #[serde(default = "policy_container::PermissionsPolicy::deny_all")]
     pub permissions_policy: policy_container::PermissionsPolicy,
 }
 

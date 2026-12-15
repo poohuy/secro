@@ -2576,26 +2576,50 @@ where
         }
     }
 
-    /// Whether the pipeline's own Permissions-Policy (inherited iframe allow
-    /// intersection and response header) allows `feature` for its origin.
+    /// Browser-side effective Permissions-Policy for a pipeline.
+    ///
+    /// Nested documents must have an inherited policy container; a missing one
+    /// fails closed. The policy is intersected with the response policy and every
+    /// active ancestor's response/inherited policy so a renderer cannot enlarge a
+    /// parent restriction.
+    fn permissions_policy_for_pipeline(
+        &self,
+        pipeline_id: PipelineId,
+    ) -> Option<net_traits::policy_container::PermissionsPolicy> {
+        let pipeline = self.pipelines.get(&pipeline_id)?;
+        let mut policy = pipeline.service_worker_document.permissions_policy.clone();
+        let inherited = pipeline.load_data.policy_container.as_ref();
+        if let Some(policy_container) = inherited {
+            policy = policy.intersect(&policy_container.permissions_policy);
+        } else if pipeline.browsing_context_id != pipeline.webview_id {
+            return None;
+        }
+        let mut visited = FxHashSet::default();
+        let mut current_context = pipeline.browsing_context_id;
+        while visited.insert(current_context) {
+            let context = self.browsing_contexts.get(&current_context)?;
+            let Some(parent_pipeline_id) = context.parent_pipeline_id else {
+                break;
+            };
+            let parent = self.pipelines.get(&parent_pipeline_id)?;
+            policy = policy.intersect(&parent.service_worker_document.permissions_policy);
+            if let Some(policy_container) = &parent.load_data.policy_container {
+                policy = policy.intersect(&policy_container.permissions_policy);
+            }
+            current_context = parent.browsing_context_id;
+        }
+        Some(policy)
+    }
+
+    /// Whether the pipeline's effective Permissions-Policy allows `feature`.
     fn pipeline_allows_feature(&self, pipeline_id: PipelineId, feature: &str) -> bool {
-        let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
-            return false;
-        };
         let Some(origin) = self.committed_document_origin(pipeline_id) else {
             return false;
         };
-        let inherited_allows = pipeline
-            .load_data
-            .policy_container
-            .as_ref()
-            .map(|policy| policy.permissions_policy.allows(feature, &origin))
-            .unwrap_or(true);
-        inherited_allows
-            && pipeline
-                .service_worker_document
-                .permissions_policy
-                .allows(feature, &origin)
+        let Some(policy) = self.permissions_policy_for_pipeline(pipeline_id) else {
+            return false;
+        };
+        policy.allows(feature, &origin)
     }
 
     fn foreground_document_origin(&self, id: WebViewId, pipeline: PipelineId) -> Option<String> {
@@ -2617,6 +2641,7 @@ where
         let origin = self.committed_document_origin(source)?;
         if !pref!(dom_notification_enabled)
             || !view.can_prompt_user()
+            || view.focused_browsing_context_id != id
             || !origin.is_tuple()
             || !origin.is_potentially_trustworthy()
         {
@@ -3913,6 +3938,10 @@ where
                         let _ = threads.estimate(area, reply);
                     },
                     StorageRequest::Persist(_, reply) => {
+                        if !self.pipeline_allows_feature(source_pipeline_id, "persistent-storage") {
+                            let _ = threads.persist(area, false, reply);
+                            return;
+                        }
                         let visible_origin =
                             self.foreground_document_origin(webview_id, source_pipeline_id);
                         let pending = visible_origin.and_then(|name| {
@@ -4189,6 +4218,13 @@ where
             let _ = request.reply.send(SharedWorkerClientMessage::Error);
             return;
         }
+        let Some(permissions_policy) = self.permissions_policy_for_pipeline(pipeline_id) else {
+            self.reject_shared_worker_connection(*request);
+            return;
+        };
+        let mut policy_container = (*request.creation.policy_container).clone();
+        policy_container.permissions_policy = permissions_policy;
+        request.creation.policy_container = Arc::new(policy_container);
         let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
             self.reject_shared_worker_connection(*request);
             return;
@@ -4641,7 +4677,13 @@ where
                     network_worker_token: Some(token),
                     network_document_token: None,
                     preloaded_resources: Default::default(),
-                    policy_container: Default::default(),
+                    policy_container: Arc::new(
+                        net_traits::policy_container::PolicyContainer {
+                            permissions_policy:
+                                net_traits::policy_container::PermissionsPolicy::deny_all(),
+                            ..Default::default()
+                        },
+                    ),
                     origin: net_traits::request::Origin::Origin(key.origin.clone()),
                     is_nested_browsing_context: context != view,
                     insecure_requests_policy:
@@ -4846,6 +4888,13 @@ where
         if let ServiceWorkerAlgorithm::StartRegister(job) = &mut algorithm
             && let Some(scope) = &mut job.scope_things
         {
+            let Some(permissions_policy) = self.permissions_policy_for_pipeline(pipeline_id) else {
+                reject(JobError::SecurityError);
+                return;
+            };
+            let mut policy_container = (*scope.creator_client.policy_container).clone();
+            policy_container.permissions_policy = permissions_policy;
+            scope.creator_client.policy_container = Arc::new(policy_container);
             let pipeline = &self.pipelines[&pipeline_id];
             scope.webview_id = pipeline.webview_id;
             scope.browsing_context_id = pipeline.browsing_context_id;
@@ -7343,9 +7392,11 @@ where
                     }
                     if old_pipeline_id != new_pipeline_id
                         && let Some(view) = self.webviews.get_mut(&browsing_context.webview_id)
-                        && view.focused_browsing_context_id == browsing_context_id
                     {
-                        view.revoke_document_access();
+                        view.cancel_pending_document_permission();
+                        if view.focused_browsing_context_id == browsing_context_id {
+                            view.revoke_document_access();
+                        }
                     }
                     browsing_context.update_current_entry(new_pipeline_id);
                     (
@@ -8077,9 +8128,11 @@ where
                     browsing_context.pipelines.insert(change.new_pipeline_id);
                     if old_pipeline_id != change.new_pipeline_id
                         && let Some(view) = self.webviews.get_mut(&browsing_context.webview_id)
-                        && view.focused_browsing_context_id == change.browsing_context_id
                     {
-                        view.revoke_document_access();
+                        view.cancel_pending_document_permission();
+                        if view.focused_browsing_context_id == change.browsing_context_id {
+                            view.revoke_document_access();
+                        }
                     }
                     browsing_context.update_current_entry(change.new_pipeline_id);
                     (Some(old_pipeline_id), Some(browsing_context.webview_id))
@@ -8723,13 +8776,16 @@ where
         }
         if let Some(pipeline) = self.pipelines.get(&pipeline_id)
             && let Some(view) = self.webviews.get_mut(&pipeline.webview_id)
-            && view.focused_browsing_context_id == pipeline.browsing_context_id
-            && self
-                .browsing_contexts
-                .get(&pipeline.browsing_context_id)
-                .is_some_and(|ctx| ctx.pipeline_id == pipeline_id)
         {
-            view.revoke_document_access();
+            view.cancel_pending_document_permission();
+            if view.focused_browsing_context_id == pipeline.browsing_context_id
+                && self
+                    .browsing_contexts
+                    .get(&pipeline.browsing_context_id)
+                    .is_some_and(|ctx| ctx.pipeline_id == pipeline_id)
+            {
+                view.revoke_document_access();
+            }
         }
         debug!("{}: Closing", pipeline_id);
 

@@ -366,6 +366,12 @@ impl ConstellationWebView {
         self.cancel_foreground_operations();
     }
 
+    pub(crate) fn cancel_pending_document_permission(&mut self) {
+        if let Some(pending) = self.pending_document_permission.take() {
+            pending.store(false, Ordering::Release);
+        }
+    }
+
     pub(crate) fn cancel_foreground_operations(&mut self) {
         self.local_network = Default::default();
         if let Some(pending) = self.pending_document_permission.take() {

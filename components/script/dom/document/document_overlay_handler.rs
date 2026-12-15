@@ -17,7 +17,6 @@ use style::dom::OpaqueNode;
 use stylo_dom::ElementState;
 
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
-use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
@@ -456,31 +455,10 @@ impl DocumentOverlayHandler {
 
     /// <https://html.spec.whatwg.org/multipage/#allowed-to-use>
     pub(crate) fn is_allowed_to_use_fullscreen(&self) -> bool {
-        // Step 1. If document's browsing context is null, then return false.
-        if self.document.browsing_context().is_none() {
-            return false;
-        };
-
-        // Step 2. If document is not fully active, then return false.
-        if !self.document.is_fully_active() {
-            return false;
-        }
-
-        // 3. If the result of running is feature enabled in document for origin on feature,
-        // document, and document's origin is "Enabled", then return true.
-        //
-        // FIXME: Properly check if feature is enabled, for now we do a makeshift attribute check
-        // for iFrames and otherwise assume it always is.
-        if self.document.window().is_top_level() {
-            true
-        } else {
-            self.document
-                .window()
-                .GetFrameElement()
-                .is_some_and(|el| el.has_attribute(&local_name!("allowfullscreen")))
-        }
-
-        // FIXME: Return false.
+        // The policy container already intersects the response header, inherited
+        // parent policy, and iframe allow/allowfullscreen delegation. The document
+        // helper also enforces a browsing context and fully active document.
+        self.document.allowed_to_use_policy_feature("fullscreen")
     }
 
     pub(crate) fn open_dialogs_list_contains(&self, dialog: &HTMLDialogElement) -> bool {
