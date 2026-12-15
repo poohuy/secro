@@ -9,10 +9,18 @@ use crossbeam_channel::{Receiver, Select};
 use log::debug;
 use servo_base::generic_channel::SendError;
 
+use servo_base::id::ScriptEventLoopId;
+
 type ProcessReceiver = Receiver<Result<(), SendError>>;
 
+struct ProcessEntry {
+    process: Process,
+    receiver: ProcessReceiver,
+    event_loop_id: Option<ScriptEventLoopId>,
+}
+
 pub(crate) struct ProcessManager {
-    processes: Vec<(Process, ProcessReceiver)>,
+    processes: Vec<ProcessEntry>,
 }
 
 impl ProcessManager {
@@ -21,29 +29,87 @@ impl ProcessManager {
     }
 
     pub fn add(&mut self, receiver: ProcessReceiver, process: Process) {
+        self.add_with_event_loop(None, receiver, process);
+    }
+
+    pub fn add_event_loop(
+        &mut self,
+        event_loop_id: ScriptEventLoopId,
+        receiver: ProcessReceiver,
+        process: Process,
+    ) {
+        self.add_with_event_loop(Some(event_loop_id), receiver, process);
+    }
+
+    fn add_with_event_loop(
+        &mut self,
+        event_loop_id: Option<ScriptEventLoopId>,
+        receiver: ProcessReceiver,
+        process: Process,
+    ) {
         debug!("Adding process pid={}", process.pid());
-        self.processes.push((process, receiver));
+        self.processes.push(ProcessEntry {
+            process,
+            receiver,
+            event_loop_id,
+        });
     }
 
     pub fn register<'a>(&'a self, select: &mut Select<'a>) {
-        for (_, receiver) in &self.processes {
-            select.recv(receiver);
+        for entry in &self.processes {
+            select.recv(&entry.receiver);
         }
     }
 
     pub fn receiver_at(&self, index: usize) -> &ProcessReceiver {
-        let (_, receiver) = &self.processes[index];
-        receiver
+        &self.processes[index].receiver
+    }
+
+    /// Kill the content process hosting the given script event loop, if any.
+    pub fn kill_event_loop(&mut self, event_loop_id: ScriptEventLoopId) -> bool {
+        let Some(entry) = self
+            .processes
+            .iter_mut()
+            .find(|entry| entry.event_loop_id == Some(event_loop_id))
+        else {
+            return false;
+        };
+        entry.process.kill();
+        entry.event_loop_id = None;
+        true
     }
 
     #[servo_tracing::instrument(skip_all)]
     pub fn remove(&mut self, index: usize) {
-        let (process, _) = self.processes.swap_remove(index);
-        self.reap(process);
+        let entry = self.processes.swap_remove(index);
+        self.reap(entry.process);
     }
 
     pub(crate) fn reap(&self, process: Process) {
         debug!("Removing process pid={}", process.pid());
         drop(process);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    #[test]
+    fn kill_event_loop_targets_only_the_mapped_process() {
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        drop(sender);
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let process = Process::spawn(&mut command).expect("spawn test process");
+        let id = ScriptEventLoopId::new();
+        let other_id = ScriptEventLoopId::new();
+        let mut manager = ProcessManager::new();
+        manager.add_event_loop(id, receiver, process);
+        assert!(!manager.kill_event_loop(other_id));
+        assert!(manager.kill_event_loop(id));
+        assert!(!manager.kill_event_loop(id));
     }
 }

@@ -393,18 +393,105 @@ impl ScriptSource {
         owner: Option<(WebViewId, ScriptEventLoopId, Option<&DocumentStorageKey>)>,
         msg: &ScriptToConstellationMessage,
     ) -> bool {
+        use ScriptToConstellationMessage as Msg;
         match self {
             Self::EventLoop(id, namespace) => {
                 owner.is_some_and(|(webview, event_loop, _)| webview == view && event_loop == *id)
                     && match msg {
-                        ScriptToConstellationMessage::ScriptNewIFrame(load) => {
+                        Msg::ScriptNewIFrame(load) => {
                             load.info.new_pipeline_id.namespace_id == *namespace
                                 && load.info.browsing_context_id.namespace_id == *namespace
                         },
-                        ScriptToConstellationMessage::ScriptLoadedURLInIFrame(load) => {
+                        Msg::ScriptLoadedURLInIFrame(load) => {
                             load.info.new_pipeline_id.namespace_id == *namespace
                         },
-                        _ => true,
+                        // Service-worker-only forwarding is sent through the worker
+                        // script source, never through a document event loop.
+                        Msg::ForwardDOMMessage(..) => false,
+                        // Every other message currently has a legitimate event-loop
+                        // sender. Keep this match exhaustive so new variants fail
+                        // closed until explicitly classified.
+                        Msg::ConnectSharedWorker(..)
+                        | Msg::ServiceWorkerStateUpdateDone(..)
+                        | Msg::ServiceWorkerAlgorithm(..)
+                        | Msg::CompleteMessagePortTransfer(..)
+                        | Msg::NewMessagePort(..)
+                        | Msg::NewMessagePortRouter(..)
+                        | Msg::RemoveMessagePortRouter(..)
+                        | Msg::PostPortMessage(..)
+                        | Msg::DiscardPortTransfers(..)
+                        | Msg::EnablePortQueue(..)
+                        | Msg::TakePortMessage(..)
+                        | Msg::MessagePortShipped(..)
+                        | Msg::EntanglePorts(..)
+                        | Msg::DisentanglePorts(..)
+                        | Msg::NewBroadcastChannelRouter(..)
+                        | Msg::RemoveBroadcastChannelRouter(..)
+                        | Msg::NewBroadcastChannelNameInRouter(..)
+                        | Msg::RemoveBroadcastChannelNameInRouter(..)
+                        | Msg::ScheduleBroadcast(..)
+                        | Msg::RegisterInterest(..)
+                        | Msg::UnregisterInterest(..)
+                        | Msg::Storage(..)
+                        | Msg::RegistrationCookieSubscriptions(..)
+                        | Msg::OpenCookieStore(..)
+                        | Msg::DocumentCookie(..)
+                        | Msg::WebStorage(..)
+                        | Msg::BroadcastStorageEvent(..)
+                        | Msg::ChangeRunningAnimationsState(..)
+                        | Msg::RegisterWorkerAnimationFrameProvider(..)
+                        | Msg::UnregisterWorkerAnimationFrameProvider(..)
+                        | Msg::ChangeWorkerAnimationFrameProviderState(..)
+                        | Msg::CreateCanvasPaintThread(..)
+                        | Msg::FocusAncestorBrowsingContextsForFocusingSteps(..)
+                        | Msg::FocusRemoteBrowsingContext(..)
+                        | Msg::GetTopForBrowsingContext(..)
+                        | Msg::GetBrowsingContextInfo(..)
+                        | Msg::GetChildBrowsingContextCount(..)
+                        | Msg::GetChildBrowsingContextId(..)
+                        | Msg::IsCurrentlyFullyActive(..)
+                        | Msg::GetDocumentOriginDetails(..)
+                        | Msg::LoadFinished { .. }
+                        | Msg::LoadUrl(..)
+                        | Msg::AbortLoadUrl
+                        | Msg::PostMessage { .. }
+                        | Msg::NavigatedToFragment(..)
+                        | Msg::TraverseHistory(..)
+                        | Msg::PushHistoryState(..)
+                        | Msg::ReplaceHistoryState(..)
+                        | Msg::JointSessionHistoryLength(..)
+                        | Msg::RemoveIFrame(..)
+                        | Msg::CreateAuxiliaryWebView(..)
+                        | Msg::ActivateDocument
+                        | Msg::ApproveCertificate(..)
+                        | Msg::StartNavigationFetch(..)
+                        | Msg::DocumentCreated(..)
+                        | Msg::LogEntry(..)
+                        | Msg::DiscardDocument
+                        | Msg::DiscardTopLevelBrowsingContext
+                        | Msg::PipelineExited
+                        | Msg::MediaSessionEvent(..)
+                        | Msg::TitleChanged(..)
+                        | Msg::FaviconChanged(..)
+                        | Msg::UpdateCursor(..)
+                        | Msg::IFrameSizes(..)
+                        | Msg::ReportMemory(..)
+                        | Msg::FinishJavaScriptEvaluation(..)
+                        | Msg::ForwardKeyboardScroll(..)
+                        | Msg::RespondToScreenshotReadinessRequest(..)
+                        | Msg::TriggerGarbageCollection(..)
+                        | Msg::AcquireWakeLock(..)
+                        | Msg::ReleaseWakeLock(..)
+                        | Msg::AddTupleToUpgradeInsecureNavigationsSet(..)
+                        | Msg::RequestClipboardText(..)
+                        | Msg::RequestMediaCapture(..)
+                        | Msg::RequestNotificationPermission(..)
+                        | Msg::RequestGeolocationPermission(..)
+                        | Msg::RequestWakeLockPermission(..)
+                        | Msg::EditClipboard(..)
+                        | Msg::RequestFilePicker(..) => true,
+                        #[cfg(feature = "webgpu")]
+                        Msg::RequestAdapter(..) | Msg::GetWebGPUChan(..) => true,
                     }
             },
             Self::Worker(bound_view, bound_pipeline, key, cookie_context) => {
@@ -415,7 +502,6 @@ impl ScriptSource {
                 {
                     return false;
                 }
-                use ScriptToConstellationMessage as Msg;
                 let document_bound_access =
                     owner.is_none_or(|(_, _, partition)| partition.is_some());
                 match msg {
@@ -466,7 +552,7 @@ fn script_channels_are_bound_to_their_owner_and_role() {
         .origin();
     let partition = Arc::new(DocumentStorageKey {
         top_level_site: Site::from_origin(&origin),
-        origin,
+        origin: origin.clone(),
         cross_site: false,
         is_private: false,
     });
@@ -523,6 +609,23 @@ fn script_channels_are_bound_to_their_owner_and_role() {
     });
     assert!(!sender.accepts(other_view, pipeline, owner, &msg));
     assert!(!worker.accepts(other_view, pipeline, owner, &canvas));
+
+    let dom_message = servo_constellation_traits::DOMMessage {
+        target: ServiceWorkerId {
+            namespace_id: TEST_PIPELINE_ID.namespace_id,
+            index: servo_base::id::Index::new(1).expect("nonzero test index"),
+        },
+        source: None,
+        origin,
+        pipeline_id: pipeline,
+        data: Default::default(),
+    };
+    let forwarded = ScriptToConstellationMessage::ForwardDOMMessage(
+        dom_message,
+        ServoUrl::parse("https://example.org/sw.js").expect("valid test URL"),
+    );
+    assert!(!sender.accepts(view, pipeline, owner, &forwarded));
+    assert!(worker.accepts(view, pipeline, owner, &forwarded));
 }
 
 type ServiceWorkerManagerEvent = (
@@ -2001,10 +2104,22 @@ where
     }
 
     #[servo_tracing::instrument(skip_all)]
-    fn handle_request_from_background_hang_monitor(&self, message: HangAlert) {
-        // TODO: In case of a permanent hang being reported, add a "kill script" workflow,
-        // via the embedder?
+    fn handle_request_from_background_hang_monitor(&mut self, message: HangAlert) {
         warn!("Component hang alert: {:?}", message);
+        if let HangAlert::Permanent(component_id, _, _) = message {
+            #[cfg(feature = "multiprocess")]
+            let event_loop_id = component_id.0;
+            #[cfg(feature = "multiprocess")]
+            if self.process_manager.kill_event_loop(event_loop_id) {
+                self.handle_panic(
+                    Some(event_loop_id),
+                    "Content process hung and was terminated".to_owned(),
+                    None,
+                );
+            }
+            #[cfg(not(feature = "multiprocess"))]
+            let _ = component_id;
+        }
     }
 
     fn handle_request_from_service_worker_manager(

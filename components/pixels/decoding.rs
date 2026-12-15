@@ -18,6 +18,37 @@ use crate::{
     rgba8_premultiply_inplace,
 };
 
+/// Maximum width or height accepted for a decoded raster image.
+const MAX_IMAGE_DIMENSION: u32 = 16_384;
+
+/// Maximum pixel count accepted for a decoded raster image (128 MiB RGBA).
+const MAX_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
+
+/// Maximum decoder allocation budget per image (including animation frames).
+const MAX_IMAGE_ALLOC_BYTES: u64 = MAX_IMAGE_PIXELS * 4;
+
+fn image_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
+    limits
+}
+
+fn raster_dimensions_allowed(width: u32, height: u32) -> bool {
+    width > 0 &&
+        height > 0 &&
+        width <= MAX_IMAGE_DIMENSION &&
+        height <= MAX_IMAGE_DIMENSION &&
+        u64::from(width).saturating_mul(u64::from(height)) <= MAX_IMAGE_PIXELS
+}
+
+fn dimension_limit_error() -> image::ImageError {
+    image::ImageError::Limits(image::error::LimitError::from_kind(
+        image::error::LimitErrorKind::DimensionError,
+    ))
+}
+
 /// Image formats supported by Servo
 #[derive(Debug)]
 pub enum ImageFormat {
@@ -228,12 +259,14 @@ pub(crate) trait ServoImageDecoder<'a>: Sized + std::fmt::Debug {
 }
 
 fn checked_decoder<D: ImageDecoder>(mut decoder: D) -> ImageResult<D> {
-    let limits = Limits::default();
+    let mut limits = image_limits();
     let (width, height) = decoder.dimensions();
+    if !raster_dimensions_allowed(width, height) {
+        return Err(dimension_limit_error());
+    }
+    limits.check_dimensions(width, height)?;
     let rgba_bytes = (u64::from(width) * u64::from(height)).saturating_mul(4);
-    limits
-        .clone()
-        .reserve(rgba_bytes.max(decoder.total_bytes()))?;
+    limits.reserve(rgba_bytes.max(decoder.total_bytes()))?;
     decoder.set_limits(limits)?;
     Ok(decoder)
 }
@@ -246,7 +279,7 @@ impl<'a> ServoImageDecoder<'a> for DefaultImageDecoder<'a> {
         // For example, cursor icons have smaller size limit
         let decoder = match format {
             ImageFormat::Png => {
-                let limits = Limits::default();
+                let limits = image_limits();
                 let png_decoder = checked_decoder(png::PngDecoder::with_limits(reader, limits)?)?;
                 if png_decoder.is_apng()? {
                     let decoder = png_decoder.apng()?;
@@ -359,7 +392,7 @@ where
         cors_status,
         loop_count,
         animated_image_decoder.into_frames(),
-        Limits::default(),
+        image_limits(),
     )
 }
 
@@ -379,11 +412,10 @@ fn collect_animation(
         let (width, height) = decoded.buffer().dimensions();
         // These codecs return complete, composited canvases. WebRender uses the
         // same descriptor dimensions for every frame in the shared buffer.
-        if width == 0
-            || height == 0
-            || decoded.left() != 0
-            || decoded.top() != 0
-            || canvas.is_some_and(|size| size != (width, height))
+        if !raster_dimensions_allowed(width, height) ||
+            decoded.left() != 0 ||
+            decoded.top() != 0 ||
+            canvas.is_some_and(|size| size != (width, height))
         {
             return None;
         }
@@ -509,6 +541,20 @@ mod tests {
             );
             assert_eq!(result.is_some(), expected);
         }
+    }
+
+    #[test]
+    fn image_dimensions_and_alloc_budget_are_bounded() {
+        assert!(raster_dimensions_allowed(1, 1));
+        assert!(raster_dimensions_allowed(MAX_IMAGE_DIMENSION, 1));
+        assert!(!raster_dimensions_allowed(0, 1));
+        assert!(!raster_dimensions_allowed(MAX_IMAGE_DIMENSION + 1, 1));
+        assert!(!raster_dimensions_allowed(1, MAX_IMAGE_DIMENSION + 1));
+        let limits = image_limits();
+        assert_eq!(limits.max_image_width, Some(MAX_IMAGE_DIMENSION));
+        assert_eq!(limits.max_image_height, Some(MAX_IMAGE_DIMENSION));
+        assert_eq!(limits.max_alloc, Some(MAX_IMAGE_ALLOC_BYTES));
+        assert!(MAX_IMAGE_ALLOC_BYTES <= 256 * 1024 * 1024);
     }
 
     #[test]

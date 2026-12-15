@@ -189,7 +189,7 @@ impl EventLoop {
         let crossbeam_receiver = lifeline_receiver.route_preserving_errors();
         constellation
             .process_manager
-            .add(crossbeam_receiver, process);
+            .add_event_loop(id, crossbeam_receiver, process);
 
         Ok(Self {
             script_chan,

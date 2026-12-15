@@ -28,23 +28,19 @@ use crate::subtlecrypto::{
 };
 use crate::traits::Equivalence;
 
+#[derive(Clone, Copy)]
 pub(crate) enum RsaAlgorithm {
     RsassaPkcs1v1_5,
     RsaPss,
     RsaOaep,
 }
 
-/// <https://w3c.github.io/webcrypto/#rsassa-pkcs1-operations-generate-key>
-/// <https://w3c.github.io/webcrypto/#rsa-pss-operations-generate-key>
-/// <https://w3c.github.io/webcrypto/#rsa-oaep-operations-generate-key>
-pub(crate) fn generate_key<D: Equivalence>(
-    cx: &mut JSContext,
-    global: &D::GlobalScope,
+/// Validate RSA key generation usages and key parameters off the script thread.
+pub(crate) fn validate_generate_key(
     rsa_algorithm: RsaAlgorithm,
     normalized_algorithm: &RsaHashedKeyGenParams,
-    extractable: bool,
-    usages: Vec<KeyUsage>,
-) -> Result<RootedTraceableBox<CryptoKeyPair<D>>, Error> {
+    usages: &[KeyUsage],
+) -> Result<(), Error> {
     match rsa_algorithm {
         RsaAlgorithm::RsassaPkcs1v1_5 | RsaAlgorithm::RsaPss => {
             // Step 1. If usages contains an entry which is not "sign" or "verify", then throw a
@@ -65,8 +61,17 @@ pub(crate) fn generate_key<D: Equivalence>(
 
     // Step 2. Perform the validate RSA key generation parameters algorithm with
     // normalizedAlgorithm.
-    normalized_algorithm.validate_parameters()?;
+    normalized_algorithm.validate_parameters()
+}
 
+pub(crate) struct RsaKeyMaterial {
+    pub(crate) private_key: PrivateKey,
+}
+
+/// Generate the expensive RSA private key material off the script thread.
+pub(crate) fn generate_key_material(
+    normalized_algorithm: &RsaHashedKeyGenParams,
+) -> Result<RsaKeyMaterial, Error> {
     // Step 3. Generate an RSA key pair, as defined in [RFC3447], with RSA modulus length equal to
     // the modulusLength attribute of normalizedAlgorithm and RSA public exponent equal to the
     // publicExponent attribute of normalizedAlgorithm.
@@ -76,6 +81,19 @@ pub(crate) fn generate_key<D: Equivalence>(
     let public_exponent = BoxedUint::from_be_slice_vartime(&normalized_algorithm.public_exponent);
     let private_key = PrivateKey::new_with_exp(&mut rng, modulus_length, public_exponent)
         .map_err(|_| Error::Operation(Some("Failed to generate RSA private key".into())))?;
+    Ok(RsaKeyMaterial { private_key })
+}
+
+/// Wrap pre-generated RSA key material in `CryptoKey` DOM objects on the script thread.
+pub(crate) fn finish_generate_key<D: Equivalence>(
+    cx: &mut JSContext,
+    global: &D::GlobalScope,
+    rsa_algorithm: RsaAlgorithm,
+    normalized_algorithm: &RsaHashedKeyGenParams,
+    extractable: bool,
+    usages: Vec<KeyUsage>,
+    private_key: PrivateKey,
+) -> Result<RootedTraceableBox<CryptoKeyPair<D>>, Error> {
     let public_key = private_key.to_public_key();
 
     // Step 5. Let algorithm be a new RsaHashedKeyAlgorithm dictionary.
@@ -162,6 +180,30 @@ pub(crate) fn generate_key<D: Equivalence>(
 
     // Step 23. Return result.
     Ok(result)
+}
+
+/// <https://w3c.github.io/webcrypto/#rsassa-pkcs1-operations-generate-key>
+/// <https://w3c.github.io/webcrypto/#rsa-pss-operations-generate-key>
+/// <https://w3c.github.io/webcrypto/#rsa-oaep-operations-generate-key>
+pub(crate) fn generate_key<D: Equivalence>(
+    cx: &mut JSContext,
+    global: &D::GlobalScope,
+    rsa_algorithm: RsaAlgorithm,
+    normalized_algorithm: &RsaHashedKeyGenParams,
+    extractable: bool,
+    usages: Vec<KeyUsage>,
+) -> Result<RootedTraceableBox<CryptoKeyPair<D>>, Error> {
+    validate_generate_key(rsa_algorithm, normalized_algorithm, &usages)?;
+    let material = generate_key_material(normalized_algorithm)?;
+    finish_generate_key(
+        cx,
+        global,
+        rsa_algorithm,
+        normalized_algorithm,
+        extractable,
+        usages,
+        material.private_key,
+    )
 }
 
 /// <https://w3c.github.io/webcrypto/#rsassa-pkcs1-operations-import-key>

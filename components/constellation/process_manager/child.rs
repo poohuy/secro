@@ -118,6 +118,30 @@ impl Process {
         #[cfg(not(unix))]
         return child.id();
     }
+
+    /// Forcibly terminate the content process, for example after a permanent hang.
+    pub(crate) fn kill(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Some(child) = self.child.as_ref() {
+                use nix::errno::Errno;
+                use nix::sys::signal::{Signal, kill};
+                if let Err(error) = kill(*child, Signal::SIGKILL) &&
+                    error != Errno::ESRCH
+                {
+                    log::warn!("Failed to kill hung content process pid={}: {error}", self.pid());
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Some(child) = self.child.as_mut() &&
+                let Err(error) = child.kill()
+            {
+                log::warn!("Failed to kill hung content process pid={}: {error}", self.pid());
+            }
+        }
+    }
 }
 
 impl Drop for Process {

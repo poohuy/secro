@@ -150,6 +150,21 @@ impl CryptoKeyData {
         &self.handle
     }
 
+    /// Conservative upper-bound estimate of the memory retained by this key
+    /// while a WebCrypto operation is queued or running.
+    pub(crate) fn heap_weight(&self) -> usize {
+        const FIXED_KEY_WEIGHT: usize = 4096;
+        let variable_bytes = match &self.handle {
+            Handle::HmacKey(bytes) |
+            Handle::HkdfSecret(bytes) |
+            Handle::Pbkdf2Password(bytes) |
+            Handle::KmacKey(bytes) |
+            Handle::Argon2Password(bytes) => bytes.len(),
+            _ => 0,
+        };
+        FIXED_KEY_WEIGHT.saturating_add(variable_bytes)
+    }
+
     /// Ensure that the [[type]] internal slot of key is same as `expected`. If the [[type]]
     /// internal slot of key is not same as `expected`, then throw an InvalidAccessError.
     pub(crate) fn ensure_type(&self, expected: KeyType) -> ErrorResult {

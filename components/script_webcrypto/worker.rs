@@ -9,31 +9,55 @@
 //! operation on the script thread blocks unrelated tasks, so eligible work is
 //! submitted here and the completion is posted back to the script thread.
 //!
-//! The pool is shared by every realm in the process. Its queue is bounded; when
-//! the queue is full or rejects a job, [`submit`] hands the job back to the
-//! caller so the caller can fall back to running it on the script thread. Some
-//! operations (notably key generation) still run on the script thread directly.
+//! The pool is shared by every realm in the process. Queued, running, and
+//! settling jobs all charge one bounded reservation budget. When the budget is
+//! exhausted or a worker thread cannot be started, [`submit`] rejects the job
+//! and drops it; callers must fail the operation asynchronously instead of
+//! running it on the script thread.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-/// The maximum number of jobs waiting for a worker. Running jobs are not
-/// counted, so at most `MAX_QUEUED_JOBS + workers` jobs exist at once.
-const MAX_QUEUED_JOBS: usize = 64;
+/// The maximum number of outstanding jobs, including queued, running, and jobs
+/// waiting for their settlement task to run.
+const MAX_OUTSTANDING_JOBS: usize = 64;
 
-/// Upper bound on the input bytes retained by queued jobs. A job whose weight
-/// exceeds this budget is rejected; running jobs are not counted. Callers fall
-/// back to the script thread when the queue rejects a job.
-const MAX_QUEUED_JOB_BYTES: usize = 32 * 1024 * 1024;
+/// Upper bound on the total weighted cost retained by outstanding jobs. The
+/// weight includes input buffers, key data, and estimated CPU/memory work.
+/// Jobs whose weight exceeds this budget are rejected.
+pub(crate) const MAX_JOB_BYTES: usize = 32 * 1024 * 1024;
 
 /// A unit of work that runs on a WebCrypto worker thread.
-pub(crate) type Job = Box<dyn FnOnce() + Send + 'static>;
+///
+/// The [`JobPermit`] keeps the reservation charged until the caller drops it
+/// after settling the operation. A settlement task should capture the permit so
+/// completed results cannot bypass the outstanding-job budget.
+pub(crate) type Job = Box<dyn FnOnce(JobPermit) + Send + 'static>;
+
+/// Reservation token for one queued or running WebCrypto job.
+pub(crate) struct JobPermit {
+    pool: Arc<WorkerPool>,
+    weight: usize,
+}
+
+impl Drop for JobPermit {
+    fn drop(&mut self) {
+        let mut state = self
+            .pool
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.outstanding_jobs = state.outstanding_jobs.saturating_sub(1);
+        state.outstanding_bytes = state.outstanding_bytes.saturating_sub(self.weight);
+    }
+}
 
 #[derive(Default)]
 struct QueueState {
     queue: VecDeque<(Job, usize)>,
-    queued_bytes: usize,
+    outstanding_jobs: usize,
+    outstanding_bytes: usize,
 }
 
 struct WorkerPool {
@@ -78,28 +102,30 @@ fn pool() -> Option<Arc<WorkerPool>> {
 
 /// Submit a job to the WebCrypto worker pool.
 ///
-/// Returns `Ok(())` if the job was queued for a worker. If the pool is not
-/// available, `weight` exceeds the queued-input budget, or the bounded queue
-/// (job count or queued-input bytes) is full, the job is returned to the
-/// caller, which can then run it on the current thread.
-pub(crate) fn submit(job: Job, weight: usize) -> Result<(), Job> {
-    if weight > MAX_QUEUED_JOB_BYTES {
-        return Err(job);
+/// Returns `Ok(())` if the job was accepted and charged against the bounded
+/// outstanding-job budget. If the pool is not available, the job is already
+/// over budget, or the bounded queue is full, the job is dropped and `Err(())`
+/// is returned. Callers must reject the associated operation rather than
+/// running it inline on the script thread.
+pub(crate) fn submit(job: Job, weight: usize) -> Result<(), ()> {
+    if weight > MAX_JOB_BYTES {
+        return Err(());
     }
     let Some(pool) = pool() else {
-        return Err(job);
+        return Err(());
     };
 
     let mut state = pool
         .queue
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if state.queue.len() >= MAX_QUEUED_JOBS ||
-        state.queued_bytes.saturating_add(weight) > MAX_QUEUED_JOB_BYTES
+    if state.outstanding_jobs >= MAX_OUTSTANDING_JOBS ||
+        state.outstanding_bytes.saturating_add(weight) > MAX_JOB_BYTES
     {
-        return Err(job);
+        return Err(());
     }
-    state.queued_bytes = state.queued_bytes.saturating_add(weight);
+    state.outstanding_jobs += 1;
+    state.outstanding_bytes = state.outstanding_bytes.saturating_add(weight);
     state.queue.push_back((job, weight));
     drop(state);
     pool.available.notify_one();
@@ -108,15 +134,14 @@ pub(crate) fn submit(job: Job, weight: usize) -> Result<(), Job> {
 
 fn worker_loop(pool: Arc<WorkerPool>) {
     loop {
-        let job = {
+        let (job, weight) = {
             let mut state = pool
                 .queue
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             loop {
-                if let Some((job, weight)) = state.queue.pop_front() {
-                    state.queued_bytes = state.queued_bytes.saturating_sub(weight);
-                    break job;
+                if let Some(entry) = state.queue.pop_front() {
+                    break entry;
                 }
                 state = pool
                     .available
@@ -125,23 +150,60 @@ fn worker_loop(pool: Arc<WorkerPool>) {
             }
         };
 
+        let permit = JobPermit {
+            pool: pool.clone(),
+            weight,
+        };
         // Keep the worker alive even if one operation panics. The task that
-        // submitted the job is responsible for settling its promise.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        // submitted the job is responsible for settling its promise. If the
+        // job panics before moving the permit into its settlement task, the
+        // permit is dropped during unwinding and releases its reservation.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || job(permit)));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
+        let guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        wait_for_pool_idle();
+        guard
+    }
+
+    fn wait_for_pool_idle() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let idle = pool().is_none_or(|pool| {
+                let state = pool
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.outstanding_jobs == 0 && state.queue.is_empty()
+            });
+            if idle {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("WebCrypto worker pool did not become idle");
+    }
 
     #[test]
     fn job_runs_on_a_worker() {
+        let _guard = lock_tests();
         let (sender, receiver) = mpsc::channel();
         if submit(
-            Box::new(move || {
+            Box::new(move |_permit| {
                 sender
                     .send(std::thread::current().name().map(str::to_owned))
                     .unwrap();
@@ -150,50 +212,120 @@ mod tests {
         )
         .is_err()
         {
-            // A platform without worker threads falls back to the script thread.
+            // A platform without worker threads rejects the job.
             return;
         }
         let name = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(name.is_some_and(|name| name.starts_with("servo-webcrypto-")));
+        wait_for_pool_idle();
     }
 
     #[test]
-    fn rejected_job_is_returned_to_caller() {
+    fn oversized_job_is_rejected_without_running() {
+        let _guard = lock_tests();
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_for_job = ran.clone();
+        let job: Job = Box::new(move |_permit| {
+            ran_for_job.store(true, Ordering::SeqCst);
+        });
+        assert!(submit(job, MAX_JOB_BYTES + 1).is_err());
+        assert!(!ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn saturated_weight_is_rejected() {
+        let _guard = lock_tests();
+        assert!(submit(Box::new(|_permit| {}), usize::MAX).is_err());
+    }
+
+    #[test]
+    fn full_queue_rejects_job_without_running_it() {
+        let _guard = lock_tests();
         // Fill the queue while workers are busy so a submission is rejected.
         // The test releases the workers before returning.
         let (gate_sender, gate_receiver) = mpsc::channel::<()>();
         let gate_receiver = Arc::new(Mutex::new(gate_receiver));
         let mut submitted = 0;
-        for _ in 0..MAX_QUEUED_JOBS + 16 {
+        for _ in 0..MAX_OUTSTANDING_JOBS + 16 {
             let gate_receiver = gate_receiver.clone();
-            let job: Job = Box::new(move || {
+            let job: Job = Box::new(move |_permit| {
                 let _ = gate_receiver.lock().unwrap().recv();
             });
             match submit(job, 0) {
                 Ok(()) => submitted += 1,
-                Err(_) => break,
+                Err(()) => break,
             }
+        }
+        if submitted == 0 {
+            // Worker threads are unavailable; submit already rejected safely.
+            return;
         }
 
         let (probe_sender, probe_receiver) = mpsc::channel();
-        let probe_job: Job = Box::new(move || {
+        let probe_job: Job = Box::new(move |_permit| {
             let _ = probe_sender.send(());
         });
-        if let Err(job) = submit(probe_job, 0) {
-            // Rejected jobs are handed back so callers can run them.
-            job();
-            probe_receiver
-                .recv_timeout(Duration::from_secs(1))
-                .expect("returned job should be runnable by the caller");
-        } else {
-            assert_eq!(submitted, 0, "a full queue should reject the probe job");
-        }
+        assert!(submit(probe_job, 0).is_err());
+        assert_eq!(submitted, MAX_OUTSTANDING_JOBS);
+        assert!(probe_receiver.try_recv().is_err());
         drop(gate_sender);
+        wait_for_pool_idle();
     }
 
     #[test]
-    fn job_over_byte_budget_is_rejected() {
-        let job: Job = Box::new(|| {});
-        assert!(submit(job, MAX_QUEUED_JOB_BYTES + 1).is_err());
+    fn permit_keeps_reservation_charged_until_dropped() {
+        let _guard = lock_tests();
+        let (ready_sender, ready_receiver) = mpsc::channel();
+        let held = Arc::new(Mutex::new(None::<JobPermit>));
+        let held_for_job = held.clone();
+        let job: Job = Box::new(move |permit| {
+            *held_for_job.lock().unwrap() = Some(permit);
+            let _ = ready_sender.send(());
+        });
+        if submit(job, MAX_JOB_BYTES).is_err() {
+            return;
+        }
+        ready_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("permit-holding job should run");
+
+        // The worker job has returned, but its settlement reservation is still
+        // charged because the permit has not been dropped.
+        assert!(submit(Box::new(|_permit| {}), 1).is_err());
+
+        drop(held.lock().unwrap().take());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut released = false;
+        while Instant::now() < deadline {
+            if submit(Box::new(|_permit| {}), 1).is_ok() {
+                released = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(released, "dropping a permit must release its reservation");
+        wait_for_pool_idle();
+    }
+
+    #[test]
+    fn panicking_job_releases_reservation() {
+        let _guard = lock_tests();
+        let job: Job = Box::new(move |_permit| {
+            panic!("intentional WebCrypto worker panic");
+        });
+        if submit(job, MAX_JOB_BYTES).is_err() {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut released = false;
+        while Instant::now() < deadline {
+            if submit(Box::new(|_permit| {}), 1).is_ok() {
+                released = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(released, "panicking job must release its reservation");
+        wait_for_pool_idle();
     }
 }

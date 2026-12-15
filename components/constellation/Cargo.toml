@@ -69,7 +69,7 @@ webgpu_traits = { workspace = true, optional = true }
 webxr-api = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["process"], optional = true }
+nix = { workspace = true, features = ["process", "signal"], optional = true }
 
 [dev-dependencies]
 servo-default-resources = { workspace = true }

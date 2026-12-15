@@ -55,7 +55,10 @@ use js::rust::{HandleObject, MutableHandleValue, Trace};
 use js::typedarray::{ArrayBufferU8, HeapUint8Array};
 use jstraceable_derive::JSTraceable;
 use malloc_size_of_derive::MallocSizeOf;
-use script_bindings::buffer_source::{create_buffer_source, get_buffer_source_copy};
+use script_bindings::buffer_source::{
+    ArrayBufferViewOrArrayBufferRef, create_buffer_source, get_buffer_source_byte_length,
+    get_buffer_source_copy,
+};
 use script_bindings::codegen::GenericBindings::CryptoKeyBinding::{
     CryptoKeyMethods, CryptoKeyPair, KeyType, KeyUsage,
 };
@@ -97,6 +100,55 @@ use crate::worker;
 const NAMED_CURVE_P256: &str = "P-256";
 const NAMED_CURVE_P384: &str = "P-384";
 const NAMED_CURVE_P521: &str = "P-521";
+
+/// Upper bound on RSA key-generation modulus size to keep key generation
+/// bounded on the script thread.
+const MAX_RSA_MODULUS_LENGTH_BITS: u32 = 16_384;
+
+fn saturating_weight(parts: &[usize]) -> usize {
+    parts
+        .iter()
+        .fold(0usize, |total, part| total.saturating_add(*part))
+}
+
+/// Copies a `BufferSource` after checking its byte length so oversized inputs
+/// are rejected before allocating a Rust copy.
+fn copy_buffer_source_checked(
+    source: ArrayBufferViewOrArrayBufferRef<'_>,
+) -> Result<Vec<u8>, Error> {
+    if get_buffer_source_byte_length(&source) > worker::MAX_JOB_BYTES {
+        return Err(Error::Operation(Some(
+            "WebCrypto input exceeds the size limit".into(),
+        )));
+    }
+    Ok(get_buffer_source_copy(source))
+}
+
+fn rsa_keygen_weight(modulus_length: u32) -> usize {
+    let modulus_length = modulus_length as usize;
+    saturating_weight(&[modulus_length.saturating_mul(modulus_length), 4096])
+}
+
+fn pbkdf2_cost_weight(iterations: u32, salt_bytes: usize, output_bytes: usize) -> usize {
+    (iterations as usize)
+        .saturating_mul(output_bytes.max(1))
+        .saturating_add(salt_bytes)
+        .saturating_add(1)
+}
+
+fn argon2_cost_weight(
+    memory_kib: u32,
+    passes: u32,
+    extra_bytes: usize,
+    output_bytes: usize,
+) -> usize {
+    (memory_kib as usize)
+        .saturating_mul(1024)
+        .saturating_mul(passes as usize)
+        .saturating_add(extra_bytes)
+        .saturating_add(output_bytes)
+        .saturating_add(1)
+}
 
 static SUPPORTED_CURVES: &[&str] = &[NAMED_CURVE_P256, NAMED_CURVE_P384, NAMED_CURVE_P521];
 
@@ -443,11 +495,11 @@ where
     }
 
     /// Runs `operation` on a WebCrypto worker thread when one is available,
-    /// then queues a crypto task that settles `promise` with its result. If the
-    /// bounded worker queue rejects the job, the operation is queued on the
-    /// crypto task source instead and later runs on the script thread; this
-    /// avoids blocking the caller synchronously, though a heavy fallback
-    /// operation still occupies the script thread while it runs.
+    /// then queues a crypto task that settles `promise` with its result. The
+    /// job's reservation stays charged until the settlement task runs and drops
+    /// its permit. If the bounded worker pool rejects the job, the promise is
+    /// rejected asynchronously instead of running the operation on the script
+    /// thread.
     fn run_worker_operation<T, F, S>(
         &self,
         promise: &<D::Promise as PromiseHelpers<D>>::StackRoot,
@@ -467,9 +519,11 @@ where
     {
         let trusted_subtle = Trusted::new(self);
         let trusted_promise = promise.to_trusted();
+        let reject_subtle = trusted_subtle.clone();
+        let reject_promise = promise.to_trusted();
         let task_source = self.global_from_reflector().sendable_crypto_task_source();
-        let fallback_task_source = task_source.clone();
-        let job: worker::Job = Box::new(move || {
+        let reject_task_source = task_source.clone();
+        let job: worker::Job = Box::new(move |permit| {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation))
                 .unwrap_or_else(|_| {
                     Err(Error::Operation(Some(
@@ -477,15 +531,21 @@ where
                     )))
                 });
             task_source.queue(task!(settle_crypto_operation: move |cx| {
+                let _permit = permit;
                 let subtle = trusted_subtle.root();
                 let promise = trusted_promise.root(cx);
                 settle(&subtle, cx, &promise, result);
             }));
         });
 
-        if let Err(job) = worker::submit(job, weight) {
-            fallback_task_source.queue(task!(run_crypto_operation: move |_cx| {
-                job();
+        if worker::submit(job, weight).is_err() {
+            reject_task_source.queue(task!(reject_crypto_operation: move |cx| {
+                let subtle = reject_subtle.root();
+                let promise = reject_promise.root(cx);
+                subtle.reject_promise_with_error(
+                    &promise,
+                    Error::Operation(Some("WebCrypto worker queue is full".into())),
+                );
             }));
         }
     }
@@ -522,7 +582,14 @@ where
 
         // Step 4. Let data be the result of getting a copy of the bytes held by the data parameter
         // passed to the encrypt() method.
-        let data = Zeroizing::new(get_buffer_source_copy((&data).into()));
+        let data = match copy_buffer_source_checked((&data).into()) {
+            Ok(data) => Zeroizing::new(data),
+            Err(error) => {
+                let promise = D::Promise::new_in_realm(cx);
+                self.reject_promise_with_error(&promise, error);
+                return promise;
+            },
+        };
 
         // Step 5. Let realm be the relevant realm of this.
         // Step 6. Let promise be a new Promise.
@@ -563,7 +630,10 @@ where
         // specified by normalizedAlgorithm using algorithm and key and with data as
         // plaintext. This runs on a worker when one is available.
         let key_data = key.data_arc();
-        let weight = data.len();
+        let weight = saturating_weight(&[
+            data.len().saturating_add(64),
+            key_data.heap_weight(),
+        ]);
         self.run_worker_operation(
             &promise,
             weight,
@@ -606,7 +676,14 @@ where
 
         // Step 4. Let data be the result of getting a copy of the bytes held by the data parameter
         // passed to the decrypt() method.
-        let data = get_buffer_source_copy((&data).into());
+        let data = match copy_buffer_source_checked((&data).into()) {
+            Ok(data) => data,
+            Err(error) => {
+                let promise = D::Promise::new_in_realm(cx);
+                self.reject_promise_with_error(&promise, error);
+                return promise;
+            },
+        };
 
         // Step 5. Let realm be the relevant realm of this.
         // Step 6. Let promise be a new Promise.
@@ -647,7 +724,10 @@ where
         // specified by normalizedAlgorithm using key and algorithm and with data as
         // ciphertext. This runs on a worker when one is available.
         let key_data = key.data_arc();
-        let weight = data.len();
+        let weight = saturating_weight(&[
+            data.len().saturating_add(64),
+            key_data.heap_weight(),
+        ]);
         self.run_worker_operation(
             &promise,
             weight,
@@ -690,7 +770,14 @@ where
 
         // Step 4. Let data be the result of getting a copy of the bytes held by the data parameter
         // passed to the sign() method.
-        let data = get_buffer_source_copy((&data).into());
+        let data = match copy_buffer_source_checked((&data).into()) {
+            Ok(data) => data,
+            Err(error) => {
+                let promise = D::Promise::new_in_realm(cx);
+                self.reject_promise_with_error(&promise, error);
+                return promise;
+            },
+        };
 
         // Step 5. Let realm be the relevant realm of this.
         // Step 6. Let promise be a new Promise.
@@ -731,7 +818,10 @@ where
         // by normalizedAlgorithm using key and algorithm and with data as message. This
         // runs on a worker when one is available.
         let key_data = key.data_arc();
-        let weight = data.len();
+        let weight = saturating_weight(&[
+            data.len().saturating_add(4096),
+            key_data.heap_weight(),
+        ]);
         self.run_worker_operation(
             &promise,
             weight,
@@ -775,11 +865,25 @@ where
 
         // Step 4. Let signature be the result of getting a copy of the bytes held by the signature
         // parameter passed to the verify() method.
-        let signature = get_buffer_source_copy((&signature).into());
+        let signature = match copy_buffer_source_checked((&signature).into()) {
+            Ok(signature) => signature,
+            Err(error) => {
+                let promise = D::Promise::new_in_realm(cx);
+                self.reject_promise_with_error(&promise, error);
+                return promise;
+            },
+        };
 
         // Step 5. Let data be the result of getting a copy of the bytes held by the data parameter
         // passed to the verify() method.
-        let data = get_buffer_source_copy((&data).into());
+        let data = match copy_buffer_source_checked((&data).into()) {
+            Ok(data) => data,
+            Err(error) => {
+                let promise = D::Promise::new_in_realm(cx);
+                self.reject_promise_with_error(&promise, error);
+                return promise;
+            },
+        };
 
         // Step 6. Let realm be the relevant realm of this.
         // Step 7. Let promise be a new Promise.
@@ -820,7 +924,10 @@ where
         // by normalizedAlgorithm using key, algorithm and signature and with data as
         // message. This runs on a worker when one is available.
         let key_data = key.data_arc();
-        let weight = data.len().saturating_add(signature.len());
+        let weight = saturating_weight(&[
+            data.len().saturating_add(signature.len()).saturating_add(64),
+            key_data.heap_weight(),
+        ]);
         self.run_worker_operation(
             &promise,
             weight,
@@ -859,7 +966,14 @@ where
 
         // Step 4. Let data be the result of getting a copy of the bytes held by the
         // data parameter passed to the digest() method.
-        let data = get_buffer_source_copy((&data).into());
+        let data = match copy_buffer_source_checked((&data).into()) {
+            Ok(data) => data,
+            Err(error) => {
+                let promise = D::Promise::new_in_realm(cx);
+                self.reject_promise_with_error(&promise, error);
+                return promise;
+            },
+        };
 
         // Step 5. Let realm be the relevant realm of this.
         // Step 6. Let promise be a new Promise.
@@ -874,7 +988,7 @@ where
         // Step 9. Let digest be the result of performing the digest operation specified by
         // normalizedAlgorithm using algorithm, with data as message. This runs on a worker
         // when one is available.
-        let weight = data.len();
+        let weight = data.len().saturating_add(64);
         self.run_worker_operation(
             &promise,
             weight,
@@ -916,6 +1030,68 @@ where
         // Step 4. Let realm be the relevant realm of this.
         // Step 5. Let promise be a new Promise.
         // NOTE: We did that in preparation of Step 3.
+
+        // RSA key generation is CPU-bound; validate and generate its key material on
+        // the bounded worker pool instead of blocking the script thread.
+        if let Some((rsa_algorithm, params)) = normalized_algorithm.rsa_keygen_operation() {
+            let weight = rsa_keygen_weight(params.modulus_length);
+            let params_for_job = params.clone();
+            let usages_for_job = key_usages.clone();
+            self.run_worker_operation(
+                &promise,
+                weight,
+                move || {
+                    rsa_common::validate_generate_key(
+                        rsa_algorithm,
+                        &params_for_job,
+                        &usages_for_job,
+                    )?;
+                    rsa_common::generate_key_material(&params_for_job)
+                },
+                move |subtle, cx, promise, result| {
+                    let material = match result {
+                        Ok(material) => material,
+                        Err(error) => {
+                            subtle.reject_promise_with_error(promise, error);
+                            return;
+                        },
+                    };
+                    let global = subtle.global_from_reflector();
+                    let key_pair = match rsa_common::finish_generate_key(
+                        cx,
+                        &*global,
+                        rsa_algorithm,
+                        &params,
+                        extractable,
+                        key_usages,
+                        material.private_key,
+                    ) {
+                        Ok(key_pair) => key_pair,
+                        Err(error) => {
+                            subtle.reject_promise_with_error(promise, error);
+                            return;
+                        },
+                    };
+                    if key_pair
+                        .privateKey
+                        .as_deref()
+                        .is_none_or(|private_key: &CryptoKey<D>| {
+                            private_key.usages().is_empty()
+                        })
+                    {
+                        subtle.reject_promise_with_error(
+                            promise,
+                            Error::Syntax(Some(
+                                "Private key usages is an empty sequence".into(),
+                            )),
+                        );
+                        return;
+                    }
+                    subtle.resolve_promise_with_key_pair(promise, &key_pair);
+                },
+            );
+            return promise;
+        }
 
         // Step 6. Return promise and perform the remaining steps in parallel.
         let trusted_subtle = Trusted::new(self);
@@ -1103,7 +1279,11 @@ where
         // specified by normalizedAlgorithm using key, algorithm and length.
         let key_data = base_key.data_arc();
         let public_key_data = normalized_algorithm.public_key_data();
-        let weight = length.map_or(0, |bits| (bits as usize).div_ceil(8));
+        let key_weight = saturating_weight(&[
+            key_data.heap_weight(),
+            public_key_data.as_ref().map_or(0, |key| key.heap_weight()),
+        ]);
+        let weight = normalized_algorithm.cost_weight(length, key_weight);
         self.run_worker_operation(
             &promise,
             weight,
@@ -1200,7 +1380,11 @@ where
         // specified by normalizedAlgorithm using baseKey, algorithm and length.
         let key_data = base_key.data_arc();
         let public_key_data = normalized_algorithm.public_key_data();
-        let weight = length.map_or(0, |bits| (bits as usize).div_ceil(8));
+        let key_weight = saturating_weight(&[
+            key_data.heap_weight(),
+            public_key_data.as_ref().map_or(0, |key| key.heap_weight()),
+        ]);
+        let weight = normalized_algorithm.cost_weight(length, key_weight);
         self.run_worker_operation(
             &promise,
             weight,
@@ -1299,10 +1483,24 @@ where
                     // Step 4.2. Let keyData be the result of getting a copy of the bytes held by
                     // the keyData parameter passed to the importKey() method.
                     ArrayBufferViewOrArrayBufferOrJsonWebKey::ArrayBufferView(view) => {
-                        Zeroizing::new(get_buffer_source_copy(view.into()))
+                        match copy_buffer_source_checked(view.into()) {
+                            Ok(data) => Zeroizing::new(data),
+                            Err(error) => {
+                                let promise = D::Promise::new_in_realm(cx);
+                                promise.reject_error(cx, error);
+                                return promise;
+                            },
+                        }
                     },
                     ArrayBufferViewOrArrayBufferOrJsonWebKey::ArrayBuffer(buffer) => {
-                        Zeroizing::new(get_buffer_source_copy(buffer.into()))
+                        match copy_buffer_source_checked(buffer.into()) {
+                            Ok(data) => Zeroizing::new(data),
+                            Err(error) => {
+                                let promise = D::Promise::new_in_realm(cx);
+                                promise.reject_error(cx, error);
+                                return promise;
+                            },
+                        }
                     },
                 }
             },
@@ -1438,9 +1636,10 @@ where
                 }));
         } else {
             let key_data = key.data_arc();
+            let weight = saturating_weight(&[key_data.heap_weight(), 4096]);
             self.run_worker_operation(
                 &promise,
-                0,
+                weight,
                 move || {
                     match export_key_algorithm.export_key(format, key_data.as_ref())? {
                         ExportedKey::Bytes(bytes) => Ok(bytes),
@@ -1697,7 +1896,14 @@ where
 
         // Step 7. Let wrappedKey be the result of getting a copy of the bytes held by the
         // wrappedKey parameter passed to the unwrapKey() method.
-        let wrapped_key = get_buffer_source_copy((&wrapped_key).into());
+        let wrapped_key = match copy_buffer_source_checked((&wrapped_key).into()) {
+            Ok(wrapped_key) => wrapped_key,
+            Err(error) => {
+                let promise = D::Promise::new_in_realm(cx);
+                self.reject_promise_with_error(&promise, error);
+                return promise;
+            },
+        };
 
         // Step 8. Let realm be the relevant realm of this.
         // Step 9. Let promise be a new Promise.
@@ -2055,9 +2261,10 @@ where
         // operation specified by the [[algorithm]] internal slot of encapsulationKey using
         // encapsulationKey.
         let key_data = encapsulation_key.data_arc();
+        let weight = saturating_weight(&[key_data.heap_weight(), 4096]);
         self.run_worker_operation(
             &promise,
-            0,
+            weight,
             move || normalized_encapsulation_algorithm.encapsulate(key_data.as_ref()),
             |subtle, _cx, promise, result| match result {
                 Ok(encapsulated_bits) => {
@@ -2117,7 +2324,14 @@ where
 
         // Step 6. Let ciphertext be the result of getting a copy of the bytes held by the
         // ciphertext parameter passed to the decapsulateKey() method.
-        let ciphertext = get_buffer_source_copy((&ciphertext).into());
+        let ciphertext = match copy_buffer_source_checked((&ciphertext).into()) {
+            Ok(ciphertext) => ciphertext,
+            Err(error) => {
+                let promise = D::Promise::new_in_realm(cx);
+                self.reject_promise_with_error(&promise, error);
+                return promise;
+            },
+        };
 
         // Step 7. Let realm be the relevant realm of this.
         // Step 8. Let promise be a new Promise.
@@ -2243,7 +2457,14 @@ where
 
         // Step 4. Let ciphertext be the result of getting a copy of the bytes held by the
         // ciphertext parameter passed to the decapsulateBits() method.
-        let ciphertext = get_buffer_source_copy((&ciphertext).into());
+        let ciphertext = match copy_buffer_source_checked((&ciphertext).into()) {
+            Ok(ciphertext) => ciphertext,
+            Err(error) => {
+                let promise = D::Promise::new_in_realm(cx);
+                self.reject_promise_with_error(&promise, error);
+                return promise;
+            },
+        };
 
         // Step 5. Let realm be the relevant realm of this.
         // Step 6. Let promise be a new Promise.
@@ -2288,7 +2509,11 @@ where
         // operation specified by the [[algorithm]] internal slot of decapsulationKey using
         // decapsulationKey and ciphertext.
         let key_data = decapsulation_key.data_arc();
-        let weight = ciphertext.len();
+        let weight = saturating_weight(&[
+            ciphertext.len(),
+            key_data.heap_weight(),
+            4096,
+        ]);
         self.run_worker_operation(
             &promise,
             weight,
@@ -2912,6 +3137,7 @@ impl RsaHashedKeyGenParams {
                 byte_iterator.count() + 1 == upper_bound_length_in_bytes
         };
         if modulus_length < 4 ||
+            modulus_length > MAX_RSA_MODULUS_LENGTH_BITS ||
             is_less_than_3(public_exponent) ||
             is_even(public_exponent) ||
             is_greater_than_upper_bound(public_exponent) ||
@@ -4236,9 +4462,10 @@ fn get_optional_buffer_source(
     parameter: &std::ffi::CStr,
 ) -> Fallible<Option<Vec<u8>>> {
     let buffer_source = get_property::<ArrayBufferViewOrArrayBuffer>(cx, object, parameter, ())?;
-    Ok(buffer_source
-        .as_ref()
-        .map(|buffer| get_buffer_source_copy(buffer.into())))
+    let Some(buffer_source) = buffer_source.as_ref() else {
+        return Ok(None);
+    };
+    copy_buffer_source_checked(buffer_source.into()).map(Some)
 }
 
 /// Helper to retrieve a required paramter in BufferSource from WebIDL dictionary, and get a copy
@@ -5684,6 +5911,52 @@ impl<D: Equivalence> DeriveBitsAlgorithm<D> {
         }
     }
 
+    fn cost_weight(&self, length: Option<u32>, key_weight: usize) -> usize {
+        let output_bytes = length.map_or(0, |bits| (bits as usize).div_ceil(8));
+        let base = key_weight.saturating_add(output_bytes);
+        match self {
+            DeriveBitsAlgorithm::Ecdh(_) |
+            DeriveBitsAlgorithm::X25519(_) |
+            DeriveBitsAlgorithm::X448(_) => base.saturating_add(4096),
+            DeriveBitsAlgorithm::Hkdf(algorithm) => saturating_weight(&[
+                base,
+                algorithm.salt.len(),
+                algorithm.info.len(),
+                4096,
+            ]),
+            DeriveBitsAlgorithm::Pbkdf2(algorithm) => saturating_weight(&[
+                base,
+                pbkdf2_cost_weight(
+                    algorithm.iterations,
+                    algorithm.salt.len(),
+                    output_bytes,
+                ),
+            ]),
+            DeriveBitsAlgorithm::Argon2(algorithm) => {
+                let extra_bytes = saturating_weight(&[
+                    algorithm.nonce.len(),
+                    algorithm
+                        .secret_value
+                        .as_ref()
+                        .map_or(0, Vec::len),
+                    algorithm
+                        .associated_data
+                        .as_ref()
+                        .map_or(0, Vec::len),
+                ]);
+                saturating_weight(&[
+                    base,
+                    argon2_cost_weight(
+                        algorithm.memory,
+                        algorithm.passes,
+                        extra_bytes,
+                        output_bytes,
+                    ),
+                ])
+            },
+        }
+    }
+
     fn derive_bits(
         &self,
         key: &CryptoKeyData,
@@ -6007,6 +6280,24 @@ impl NormalizedAlgorithm for GenerateKeyAlgorithm {
 }
 
 impl GenerateKeyAlgorithm {
+    fn rsa_keygen_operation(
+        &self,
+    ) -> Option<(rsa_common::RsaAlgorithm, RsaHashedKeyGenParams)> {
+        match self {
+            GenerateKeyAlgorithm::RsassaPkcs1V1_5(algorithm) => Some((
+                rsa_common::RsaAlgorithm::RsassaPkcs1v1_5,
+                algorithm.clone(),
+            )),
+            GenerateKeyAlgorithm::RsaPss(algorithm) => {
+                Some((rsa_common::RsaAlgorithm::RsaPss, algorithm.clone()))
+            },
+            GenerateKeyAlgorithm::RsaOaep(algorithm) => {
+                Some((rsa_common::RsaAlgorithm::RsaOaep, algorithm.clone()))
+            },
+            _ => None,
+        }
+    }
+
     fn generate_key<D: Equivalence>(
         &self,
         cx: &mut JSContext,
@@ -7144,5 +7435,41 @@ impl GetPublicKeyAlgorithm {
                 ml_dsa_operation::get_public_key(cx, global, key, algorithm, usages)
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod cost_weight_tests {
+    use super::*;
+
+    #[test]
+    fn pbkdf2_cost_weight_counts_iterations_and_output() {
+        let low = pbkdf2_cost_weight(1_000, 16, 32);
+        let high = pbkdf2_cost_weight(2_000_000, 16, 32);
+        assert!(high > low);
+        assert!(high > worker::MAX_JOB_BYTES);
+    }
+
+    #[test]
+    fn argon2_cost_weight_counts_memory_passes_and_output() {
+        let low = argon2_cost_weight(64, 1, 32, 32);
+        let high = argon2_cost_weight(65_536, 3, 32, 32);
+        assert!(high > low);
+        assert!(high > worker::MAX_JOB_BYTES);
+    }
+
+    #[test]
+    fn saturating_weight_rejects_overflow() {
+        assert_eq!(saturating_weight(&[usize::MAX, 1]), usize::MAX);
+        assert_eq!(saturating_weight(&[1, 2, 3]), 6);
+    }
+
+    #[test]
+    fn rsa_keygen_weight_bounds_practical_modulus_sizes() {
+        let standard = rsa_keygen_weight(2048);
+        assert!(standard > 0);
+        assert!(standard <= worker::MAX_JOB_BYTES);
+        let oversized = rsa_keygen_weight(16_384);
+        assert!(oversized > worker::MAX_JOB_BYTES);
     }
 }

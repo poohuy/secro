@@ -97,6 +97,16 @@ impl<'a> From<&'a ArrayBufferViewOrArrayBuffer> for ArrayBufferViewOrArrayBuffer
     }
 }
 
+/// Returns the byte length of a `BufferSource` without copying its contents.
+///
+/// Detached buffers have length zero, matching [`get_buffer_source_copy`].
+pub fn get_buffer_source_byte_length(source: &ArrayBufferViewOrArrayBufferRef<'_>) -> usize {
+    match source {
+        ArrayBufferViewOrArrayBufferRef::ArrayBufferView(view) => view.len(),
+        ArrayBufferViewOrArrayBufferRef::ArrayBuffer(buffer) => buffer.len(),
+    }
+}
+
 /// <https://webidl.spec.whatwg.org/#dfn-get-buffer-source-copy>
 ///
 /// Spec steps and how they're covered:

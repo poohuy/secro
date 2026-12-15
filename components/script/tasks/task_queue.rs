@@ -21,6 +21,13 @@ use crate::runtime::script_runtime::ScriptThreadEventCategory;
 use crate::tasks::task::TaskBox;
 use crate::tasks::task_source::TaskSourceName;
 
+/// Maximum number of queued tasks retained for one inactive pipeline.
+const MAX_INACTIVE_TASKS_PER_PIPELINE: usize = 1024;
+
+fn inactive_queue_has_capacity(queue_len: usize) -> bool {
+    queue_len < MAX_INACTIVE_TASKS_PER_PIPELINE
+}
+
 #[derive(MallocSizeOf)]
 pub(crate) struct QueuedTask {
     pub(crate) worker: Option<TrustedWorkerAddress>,
@@ -99,10 +106,12 @@ impl<T: QueuedTaskConversion> TaskQueue<T> {
         if !self.is_pipeline_closed(pipeline_id) {
             let mut inactive = self.inactive.borrow_mut();
             let inactive_queue = inactive.entry(*pipeline_id).or_default();
-            inactive_queue.push_back(
-                msg.into_queued_task()
-                    .expect("Incoming messages should always be convertible into queued tasks"),
-            );
+            if inactive_queue_has_capacity(inactive_queue.len()) {
+                inactive_queue.push_back(
+                    msg.into_queued_task()
+                        .expect("Incoming messages should always be convertible into queued tasks"),
+                );
+            }
         }
 
         let mut msg_queue = self.msg_queue.borrow_mut();
@@ -186,5 +195,18 @@ impl<T: QueuedTaskConversion> TaskQueue<T> {
         let mut realm = enter_auto_realm(cx, &*global);
         let cx = &mut realm.current_realm();
         task.run_box(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inactive_queue_capacity_is_bounded() {
+        assert!(inactive_queue_has_capacity(0));
+        assert!(inactive_queue_has_capacity(MAX_INACTIVE_TASKS_PER_PIPELINE - 1));
+        assert!(!inactive_queue_has_capacity(MAX_INACTIVE_TASKS_PER_PIPELINE));
+        assert!(!inactive_queue_has_capacity(MAX_INACTIVE_TASKS_PER_PIPELINE + 1));
     }
 }

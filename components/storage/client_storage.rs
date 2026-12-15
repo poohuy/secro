@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use log::warn;
 use net_traits::pub_domains::Site;
@@ -16,6 +17,12 @@ use storage_traits::webstorage_thread::WebStorageArea;
 use vedro::{ClientStorageError, RegistryEngine, Shed, SqliteEngine};
 
 use crate::DataDirectory;
+
+/// Maximum number of concurrent directory walks started by `estimate()`.
+const MAX_ACTIVE_ESTIMATE_JOBS: usize = 4;
+
+/// Upper bound on how long shutdown waits for in-flight estimate jobs.
+const ESTIMATE_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub trait ClientStorageThreadFactory {
     fn new(storage_directory: &DataDirectory) -> Self;
@@ -54,16 +61,33 @@ impl ActiveEstimateJobs {
         Arc::new(Self::default())
     }
 
-    fn guard(self: &Arc<Self>) -> ActiveEstimateJobGuard {
-        *self.count.lock().unwrap_or_else(|error| error.into_inner()) += 1;
-        ActiveEstimateJobGuard(self.clone())
+    fn try_guard(self: &Arc<Self>) -> Option<ActiveEstimateJobGuard> {
+        let mut count = self.count.lock().unwrap_or_else(|error| error.into_inner());
+        if *count >= MAX_ACTIVE_ESTIMATE_JOBS {
+            return None;
+        }
+        *count += 1;
+        Some(ActiveEstimateJobGuard(self.clone()))
     }
 
-    fn wait(&self) {
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
         let mut count = self.count.lock().unwrap_or_else(|error| error.into_inner());
         while *count > 0 {
-            count = self.done.wait(count).unwrap_or_else(|error| error.into_inner());
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, result) = self
+                .done
+                .wait_timeout(count, deadline - now)
+                .unwrap_or_else(|error| error.into_inner());
+            count = next;
+            if result.timed_out() && *count > 0 {
+                return false;
+            }
         }
+        true
     }
 }
 
@@ -154,7 +178,9 @@ where
     pub fn start(mut self) {
         let exit_sender = loop {
             let Ok(message) = self.receiver.recv() else {
-                self.active_estimates.wait();
+                if !self.active_estimates.wait_timeout(ESTIMATE_EXIT_TIMEOUT) {
+                    warn!("Timed out waiting for client storage estimate jobs");
+                }
                 break None;
             };
             match message {
@@ -231,10 +257,16 @@ where
                         Ok((job, quota)) => {
                             // Directory traversal can involve many files; keep it
                             // off the storage message loop while the snapshot of
-                            // database ids and quota stays coherent. Exit waits for
-                            // these jobs so shutdown cannot delete a directory being
-                            // walked and estimate results are delivered first.
-                            let guard = self.active_estimates.guard();
+                            // database ids and quota stays coherent. Limit
+                            // concurrent walks and bound shutdown waits so a slow
+                            // or malicious origin cannot exhaust the process or
+                            // block shutdown indefinitely.
+                            let Some(guard) = self.active_estimates.try_guard() else {
+                                let _ = sender.send(Err(
+                                    "Too many concurrent storage estimate jobs".to_owned(),
+                                ));
+                                continue;
+                            };
                             self.worker_pool.spawn(move || {
                                 let _guard = guard;
                                 let result = job.usage().map(|usage| (usage, quota));
@@ -247,7 +279,9 @@ where
                     }
                 },
                 ClientStorageThreadMessage::Exit(sender) => {
-                    self.active_estimates.wait();
+                    if !self.active_estimates.wait_timeout(ESTIMATE_EXIT_TIMEOUT) {
+                        warn!("Timed out waiting for client storage estimate jobs");
+                    }
                     break Some(sender);
                 },
             }
@@ -269,7 +303,7 @@ mod tests {
 
     use super::{
         ActiveEstimateJobs, ClientStorageThreadFactory, ClientStorageThreadHandle,
-        ClientStorageThreadMessage,
+        ClientStorageThreadMessage, MAX_ACTIVE_ESTIMATE_JOBS,
     };
     use crate::DataDirectory;
 
@@ -305,14 +339,14 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let active = ActiveEstimateJobs::new();
-        let guard = active.guard();
+        let guard = active.try_guard().unwrap();
         let active_for_waiter = active.clone();
         let finished = std::sync::Arc::new(AtomicBool::new(false));
         let finished_for_waiter = finished.clone();
         let (started_sender, started_receiver) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
             started_sender.send(()).unwrap();
-            active_for_waiter.wait();
+            assert!(active_for_waiter.wait_timeout(std::time::Duration::from_secs(5)));
             finished_for_waiter.store(true, Ordering::SeqCst);
         });
 
@@ -323,5 +357,23 @@ mod tests {
         drop(guard);
         waiter.join().unwrap();
         assert!(finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn estimate_jobs_over_limit_are_rejected() {
+        let active = ActiveEstimateJobs::new();
+        let guards: Vec<_> = (0..MAX_ACTIVE_ESTIMATE_JOBS)
+            .map(|_| active.try_guard().expect("guard under limit"))
+            .collect();
+        assert!(active.try_guard().is_none());
+        drop(guards);
+        assert!(active.try_guard().is_some());
+    }
+
+    #[test]
+    fn exit_wait_timeout_reports_stalled_estimate() {
+        let active = ActiveEstimateJobs::new();
+        let _guard = active.try_guard().unwrap();
+        assert!(!active.wait_timeout(std::time::Duration::from_millis(50)));
     }
 }

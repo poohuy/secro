@@ -56,6 +56,13 @@ use crate::tasks::task_source::SendableTaskSource;
 
 type TimerKey = i32;
 type RunStepsDeadline = Instant;
+
+/// Maximum number of setTimeout/setInterval timers active per global.
+const MAX_ACTIVE_TIMERS: usize = 4096;
+
+/// Maximum number of due timers that one timer task may fire before yielding
+/// back to the event loop and rescheduling the remainder.
+const MAX_TIMERS_PER_FIRE: usize = 256;
 type CompletionStep = Box<dyn FnOnce(&mut JSContext, &GlobalScope) + 'static>;
 
 /// <https://html.spec.whatwg.org/multipage/#run-steps-after-a-timeout>
@@ -483,9 +490,11 @@ impl OneshotTimers {
         let timers_to_run = {
             let mut timers = self.timers.borrow_mut();
             let mut deadlines = self.timer_deadlines.borrow_mut();
-            let mut timers_to_run = Vec::with_capacity(deadlines.len());
+            let mut timers_to_run = Vec::with_capacity(deadlines.len().min(MAX_TIMERS_PER_FIRE));
             while let Some((&deadline, _)) = deadlines.first_key_value() {
-                if deadline.scheduled_for > base_time {
+                if deadline.scheduled_for > base_time ||
+                    timers_to_run.len() >= MAX_TIMERS_PER_FIRE
+                {
                     break;
                 }
                 deadlines.pop_first();
@@ -828,6 +837,9 @@ impl JsTimers {
         is_interval: IsInterval,
         source: TimerSource,
     ) -> Fallible<i32> {
+        if !timer_capacity_available(self.active_timers.borrow().len()) {
+            return Ok(0);
+        }
         let callback = match callback {
             TimerCallback::StringTimerCallback(trusted_script_or_string) => {
                 // Step 9.6.1.1. Let globalName be "Window" if global is a Window object; "WorkerGlobalScope" otherwise.
@@ -971,6 +983,10 @@ impl JsTimers {
     }
 }
 
+fn timer_capacity_available(active_timers: usize) -> bool {
+    active_timers < MAX_ACTIVE_TIMERS
+}
+
 /// Step 5 of <https://html.spec.whatwg.org/multipage/#timer-initialisation-steps>
 fn clamp_duration(nesting_level: u32, unclamped: Duration) -> Duration {
     // Step 5. If nesting level is greater than 5, and timeout is less than 4, then set timeout to 4.
@@ -994,6 +1010,9 @@ fn invoke_js_timer(
     timers.nesting_level.set(data.nesting_level);
 
     let _guard = ScriptThread::user_interacting_guard();
+    if data.is_interval != IsInterval::Interval {
+        timers.active_timers.borrow_mut().remove(&data.handle);
+    }
     match callback {
         RootedInternalTimerCallback::StringTimerCallback(ref code_str, ref fetch_info) => {
             // Step 6.4. Let settings object be global's relevant settings object.
@@ -1172,5 +1191,20 @@ fn active_script_fetch_info(cx: &mut JSContext, global: &GlobalScope) -> Initiat
     InitiatingScriptFetchInfo {
         fetch_options,
         base_url,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timer_capacity_is_bounded() {
+        assert!(timer_capacity_available(0));
+        assert!(timer_capacity_available(MAX_ACTIVE_TIMERS - 1));
+        assert!(!timer_capacity_available(MAX_ACTIVE_TIMERS));
+        assert!(!timer_capacity_available(MAX_ACTIVE_TIMERS + 1));
+        assert!(MAX_TIMERS_PER_FIRE > 0);
+        assert!(MAX_TIMERS_PER_FIRE <= MAX_ACTIVE_TIMERS);
     }
 }

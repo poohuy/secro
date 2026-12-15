@@ -1354,13 +1354,26 @@ impl ImageCache for ImageCacheImpl {
                         let local_store = self.store.clone();
                         let usvg_options = self.usvg_options.clone();
                         self.thread_pool.spawn(move || {
-                            let msg = decode_bytes_sync(
-                                key,
-                                &bytes,
-                                cors_status,
-                                content_type,
-                                usvg_options,
-                            );
+                            // Decoder and SVG parser panics must not crash the
+                            // content process. Suppress the embedder's hard-fail
+                            // panic hook for the duration of the decode task.
+                            SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
+                            let msg = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| {
+                                    decode_bytes_sync(
+                                        key,
+                                        &bytes,
+                                        cors_status,
+                                        content_type,
+                                        usvg_options,
+                                    )
+                                }),
+                            )
+                            .unwrap_or_else(|_| {
+                                warn!("Image decoder panicked for {key:?}");
+                                DecoderMsg { key, image: None }
+                            });
+                            SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
                             local_store.lock().handle_decoder(msg);
                         });
                     },
