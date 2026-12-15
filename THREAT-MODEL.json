@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "model_version": "2.3.1",
+  "model_version": "2.4.0",
   "baseline_version": "v1",
   "baseline_tag": "threat-model-baseline-v1",
   "baseline_date": "2026-12-14",
-  "updated_at": "2026-12-14",
+  "updated_at": "2026-12-15",
   "base_commit": "10922812c5",
   "reviewed_ref": "HEAD 10922812c5 + working tree (40 modified tracked files)",
   "source_document": "SECURITY-AUDIT.md (legacy); legacy THREAT-MODEL.md removed",
@@ -120,7 +120,7 @@
     "Windows, FreeBSD, and kernels without Landlock ABI v3+ have no sandbox backend and require external isolation; Android without Landlock relies on the app sandbox; AF_UNIX abstract sockets are reachable by local services.",
     "Live private SQLite stores remain on disk until Drop/sweep; engine-level profile encryption is not implemented.",
     "A full ICE/STUN/DTLS network policy for WebRTC is not implemented; network WebRTC remains disabled by default.",
-    "There are no global CPU/memory limits for JS/layout/media; WebCrypto CPU/script-thread fallback remains a DoS vector (T-19). The HOST_FILE/host_file path is bounded and no longer overridable by environment (T-18).",
+    "There are no global CPU/memory limits for JS/layout/media; WebCrypto work is bounded by the per-process 64-job/32 MiB weighted worker budget and rejects without script-thread fallback (T-19 mitigated), while bounded worker contention remains; timers, inactive task queues, and client-storage estimates have explicit caps, but JS/layout/CSS/media resource saturation remains open (T-11). The HOST_FILE/host_file path is bounded and no longer overridable by environment (T-18).",
     "Permissions-Policy enforcement is fail-closed for the 16 tracked features: unknown features and missing nested or serialized policy state are denied, and inherited/ancestor policies are intersected. Residual limits: iframe allow attributes are parsed renderer-side (browser checks intersect ancestor response policies), shared-worker policy is fixed at creation, and the supported feature list is closed (T-20 mitigated).",
     "Parts of the C API documentation diverge from the code (panics on invalid UTF-8), and catch_unwind is not wrapped around every extern C entry; violating ownership contracts remains UB.",
     "External components and vendored dependencies are outside the static audit and require separate updates/fuzzing.",
@@ -299,18 +299,21 @@
       "boundary": "Untrusted image/media/font/document decoders → content process and host.",
       "attacker_capability": "A malicious content file exploits a parser, decoder, SVG/font renderer, or WebCrypto crate and causes RCE, OOM, or a hang.",
       "attack_path": "Decoder memory is corrupted by a file; without sandbox this gives host access; with the default sandbox, RCE stays in the content process and may attempt IPC/network attacks.",
-      "mitigation": "By default multiprocess+sandbox are enabled (except iOS), sandbox activation is fatal on failure; decoders run in the content process; pixels/image_cache limit sizes, SVG rendering is wrapped in catch_unwind; the WebCrypto worker has a bounded queue/thread count and catch_unwind; decoder internals are not fixed by the engine.",
+      "mitigation": "By default multiprocess+sandbox are enabled (except iOS), sandbox activation is fatal on failure; decoders run in the content process; raster decoders enforce a 16384 px maximum dimension, 32M pixel cap, and 128 MiB allocation budget, and animation frames are validated; SVG parsing and resvg rendering are wrapped in catch_unwind with the hard-fail panic hook suppressed, and the whole image decode task contains panics; EventLoop IPC acceptance is an exhaustive default-deny allowlist preserving iframe namespace checks; permanently hung script content processes are terminated with SIGKILL (or Child::kill) and reported as crashes; the WebCrypto worker has a bounded weighted queue/thread count and catch_unwind; decoder internals are not fixed by the engine.",
       "test_ref": [
         "components/sandbox/tests/sandbox_policy.rs::sandbox_enforces_policy",
         "components/servo/tests/multiprocess.rs::test_seatbelt_webview",
-        "components/script_webcrypto/worker.rs::job_runs_on_a_worker",
-        "components/script_webcrypto/worker.rs::rejected_job_is_returned_to_caller"
+        "components/pixels/decoding.rs::image_dimensions_and_alloc_budget_are_bounded",
+        "components/net/tests/image_cache.rs::test_svg_rasterization",
+        "components/constellation/constellation.rs::script_channels_are_bound_to_their_owner_and_role",
+        "components/constellation/process_manager.rs::kill_event_loop_targets_only_the_mapped_process",
+        "components/script_webcrypto/worker.rs::job_runs_on_a_worker"
       ],
       "status": "open",
       "status_commit": null,
       "first_seen": "2026-12-14",
-      "last_reviewed": "2026-12-14",
-      "assumption": "Internals of SpiderMonkey, Stylo, WebRender, GStreamer, resvg, decoders, and WebCrypto crates were not audited and are treated as trusted components. Sandbox limits RCE consequences to the content process but does not eliminate decoder vulnerabilities; OOM and hangs are possible. On iOS multiprocess/sandbox are disabled by default, and platforms without a sandbox backend require external isolation. The residual decoder vulnerability risk is not accepted: status is open pending a separate decision and audit."
+      "last_reviewed": "2026-12-15",
+      "assumption": "Internals of SpiderMonkey, Stylo, WebRender, GStreamer, resvg, decoders, and WebCrypto crates were not audited and are treated as trusted components. Sandbox and default multiprocess limit RCE consequences to the content process but do not eliminate decoder vulnerabilities; panic containment and dimension/alloc caps reduce crash/OOM impact, and permanent hangs are terminated in multiprocess mode, while single-process/iOS/unsupported platforms rely on external isolation and memory exhaustion from non-image paths remains possible. The residual decoder vulnerability risk is not accepted: status is open pending a separate decision and audit."
     },
     {
       "threat_id": "T-10",
@@ -337,20 +340,25 @@
       "boundary": "Web content and IPC → host resource limits.",
       "attacker_capability": "A site or compromised content process creates many requests/messages/tasks/timers, large bodies, heavy WebCrypto computations, or supplies a huge/special local file.",
       "attack_path": "Exhaustion of storage/network/port quotas, CPU/memory hangs in JS/layout/CSS/media/WebCrypto, blocking the script thread with a heavy WebCrypto job when the queue overflows, or waiting for an estimate job during shutdown.",
-      "mitigation": "Cookies 150/host and 16 MiB profile; HTTP cache with accounting and eviction; Service Worker quotas 256 entries/64 MB per partition/256 MB per profile with totals migration and busy_timeout; MessagePort 1024/16384/512 MB/64 MiB; LocalTransfer 4096; keepalive 64 KiB/64 requests; DNS semaphores/timeouts; redirects ≤20; bounded JSON; WebCrypto worker queue 64 and 32 MiB byte budget; bounded timer tombstones; HSTS 16 MiB. Residual CPU/WebCrypto/client_storage issues are not closed.",
+      "mitigation": "Cookies 150/host and 16 MiB profile; HTTP cache with accounting and eviction; Service Worker quotas 256 entries/64 MB per partition/256 MB per profile with totals migration and busy_timeout; MessagePort 1024/16384/512 MB/64 MiB; LocalTransfer 4096; keepalive 64 KiB/64 requests; DNS semaphores/timeouts; redirects ≤20; bounded JSON; WebCrypto worker queue 64 jobs and 32 MiB weighted cost budget including CPU/memory estimates, with rejection without script-thread fallback; active timers capped at 4096 per global and 256 fired per timer task with one-shot active entries removed after firing; inactive pipeline task queues capped at 1024; client storage estimate concurrency capped at 4 and shutdown waits bounded to 5 s; HSTS 16 MiB. Residual global CPU/memory quotas for JS/layout/CSS/media remain open.",
       "test_ref": [
         "components/net/cookie_storage.rs::partitioned_cookie_identity_quota_and_profile_roundtrip",
         "components/net/tests/disk_cache_db.rs::disk_cache_prunes_oldest_entries_using_actual_blob_size",
         "components/shared/base/lib.rs::bounded_profile_files_use_the_same_limit_for_read_and_write",
-        "components/script_webcrypto/worker.rs::job_over_byte_budget_is_rejected",
+        "components/script_webcrypto/worker.rs::full_queue_rejects_job_without_running_it",
+        "components/script_webcrypto/worker.rs::saturated_weight_is_rejected",
         "components/storage/client_storage.rs::exit_wait_tracks_active_estimate_jobs",
+        "components/storage/client_storage.rs::estimate_jobs_over_limit_are_rejected",
+        "components/storage/client_storage.rs::exit_wait_timeout_reports_stalled_estimate",
+        "components/script/event_loop/timers.rs::timer_capacity_is_bounded",
+        "components/script/tasks/task_queue.rs::inactive_queue_capacity_is_bounded",
         "components/net/fetch/fetch_params.rs::empty_beacons_and_fetch_requests_share_the_request_limit"
       ],
       "status": "open",
       "status_commit": null,
       "first_seen": "2026-12-14",
-      "last_reviewed": "2026-12-14",
-      "assumption": "There are no global CPU/memory quotas for JS/layout/CSS/media; the embedder may limit the process externally. Hosts file configuration is trusted and bounded (T-18); profiling options and local files are trusted."
+      "last_reviewed": "2026-12-15",
+      "assumption": "There are no global CPU/memory quotas for JS/layout/CSS/media; the embedder may limit the process externally. Hosts file configuration is trusted and bounded (T-18); profiling options and local files are trusted. WebCrypto, timer, inactive-task, and storage-estimate paths are bounded, but CPU/memory saturation by JS/layout/CSS/media remains the open residual."
     },
     {
       "threat_id": "T-12",
@@ -486,18 +494,24 @@
       "asset": "Availability of CPU, memory, and the script thread of the host and content processes.",
       "boundary": "Web content → WebCrypto worker thread pool and crypto task source queue.",
       "attacker_capability": "A site, iframe, or worker launches many parallel WebCrypto operations with large inputs/iterations (PBKDF2, Argon2, RSA, EC, etc.) and large buffers.",
-      "attack_path": "The queue of 64 jobs and 32 MiB byte budget account only for declared weight, not CPU cost; several call sites pass weight 0 or output length; running jobs are not included in queued_bytes; on overflow the job runs synchronously on the script thread; the 1–4 thread pool is process-wide; weight clamping does not bound the actual size of the retained job buffer.",
-      "mitigation": "MAX_QUEUED_JOBS=64, MAX_QUEUED_JOB_BYTES=32 MiB, clamped_weight, returning the job on rejection, catch_unwind in jobs, bounded thread count; on overflow, fallback to the crypto task source rather than a blocking worker.",
+      "attack_path": "Web content launches many parallel WebCrypto operations with large inputs, high PBKDF2 iteration or Argon2 memory/pass costs, or large RSA moduli. The process-wide 1–4 worker pool and crypto task source are shared across realms; accepted work consumes CPU and memory until settlement, and rejected work must not block the script thread.",
+      "mitigation": "Queued, running, and settling jobs share a 64-job and 32 MiB weighted reservation budget; a JobPermit keeps each reservation charged until the script-thread settlement task drops it; weights include input bytes, key heap weight, PBKDF2 iterations×output, Argon2 memory×1024×passes, and RSA keygen modulus²; BufferSource lengths are checked before Rust copying and oversized inputs are rejected; RSA keygen runs on the bounded worker pool; overflow or worker-pool unavailability rejects asynchronously through the promise with no script-thread fallback; worker job panics are contained; thread count is bounded 1–4.",
       "test_ref": [
         "components/script_webcrypto/worker.rs::job_runs_on_a_worker",
-        "components/script_webcrypto/worker.rs::rejected_job_is_returned_to_caller",
-        "components/script_webcrypto/worker.rs::job_over_byte_budget_is_rejected"
+        "components/script_webcrypto/worker.rs::oversized_job_is_rejected_without_running",
+        "components/script_webcrypto/worker.rs::saturated_weight_is_rejected",
+        "components/script_webcrypto/worker.rs::full_queue_rejects_job_without_running_it",
+        "components/script_webcrypto/worker.rs::permit_keeps_reservation_charged_until_dropped",
+        "components/script_webcrypto/worker.rs::panicking_job_releases_reservation",
+        "components/script_webcrypto/subtlecrypto.rs::pbkdf2_cost_weight_counts_iterations_and_output",
+        "components/script_webcrypto/subtlecrypto.rs::argon2_cost_weight_counts_memory_passes_and_output",
+        "components/script_webcrypto/subtlecrypto.rs::rsa_keygen_weight_bounds_practical_modulus_sizes"
       ],
-      "status": "open",
-      "status_commit": null,
+      "status": "mitigated",
+      "status_commit": "63255bb4aa",
       "first_seen": "2026-12-14",
-      "last_reviewed": "2026-12-14",
-      "assumption": "WebCrypto is not treated as a DoS boundary; external CPU/memory limits must be provided by the embedder/OS. Heavy crypto operations may temporarily block the script thread until a CPU budget or rejection without fallback exists."
+      "last_reviewed": "2026-12-15",
+      "assumption": "Accepted WebCrypto work is bounded per process by the 64-job/32 MiB weighted reservation budget, including running and settling jobs; up to four worker threads may still consume CPU and memory up to that budget, and there are no separate per-origin or global process CPU quotas. RSA keygen above the weight budget is rejected asynchronously; embedders and the OS should provide outer CPU/memory limits for multi-process or multi-tab contention."
     },
     {
       "threat_id": "T-20",
