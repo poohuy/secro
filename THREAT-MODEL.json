@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "model_version": "2.5.0",
-  "baseline_version": "v1",
-  "baseline_tag": "threat-model-baseline-v1",
-  "baseline_date": "2026-12-14",
+  "baseline_version": "v2",
+  "baseline_tag": "threat-model-baseline-v2",
+  "baseline_date": "2026-12-15",
   "updated_at": "2026-12-15",
-  "base_commit": "10922812c5",
-  "reviewed_ref": "HEAD 10922812c5 + working tree (40 modified tracked files)",
+  "base_commit": "a6945993ff",
+  "reviewed_ref": "HEAD a6945993ff (threat model 2.5.0; 10 threats mitigated since baseline v1)",
   "source_document": "SECURITY-AUDIT.md (legacy); legacy THREAT-MODEL.md removed",
   "status_definitions": {
     "open": "Threat is active; protection is missing or incomplete.",
