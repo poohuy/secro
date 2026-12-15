@@ -38,18 +38,24 @@ content processes are currently supported on:
 
 - macOS (Seatbelt): deny-by-default profile with read-only access to system
   fonts/frameworks and embedder resources; no network access.
-- Linux (Landlock ABI v1+ and seccomp; kernel 5.13 or newer, on
+- Linux 5.13+ (Landlock ABI v1+ and seccomp, on
   x86/x86_64/ARM/aarch64/riscv64/powerpc64): read-only filesystem allowlist,
   no writes/metadata changes/truncation, no non-UNIX sockets, no process
   creation/exec/ptrace, and no signals to other processes. Landlock ABI v1/v2
   are supported with seccomp fallback; seccomp also denies truncation and
   metadata mutations on every ABI because Landlock does not control
   already-open descriptors or chmod/chown/utime/xattr operations.
-- Android: seccomp restrictions for network, process creation and signals;
-  filesystem access is additionally restricted by the Android application
-  sandbox. If the kernel provides Landlock ABI v1+, it is applied as well;
-  `servo_sandbox::filesystem_isolation_supported()` reports whether the
-  filesystem allowlist is active.
+- GrapheneOS (Android 16+) with a Landlock-enabled kernel and permitted
+  Landlock syscalls: the same read-only allowlist and seccomp policy as Linux,
+  plus Android platform fonts, APEX/system libraries, linker configuration and
+  timezone data. Embedder resources and native libraries must be supplied
+  through `SandboxProfile`. Android without Landlock (including Android <16
+  where the app seccomp policy blocks Landlock syscalls, or GrapheneOS kernels
+  built without `CONFIG_SECURITY_LANDLOCK`) fails closed.
+
+All other platforms — Windows, FreeBSD, iOS, other Android configurations,
+Linux kernels without Landlock, and unsupported architectures — are
+unsupported and fail closed when `sandbox=true` is requested.
 
 Startup fails closed if `sandbox=true` is combined with `multiprocess=false`
 or if the sandbox is requested on an unsupported platform/kernel or
@@ -63,14 +69,14 @@ child invocation and call `servo_run_content_process(token)` before creating a
 Servo instance; that entry point exits the child with a non-zero status on an
 invalid token or internal failure.
 
-Windows AppContainer and FreeBSD Capsicum backends are not enabled yet and
-remain fail-closed: startup still rejects `sandbox=true` there, requiring an
-external boundary (VM, FreeBSD `jail(8)`, host-level isolation). Windows needs
-a parent-side AppContainer launch API plus AppContainer-aware named-pipe DACLs
-and handle-transfer support in the Windows IPC transport; FreeBSD needs
+Windows and FreeBSD are unsupported and fail closed: startup rejects
+`sandbox=true` there, requiring an external boundary (VM, FreeBSD `jail(8)`,
+host-level isolation). Windows AppContainer remains blocked on a parent-side
+launch API plus AppContainer-aware named-pipe DACLs and handle-transfer support
+in the Windows IPC transport; FreeBSD Capsicum remains blocked on
 parent-pre-opened capability descriptors and fd/`openat` resource and font
-access across the content process. See `SANDBOX-BACKENDS.md` for the roadmap
-and blockers.
+access across the content process. See `SANDBOX-BACKENDS.md` for the technical
+blockers; these platforms are not part of the supported matrix.
 
 A sandboxed content process starts with a cleared environment (only
 `RUST_BACKTRACE` and `RUST_LOG` are forwarded), read-only access to system

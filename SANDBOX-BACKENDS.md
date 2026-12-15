@@ -5,14 +5,19 @@ Related: `AGENTS.md`, `README.md`, `THREAT-MODEL.json`, `components/sandbox/`.
 
 ## Current coverage
 
+The supported sandbox matrix is intentionally closed: **macOS**, **Linux 5.13+**
+with Landlock, and **GrapheneOS (Android 16+)** with a Landlock-enabled kernel.
+Everything else is unsupported and fails closed.
+
 | Platform | Mechanism | Status |
 | --- | --- | --- |
-| macOS | Seatbelt | Implemented (`components/sandbox/macos.rs`) |
-| Linux 5.13+ | Landlock ABI v1+ and seccomp | Implemented (`components/sandbox/linux/`); ABI v1/v2 accepted with seccomp truncation fallback, and seccomp denies truncation/fallocate and VFS metadata mutation on every ABI |
-| Android | seccomp and the Android application sandbox, plus Landlock when available | Implemented; `filesystem_isolation_supported()` reports whether Landlock ABI v1+ is active |
-| Windows | AppContainer (planned) | Fail-closed placeholder (`components/sandbox/windows.rs`); launch/IPC blockers below |
-| FreeBSD | Capsicum (planned) | Fail-closed placeholder (`components/sandbox/freebsd.rs`); capability/fd blockers below |
-| iOS and other platforms | No content processes / no backend | Fail-closed (`components/sandbox/unsupported.rs`) |
+| macOS | Seatbelt | **Supported** (`components/sandbox/macos.rs`) |
+| Linux 5.13+ | Landlock ABI v1+ and seccomp | **Supported** (`components/sandbox/linux.rs`, `linux/seccomp.rs`); ABI v1/v2 accepted with seccomp truncation fallback; seccomp denies truncation/fallocate and VFS metadata mutation on every ABI |
+| GrapheneOS (Android 16+) | Landlock ABI v1+ and seccomp | **Supported only with a Landlock-enabled kernel and permitted Landlock syscalls**; checked-in 6.12/6.18 kernel defconfigs enable Landlock (runtime device validation pending); kernels without Landlock fail closed |
+| Android (other / without Landlock) | No supported backend | **Unsupported, fail closed**; Android 16+ with a Landlock-enabled kernel may still probe as supported, but only GrapheneOS is the supported Android target |
+| Windows | AppContainer (not implemented) | **Unsupported, fail closed** placeholder (`components/sandbox/windows.rs`); blockers below retained for reference |
+| FreeBSD | Capsicum (not implemented) | **Unsupported, fail closed** placeholder (`components/sandbox/freebsd.rs`); blockers below retained for reference |
+| iOS and other platforms | No content processes / no backend | **Unsupported, fail closed** (`components/sandbox/unsupported.rs`) |
 
 ## Required guarantees
 
@@ -35,14 +40,15 @@ Do not relax these guarantees to support a platform. Platforms without a
 backend require external isolation (VM, jail, container, host-level
 AppContainer, or similar).
 
-## Windows: AppContainer
+## Windows: AppContainer (unsupported)
 
 AppContainer is a Microsoft security boundary available since Windows 8 and is
 the native Windows mechanism used by Chromium and Firefox content sandboxes.
+This platform is outside the supported matrix.
 
 ### Current implementation status
 
-Not enabled yet; `is_supported()` is `false` and startup fails closed. The
+Unsupported; `is_supported()` is `false` and startup fails closed. The
 remaining work is not just a child-side hook:
 
 1. **Parent-side launch API.** `servo-sandbox` currently exposes only
@@ -136,10 +142,11 @@ Newer Windows options (2026) — evaluate, do not depend on them yet:
   studying as a reference or an optional runner; classic AppContainer remains
   the reliable path for a per-content-process sandbox.
 
-## FreeBSD: Capsicum
+## FreeBSD: Capsicum (unsupported)
 
-The native mechanism is Capsicum (`cap_enter`). `components/sandbox/freebsd.rs`
-remains a fail-closed placeholder because capability mode denies all global
+The native mechanism is Capsicum (`cap_enter`). This platform is outside the
+supported matrix. `components/sandbox/freebsd.rs` remains a fail-closed
+placeholder because capability mode denies all global
 namespace access and the content process still opens absolute paths after
 sandbox activation:
 
@@ -191,10 +198,11 @@ does not allow filesystem writes outside the allowlist.
 
 **Implemented fallback (option 1: Landlock v1/v2 + seccomp)**
 
-- `MIN_LANDLOCK_ABI = 1`; `is_supported()` requires seccomp architecture plus
-  Landlock ABI v1+ on Linux, and `unsupported_reason()` names the kernel 5.13+
-  requirement. Android still works with seccomp + app sandbox when Landlock is
-  absent and applies Landlock when present.
+- `MIN_LANDLOCK_ABI = 1`; `is_supported()` requires the seccomp architecture
+  plus Landlock ABI v1+ on both Linux and Android, and `unsupported_reason()`
+  names the kernel 5.13+ requirement on Linux or the Android 16+/Landlock
+  requirement on Android. Android no longer falls back to the application
+  sandbox alone: a missing Landlock fails closed.
 - `open(..., O_TRUNC)` is covered by Landlock's `WRITE_FILE` right from ABI v1
   (and `TRUNCATE` on ABI v3+; read-only rules never grant either) and is asserted
   by the child probe.
@@ -224,8 +232,48 @@ Independent of Landlock, but requires unprivileged user namespaces and must
 fail closed when they are unavailable or disabled (for example by distribution
 AppArmor policy).
 
-Android stays as documented: seccomp plus the Android application sandbox, and
-Landlock when the kernel provides it (ABI v1+).
+## Android / GrapheneOS support
+
+Android is supported only through the strict Linux/Android backend; there is no
+seccomp + application-sandbox fallback.
+
+- **Kernel requirement.** GrapheneOS kernel configs for 6.12
+  (`kernel_common-6.12/17`) and 6.18 (`kernel_common-6.18/17-qpr2`) set
+  `CONFIG_SECURITY_LANDLOCK=y`; their default `CONFIG_LSM` starts with
+  `landlock`, so Landlock is enabled at boot. The 6.1 and 6.6 GrapheneOS
+  branches contain Landlock source but do not set `CONFIG_SECURITY_LANDLOCK`
+  in `gki_defconfig`; builds from those branches fail closed unless the kernel
+  config is changed to enable Landlock.
+- **Android seccomp requirement.** Android 16 (API 36, Baklava) permits the
+  Landlock syscalls in the app seccomp policy; Android 15 and older block them
+  even when the kernel has Landlock (Chromium gates Landlock on Android <
+  Baklava for this reason). GrapheneOS is Android 16+ today. If the syscalls
+  are blocked, the ABI probe fails and activation fails closed (`ENOSYS`/`EPERM`).
+- **Android read-only allowlist.** In addition to `/dev/urandom` and
+  `/dev/null` (the only writable file), `components/sandbox/linux.rs` allows
+  read-only files `/linkerconfig/ld.config.txt`, `/system/etc/fonts.xml`,
+  `/system/etc/font_fallback.xml`, `/system/etc/ld.config.txt`,
+  `/system/usr/share/zoneinfo/tzdata`, `/apex/com.android.runtime/etc/tz/tzdata`
+  and read-only directories for platform fonts (`/system/fonts`,
+  `/product/fonts`, `/system_ext/fonts`, `/vendor/fonts`, `/data/fonts`, and
+  matching `etc/fonts` dirs), system/APEX libraries (`/system/lib*`,
+  `/product/lib*`, `/system_ext/lib*`, `/vendor/lib*`,
+  `/apex/com.android.runtime/lib*`, `com.android.art`, `conscrypt`, `media`),
+  and `/proc/self`. Whole `/system`, `/apex`, or `/data` trees are never
+  allowed. Embedder resources and native libraries (including GStreamer
+  plugins) must be returned by `ResourceReader::sandbox_access_files*` so they
+  enter `SandboxProfile`.
+- **Testing status.** The Android 16 API 36 emulator kernel
+  (`6.6.66-android15`) has `# CONFIG_SECURITY_LANDLOCK is not set`; on it the
+  unit tests (8) and policy tests (2) passed and verified that
+  `is_supported()` is false and `activate_in_child()` fails closed with
+  `Unsupported`; the Android probe honors `SECRO_SANDBOX_PROBE_ROOT` so an
+  instrumented app test can use an app-writable directory. The Landlock
+  success path is runtime-verified on Linux 6.8 (ABI v4) in Docker; final
+  on-device validation on a GrapheneOS 6.12/6.18 device is still required. The
+  same Linux residual limits apply: inherited
+  writable file descriptors require the embedder not to pass them, and AF_UNIX
+  abstract sockets remain reachable.
 
 A security review against the security-blue checklist is still recommended
 before a release; the new seccomp denials were verified by tests and container
@@ -233,19 +281,17 @@ behavior checks, not by an independent line-by-line audit.
 
 ## Priorities
 
-1. **Windows AppContainer backend** — still the largest platform gap. The
-   parent-side launch design and blockers are documented above; it requires an
-   IPC handle-transfer/DACL redesign and a Windows test host before it can be
-   enabled. Keep fail-closed until then.
-2. **Linux Landlock v1/v2 + seccomp fallback** — implemented (kernel 5.13+);
-   runtime-verified on ABI v4 in a container, ABI masks unit-tested, with actual
-   kernel 5.13–6.1 host verification and independent security review still
-   recommended.
-3. **FreeBSD Capsicum backend** — blocked by absolute-path font/resource/media
-   access and the missing parent capability-descriptor protocol; keep
-   fail-closed and document `jail`/VM external isolation.
-4. **Evaluate MXC / `CreateProcessInSandbox`** — evaluated below; do not build
-   the primary security boundary on an experimental API.
+1. **Supported matrix** — macOS, Linux 5.13+ with Landlock, and GrapheneOS
+   (Android 16+) with a Landlock-enabled kernel. Keep these supported and fail
+   closed everywhere else; run the on-device GrapheneOS 6.12/6.18 check
+   before release and verify Linux 5.13–6.1 hosts when available.
+2. **Unsupported platforms** — Windows, FreeBSD, Android without Landlock
+   (including GrapheneOS 6.1/6.6 kernels), Linux without Landlock, unsupported
+   architectures, and other OS targets fail closed. Windows AppContainer and
+   FreeBSD Capsicum blockers are documented below for reference only; they are
+   not planned work for this support matrix.
+3. **MXC / `CreateProcessInSandbox`** — evaluated below; do not use as the
+   primary security boundary.
 
 ## MXC / `CreateProcessInSandbox` evaluation
 
@@ -262,28 +308,32 @@ Neither option is used as the primary sandbox boundary:
   faces the same IPC handle-transfer and Windows runtime-test requirements.
 
 Classic AppContainer + Job Object + restricted token/mitigation policies remains
-the reliable path, to be revisited with a Windows host/test pipeline.
+the technical path if Windows is ever added to the support matrix; it is not
+current planned work.
 
 ## Checklist for a new backend
 
-- [ ] `is_supported()` reflects actual OS/kernel capability, not a compile-time
-      assumption. (Linux ABI v1+ fallback: implemented and tested; Windows and
-      FreeBSD still fail closed.)
-- [ ] `filesystem_isolation_supported()` is accurate. (Linux/Android updated;
-      Windows/FreeBSD report false.)
-- [ ] `unsupported_reason()` returns a human-readable reason. (Updated with
+- [x] `is_supported()` reflects actual OS/kernel capability, not a compile-time
+      assumption. (Linux and Android probe Landlock ABI v1+; macOS uses
+      Seatbelt; Windows/FreeBSD and other platforms fail closed.)
+- [x] `filesystem_isolation_supported()` is accurate. (macOS/Linux/GrapheneOS
+      true when active; unsupported platforms and Android without Landlock
+      report false.)
+- [x] `unsupported_reason()` returns a human-readable reason. (Updated with
       actual blockers.)
-- [ ] `activate_in_child()` fails closed; the caller terminates the content
-      process on failure. (Linux seccomp/Landlock and existing backends fail
-      closed; Windows/FreeBSD placeholders return `Unsupported` and startup
+- [x] `activate_in_child()` fails closed; the caller terminates the content
+      process on failure. (Landlock/Seatbelt backends fail closed; Windows,
+      FreeBSD, and Android without Landlock return `Unsupported` and startup
       rejects `sandbox=true`.)
 - [ ] Tests: `components/sandbox`, `components/servo/tests/multiprocess.rs`,
       plus platform-specific escape tests (network, file write, truncate,
       process creation, signals, ptrace).
-      (Linux probe now checks `O_TRUNC`, pre-opened `ftruncate`, metadata
-      mutation, network, process creation and signals; run in Linux container.
-      Windows/FreeBSD escape tests remain pending and block enabling those
-      backends.)
+      (Linux probe checks `O_TRUNC`, pre-opened `ftruncate`, metadata mutation,
+      network, fork/process creation and signals; run in Linux container.
+      Android 16 API 36 emulator unit/policy tests pass and verify fail-closed
+      without Landlock; the on-device GrapheneOS 6.12/6.18 Landlock success-path
+      run remains required before release. Windows/FreeBSD are unsupported and
+      out of the support matrix.)
 - [x] `README.md` and `THREAT-MODEL.json` (T-14 and related) are updated when a
       backend lands. `SECURITY-AUDIT.md` is absent from this repository and is
       intentionally gitignored/legacy (see `THREAT-MODEL.json`); the tracked

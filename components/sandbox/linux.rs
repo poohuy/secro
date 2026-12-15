@@ -2,14 +2,22 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Linux/Android sandbox backend. OpenHarmony and other Unix targets use the
-//! `unsupported` fallback and fail closed when sandboxing is requested.
+//! Linux/Android sandbox backend. Supported targets are Linux 5.13+ with
+//! Landlock ABI v1+ and GrapheneOS/Android 16+ with a Landlock-enabled kernel
+//! and permitted Landlock syscalls; all other targets fail closed when
+//! sandboxing is requested. OpenHarmony and other Unix targets use the
+//! `unsupported` fallback.
 //!
 //! The backend combines:
 //! * Landlock ABI v1+ for filesystem allow-listing (unprivileged, available
-//!   since Linux 5.13) and
+//!   since Linux 5.13 for Linux and in Landlock-enabled Android kernels) and
 //! * a seccomp-bpf filter that denies process creation, ptrace, mount and
 //!   other dangerous syscalls, and prevents creation of non-UNIX sockets.
+//!
+//! On Android the allowlist includes the platform fonts, APEX/system
+//! libraries, linker configuration and timezone data required by an app
+//! process. Embedder-supplied resources and native libraries must be returned
+//! through [`SandboxProfile`].
 //!
 //! Landlock ABI v3 (Linux 6.2) added `LANDLOCK_ACCESS_FS_TRUNCATE`, but Landlock
 //! only governs paths opened after enforcement and does not mediate metadata
@@ -37,6 +45,92 @@ const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
 // directory-creation rights, so lacking REFER on ABI v1 does not allow writes
 // outside the allowlist.
 const MIN_LANDLOCK_ABI: u32 = 1;
+
+const LINUX_DEFAULT_FILES: &[&str] = &[
+    "/dev/urandom",
+    "/dev/null",
+    "/etc/ld.so.cache",
+    "/etc/localtime",
+];
+const LINUX_DEFAULT_DIRS: &[&str] = &[
+    "/lib",
+    "/lib64",
+    "/usr/lib",
+    "/usr/lib64",
+    "/usr/libexec",
+    "/usr/share",
+    "/usr/local/lib",
+    "/usr/local/share",
+    "/etc/fonts",
+    "/proc/self",
+];
+
+// Android system paths used by a content process after sandbox activation:
+// native linker configuration, platform fonts/font config, APEX and system
+// libraries, and timezone data. Only explicit read-only files/directories are
+// listed; never the whole `/system`, `/apex`, or `/data` trees.
+const ANDROID_DEFAULT_FILES: &[&str] = &[
+    "/dev/urandom",
+    "/dev/null",
+    "/linkerconfig/ld.config.txt",
+    "/system/etc/fonts.xml",
+    "/system/etc/font_fallback.xml",
+    "/system/etc/ld.config.txt",
+    "/system/usr/share/zoneinfo/tzdata",
+    "/apex/com.android.runtime/etc/tz/tzdata",
+];
+const ANDROID_DEFAULT_DIRS: &[&str] = &[
+    "/system/fonts",
+    "/product/fonts",
+    "/system_ext/fonts",
+    "/vendor/fonts",
+    "/data/fonts",
+    "/system/etc/fonts",
+    "/product/etc/fonts",
+    "/system_ext/etc/fonts",
+    "/vendor/etc/fonts",
+    "/system/lib",
+    "/system/lib64",
+    "/system_ext/lib",
+    "/system_ext/lib64",
+    "/product/lib",
+    "/product/lib64",
+    "/vendor/lib",
+    "/vendor/lib64",
+    "/apex/com.android.runtime/lib",
+    "/apex/com.android.runtime/lib64",
+    "/apex/com.android.art/lib",
+    "/apex/com.android.art/lib64",
+    "/apex/com.android.conscrypt/lib",
+    "/apex/com.android.conscrypt/lib64",
+    "/apex/com.android.media/lib",
+    "/apex/com.android.media/lib64",
+    "/proc/self",
+];
+
+fn default_files() -> &'static [&'static str] {
+    if cfg!(target_os = "android") {
+        ANDROID_DEFAULT_FILES
+    } else {
+        LINUX_DEFAULT_FILES
+    }
+}
+
+fn default_dirs() -> &'static [&'static str] {
+    if cfg!(target_os = "android") {
+        ANDROID_DEFAULT_DIRS
+    } else {
+        LINUX_DEFAULT_DIRS
+    }
+}
+
+fn landlock_unavailable_reason() -> &'static str {
+    if cfg!(target_os = "android") {
+        "Android Landlock is unavailable (requires Android 16+ with a Landlock-enabled kernel and permitted Landlock syscalls)"
+    } else {
+        "Linux Landlock is unavailable (requires kernel 5.13+ with Landlock enabled)"
+    }
+}
 
 const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
 const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
@@ -72,27 +166,21 @@ struct PathBeneathAttr {
 const _: () = assert!(std::mem::size_of::<PathBeneathAttr>() == 12);
 
 pub(crate) fn is_supported() -> bool {
-    if !seccomp::supported_architecture() {
-        return false;
-    }
-    // Android kernels generally do not enable Landlock; there the sandbox
-    // applies seccomp and relies on the Android application sandbox for
-    // filesystem isolation. On Linux, filesystem isolation is mandatory.
-    cfg!(target_os = "android") || landlock_abi().is_some_and(|abi| abi >= MIN_LANDLOCK_ABI)
+    seccomp::supported_architecture() && landlock_abi().is_some_and(|abi| abi >= MIN_LANDLOCK_ABI)
 }
 
 pub(crate) fn unsupported_reason() -> Option<&'static str> {
     if !seccomp::supported_architecture() {
         return Some("seccomp sandboxing is unavailable on this architecture");
     }
-    if !cfg!(target_os = "android") && !landlock_abi().is_some_and(|abi| abi >= MIN_LANDLOCK_ABI) {
-        return Some("Linux Landlock is unavailable (requires kernel 5.13+ with Landlock enabled)");
+    if !landlock_abi().is_some_and(|abi| abi >= MIN_LANDLOCK_ABI) {
+        return Some(landlock_unavailable_reason());
     }
     None
 }
 
 pub(crate) fn filesystem_isolation_supported() -> bool {
-    landlock_abi().is_some_and(|abi| abi >= MIN_LANDLOCK_ABI)
+    is_supported()
 }
 
 fn landlock_abi() -> Option<u32> {
@@ -110,14 +198,9 @@ fn landlock_abi() -> Option<u32> {
 }
 
 pub(crate) fn activate_in_child(profile: &SandboxProfile) -> io::Result<()> {
-    let landlock_abi = landlock_abi().filter(|abi| *abi >= MIN_LANDLOCK_ABI);
-    #[cfg(not(target_os = "android"))]
-    let landlock_abi = landlock_abi.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Linux Landlock (kernel 5.13+) is unavailable on this kernel",
-        )
-    })?;
+    let landlock_abi = landlock_abi()
+        .filter(|abi| *abi >= MIN_LANDLOCK_ABI)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, landlock_unavailable_reason()))?;
 
     // Disable core dumps and debugging of the content process. Failing to
     // apply either restriction must abort sandbox activation (fail closed).
@@ -141,12 +224,7 @@ pub(crate) fn activate_in_child(profile: &SandboxProfile) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
 
-    #[cfg(not(target_os = "android"))]
     apply_landlock(profile, landlock_abi)?;
-    #[cfg(target_os = "android")]
-    if let Some(landlock_abi) = landlock_abi {
-        apply_landlock(profile, landlock_abi)?;
-    }
     seccomp::apply(profile)?;
     Ok(())
 }
@@ -212,47 +290,44 @@ fn apply_landlock(profile: &SandboxProfile, abi: u32) -> io::Result<()> {
     let ruleset_fd = ruleset_fd as i32;
     let ruleset = OwnedFdGuard(ruleset_fd);
 
-    // Files that are required by the runtime or the embedder. Missing optional
-    // paths are skipped; the filesystem is still restricted to these rules.
-    let default_files: &[&str] = &[
-        "/dev/urandom",
-        "/dev/null",
-        "/etc/ld.so.cache",
-        "/etc/localtime",
-    ];
-    let default_dirs: &[&str] = &[
-        "/lib",
-        "/lib64",
-        "/usr/lib",
-        "/usr/lib64",
-        "/usr/libexec",
-        "/usr/share",
-        "/usr/local/lib",
-        "/usr/local/share",
-        "/etc/fonts",
-        "/proc/self",
-    ];
+    // Files that are required by the runtime or the embedder. Missing or
+    // inaccessible optional system paths are skipped; embedder-supplied paths
+    // fail hard because the embedder declared them required.
+    let mut files: Vec<(std::path::PathBuf, bool)> = default_files()
+        .iter()
+        .map(|path| (std::path::PathBuf::from(path), true))
+        .collect();
+    files.extend(
+        profile
+            .read_only_files()
+            .iter()
+            .map(|path| (path.clone(), false)),
+    );
+    let mut dirs: Vec<(std::path::PathBuf, bool)> = default_dirs()
+        .iter()
+        .map(|path| (std::path::PathBuf::from(path), true))
+        .collect();
+    dirs.extend(
+        profile
+            .read_only_dirs()
+            .iter()
+            .map(|path| (path.clone(), false)),
+    );
 
-    let mut files: Vec<std::path::PathBuf> =
-        default_files.iter().map(std::path::PathBuf::from).collect();
-    files.extend(profile.read_only_files().iter().cloned());
-    let mut dirs: Vec<std::path::PathBuf> =
-        default_dirs.iter().map(std::path::PathBuf::from).collect();
-    dirs.extend(profile.read_only_dirs().iter().cloned());
-
-    for path in &files {
+    for (path, optional) in &files {
         let mut allowed = LANDLOCK_ACCESS_FS_READ_FILE;
         if path == Path::new("/dev/null") {
             allowed |= LANDLOCK_ACCESS_FS_WRITE_FILE;
         }
-        add_path_rule(ruleset.0, path, allowed, false)?;
+        add_path_rule(ruleset.0, path, allowed, false, *optional)?;
     }
-    for path in &dirs {
+    for (path, optional) in &dirs {
         add_path_rule(
             ruleset.0,
             path,
             LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR,
             true,
+            *optional,
         )?;
     }
 
@@ -270,10 +345,16 @@ fn add_path_rule(
     path: &Path,
     allowed_access: u64,
     directory: bool,
+    optional_default: bool,
 ) -> io::Result<()> {
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || (optional_default && error.kind() == io::ErrorKind::PermissionDenied) =>
+        {
+            return Ok(());
+        },
         Err(error) => return Err(error),
     };
     if directory && !metadata.is_dir() {
@@ -290,7 +371,9 @@ fn add_path_rule(
     let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
     if fd < 0 {
         let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::NotFound {
+        if error.kind() == io::ErrorKind::NotFound
+            || (optional_default && error.kind() == io::ErrorKind::PermissionDenied)
+        {
             return Ok(());
         }
         return Err(error);
@@ -354,5 +437,53 @@ mod tests {
         let v1 = handled_filesystem_access(1);
         assert_eq!(v1 & LANDLOCK_ACCESS_FS_REFER, 0);
         assert_eq!(v1 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+    }
+
+    #[test]
+    fn android_allowlist_covers_runtime_paths_without_whole_trees() {
+        for file in [
+            "/dev/urandom",
+            "/dev/null",
+            "/linkerconfig/ld.config.txt",
+            "/system/etc/fonts.xml",
+            "/system/etc/font_fallback.xml",
+            "/system/usr/share/zoneinfo/tzdata",
+        ] {
+            assert!(
+                ANDROID_DEFAULT_FILES.contains(&file),
+                "missing file: {file}"
+            );
+        }
+        for dir in [
+            "/system/fonts",
+            "/system/lib64",
+            "/apex/com.android.runtime/lib64",
+            "/apex/com.android.art/lib64",
+            "/apex/com.android.conscrypt/lib64",
+            "/apex/com.android.media/lib64",
+            "/proc/self",
+        ] {
+            assert!(ANDROID_DEFAULT_DIRS.contains(&dir), "missing dir: {dir}");
+        }
+        for broad in ["/", "/system", "/apex", "/data"] {
+            assert!(!ANDROID_DEFAULT_DIRS.contains(&broad));
+        }
+        assert!(!ANDROID_DEFAULT_FILES.contains(&"/system/etc/passwd"));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn linux_default_allowlist_is_selected_on_desktop() {
+        assert!(default_files().contains(&"/etc/ld.so.cache"));
+        assert!(default_dirs().contains(&"/usr/lib"));
+        assert!(!default_files().contains(&"/linkerconfig/ld.config.txt"));
+    }
+
+    #[cfg(target_os = "android")]
+    #[test]
+    fn android_default_allowlist_is_selected_on_android() {
+        assert!(default_files().contains(&"/system/etc/fonts.xml"));
+        assert!(default_dirs().contains(&"/system/fonts"));
+        assert!(!default_dirs().contains(&"/usr/lib"));
     }
 }

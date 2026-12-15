@@ -14,7 +14,9 @@
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
 mod policy {
     use std::io::Read;
-    use std::path::{Path, PathBuf};
+    #[cfg(target_os = "linux")]
+    use std::path::Path;
+    use std::path::PathBuf;
     use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,7 +38,13 @@ mod policy {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or_default();
-        std::env::temp_dir().join(format!(
+        // On Android an app process cannot create directories under
+        // /data/local/tmp; an instrumented test can point this at an
+        // app-writable directory (for example the app cache directory).
+        let root = std::env::var_os("SECRO_SANDBOX_PROBE_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        root.join(format!(
             "secro-sandbox-probe-{}-{nanos}",
             std::process::id()
         ))
@@ -48,8 +56,13 @@ mod policy {
             return;
         }
         if !is_supported() {
-            // Unsupported kernels/platforms are covered by the fail-closed
-            // backend tests; there is no policy to enforce here.
+            // Unsupported kernels/platforms must fail closed instead of
+            // silently activating a partial sandbox.
+            assert!(unsupported_reason().is_some());
+            assert!(!filesystem_isolation_supported());
+            let error = activate_in_child(&SandboxProfile::new())
+                .expect_err("unsupported backend must reject activation");
+            assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
             eprintln!("skipped: {:?}", unsupported_reason());
             return;
         }
@@ -111,6 +124,7 @@ mod policy {
         assert_eq!(std::fs::read(&allowed_file).unwrap(), b"allowed");
         assert_eq!(std::fs::read(&allowed_nested).unwrap(), b"nested");
         assert_eq!(std::fs::read(&secret_file).unwrap(), b"secret");
+        #[cfg(target_os = "linux")]
         assert!(std::fs::read(Path::new("/etc/passwd")).is_ok());
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -129,25 +143,22 @@ mod policy {
         assert_eq!(std::fs::read(&allowed_file).unwrap(), b"allowed");
         assert_eq!(std::fs::read(&allowed_nested).unwrap(), b"nested");
 
-        // Arbitrary host files are not readable when the platform backend
-        // provides filesystem isolation. Android needs Landlock for that; its
-        // application sandbox is the primary filesystem boundary otherwise.
-        if filesystem_isolation_supported() {
-            let error = std::fs::read(&secret_file).expect_err("secret file must be denied");
-            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-            assert!(std::fs::read("/etc/passwd").is_err());
-            // Writing outside the read-only allowlist is denied.
-            assert!(std::fs::write(dir.join("created.txt"), b"x").is_err());
-            // Opening an existing file with O_TRUNC requires write access and
-            // must be denied even for paths in the read-only allowlist.
-            let truncate_open = std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&allowed_file);
-            assert!(truncate_open.is_err(), "O_TRUNC open must be denied");
-        } else {
-            eprintln!("filesystem isolation relies on the platform application sandbox");
-        }
+        // Arbitrary host files must not be readable once the sandbox is
+        // active; every supported backend provides filesystem isolation.
+        assert!(filesystem_isolation_supported());
+        let error = std::fs::read(&secret_file).expect_err("secret file must be denied");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        #[cfg(target_os = "linux")]
+        assert!(std::fs::read("/etc/passwd").is_err());
+        // Writing outside the read-only allowlist is denied.
+        assert!(std::fs::write(dir.join("created.txt"), b"x").is_err());
+        // Opening an existing file with O_TRUNC requires write access and
+        // must be denied even for paths in the read-only allowlist.
+        let truncate_open = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&allowed_file);
+        assert!(truncate_open.is_err(), "O_TRUNC open must be denied");
 
         // The random device required by the runtime is readable.
         let mut random = [0u8; 1];
@@ -182,7 +193,22 @@ mod policy {
             } else {
                 "/bin/true"
             };
-            assert!(std::process::Command::new(true_binary).status().is_err());
+            assert!(std::fs::metadata(true_binary).is_ok());
+            let exec_error = std::process::Command::new(true_binary)
+                .status()
+                .expect_err("exec must be denied");
+            assert_eq!(exec_error.kind(), std::io::ErrorKind::PermissionDenied);
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                // Defensive: if the filter failed to deny fork, do not run the
+                // rest of the probe twice in the child.
+                unsafe { libc::_exit(0) };
+            }
+            assert_eq!(pid, -1, "fork must be denied");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM)
+            );
 
             // Truncation must be denied both through open(O_TRUNC) and through
             // an already-open writable descriptor. Landlock ABI v1/v2 lacks

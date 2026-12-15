@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Windows content-process sandbox placeholder.
+//! Unsupported Windows content-process sandbox backend.
 //!
 //! AppContainer isolation must be established by the parent in
 //! `CreateProcessW` via `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`, together
@@ -14,7 +14,8 @@
 //! process. Until a parent-side launch API, an AppContainer-compatible IPC
 //! handle-transfer/DACL design and Windows runtime tests exist, the sandbox
 //! must fail closed: callers refuse to spawn a sandboxed content process
-//! instead of silently running it unsandboxed.
+//! instead of silently running it unsandboxed. Windows is outside the
+//! supported sandbox matrix.
 
 use std::io;
 
@@ -25,7 +26,7 @@ pub(crate) fn is_supported() -> bool {
 }
 
 pub(crate) fn unsupported_reason() -> Option<&'static str> {
-    Some("content process sandbox is unavailable on Windows (AppContainer launch and IPC handle transfer are not implemented)")
+    Some("content process sandbox is unsupported on Windows (AppContainer launch and IPC handle transfer are not implemented)")
 }
 
 pub(crate) fn filesystem_isolation_supported() -> bool {
@@ -35,6 +36,6 @@ pub(crate) fn filesystem_isolation_supported() -> bool {
 pub(crate) fn activate_in_child(_profile: &SandboxProfile) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "content process sandbox is unavailable on Windows (AppContainer launch and IPC handle transfer are not implemented)",
+        "content process sandbox is unsupported on Windows (AppContainer launch and IPC handle transfer are not implemented)",
     ))
 }

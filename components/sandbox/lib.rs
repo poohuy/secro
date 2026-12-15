@@ -113,6 +113,10 @@ impl SandboxProfile {
 }
 
 /// Whether the current platform and kernel can enforce a content-process sandbox.
+///
+/// Supported platforms are macOS (Seatbelt), Linux 5.13+ with Landlock ABI v1+,
+/// and GrapheneOS/Android 16+ with a Landlock-enabled kernel. Every other
+/// platform or kernel configuration fails closed.
 pub fn is_supported() -> bool {
     platform::is_supported()
 }
@@ -124,11 +128,12 @@ pub fn unsupported_reason() -> Option<&'static str> {
 
 /// Whether the active sandbox backend isolates the filesystem.
 ///
-/// On Android the kernel usually lacks Landlock; there the sandbox enforces
-/// seccomp restrictions and relies on the Android application sandbox for
-/// filesystem isolation, so this returns `false` unless Landlock ABI v1+ is
-/// available. Linux requires Landlock ABI v1+ (kernel 5.13+) and additionally
-/// denies truncation and metadata mutation through seccomp on every ABI.
+/// This is true on macOS (Seatbelt), Linux with Landlock ABI v1+ (kernel
+/// 5.13+), and GrapheneOS/Android 16+ with a Landlock-enabled kernel. Android
+/// is only considered supported when Landlock is available; without it the
+/// backend fails closed instead of relying on the application sandbox alone.
+/// Linux and Android additionally deny truncation and metadata mutation through
+/// seccomp on every Landlock ABI.
 pub fn filesystem_isolation_supported() -> bool {
     platform::filesystem_isolation_supported()
 }

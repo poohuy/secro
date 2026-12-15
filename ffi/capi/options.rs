@@ -29,9 +29,13 @@ pub use servo::DiagnosticsLoggingOption;
 /// sandbox are enabled except on iOS. C embedders using multiprocess mode must
 /// dispatch the `--content-process <token>` child invocation to
 /// [`crate::servo_run_content_process`] before creating any Servo instance.
-/// Building Servo fails closed (`servo_builder_build` returns `NULL`) when the
-/// sandbox backend is unavailable, when `sandbox` is enabled without
-/// multiprocess, or when `multiprocess` is explicitly enabled on iOS.
+/// Supported sandbox platforms are macOS (Seatbelt), Linux 5.13+ with Landlock
+/// ABI v1+, and GrapheneOS/Android 16+ with a Landlock-enabled kernel and
+/// permitted Landlock syscalls; all other configurations (including Android
+/// without Landlock, Windows, FreeBSD, and iOS) fail closed. Building Servo
+/// fails closed (`servo_builder_build` returns `NULL`) when the sandbox backend
+/// is unavailable, when `sandbox` is enabled without multiprocess, or when
+/// `multiprocess` is explicitly enabled on iOS.
 ///
 /// Returns a newly allocated `ServoOptions` handle.
 /// The ownership of the returned handle is transferred to the caller, who
