@@ -29,13 +29,13 @@ pub use servo::DiagnosticsLoggingOption;
 /// sandbox are enabled except on iOS. C embedders using multiprocess mode must
 /// dispatch the `--content-process <token>` child invocation to
 /// [`crate::servo_run_content_process`] before creating any Servo instance.
-/// Supported sandbox platforms are macOS (Seatbelt), Linux 5.13+ with Landlock
-/// ABI v1+, and GrapheneOS/Android 16+ with a Landlock-enabled kernel and
-/// permitted Landlock syscalls; all other configurations (including Android
-/// without Landlock, Windows, FreeBSD, and iOS) fail closed. Building Servo
-/// fails closed (`servo_builder_build` returns `NULL`) when the sandbox backend
-/// is unavailable, when `sandbox` is enabled without multiprocess, or when
-/// `multiprocess` is explicitly enabled on iOS.
+/// Supported sandbox platforms are macOS (Seatbelt), Linux 6.7+ with Landlock
+/// ABI v4+, and GrapheneOS/Android 16+ with a Landlock-enabled kernel and
+/// permitted Landlock syscalls; all legacy kernels and other configurations
+/// (including Android without Landlock, Windows, FreeBSD, and iOS) fail closed.
+/// Building Servo fails closed (`servo_builder_build` returns `NULL`) when the
+/// sandbox backend is unavailable, when `sandbox` is enabled without
+/// multiprocess, or when `multiprocess` is explicitly enabled on iOS.
 ///
 /// Returns a newly allocated `ServoOptions` handle.
 /// The ownership of the returned handle is transferred to the caller, who
@@ -268,11 +268,10 @@ pub unsafe extern "C" fn servo_options_set_background_hang_monitor(
 ///
 /// The sandbox is enabled by default and requires multiprocess mode. If the
 /// sandbox is requested without multiprocess mode, or on a platform/kernel
-/// where no sandbox backend is available (for example Windows, FreeBSD, or
-/// Linux without Landlock, which requires kernel 5.13+),
-/// [`crate::servo_builder_build`] fails closed
-/// and returns `NULL`. Only disable the sandbox when the embedder provides
-/// another isolation boundary.
+/// where no sandbox backend is available (for example Windows, FreeBSD,
+/// legacy Linux <6.7 without Landlock ABI v4+, or Android without Landlock),
+/// [`crate::servo_builder_build`] fails closed and returns `NULL`. Only disable
+/// the sandbox when the embedder provides another isolation boundary.
 ///
 /// `options` is a handle to a `ServoOptions` object.
 /// The ownership of `options` remains with the caller after the call.

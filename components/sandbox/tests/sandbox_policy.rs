@@ -211,13 +211,16 @@ mod policy {
             );
 
             // Truncation must be denied both through open(O_TRUNC) and through
-            // an already-open writable descriptor. Landlock ABI v1/v2 lacks
-            // truncate control, so the seccomp fallback must deny ftruncate.
-            assert!(std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&secret_file)
-                .is_err());
+            // an already-open writable descriptor. Even Landlock ABI v4 does
+            // not control pre-opened descriptors, so seccomp must deny
+            // ftruncate.
+            assert!(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&secret_file)
+                    .is_err()
+            );
             assert!(
                 preopened_writable.set_len(0).is_err(),
                 "ftruncate must be denied"

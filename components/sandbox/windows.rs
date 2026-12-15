@@ -26,7 +26,9 @@ pub(crate) fn is_supported() -> bool {
 }
 
 pub(crate) fn unsupported_reason() -> Option<&'static str> {
-    Some("content process sandbox is unsupported on Windows (AppContainer launch and IPC handle transfer are not implemented)")
+    Some(
+        "content process sandbox is unsupported on Windows (AppContainer launch and IPC handle transfer are not implemented)",
+    )
 }
 
 pub(crate) fn filesystem_isolation_supported() -> bool {

@@ -2,15 +2,16 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Linux/Android sandbox backend. Supported targets are Linux 5.13+ with
-//! Landlock ABI v1+ and GrapheneOS/Android 16+ with a Landlock-enabled kernel
-//! and permitted Landlock syscalls; all other targets fail closed when
-//! sandboxing is requested. OpenHarmony and other Unix targets use the
-//! `unsupported` fallback.
+//! Linux/Android sandbox backend. Supported targets are Linux 6.7+ with
+//! Landlock ABI v4+ and GrapheneOS/Android 16+ with a Landlock-enabled
+//! kernel and permitted Landlock syscalls; legacy kernels and all other
+//! targets fail closed when sandboxing is requested. OpenHarmony and other
+//! Unix targets use the `unsupported` fallback.
 //!
 //! The backend combines:
-//! * Landlock ABI v1+ for filesystem allow-listing (unprivileged, available
-//!   since Linux 5.13 for Linux and in Landlock-enabled Android kernels) and
+//! * Landlock ABI v4+ for filesystem and TCP allow-listing (unprivileged,
+//!   available since Linux 6.7 for Linux and in Landlock-enabled Android
+//!   kernels) and
 //! * a seccomp-bpf filter that denies process creation, ptrace, mount and
 //!   other dangerous syscalls, and prevents creation of non-UNIX sockets.
 //!
@@ -38,13 +39,12 @@ mod seccomp;
 
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
-// Landlock ABI v1 is sufficient for the read-only filesystem boundary because
-// the seccomp filter independently denies truncation and metadata mutation on
-// every ABI. REFER control arrived in ABI v2 and is included in the ruleset
-// when available; read-only profiles do not grant any write, remove or
-// directory-creation rights, so lacking REFER on ABI v1 does not allow writes
-// outside the allowlist.
-const MIN_LANDLOCK_ABI: u32 = 1;
+// Landlock ABI v4 (Linux 6.7) includes filesystem REFER/TRUNCATE and TCP
+// bind/connect rights. Older ABI versions are legacy and rejected: the
+// sandbox only supports current kernels. The seccomp filter still denies
+// truncation and metadata mutation because even ABI v4 does not control
+// pre-opened descriptors or chmod/chown/utimensat/xattr operations.
+const MIN_LANDLOCK_ABI: u32 = 4;
 
 const LINUX_DEFAULT_FILES: &[&str] = &[
     "/dev/urandom",
@@ -126,9 +126,9 @@ fn default_dirs() -> &'static [&'static str] {
 
 fn landlock_unavailable_reason() -> &'static str {
     if cfg!(target_os = "android") {
-        "Android Landlock is unavailable (requires Android 16+ with a Landlock-enabled kernel and permitted Landlock syscalls)"
+        "Android Landlock ABI v4+ is unavailable (requires Android 16+ with a Landlock-enabled kernel and permitted Landlock syscalls)"
     } else {
-        "Linux Landlock is unavailable (requires kernel 5.13+ with Landlock enabled)"
+        "Linux Landlock ABI v4+ is unavailable (requires kernel 6.7+ with Landlock enabled)"
     }
 }
 
@@ -146,11 +146,6 @@ const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
 const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = libc::SYS_landlock_create_ruleset;
 const SYS_LANDLOCK_ADD_RULE: libc::c_long = libc::SYS_landlock_add_rule;
 const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = libc::SYS_landlock_restrict_self;
-
-#[repr(C)]
-struct RulesetAttrV1 {
-    handled_access_fs: u64,
-}
 
 #[repr(C)]
 struct RulesetAttrV4 {
@@ -198,7 +193,7 @@ fn landlock_abi() -> Option<u32> {
 }
 
 pub(crate) fn activate_in_child(profile: &SandboxProfile) -> io::Result<()> {
-    let landlock_abi = landlock_abi()
+    landlock_abi()
         .filter(|abi| *abi >= MIN_LANDLOCK_ABI)
         .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, landlock_unavailable_reason()))?;
 
@@ -224,13 +219,13 @@ pub(crate) fn activate_in_child(profile: &SandboxProfile) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
 
-    apply_landlock(profile, landlock_abi)?;
+    apply_landlock(profile)?;
     seccomp::apply(profile)?;
     Ok(())
 }
 
-fn handled_filesystem_access(abi: u32) -> u64 {
-    let mut access = LANDLOCK_ACCESS_FS_EXECUTE
+fn handled_filesystem_access() -> u64 {
+    LANDLOCK_ACCESS_FS_EXECUTE
         | LANDLOCK_ACCESS_FS_WRITE_FILE
         | LANDLOCK_ACCESS_FS_READ_FILE
         | LANDLOCK_ACCESS_FS_READ_DIR
@@ -242,47 +237,32 @@ fn handled_filesystem_access(abi: u32) -> u64 {
         | (1 << 9) // MAKE_SOCK
         | (1 << 10) // MAKE_FIFO
         | (1 << 11) // MAKE_BLOCK
-        | (1 << 12); // MAKE_SYM
-    if abi >= 2 {
-        access |= LANDLOCK_ACCESS_FS_REFER;
-    }
-    if abi >= 3 {
-        access |= LANDLOCK_ACCESS_FS_TRUNCATE;
-    }
-    access
+        | (1 << 12) // MAKE_SYM
+        | LANDLOCK_ACCESS_FS_REFER
+        | LANDLOCK_ACCESS_FS_TRUNCATE
 }
 
-fn apply_landlock(profile: &SandboxProfile, abi: u32) -> io::Result<()> {
-    let handled_access_fs = handled_filesystem_access(abi);
-    let handled_access_net = if !profile.allows_network() && abi >= 4 {
+fn apply_landlock(profile: &SandboxProfile) -> io::Result<()> {
+    let handled_access_fs = handled_filesystem_access();
+    let handled_access_net = if !profile.allows_network() {
         LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP
     } else {
         0
     };
 
-    // SAFETY: The attribute structures are initialized and their size matches
-    // the ABI version passed to `landlock_create_ruleset`.
+    // SAFETY: The attribute structure is initialized and its size matches
+    // the ABI v4+ passed to `landlock_create_ruleset`.
+    let attr = RulesetAttrV4 {
+        handled_access_fs,
+        handled_access_net,
+    };
     let ruleset_fd = unsafe {
-        if abi >= 4 {
-            let attr = RulesetAttrV4 {
-                handled_access_fs,
-                handled_access_net,
-            };
-            libc::syscall(
-                SYS_LANDLOCK_CREATE_RULESET,
-                &attr as *const _ as *const libc::c_void,
-                std::mem::size_of::<RulesetAttrV4>(),
-                0u32,
-            )
-        } else {
-            let attr = RulesetAttrV1 { handled_access_fs };
-            libc::syscall(
-                SYS_LANDLOCK_CREATE_RULESET,
-                &attr as *const _ as *const libc::c_void,
-                std::mem::size_of::<RulesetAttrV1>(),
-                0u32,
-            )
-        }
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            &attr as *const _ as *const libc::c_void,
+            std::mem::size_of::<RulesetAttrV4>(),
+            0u32,
+        )
     };
     if ruleset_fd < 0 {
         return Err(io::Error::last_os_error());
@@ -417,26 +397,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn handled_filesystem_access_tracks_landlock_abi() {
-        let v1 = handled_filesystem_access(1);
-        assert_eq!(v1 & LANDLOCK_ACCESS_FS_REFER, 0);
-        assert_eq!(v1 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
-        assert_ne!(v1 & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
-
-        let v2 = handled_filesystem_access(2);
-        assert_ne!(v2 & LANDLOCK_ACCESS_FS_REFER, 0);
-        assert_eq!(v2 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
-
-        let v3 = handled_filesystem_access(3);
-        assert_ne!(v3 & LANDLOCK_ACCESS_FS_REFER, 0);
-        assert_ne!(v3 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
-    }
-
-    #[test]
-    fn abi_v1_rules_do_not_include_v2_or_v3_rights() {
-        let v1 = handled_filesystem_access(1);
-        assert_eq!(v1 & LANDLOCK_ACCESS_FS_REFER, 0);
-        assert_eq!(v1 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+    fn landlock_v4_rules_include_required_rights() {
+        assert_eq!(MIN_LANDLOCK_ABI, 4);
+        let v4 = handled_filesystem_access();
+        assert_ne!(v4 & LANDLOCK_ACCESS_FS_REFER, 0);
+        assert_ne!(v4 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+        assert_ne!(v4 & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+        assert_ne!(v4 & LANDLOCK_ACCESS_FS_READ_FILE, 0);
     }
 
     #[test]

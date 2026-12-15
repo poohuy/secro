@@ -38,24 +38,25 @@ content processes are currently supported on:
 
 - macOS (Seatbelt): deny-by-default profile with read-only access to system
   fonts/frameworks and embedder resources; no network access.
-- Linux 5.13+ (Landlock ABI v1+ and seccomp, on
+- Linux 6.7+ (Landlock ABI v4+ and seccomp, on
   x86/x86_64/ARM/aarch64/riscv64/powerpc64): read-only filesystem allowlist,
   no writes/metadata changes/truncation, no non-UNIX sockets, no process
-  creation/exec/ptrace, and no signals to other processes. Landlock ABI v1/v2
-  are supported with seccomp fallback; seccomp also denies truncation and
-  metadata mutations on every ABI because Landlock does not control
-  already-open descriptors or chmod/chown/utime/xattr operations.
-- GrapheneOS (Android 16+) with a Landlock-enabled kernel and permitted
-  Landlock syscalls: the same read-only allowlist and seccomp policy as Linux,
-  plus Android platform fonts, APEX/system libraries, linker configuration and
+  creation/exec/ptrace, and no signals to other processes. Seccomp also denies
+  truncation and metadata mutations because even Landlock ABI v4 does not
+  control already-open descriptors or chmod/chown/utime/xattr operations.
+- GrapheneOS (Android 16+) with a Landlock-enabled kernel (Landlock ABI v4+,
+  for example the checked-in 6.12/6.18 kernels) and permitted Landlock
+  syscalls: the same read-only allowlist and seccomp policy as Linux, plus
+  Android platform fonts, APEX/system libraries, linker configuration and
   timezone data. Embedder resources and native libraries must be supplied
-  through `SandboxProfile`. Android without Landlock (including Android <16
-  where the app seccomp policy blocks Landlock syscalls, or GrapheneOS kernels
-  built without `CONFIG_SECURITY_LANDLOCK`) fails closed.
+  through `SandboxProfile`. Legacy Android/GrapheneOS configurations (Android
+  <16 where the app seccomp policy blocks Landlock syscalls, GrapheneOS
+  6.1/6.6 kernels without `CONFIG_SECURITY_LANDLOCK`, or kernels with Landlock
+  ABI <4) are unsupported and fail closed.
 
-All other platforms — Windows, FreeBSD, iOS, other Android configurations,
-Linux kernels without Landlock, and unsupported architectures — are
-unsupported and fail closed when `sandbox=true` is requested.
+All other platforms and legacy kernels — Windows, FreeBSD, iOS, other Android
+configurations, Linux <6.7 / Landlock ABI <4, and unsupported architectures —
+are unsupported and fail closed when `sandbox=true` is requested.
 
 Startup fails closed if `sandbox=true` is combined with `multiprocess=false`
 or if the sandbox is requested on an unsupported platform/kernel or

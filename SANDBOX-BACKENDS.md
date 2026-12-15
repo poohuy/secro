@@ -5,16 +5,18 @@ Related: `AGENTS.md`, `README.md`, `THREAT-MODEL.json`, `components/sandbox/`.
 
 ## Current coverage
 
-The supported sandbox matrix is intentionally closed: **macOS**, **Linux 5.13+**
-with Landlock, and **GrapheneOS (Android 16+)** with a Landlock-enabled kernel.
-Everything else is unsupported and fails closed.
+The supported sandbox matrix is intentionally closed: **macOS**, **Linux 6.7+**
+with Landlock ABI v4+, and **GrapheneOS (Android 16+)** with a Landlock-enabled
+ABI v4+ kernel. Legacy kernels (Linux 5.13–6.6 / Landlock ABI v1–v3, Android
+<16, GrapheneOS 6.1/6.6 without Landlock) and everything else are unsupported
+and fail closed.
 
 | Platform | Mechanism | Status |
 | --- | --- | --- |
 | macOS | Seatbelt | **Supported** (`components/sandbox/macos.rs`) |
-| Linux 5.13+ | Landlock ABI v1+ and seccomp | **Supported** (`components/sandbox/linux.rs`, `linux/seccomp.rs`); ABI v1/v2 accepted with seccomp truncation fallback; seccomp denies truncation/fallocate and VFS metadata mutation on every ABI |
-| GrapheneOS (Android 16+) | Landlock ABI v1+ and seccomp | **Supported only with a Landlock-enabled kernel and permitted Landlock syscalls**; checked-in 6.12/6.18 kernel defconfigs enable Landlock (runtime device validation pending); kernels without Landlock fail closed |
-| Android (other / without Landlock) | No supported backend | **Unsupported, fail closed**; Android 16+ with a Landlock-enabled kernel may still probe as supported, but only GrapheneOS is the supported Android target |
+| Linux 6.7+ | Landlock ABI v4+ and seccomp | **Supported** (`components/sandbox/linux.rs`, `linux/seccomp.rs`); legacy ABI v1–v3 rejected; seccomp denies truncation/fallocate and VFS metadata mutation on every supported ABI |
+| GrapheneOS (Android 16+) | Landlock ABI v4+ and seccomp | **Supported only with a Landlock ABI v4+ kernel and permitted Landlock syscalls**; checked-in 6.12/6.18 kernel defconfigs enable Landlock (runtime device validation pending); kernels without Landlock ABI v4 fail closed |
+| Android (other / legacy / without Landlock) | No supported backend | **Unsupported, fail closed**; Android <16, GrapheneOS 6.1/6.6 kernels, and kernels with Landlock ABI <4 fail closed; only GrapheneOS is the supported Android target |
 | Windows | AppContainer (not implemented) | **Unsupported, fail closed** placeholder (`components/sandbox/windows.rs`); blockers below retained for reference |
 | FreeBSD | Capsicum (not implemented) | **Unsupported, fail closed** placeholder (`components/sandbox/freebsd.rs`); blockers below retained for reference |
 | iOS and other platforms | No content processes / no backend | **Unsupported, fail closed** (`components/sandbox/unsupported.rs`) |
@@ -188,49 +190,34 @@ embedders — FreeBSD `jail(8)` or a VM. If OpenBSD is ever supported,
 `pledge(2)` / `unveil(2)` are simple native mechanisms already used by
 Chromium and Firefox ports.
 
-## Linux 5.13–6.1: older Landlock ABIs
+## Linux 6.7+ and legacy kernels
 
 Landlock ABI versions: v1 in Linux 5.13 (filesystem), v2 in 5.19 (`refer`),
-v3 in 6.2 (`truncate`). Secro now accepts ABI v1+ (kernel 5.13+) using option 1
-below. `LANDLOCK_ACCESS_FS_REFER` is included when ABI v2+ is available;
-read-only rules grant no write/remove/make rights, so lacking REFER on ABI v1
-does not allow filesystem writes outside the allowlist.
+v3 in 6.2 (`truncate`), v4 in 6.7 (TCP bind/connect handling). Secro requires
+ABI v4+ (`MIN_LANDLOCK_ABI = 4`); legacy ABI v1–v3 (Linux 5.13–6.6) and
+namespace-based fallback are unsupported and fail closed.
 
-**Implemented fallback (option 1: Landlock v1/v2 + seccomp)**
-
-- `MIN_LANDLOCK_ABI = 1`; `is_supported()` requires the seccomp architecture
-  plus Landlock ABI v1+ on both Linux and Android, and `unsupported_reason()`
-  names the kernel 5.13+ requirement on Linux or the Android 16+/Landlock
-  requirement on Android. Android no longer falls back to the application
-  sandbox alone: a missing Landlock fails closed.
-- `open(..., O_TRUNC)` is covered by Landlock's `WRITE_FILE` right from ABI v1
-  (and `TRUNCATE` on ABI v3+; read-only rules never grant either) and is asserted
-  by the child probe.
-- The seccomp filter denies `truncate`, `ftruncate` (plus 32-bit `truncate64`/
-  `ftruncate64`), `fallocate`, and VFS metadata mutation (`chmod`/`fchmod`/
-  `fchmodat`/`fchmodat2`, `chown` variants, `utimensat`/`utime` variants,
-  xattr writes) on **every** Landlock ABI. Container testing on Linux 6.8 (ABI
-  v4) showed Landlock does not restrict `ftruncate`/`fallocate` on descriptors
-  opened before enforcement and does not mediate chmod/utimensat/setxattr at
-  all, so relying on ABI v3 TRUNCATE alone would be insufficient. Seccomp also
-  rejects `prctl(PR_SET_DUMPABLE)` and `prctl(PR_SET_PTRACER)` so the
-  non-dumpable state cannot be reverted after activation.
-- Runtime sandbox policy tests were executed in a Linux 6.8 container (ABI v4):
+- `is_supported()` requires the seccomp architecture plus Landlock ABI v4+ on
+  both Linux and Android; `unsupported_reason()` names the kernel 6.7+/ABI v4+
+  requirement on Linux or the Android 16+/Landlock ABI v4+ requirement on
+  Android. Android has no application-sandbox fallback.
+- `open(..., O_TRUNC)` requires Landlock's `WRITE_FILE` and `TRUNCATE` rights;
+  read-only rules grant neither.
+- The seccomp filter always denies `truncate`, `ftruncate` (plus 32-bit
+  `truncate64`/`ftruncate64`), `fallocate`, and VFS metadata mutation
+  (`chmod`/`fchmod`/`fchmodat`/`fchmodat2`, `chown` variants,
+  `utimensat`/`utime` variants, xattr writes). Container testing on Linux 6.8
+  (ABI v4) showed Landlock does not restrict `ftruncate`/`fallocate` on
+  descriptors opened before enforcement and does not mediate
+  chmod/utimensat/setxattr at all. Seccomp also rejects
+  `prctl(PR_SET_DUMPABLE)` and `prctl(PR_SET_PTRACER)` so the non-dumpable state
+  cannot be reverted after activation.
+- Runtime sandbox policy tests are executed in a Linux 6.8 container (ABI v4):
   allowed reads, denied secret reads/writes, denied `O_TRUNC`, denied
   `ftruncate` on a pre-opened descriptor, denied metadata changes, random
-  device, threads, network, process creation and signals. Cross-compilation
-  checks passed for `x86_64-unknown-linux-gnu`,
-  `aarch64-unknown-linux-gnu` and `aarch64-linux-android`. The ABI v1/v2
-  ruleset construction and handled-access masks are unit-tested; actual
-  kernel 5.13–6.1 runtime tests still need a host/VM with those kernels.
-
-**Not implemented (option 2: namespaces + seccomp)**
-
-User, mount, network, and PID namespaces with read-only bind mounts of
-allowlisted paths, an empty scratch directory, and seccomp syscall filtering.
-Independent of Landlock, but requires unprivileged user namespaces and must
-fail closed when they are unavailable or disabled (for example by distribution
-AppArmor policy).
+  device, threads, network, fork/process creation and signals.
+  Cross-compilation checks pass for `x86_64-unknown-linux-gnu`,
+  `aarch64-unknown-linux-gnu` and `aarch64-linux-android`.
 
 ## Android / GrapheneOS support
 
@@ -239,11 +226,11 @@ seccomp + application-sandbox fallback.
 
 - **Kernel requirement.** GrapheneOS kernel configs for 6.12
   (`kernel_common-6.12/17`) and 6.18 (`kernel_common-6.18/17-qpr2`) set
-  `CONFIG_SECURITY_LANDLOCK=y`; their default `CONFIG_LSM` starts with
-  `landlock`, so Landlock is enabled at boot. The 6.1 and 6.6 GrapheneOS
-  branches contain Landlock source but do not set `CONFIG_SECURITY_LANDLOCK`
-  in `gki_defconfig`; builds from those branches fail closed unless the kernel
-  config is changed to enable Landlock.
+  `CONFIG_SECURITY_LANDLOCK=y` and provide Landlock ABI v4+; their default
+  `CONFIG_LSM` starts with `landlock`, so Landlock is enabled at boot. The 6.1
+  and 6.6 GrapheneOS branches are legacy: they contain Landlock source but do
+  not set `CONFIG_SECURITY_LANDLOCK` in `gki_defconfig`, so they are
+  unsupported and fail closed.
 - **Android seccomp requirement.** Android 16 (API 36, Baklava) permits the
   Landlock syscalls in the app seccomp policy; Android 15 and older block them
   even when the kernel has Landlock (Chromium gates Landlock on Android <
@@ -265,7 +252,7 @@ seccomp + application-sandbox fallback.
   enter `SandboxProfile`.
 - **Testing status.** The Android 16 API 36 emulator kernel
   (`6.6.66-android15`) has `# CONFIG_SECURITY_LANDLOCK is not set`; on it the
-  unit tests (8) and policy tests (2) passed and verified that
+  unit tests (7) and policy tests (2) passed and verified that
   `is_supported()` is false and `activate_in_child()` fails closed with
   `Unsupported`; the Android probe honors `SECRO_SANDBOX_PROBE_ROOT` so an
   instrumented app test can use an app-writable directory. The Landlock
@@ -281,15 +268,16 @@ behavior checks, not by an independent line-by-line audit.
 
 ## Priorities
 
-1. **Supported matrix** — macOS, Linux 5.13+ with Landlock, and GrapheneOS
-   (Android 16+) with a Landlock-enabled kernel. Keep these supported and fail
-   closed everywhere else; run the on-device GrapheneOS 6.12/6.18 check
-   before release and verify Linux 5.13–6.1 hosts when available.
-2. **Unsupported platforms** — Windows, FreeBSD, Android without Landlock
-   (including GrapheneOS 6.1/6.6 kernels), Linux without Landlock, unsupported
-   architectures, and other OS targets fail closed. Windows AppContainer and
-   FreeBSD Capsicum blockers are documented below for reference only; they are
-   not planned work for this support matrix.
+1. **Supported matrix** — macOS, Linux 6.7+ with Landlock ABI v4+, and
+   GrapheneOS (Android 16+) with a Landlock-enabled ABI v4+ kernel. Keep these
+   supported and fail closed everywhere else; run the on-device GrapheneOS
+   6.12/6.18 check before release.
+2. **Unsupported platforms and legacy kernels** — Windows, FreeBSD, Android
+   without Landlock (including Android <16 and GrapheneOS 6.1/6.6 kernels),
+   Linux <6.7 / Landlock ABI <4, unsupported architectures, and other OS
+   targets fail closed. Windows AppContainer and FreeBSD Capsicum blockers are
+   documented below for reference only; they are not planned work for this
+   support matrix.
 3. **MXC / `CreateProcessInSandbox`** — evaluated below; do not use as the
    primary security boundary.
 
@@ -314,8 +302,9 @@ current planned work.
 ## Checklist for a new backend
 
 - [x] `is_supported()` reflects actual OS/kernel capability, not a compile-time
-      assumption. (Linux and Android probe Landlock ABI v1+; macOS uses
-      Seatbelt; Windows/FreeBSD and other platforms fail closed.)
+      assumption. (Linux and Android probe Landlock ABI v4+; macOS uses
+      Seatbelt; legacy kernels, Windows/FreeBSD and other platforms fail
+      closed.)
 - [x] `filesystem_isolation_supported()` is accurate. (macOS/Linux/GrapheneOS
       true when active; unsupported platforms and Android without Landlock
       report false.)
