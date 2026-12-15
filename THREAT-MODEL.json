@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "model_version": "2.4.0",
+  "model_version": "2.5.0",
   "baseline_version": "v1",
   "baseline_tag": "threat-model-baseline-v1",
   "baseline_date": "2026-12-14",
@@ -107,7 +107,9 @@
     "For every release run cargo check --locked -p servo -p servo-capi, cargo test --locked -p servo-system-resolver -p servo-storage -p vedro, cargo test -p servo-sandbox, cargo test --locked -p servo-net -- --test-threads=1 and (if cargo-c is available) tests/capi; check git status and review the diff.",
     "For the privacy and permission integration tests run cargo test -p servo --test window_name_privacy --test network_online_privacy --test permissions_policy -- --test-threads=1 and cargo test -p servo --test device_api_privacy --features gamepad,webxr -- --test-threads=1; also run cargo check -p servo --features bluetooth when the optional Bluetooth feature is shipped.",
     "WebIDL [Pref] guards enforce dom_permissions_enabled, dom_fontface_enabled, dom_offscreen_canvas_enabled, dom_gamepad_enabled, dom_webxr_enabled, dom_webgl2_enabled, dom_webgpu_enabled, and dom_canvas_text_enabled when interface objects are created. Keep privacy-sensitive prefs off by default and treat enabling them as an explicit embedder decision.",
-    "If anti-fingerprinting is required beyond the default hardening, the embedder must restrict canvas/fonts/navigator/hardware/WebGL/WebGPU itself (T-24–T-27); permission APIs are gated by dom_permissions_enabled=false (T-05, T-20, and T-29 are mitigated), WebXR/gamepad are hidden by default (T-30), window.name is cleared on cross-origin navigation (T-31), and network online state is normalized by default (T-33)."
+    "If anti-fingerprinting is required beyond the default hardening, the embedder must restrict canvas/fonts/navigator/hardware/WebGL/WebGPU itself (T-24–T-27); permission APIs are gated by dom_permissions_enabled=false (T-05, T-20, and T-29 are mitigated), WebXR/gamepad are hidden by default (T-30), window.name is cleared on cross-origin navigation (T-31), and network online state is normalized by default (T-33).",
+    "Provide outer CPU, memory, and process-count limits when running single-process or on platforms without content-process resource sampling; keep multiprocess enabled so decoder processes and resource quotas are enforced.",
+    "Embedder panic hooks must consult servo::should_panic_hook_suppress_termination() before terminating the process, otherwise panic-contained image/media decoding cannot prevent hard-fail aborts."
   ],
   "limitations": [
     "Internal memory and correctness of SpiderMonkey, Stylo, WebRender, gaol, surfman, ipc-channel, crossfont, resvg, SQLite, GStreamer, system TLS/font/GPU libraries, and WebCrypto crates were not audited.",
@@ -120,7 +122,7 @@
     "Windows, FreeBSD, and kernels without Landlock ABI v3+ have no sandbox backend and require external isolation; Android without Landlock relies on the app sandbox; AF_UNIX abstract sockets are reachable by local services.",
     "Live private SQLite stores remain on disk until Drop/sweep; engine-level profile encryption is not implemented.",
     "A full ICE/STUN/DTLS network policy for WebRTC is not implemented; network WebRTC remains disabled by default.",
-    "There are no global CPU/memory limits for JS/layout/media; WebCrypto work is bounded by the per-process 64-job/32 MiB weighted worker budget and rejects without script-thread fallback (T-19 mitigated), while bounded worker contention remains; timers, inactive task queues, and client-storage estimates have explicit caps, but JS/layout/CSS/media resource saturation remains open (T-11). The HOST_FILE/host_file path is bounded and no longer overridable by environment (T-18).",
+    "There are no global CPU/memory limits for the trusted browser/GPU process; multiprocess content processes are bounded by default parent-side sampling (1024 MiB per process, 4096 MiB total, 200% aggregate CPU token bucket with 5 s burst, at most 32 processes) and a 5 s worker script timeout (T-11 mitigated), with single-process and unsampled platforms relying on external limits; WebCrypto work is bounded by the per-process 64-job/32 MiB weighted worker budget (T-19 mitigated). The HOST_FILE/host_file path is bounded and no longer overridable by environment (T-18).",
     "Permissions-Policy enforcement is fail-closed for the 16 tracked features: unknown features and missing nested or serialized policy state are denied, and inherited/ancestor policies are intersected. Residual limits: iframe allow attributes are parsed renderer-side (browser checks intersect ancestor response policies), shared-worker policy is fixed at creation, and the supported feature list is closed (T-20 mitigated).",
     "Parts of the C API documentation diverge from the code (panics on invalid UTF-8), and catch_unwind is not wrapped around every extern C entry; violating ownership contracts remains UB.",
     "External components and vendored dependencies are outside the static audit and require separate updates/fuzzing.",
@@ -299,21 +301,26 @@
       "boundary": "Untrusted image/media/font/document decoders → content process and host.",
       "attacker_capability": "A malicious content file exploits a parser, decoder, SVG/font renderer, or WebCrypto crate and causes RCE, OOM, or a hang.",
       "attack_path": "Decoder memory is corrupted by a file; without sandbox this gives host access; with the default sandbox, RCE stays in the content process and may attempt IPC/network attacks.",
-      "mitigation": "By default multiprocess+sandbox are enabled (except iOS), sandbox activation is fatal on failure; decoders run in the content process; raster decoders enforce a 16384 px maximum dimension, 32M pixel cap, and 128 MiB allocation budget, and animation frames are validated; SVG parsing and resvg rendering are wrapped in catch_unwind with the hard-fail panic hook suppressed, and the whole image decode task contains panics; EventLoop IPC acceptance is an exhaustive default-deny allowlist preserving iframe namespace checks; permanently hung script content processes are terminated with SIGKILL (or Child::kill) and reported as crashes; the WebCrypto worker has a bounded weighted queue/thread count and catch_unwind; decoder internals are not fixed by the engine.",
+      "mitigation": "By default multiprocess+sandbox are enabled (except iOS), sandbox activation is fatal on failure, and the default-on background hang monitor terminates permanently hung script content processes; service and shared worker content processes are registered with ProcessManager monitoring/termination ids; raster decoders enforce a 16384 px maximum dimension, 32M pixel cap, and 128 MiB allocation budget, and animation frames are validated; SVG parsing and resvg rendering and the whole image decode task contain panics with shared embedder panic-hook suppression, and SVG pixmap allocation failure is handled without panicking; media backend initialization is panic-contained with a fail-closed fallback backend and GStreamer init returns errors instead of unwrapping; EventLoop IPC acceptance is an exhaustive default-deny allowlist preserving iframe namespace checks; content-process memory/CPU quotas terminate runaway media/decoder processes; the WebCrypto worker has a bounded weighted queue/thread count and catch_unwind. External decoder/parser internals are not audited and remain trusted components under model scope.",
       "test_ref": [
         "components/sandbox/tests/sandbox_policy.rs::sandbox_enforces_policy",
         "components/servo/tests/multiprocess.rs::test_seatbelt_webview",
         "components/pixels/decoding.rs::image_dimensions_and_alloc_budget_are_bounded",
         "components/net/tests/image_cache.rs::test_svg_rasterization",
+        "components/media/servo-media/lib.rs::panicking_backend_initialization_falls_back_without_hanging",
+        "components/shared/base/panic_hook.rs::suppression_guard_restores_previous_state",
         "components/constellation/constellation.rs::script_channels_are_bound_to_their_owner_and_role",
         "components/constellation/process_manager.rs::kill_event_loop_targets_only_the_mapped_process",
-        "components/script_webcrypto/worker.rs::job_runs_on_a_worker"
+        "components/constellation/process_manager.rs::named_process_is_registered_and_killed_by_id",
+        "components/constellation/process_manager/monitor.rs::platform_sampler_reads_child_process_usage",
+        "components/script_webcrypto/worker.rs::job_runs_on_a_worker",
+        "components/config/opts.rs::defaults_request_process_isolation"
       ],
-      "status": "open",
-      "status_commit": null,
+      "status": "mitigated",
+      "status_commit": "64fa791a24",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-15",
-      "assumption": "Internals of SpiderMonkey, Stylo, WebRender, GStreamer, resvg, decoders, and WebCrypto crates were not audited and are treated as trusted components. Sandbox and default multiprocess limit RCE consequences to the content process but do not eliminate decoder vulnerabilities; panic containment and dimension/alloc caps reduce crash/OOM impact, and permanent hangs are terminated in multiprocess mode, while single-process/iOS/unsupported platforms rely on external isolation and memory exhaustion from non-image paths remains possible. The residual decoder vulnerability risk is not accepted: status is open pending a separate decision and audit."
+      "assumption": "Internals of SpiderMonkey, Stylo, WebRender, GStreamer, resvg, decoders, and WebCrypto crates remain unaudited trusted components with known attack surface under model scope. With default multiprocess+sandbox, decoder compromise is contained to the content process and cannot directly access profile files or the network; IPC is constrained by the exhaustive allowlist, and availability is bounded by decoder caps, hang termination, and content-process resource quotas. If multiprocess or sandbox is disabled, the platform sandbox is unavailable, or single-process mode is used, decoder RCE is not contained and the embedder must provide an external isolation boundary; residual content-process compromise is modeled by A2."
     },
     {
       "threat_id": "T-10",
@@ -340,7 +347,7 @@
       "boundary": "Web content and IPC → host resource limits.",
       "attacker_capability": "A site or compromised content process creates many requests/messages/tasks/timers, large bodies, heavy WebCrypto computations, or supplies a huge/special local file.",
       "attack_path": "Exhaustion of storage/network/port quotas, CPU/memory hangs in JS/layout/CSS/media/WebCrypto, blocking the script thread with a heavy WebCrypto job when the queue overflows, or waiting for an estimate job during shutdown.",
-      "mitigation": "Cookies 150/host and 16 MiB profile; HTTP cache with accounting and eviction; Service Worker quotas 256 entries/64 MB per partition/256 MB per profile with totals migration and busy_timeout; MessagePort 1024/16384/512 MB/64 MiB; LocalTransfer 4096; keepalive 64 KiB/64 requests; DNS semaphores/timeouts; redirects ≤20; bounded JSON; WebCrypto worker queue 64 jobs and 32 MiB weighted cost budget including CPU/memory estimates, with rejection without script-thread fallback; active timers capped at 4096 per global and 256 fired per timer task with one-shot active entries removed after firing; inactive pipeline task queues capped at 1024; client storage estimate concurrency capped at 4 and shutdown waits bounded to 5 s; HSTS 16 MiB. Residual global CPU/memory quotas for JS/layout/CSS/media remain open.",
+      "mitigation": "Cookies 150/host and 16 MiB profile; HTTP cache with accounting and eviction; Service Worker quotas 256 entries/64 MB per partition/256 MB per profile with totals migration and busy_timeout; MessagePort 1024/16384/512 MB/64 MiB; LocalTransfer 4096; keepalive 64 KiB/64 requests; DNS semaphores/timeouts; redirects ≤20; bounded JSON; WebCrypto worker queue 64 jobs and 32 MiB weighted cost budget including CPU/memory estimates, with rejection without script-thread fallback; active timers capped at 4096 per global and 256 fired per timer task with one-shot active entries removed after firing; inactive pipeline task queues capped at 1024; client storage estimate concurrency capped at 4 and shutdown waits bounded to 5 s; HSTS 16 MiB; default-on background hang monitor terminates permanently hung script content processes; parent-side content-process resource monitor samples descendant RSS and CPU on Linux/Android/macOS and enforces 1024 MiB per process, 4096 MiB total, a 200% aggregate CPU token bucket with 5 s burst, and at most 32 content processes, covering JS/layout/CSS/media and shared/service worker processes; worker JavaScript execution is bounded by a 5 s budget backed by a process-wide interrupt watchdog.",
       "test_ref": [
         "components/net/cookie_storage.rs::partitioned_cookie_identity_quota_and_profile_roundtrip",
         "components/net/tests/disk_cache_db.rs::disk_cache_prunes_oldest_entries_using_actual_blob_size",
@@ -352,13 +359,22 @@
         "components/storage/client_storage.rs::exit_wait_timeout_reports_stalled_estimate",
         "components/script/event_loop/timers.rs::timer_capacity_is_bounded",
         "components/script/tasks/task_queue.rs::inactive_queue_capacity_is_bounded",
-        "components/net/fetch/fetch_params.rs::empty_beacons_and_fetch_requests_share_the_request_limit"
+        "components/net/fetch/fetch_params.rs::empty_beacons_and_fetch_requests_share_the_request_limit",
+        "components/config/prefs.rs::content_process_resource_limits_default_bounded",
+        "components/constellation/process_manager/monitor.rs::per_process_memory_limit_triggers_memory_alert",
+        "components/constellation/process_manager/monitor.rs::total_memory_limit_kills_largest_process",
+        "components/constellation/process_manager/monitor.rs::cpu_budget_debt_triggers_cpu_alert_and_throttles_retries",
+        "components/constellation/process_manager/monitor.rs::memory_alert_credits_only_terminated_process_cpu",
+        "components/constellation/process_manager/monitor.rs::platform_sampler_reads_current_process_usage",
+        "components/constellation/process_manager/monitor.rs::platform_sampler_reads_child_process_usage",
+        "components/constellation/process_manager.rs::capacity_respects_configured_process_limit",
+        "components/script/dom/workers/worker_watchdog.rs::watchdog_initializes_idle"
       ],
-      "status": "open",
-      "status_commit": null,
+      "status": "mitigated",
+      "status_commit": "64fa791a24",
       "first_seen": "2026-12-14",
       "last_reviewed": "2026-12-15",
-      "assumption": "There are no global CPU/memory quotas for JS/layout/CSS/media; the embedder may limit the process externally. Hosts file configuration is trusted and bounded (T-18); profiling options and local files are trusted. WebCrypto, timer, inactive-task, and storage-estimate paths are bounded, but CPU/memory saturation by JS/layout/CSS/media remains the open residual."
+      "assumption": "Resource quotas apply to multiprocess content processes on Linux/Android/macOS via 200 ms sampling; a very fast allocation spike can briefly exceed a cap before the next sample terminates the process. Single-process builds, iOS, and platforms without a sampler require outer OS/embedder CPU/memory/process limits. Browser/GPU/network processes are trusted embedder components and require outer OS limits. Hosts file configuration is trusted and bounded (T-18); profiling options and local files are trusted. WebCrypto, timer, inactive-task, storage-estimate, worker-script, and content-process quotas bound the previously unbounded paths."
     },
     {
       "threat_id": "T-12",
