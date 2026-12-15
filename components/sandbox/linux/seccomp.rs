@@ -7,7 +7,9 @@
 //! The filter defaults to allowing syscalls and denies operations that can
 //! escape the process/network boundary. Filesystem access is enforced
 //! separately by Landlock; the filter here provides defense in depth by
-//! blocking process creation, ptrace, mount, bpf and IP socket creation.
+//! blocking process creation, ptrace, mount, bpf and IP socket creation, and
+//! by denying truncation and metadata-mutating syscalls that Landlock does not
+//! control for already-open descriptors or metadata operations.
 
 use std::io;
 
@@ -34,6 +36,37 @@ const SECCOMP_DATA_ARG0_OFFSET: u32 = 16;
 const SECCOMP_DATA_ARG0_OFFSET: u32 = 20;
 
 const PR_SET_SECCOMP: libc::c_int = 22;
+// Linux 6.6+ fchmodat2. The syscall number 452 is shared across all
+// supported Linux syscall tables (x86/x86_64, arm, aarch64, riscv64 and
+// powerpc64).
+const SYS_FCHMODAT2: libc::c_long = 452;
+const PR_SET_DUMPABLE: u32 = 4;
+const PR_SET_PTRACER: u32 = 0x5961_6d61;
+
+// Android bionic targets built from the asm-generic syscall table omit these
+// libc constants even though the kernel still exposes the syscalls at the
+// standard numbers (45/46 for truncate/ftruncate on aarch64 and riscv64).
+#[cfg(all(
+    target_os = "android",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+const SYS_TRUNCATE: libc::c_long = 45;
+#[cfg(not(all(
+    target_os = "android",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+)))]
+const SYS_TRUNCATE: libc::c_long = libc::SYS_truncate;
+
+#[cfg(all(
+    target_os = "android",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
+const SYS_FTRUNCATE: libc::c_long = 46;
+#[cfg(not(all(
+    target_os = "android",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+)))]
+const SYS_FTRUNCATE: libc::c_long = libc::SYS_ftruncate;
 const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
 
 /// Linux limits classic BPF seccomp programs to BPF_MAXINSNS instructions.
@@ -151,7 +184,17 @@ pub(crate) const fn supported_architecture() -> bool {
 }
 
 /// Applies a seccomp filter that blocks process creation, ptrace, mount,
-/// kernel module loading, bpf, io_uring and creation of IP sockets.
+/// kernel module loading, bpf, io_uring, creation of IP sockets, truncation
+/// and filesystem metadata mutation.
+///
+/// Truncation syscalls are denied on every Landlock ABI version. Landlock
+/// only governs paths opened after enforcement, so a descriptor opened before
+/// sandbox activation could otherwise truncate a host file; other write
+/// operations on inherited writable descriptors still require the embedder
+/// not to pass them. Likewise Landlock does not mediate metadata operations
+/// such as chmod, chown, utimensat or xattr writes, so those syscalls are
+/// denied here. `prctl(PR_SET_DUMPABLE/PR_SET_PTRACER)` is also denied so the
+/// content process cannot re-enable tracing after activation.
 pub(crate) fn apply(profile: &SandboxProfile) -> io::Result<()> {
     if !supported_architecture() {
         return Err(io::Error::new(
@@ -249,6 +292,19 @@ fn build_program(profile: &SandboxProfile) -> io::Result<Vec<SockFilter>> {
     program.push(ret_errno(libc::EPERM));
     let tgkill_block_end = program.len();
     program[skip_tgkill].jf = jump_distance(skip_tgkill, tgkill_block_end)?;
+
+    // Keep the process non-dumpable and reject PR_SET_PTRACER so the content
+    // process cannot re-enable same-user ptrace/debugging after activation.
+    program.push(load_absolute(SECCOMP_DATA_NR_OFFSET));
+    let skip_prctl = program.len();
+    program.push(jump_eq(libc::SYS_prctl as u32, 0, 0));
+    program.push(load_absolute(SECCOMP_DATA_ARG0_OFFSET));
+    program.push(jump_eq(PR_SET_DUMPABLE, 0, 1));
+    program.push(ret_errno(libc::EPERM));
+    program.push(jump_eq(PR_SET_PTRACER, 0, 1));
+    program.push(ret_errno(libc::EPERM));
+    let prctl_block_end = program.len();
+    program[skip_prctl].jf = jump_distance(skip_prctl, prctl_block_end)?;
 
     // Do not allow creation of non-UNIX sockets. Unix domain sockets are still
     // allowed because ipc-channel uses them for local IPC; this covers IP,
@@ -418,6 +474,58 @@ fn denied_syscalls() -> Vec<(u32, i32)> {
     // glibc's socketcall path) are denied fail-closed there.
     syscalls.push((libc::SYS_clock_adjtime as u32, libc::EPERM));
 
+    // Truncation and allocation changes are denied independently of the
+    // Landlock ABI: Landlock only checks newly opened descriptors, while a
+    // descriptor inherited or opened before activation could otherwise
+    // truncate a host file.
+    syscalls.extend([
+        (SYS_TRUNCATE as u32, libc::EPERM),
+        (SYS_FTRUNCATE as u32, libc::EPERM),
+        (libc::SYS_fallocate as u32, libc::EPERM),
+    ]);
+    // 32-bit ABIs may use the LFS-64 syscall variants; deny both forms so a
+    // compat or glibc/bionic 64-bit off_t path cannot bypass the rule.
+    #[cfg(target_pointer_width = "32")]
+    syscalls.extend([
+        (libc::SYS_truncate64 as u32, libc::EPERM),
+        (libc::SYS_ftruncate64 as u32, libc::EPERM),
+    ]);
+
+    // Landlock does not mediate vfs metadata changes (chmod/chown/xattr/utime).
+    syscalls.extend([
+        (libc::SYS_fchmod as u32, libc::EPERM),
+        (libc::SYS_fchmodat as u32, libc::EPERM),
+        (libc::SYS_fchown as u32, libc::EPERM),
+        (libc::SYS_fchownat as u32, libc::EPERM),
+        (libc::SYS_utimensat as u32, libc::EPERM),
+        (libc::SYS_setxattr as u32, libc::EPERM),
+        (libc::SYS_lsetxattr as u32, libc::EPERM),
+        (libc::SYS_fsetxattr as u32, libc::EPERM),
+        (libc::SYS_removexattr as u32, libc::EPERM),
+        (libc::SYS_lremovexattr as u32, libc::EPERM),
+        (libc::SYS_fremovexattr as u32, libc::EPERM),
+        // fchmodat2 (Linux 6.6+) has a shared number on all supported tables;
+        // denying it on older kernels is harmless (ENOSYS anyway).
+        (SYS_FCHMODAT2 as u32, libc::EPERM),
+    ]);
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "powerpc64"
+    ))]
+    {
+        syscalls.extend([
+            (libc::SYS_chmod as u32, libc::EPERM),
+            (libc::SYS_chown as u32, libc::EPERM),
+            (libc::SYS_lchown as u32, libc::EPERM),
+            (libc::SYS_utimes as u32, libc::EPERM),
+            (libc::SYS_futimesat as u32, libc::EPERM),
+        ]);
+        #[cfg(not(target_arch = "arm"))]
+        syscalls.push((libc::SYS_utime as u32, libc::EPERM));
+    }
+
     syscalls
 }
 
@@ -462,6 +570,43 @@ mod tests {
         syscalls.sort_by_key(|(syscall, _)| *syscall);
         syscalls.dedup_by_key(|(syscall, _)| *syscall);
         assert_eq!(syscalls.len(), count);
+    }
+
+    #[test]
+    fn truncation_and_metadata_syscalls_are_denied() {
+        #[allow(unused_mut)]
+        let mut protected_syscalls = vec![
+            SYS_TRUNCATE as u32,
+            SYS_FTRUNCATE as u32,
+            libc::SYS_fallocate as u32,
+            libc::SYS_fchmod as u32,
+            libc::SYS_fchmodat as u32,
+            libc::SYS_fchown as u32,
+            libc::SYS_fchownat as u32,
+            libc::SYS_utimensat as u32,
+            libc::SYS_setxattr as u32,
+            libc::SYS_lsetxattr as u32,
+            libc::SYS_fsetxattr as u32,
+            libc::SYS_removexattr as u32,
+            libc::SYS_lremovexattr as u32,
+            libc::SYS_fremovexattr as u32,
+            SYS_FCHMODAT2 as u32,
+        ];
+        #[cfg(target_pointer_width = "32")]
+        protected_syscalls.extend([libc::SYS_truncate64 as u32, libc::SYS_ftruncate64 as u32]);
+
+        let denied = denied_syscalls();
+        assert!(protected_syscalls
+            .iter()
+            .all(|syscall| denied.iter().any(|(denied, _)| denied == syscall)));
+
+        let program = build_program(&SandboxProfile::new()).unwrap();
+        assert!(program.len() <= BPF_MAXINSNS);
+        assert!(protected_syscalls.iter().all(|syscall| {
+            program
+                .iter()
+                .any(|filter| filter.code == BPF_JMP_JEQ_K && filter.k == *syscall)
+        }));
     }
 
     #[test]

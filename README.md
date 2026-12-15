@@ -38,13 +38,16 @@ content processes are currently supported on:
 
 - macOS (Seatbelt): deny-by-default profile with read-only access to system
   fonts/frameworks and embedder resources; no network access.
-- Linux (Landlock ABI v3+ and seccomp; kernel 6.2 or newer, on
+- Linux (Landlock ABI v1+ and seccomp; kernel 5.13 or newer, on
   x86/x86_64/ARM/aarch64/riscv64/powerpc64): read-only filesystem allowlist,
-  no non-UNIX sockets, no process creation/exec/ptrace, and no signals to
-  other processes.
+  no writes/metadata changes/truncation, no non-UNIX sockets, no process
+  creation/exec/ptrace, and no signals to other processes. Landlock ABI v1/v2
+  are supported with seccomp fallback; seccomp also denies truncation and
+  metadata mutations on every ABI because Landlock does not control
+  already-open descriptors or chmod/chown/utime/xattr operations.
 - Android: seccomp restrictions for network, process creation and signals;
   filesystem access is additionally restricted by the Android application
-  sandbox. If the kernel provides Landlock ABI v3+, it is applied as well;
+  sandbox. If the kernel provides Landlock ABI v1+, it is applied as well;
   `servo_sandbox::filesystem_isolation_supported()` reports whether the
   filesystem allowlist is active.
 
@@ -60,17 +63,28 @@ child invocation and call `servo_run_content_process(token)` before creating a
 Servo instance; that entry point exits the child with a non-zero status on an
 invalid token or internal failure.
 
+Windows AppContainer and FreeBSD Capsicum backends are not enabled yet and
+remain fail-closed: startup still rejects `sandbox=true` there, requiring an
+external boundary (VM, FreeBSD `jail(8)`, host-level isolation). Windows needs
+a parent-side AppContainer launch API plus AppContainer-aware named-pipe DACLs
+and handle-transfer support in the Windows IPC transport; FreeBSD needs
+parent-pre-opened capability descriptors and fd/`openat` resource and font
+access across the content process. See `SANDBOX-BACKENDS.md` for the roadmap
+and blockers.
+
 A sandboxed content process starts with a cleared environment (only
 `RUST_BACKTRACE` and `RUST_LOG` are forwarded), read-only access to system
 fonts, shared libraries and embedder resources, and no network access.
-AF_UNIX sockets remain available because ipc-channel uses them for content IPC,
-including abstract namespace sockets; IP and other non-UNIX socket families are
-denied. Sandbox activation failure terminates the content process.
+On Linux/Android, AF_UNIX sockets remain available because ipc-channel uses
+them for content IPC, including abstract namespace sockets; IP and other
+non-UNIX socket families are denied. Sandbox activation failure terminates the
+content process.
 
 Standard Rust test binaries and the C API test programs set both
 `multiprocess=false` and `sandbox=false` because their harnesses cannot act as
-a `--content-process` child; multiprocess and Seatbelt coverage live in
-`components/servo/tests/multiprocess.rs`.
+a `--content-process` child; sandbox backend policy probes live in
+`components/sandbox/tests/sandbox_policy.rs`, and multiprocess/Seatbelt coverage
+lives in `components/servo/tests/multiprocess.rs`.
 
 ## Checking the engine
 

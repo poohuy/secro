@@ -48,11 +48,12 @@ mod policy {
             return;
         }
         if !is_supported() {
-            // Unsupported kernels/platforms are covered by is_supported tests;
-            // there is no policy to enforce here.
+            // Unsupported kernels/platforms are covered by the fail-closed
+            // backend tests; there is no policy to enforce here.
             eprintln!("skipped: {:?}", unsupported_reason());
             return;
         }
+        assert!(unsupported_reason().is_none());
 
         let dir = unique_probe_dir();
         std::fs::create_dir_all(&dir).expect("create probe dir");
@@ -112,6 +113,12 @@ mod policy {
         assert_eq!(std::fs::read(&secret_file).unwrap(), b"secret");
         assert!(std::fs::read(Path::new("/etc/passwd")).is_ok());
 
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let preopened_writable = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&secret_file)
+            .expect("open writable probe file before sandbox");
+
         let mut profile = SandboxProfile::new();
         profile.add_read_only_file(&allowed_file);
         profile.add_read_only_dir(&allowed_dir);
@@ -131,6 +138,13 @@ mod policy {
             assert!(std::fs::read("/etc/passwd").is_err());
             // Writing outside the read-only allowlist is denied.
             assert!(std::fs::write(dir.join("created.txt"), b"x").is_err());
+            // Opening an existing file with O_TRUNC requires write access and
+            // must be denied even for paths in the read-only allowlist.
+            let truncate_open = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&allowed_file);
+            assert!(truncate_open.is_err(), "O_TRUNC open must be denied");
         } else {
             eprintln!("filesystem isolation relies on the platform application sandbox");
         }
@@ -170,6 +184,35 @@ mod policy {
             };
             assert!(std::process::Command::new(true_binary).status().is_err());
 
+            // Truncation must be denied both through open(O_TRUNC) and through
+            // an already-open writable descriptor. Landlock ABI v1/v2 lacks
+            // truncate control, so the seccomp fallback must deny ftruncate.
+            assert!(std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&secret_file)
+                .is_err());
+            assert!(
+                preopened_writable.set_len(0).is_err(),
+                "ftruncate must be denied"
+            );
+            // Landlock does not mediate chmod/utimensat on Linux; seccomp must
+            // deny metadata mutation as part of the read-only profile.
+            let metadata = std::fs::metadata(&allowed_file).expect("allowed metadata");
+            assert!(
+                std::fs::set_permissions(&allowed_file, metadata.permissions()).is_err(),
+                "metadata changes must be denied"
+            );
+            // The content process must not be able to re-enable dumpability or
+            // declare a ptracer through prctl.
+            unsafe {
+                assert_eq!(libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0), -1);
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EPERM)
+                );
+            }
+
             // A content process may not signal its parent, but may use tgkill
             // within its own thread group (glibc abort/cancellation path).
             unsafe {
@@ -186,5 +229,47 @@ mod policy {
 
         println!("{OK_MARKER}");
         std::process::exit(0);
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "freebsd"))]
+mod unavailable_backend {
+    use servo_sandbox::{
+        SandboxProfile, activate_in_child, filesystem_isolation_supported, is_supported,
+        unsupported_reason,
+    };
+
+    #[test]
+    fn unavailable_backend_fails_closed() {
+        assert!(!is_supported());
+        assert!(unsupported_reason().is_some());
+        assert!(!filesystem_isolation_supported());
+        let error = activate_in_child(&SandboxProfile::new())
+            .expect_err("unavailable backend must reject activation");
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "windows",
+    target_os = "freebsd"
+)))]
+mod unsupported_platform {
+    use servo_sandbox::{
+        SandboxProfile, activate_in_child, filesystem_isolation_supported, is_supported,
+        unsupported_reason,
+    };
+
+    #[test]
+    fn unsupported_platform_fails_closed() {
+        assert!(!is_supported());
+        assert!(unsupported_reason().is_some());
+        assert!(!filesystem_isolation_supported());
+        let error = activate_in_child(&SandboxProfile::new())
+            .expect_err("unsupported platform must reject activation");
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
     }
 }

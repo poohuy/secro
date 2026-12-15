@@ -4,11 +4,16 @@
 
 //! FreeBSD content-process sandbox placeholder.
 //!
-//! Capsicum capability mode (`cap_enter`) would deny all global namespace
-//! access, including the system font and resource files that the content
-//! process needs after startup. Until those resources can be passed as
-//! pre-opened descriptors, report the platform as unsupported so that callers
-//! fail closed when sandboxing is requested.
+//! Capsicum capability mode (`cap_enter`) denies all global namespace access.
+//! The content process opens absolute paths after sandbox activation: FreeType
+//! opens font files, the embedder resource reader may use `std::fs::read`,
+//! the SharedWorker branch reads resources, and GStreamer scans plugins and
+//! may execute a plugin scanner. Pre-opened descriptors alone cannot make
+//! those callers work without converting fonts/resources/media startup to
+//! capability-relative `openat` or fd-based access. Until that capability
+//! abstraction and a parent-to-child descriptor-passing protocol exist, report
+//! the platform as unsupported so callers fail closed when sandboxing is
+//! requested; embedders must use jail(8), a VM, or another external boundary.
 
 use std::io;
 
@@ -20,7 +25,7 @@ pub(crate) fn is_supported() -> bool {
 
 pub(crate) fn unsupported_reason() -> Option<&'static str> {
     Some(
-        "content process sandbox is unavailable on FreeBSD without a pre-opened resource descriptor implementation",
+        "content process sandbox is unavailable on FreeBSD (Capsicum requires pre-opened capability descriptors and fd-based resource/font access)",
     )
 }
 

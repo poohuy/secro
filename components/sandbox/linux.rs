@@ -6,10 +6,18 @@
 //! `unsupported` fallback and fail closed when sandboxing is requested.
 //!
 //! The backend combines:
-//! * Landlock ABI v3+ for filesystem allow-listing (unprivileged, available
-//!   since Linux 6.2), and
+//! * Landlock ABI v1+ for filesystem allow-listing (unprivileged, available
+//!   since Linux 5.13) and
 //! * a seccomp-bpf filter that denies process creation, ptrace, mount and
 //!   other dangerous syscalls, and prevents creation of non-UNIX sockets.
+//!
+//! Landlock ABI v3 (Linux 6.2) added `LANDLOCK_ACCESS_FS_TRUNCATE`, but Landlock
+//! only governs paths opened after enforcement and does not mediate metadata
+//! changes. The seccomp filter therefore always denies `truncate`,
+//! `ftruncate` (including 32-bit `truncate64`/`ftruncate64`), `fallocate` and
+//! metadata-mutating syscalls. `open(..., O_TRUNC)` requires Landlock's
+//! `WRITE_FILE` right on every ABI (and `TRUNCATE` when ABI v3+ handles it);
+//! neither right is granted to read-only allowlist entries.
 
 use std::ffi::CString;
 use std::io;
@@ -22,9 +30,13 @@ mod seccomp;
 
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
-// ABI v3 adds TRUNCATE control; older ABIs allow truncating files outside the
-// ruleset or lack REFER control, so they are not accepted as a sandbox boundary.
-const MIN_LANDLOCK_ABI: u32 = 3;
+// Landlock ABI v1 is sufficient for the read-only filesystem boundary because
+// the seccomp filter independently denies truncation and metadata mutation on
+// every ABI. REFER control arrived in ABI v2 and is included in the ruleset
+// when available; read-only profiles do not grant any write, remove or
+// directory-creation rights, so lacking REFER on ABI v1 does not allow writes
+// outside the allowlist.
+const MIN_LANDLOCK_ABI: u32 = 1;
 
 const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
 const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
@@ -52,11 +64,12 @@ struct RulesetAttrV4 {
     handled_access_net: u64,
 }
 
-#[repr(C)]
+#[repr(C, packed)]
 struct PathBeneathAttr {
     allowed_access: u64,
     parent_fd: i32,
 }
+const _: () = assert!(std::mem::size_of::<PathBeneathAttr>() == 12);
 
 pub(crate) fn is_supported() -> bool {
     if !seccomp::supported_architecture() {
@@ -73,9 +86,7 @@ pub(crate) fn unsupported_reason() -> Option<&'static str> {
         return Some("seccomp sandboxing is unavailable on this architecture");
     }
     if !cfg!(target_os = "android") && !landlock_abi().is_some_and(|abi| abi >= MIN_LANDLOCK_ABI) {
-        return Some(
-            "Linux Landlock ABI v3+ is unavailable (requires kernel 6.2+ with Landlock enabled)",
-        );
+        return Some("Linux Landlock is unavailable (requires kernel 5.13+ with Landlock enabled)");
     }
     None
 }
@@ -104,7 +115,7 @@ pub(crate) fn activate_in_child(profile: &SandboxProfile) -> io::Result<()> {
     let landlock_abi = landlock_abi.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::Unsupported,
-            "Linux Landlock ABI v3+ (kernel 6.2+) is unavailable on this kernel",
+            "Linux Landlock (kernel 5.13+) is unavailable on this kernel",
         )
     })?;
 
@@ -315,5 +326,33 @@ impl Drop for OwnedFdGuard {
         unsafe {
             let _ = libc::close(self.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handled_filesystem_access_tracks_landlock_abi() {
+        let v1 = handled_filesystem_access(1);
+        assert_eq!(v1 & LANDLOCK_ACCESS_FS_REFER, 0);
+        assert_eq!(v1 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+        assert_ne!(v1 & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+
+        let v2 = handled_filesystem_access(2);
+        assert_ne!(v2 & LANDLOCK_ACCESS_FS_REFER, 0);
+        assert_eq!(v2 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+
+        let v3 = handled_filesystem_access(3);
+        assert_ne!(v3 & LANDLOCK_ACCESS_FS_REFER, 0);
+        assert_ne!(v3 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+    }
+
+    #[test]
+    fn abi_v1_rules_do_not_include_v2_or_v3_rights() {
+        let v1 = handled_filesystem_access(1);
+        assert_eq!(v1 & LANDLOCK_ACCESS_FS_REFER, 0);
+        assert_eq!(v1 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
     }
 }

@@ -6,8 +6,13 @@
 //!
 //! The parent process never relies on a compile-time platform assumption alone:
 //! [`is_supported`] reports whether the current kernel can enforce the
-//! sandbox, and the child applies the policy in [`activate_in_child`] before
-//! the JavaScript engine starts.
+//! sandbox, and the child applies or verifies the policy in
+//! [`activate_in_child`] before the JavaScript engine starts.
+//!
+//! Backends whose isolation must be established by the parent before process
+//! creation (for example Windows AppContainer) must fail closed until a
+//! parent-side launch API and the corresponding IPC boundary exist; writing
+//! such a backend as a child-only hook would not enforce the policy.
 
 use std::path::PathBuf;
 
@@ -121,7 +126,9 @@ pub fn unsupported_reason() -> Option<&'static str> {
 ///
 /// On Android the kernel usually lacks Landlock; there the sandbox enforces
 /// seccomp restrictions and relies on the Android application sandbox for
-/// filesystem isolation, so this returns `false` unless Landlock is available.
+/// filesystem isolation, so this returns `false` unless Landlock ABI v1+ is
+/// available. Linux requires Landlock ABI v1+ (kernel 5.13+) and additionally
+/// denies truncation and metadata mutation through seccomp on every ABI.
 pub fn filesystem_isolation_supported() -> bool {
     platform::filesystem_isolation_supported()
 }

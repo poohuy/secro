@@ -265,7 +265,8 @@ pub unsafe extern "C" fn servo_options_set_background_hang_monitor(
 /// The sandbox is enabled by default and requires multiprocess mode. If the
 /// sandbox is requested without multiprocess mode, or on a platform/kernel
 /// where no sandbox backend is available (for example Windows, FreeBSD, or
-/// Linux without Landlock ABI v3+), [`crate::servo_builder_build`] fails closed
+/// Linux without Landlock, which requires kernel 5.13+),
+/// [`crate::servo_builder_build`] fails closed
 /// and returns `NULL`. Only disable the sandbox when the embedder provides
 /// another isolation boundary.
 ///

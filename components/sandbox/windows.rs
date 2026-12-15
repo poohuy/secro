@@ -4,10 +4,17 @@
 
 //! Windows content-process sandbox placeholder.
 //!
-//! A real Windows backend needs AppContainer/Job Object setup before the
-//! content process starts. Until that exists the sandbox must fail closed:
-//! callers refuse to spawn a sandboxed content process instead of silently
-//! running it unsandboxed.
+//! AppContainer isolation must be established by the parent in
+//! `CreateProcessW` via `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`, together
+//! with AppContainer-SID ACLs, a Job Object and restricted handle inheritance;
+//! it cannot be applied retroactively in the child. In addition, the vendored
+//! `ipc-channel` Windows transport creates named pipes without an AppContainer
+//! DACL and transfers handles by opening the peer process with
+//! `PROCESS_DUP_HANDLE`, which an AppContainer child cannot do to the browser
+//! process. Until a parent-side launch API, an AppContainer-compatible IPC
+//! handle-transfer/DACL design and Windows runtime tests exist, the sandbox
+//! must fail closed: callers refuse to spawn a sandboxed content process
+//! instead of silently running it unsandboxed.
 
 use std::io;
 
@@ -18,7 +25,7 @@ pub(crate) fn is_supported() -> bool {
 }
 
 pub(crate) fn unsupported_reason() -> Option<&'static str> {
-    Some("content process sandbox is unavailable on Windows")
+    Some("content process sandbox is unavailable on Windows (AppContainer launch and IPC handle transfer are not implemented)")
 }
 
 pub(crate) fn filesystem_isolation_supported() -> bool {
@@ -28,6 +35,6 @@ pub(crate) fn filesystem_isolation_supported() -> bool {
 pub(crate) fn activate_in_child(_profile: &SandboxProfile) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "content process sandbox is unavailable on Windows",
+        "content process sandbox is unavailable on Windows (AppContainer launch and IPC handle transfer are not implemented)",
     ))
 }
