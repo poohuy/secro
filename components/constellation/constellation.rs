@@ -2594,19 +2594,36 @@ where
         } else if pipeline.browsing_context_id != pipeline.webview_id {
             return None;
         }
+        let webview_id = pipeline.webview_id;
         let mut visited = FxHashSet::default();
-        let mut current_context = pipeline.browsing_context_id;
-        while visited.insert(current_context) {
-            let context = self.browsing_contexts.get(&current_context)?;
+        let mut current_pipeline_id = pipeline_id;
+        loop {
+            let current = self.pipelines.get(&current_pipeline_id)?;
+            if !visited.insert(current.browsing_context_id) || current.webview_id != webview_id {
+                return None;
+            }
+            let context = self.browsing_contexts.get(&current.browsing_context_id)?;
+            if context.pipeline_id != current_pipeline_id {
+                return None;
+            }
             let Some(parent_pipeline_id) = context.parent_pipeline_id else {
                 break;
             };
             let parent = self.pipelines.get(&parent_pipeline_id)?;
+            if parent.webview_id != webview_id {
+                return None;
+            }
+            let parent_context = self.browsing_contexts.get(&parent.browsing_context_id)?;
+            if parent_context.pipeline_id != parent_pipeline_id {
+                return None;
+            }
             policy = policy.intersect(&parent.service_worker_document.permissions_policy);
             if let Some(policy_container) = &parent.load_data.policy_container {
                 policy = policy.intersect(&policy_container.permissions_policy);
+            } else if parent.browsing_context_id != parent.webview_id {
+                return None;
             }
-            current_context = parent.browsing_context_id;
+            current_pipeline_id = parent_pipeline_id;
         }
         Some(policy)
     }
@@ -2641,12 +2658,13 @@ where
         let origin = self.committed_document_origin(source)?;
         if !pref!(dom_notification_enabled)
             || !view.can_prompt_user()
-            || view.focused_browsing_context_id != id
             || !origin.is_tuple()
             || !origin.is_potentially_trustworthy()
         {
             return None;
         }
+        let focused_browsing_context_id = view.focused_browsing_context_id;
+        let mut focus_in_ancestor_chain = false;
         let mut current = source;
         let mut visited = FxHashSet::default();
         loop {
@@ -2660,10 +2678,14 @@ where
             {
                 return None;
             }
+            if pipeline.browsing_context_id == focused_browsing_context_id {
+                focus_in_ancestor_chain = true;
+            }
             match context.parent_pipeline_id {
                 Some(parent) => current = parent,
                 None => {
-                    return (pipeline.browsing_context_id == id
+                    return (focus_in_ancestor_chain
+                        && pipeline.browsing_context_id == id
                         && view.active_top_level_pipeline_id == Some(current))
                     .then(|| origin.ascii_serialization().into_owned());
                 },
@@ -4623,6 +4645,7 @@ where
         };
         let sender = manager.sender.clone();
         let token = manager.token;
+        let trustworthy_origin = key.origin.is_potentially_trustworthy();
         let mut resource_threads = self.public_resource_threads.content.clone();
         resource_threads.worker_token = Some(token);
         for record in records {
@@ -4664,7 +4687,7 @@ where
                 pipeline_id: id,
                 origin: key.origin.clone(),
                 network_partition_key: Some(key.top_level_site.clone()),
-                inherited_secure_context: Some(true),
+                inherited_secure_context: Some(trustworthy_origin),
                 inherited_upgrade_insecure_navigations_set: Default::default(),
                 unminify_js: false,
                 #[cfg(feature = "webgl")]
@@ -4689,7 +4712,7 @@ where
                     insecure_requests_policy:
                         net_traits::request::InsecureRequestsPolicy::DoNotUpgrade,
                     upgrade_insecure_navigations_set: Default::default(),
-                    has_trustworthy_ancestor_origin: true,
+                    has_trustworthy_ancestor_origin: trustworthy_origin,
                     network_partition_key: Some(key.top_level_site.clone()),
                 },
                 creator_csp_reports: None,
@@ -4895,7 +4918,10 @@ where
             let mut policy_container = (*scope.creator_client.policy_container).clone();
             policy_container.permissions_policy = permissions_policy;
             scope.creator_client.policy_container = Arc::new(policy_container);
-            let pipeline = &self.pipelines[&pipeline_id];
+            let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+                reject(JobError::SecurityError);
+                return;
+            };
             scope.webview_id = pipeline.webview_id;
             scope.browsing_context_id = pipeline.browsing_context_id;
             scope.worker_load_origin.pipeline_id = pipeline_id;

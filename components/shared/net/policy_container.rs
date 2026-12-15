@@ -196,14 +196,15 @@ impl PermissionsPolicy {
 
     /// Disable a single feature while keeping the rest of the policy intact.
     pub fn deny_feature(&mut self, feature: &str) {
-        if !PERMISSION_POLICY_FEATURES.contains(&feature) {
+        let feature = feature.to_ascii_lowercase();
+        if !PERMISSION_POLICY_FEATURES.contains(&feature.as_str()) {
             return;
         }
         if let Some(entry) = self.features.iter_mut().find(|entry| entry.feature == feature) {
             entry.allowlist = PolicyAllowlist::Origins(Vec::new());
         } else {
             self.features.push(FeatureAllowlist {
-                feature: feature.to_owned(),
+                feature,
                 allowlist: PolicyAllowlist::Origins(Vec::new()),
             });
         }
@@ -246,29 +247,48 @@ impl PermissionsPolicy {
         let mut saw_policy_field = false;
         for field in headers.get_all("permissions-policy") {
             saw_policy_field = true;
-            let Ok(dictionary) = sfv::Parser::new(field.as_bytes()).parse::<sfv::Dictionary>()
-            else {
+            let Some(members) = split_dictionary_members(field.as_bytes()) else {
                 return Self::deny_all();
             };
-            for (key, entry) in &dictionary {
-                let feature = key.as_str().to_ascii_lowercase();
-                if !PERMISSION_POLICY_FEATURES.contains(&feature.as_str()) {
-                    continue;
+            let blank_field = field.as_bytes().iter().all(u8::is_ascii_whitespace);
+            for member in members {
+                let member = member.trim_ascii();
+                if member.is_empty() {
+                    if blank_field {
+                        continue;
+                    }
+                    return Self::deny_all();
                 }
-                let allowlist = match entry {
-                    sfv::ListEntry::Item(item) => {
-                        allowlist_from_bare_item(&item.bare_item, &document_origin)
-                    },
-                    sfv::ListEntry::InnerList(list) => {
-                        let mut allowlist = PolicyAllowlist::Origins(Vec::new());
-                        for item in &list.items {
-                            allowlist = allowlist
-                                .union(&allowlist_from_bare_item(&item.bare_item, &document_origin));
-                        }
-                        allowlist
-                    },
+                // Parse each top-level dictionary member separately so duplicate
+                // keys within one field line intersect instead of last-wins.
+                let Ok(dictionary) = sfv::Parser::new(member).parse::<sfv::Dictionary>() else {
+                    return Self::deny_all();
                 };
-                policy.add_feature(feature, allowlist);
+                if dictionary.len() != 1 {
+                    return Self::deny_all();
+                }
+                for (key, entry) in &dictionary {
+                    let feature = key.as_str().to_ascii_lowercase();
+                    if !PERMISSION_POLICY_FEATURES.contains(&feature.as_str()) {
+                        continue;
+                    }
+                    let allowlist = match entry {
+                        sfv::ListEntry::Item(item) => {
+                            allowlist_from_bare_item(&item.bare_item, &document_origin)
+                        },
+                        sfv::ListEntry::InnerList(list) => {
+                            let mut allowlist = PolicyAllowlist::Origins(Vec::new());
+                            for item in &list.items {
+                                allowlist = allowlist.union(&allowlist_from_bare_item(
+                                    &item.bare_item,
+                                    &document_origin,
+                                ));
+                            }
+                            allowlist
+                        },
+                    };
+                    policy.add_feature(feature, allowlist);
+                }
             }
         }
         if saw_policy_field {
@@ -376,6 +396,43 @@ impl PermissionsPolicy {
         }
         result
     }
+}
+
+/// Split a structured-field dictionary into top-level members while respecting
+/// quoted strings and inner-list parentheses. Malformed syntax fails closed.
+fn split_dictionary_members(field: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut members = Vec::new();
+    let mut start = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    for (index, byte) in field.iter().copied().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'(' => depth = depth.checked_add(1)?,
+            b')' => depth = depth.checked_sub(1)?,
+            b',' if depth == 0 => {
+                members.push(&field[start..index]);
+                start = index + 1;
+            },
+            _ => {},
+        }
+    }
+    if in_string || depth != 0 {
+        return None;
+    }
+    members.push(&field[start..]);
+    Some(members)
 }
 
 fn allowlist_from_bare_item(item: &sfv::BareItem, document_origin: &str) -> PolicyAllowlist {
@@ -648,9 +705,10 @@ mod permissions_policy_tests {
         assert!(!policy.allows("microphone", &origin("https://other.example/")));
         assert!(!policy.allows("unknown-feature", &origin("https://parent.example")));
 
-        headers.insert("permissions-policy", "camera=( ".parse().unwrap());
+        headers.append("permissions-policy", "camera=( ".parse().unwrap());
         let malformed = PermissionsPolicy::from_headers(Some(&headers), &url);
         assert!(!malformed.allows("microphone", &origin("https://parent.example/")));
+        assert!(!malformed.allows("geolocation", &origin("https://parent.example/")));
     }
 
     #[test]
@@ -821,9 +879,70 @@ mod permissions_policy_tests {
         assert!(policy.allows("camera", &origin("https://parent.example")));
 
         let mut policy = PermissionsPolicy::default();
-        policy.deny_feature("fullscreen");
+        policy.deny_feature("FullScreen");
         assert!(!policy.allows("fullscreen", &origin("https://parent.example")));
         assert!(policy.allows("camera", &origin("https://other.example")));
+
+        // Duplicate keys in one field line must intersect instead of last-wins.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "permissions-policy",
+            "geolocation=(), geolocation=*".parse().unwrap(),
+        );
+        let intra_field = PermissionsPolicy::from_headers(Some(&headers), &url);
+        assert!(!intra_field.allows("geolocation", &origin("https://parent.example")));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "permissions-policy",
+            "camera=(), camera=(self \"https://child.example\"), microphone=(self)"
+                .parse()
+                .unwrap(),
+        );
+        let repeated = PermissionsPolicy::from_headers(Some(&headers), &url);
+        assert!(!repeated.allows("camera", &origin("https://child.example")));
+        assert!(repeated.allows("microphone", &origin("https://parent.example")));
+
+        // A comma inside a quoted string is not a dictionary separator.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "permissions-policy",
+            "camera=(\"https://child.example,ignored\")".parse().unwrap(),
+        );
+        let quoted = PermissionsPolicy::from_headers(Some(&headers), &url);
+        assert!(!quoted.allows("camera", &origin("https://child.example")));
+        assert!(quoted.allows("microphone", &origin("https://parent.example")));
+        assert!(!quoted.allows("microphone", &origin("https://other.example")));
+
+        // An empty header field still uses the present-header `self` default.
+        let mut headers = HeaderMap::new();
+        headers.insert("permissions-policy", "".parse().unwrap());
+        let blank = PermissionsPolicy::from_headers(Some(&headers), &url);
+        assert!(blank.allows("camera", &origin("https://parent.example")));
+        assert!(!blank.allows("camera", &origin("https://other.example")));
+
+        let denied = PermissionsPolicy::deny_all();
+        let parent = origin("https://parent.example");
+        let child = origin("https://child.example");
+        assert!(
+            !PermissionsPolicy::default()
+                .intersect(&denied)
+                .allows("geolocation", &parent)
+        );
+        assert!(
+            !denied
+                .apply_iframe_allow(Some("geolocation *"), &parent, &child)
+                .allows("geolocation", &child)
+        );
+
+        // Invalid tokens in an iframe allow declaration fail closed.
+        let invalid_allow = PermissionsPolicy::default().apply_iframe_allow(
+            Some("geolocation self https://bad.example/path"),
+            &parent,
+            &child,
+        );
+        assert!(!invalid_allow.allows("geolocation", &parent));
+        assert!(!invalid_allow.allows("geolocation", &child));
     }
 
     #[test]
