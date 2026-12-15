@@ -2,3 +2,10 @@ target/
 __pycache__/
 *.py[cod]
 .DS_Store
+
+# Internal reports
+/PERFORMANCE-REGISTER*.md
+/SECURITY-AUDIT.md
+
+# Internal agent roles
+/.agents/
