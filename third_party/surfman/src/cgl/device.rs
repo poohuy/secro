@@ -23,6 +23,7 @@ use cgl::{
 use euclid::default::Size2D;
 use glow::HasContext;
 use glow::Texture;
+use log::warn;
 use objc2_core_foundation::{CFBundle, CFRetained, CFString};
 use objc2_io_surface::IOSurfaceRef;
 use std::fmt::Debug;
@@ -56,6 +57,24 @@ thread_local! {
         let framework = CFBundle::bundle_with_identifier(Some(&framework_identifier));
         framework.unwrap()
     };
+}
+
+#[cfg(any(test, feature = "sm-failpoints"))]
+thread_local! {
+    static FAIL_MAKE_CURRENT_STATE: std::cell::Cell<(u32, u32)> =
+        const { std::cell::Cell::new((0, 0)) };
+    static FAIL_DESTROY_SURFACE_MAKE_CURRENT_COUNT: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+    static FAIL_UNBIND_SURFACE_MAKE_CURRENT_COUNT: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+    static FAIL_UNBIND_SURFACE_AFTER_DETACH_COUNT: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+    static FAIL_DESTROY_SURFACE_COUNT: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+    static FAIL_BIND_SURFACE_COUNT: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+    static FAIL_MAKE_CONTEXT_CURRENT_CALL_COUNT: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Represents a hardware display adapter that can be used for rendering (including the CPU).
@@ -272,6 +291,24 @@ impl Device {
     ///
     /// After calling this function, it is valid to use OpenGL rendering commands.
     pub fn make_context_current(&self, context: &Context) -> Result<(), Error> {
+        #[cfg(any(test, feature = "sm-failpoints"))]
+        let fail = FAIL_MAKE_CONTEXT_CURRENT_CALL_COUNT.with(|count| {
+            let remaining = count.get();
+            if remaining > 0 {
+                count.set(remaining - 1);
+                true
+            } else {
+                false
+            }
+        });
+        #[cfg(any(test, feature = "sm-failpoints"))]
+        if fail {
+            return Err(Error::MakeCurrentFailed(WindowingApiError::Failed));
+        }
+        self.make_context_current_inner(context)
+    }
+
+    fn make_context_current_inner(&self, context: &Context) -> Result<(), Error> {
         make_cgl_context_current(context.cgl_context)
     }
 
@@ -293,9 +330,103 @@ impl Device {
         &self,
         context: &Context,
     ) -> Result<CurrentContextGuard, Error> {
+        #[cfg(any(test, feature = "sm-failpoints"))]
+        let fail = FAIL_MAKE_CURRENT_STATE.with(|state| {
+            let (skip, fail) = state.get();
+            if fail == 0 {
+                false
+            } else if skip > 0 {
+                state.set((skip - 1, fail));
+                false
+            } else {
+                state.set((0, fail - 1));
+                true
+            }
+        });
+        #[cfg(any(test, feature = "sm-failpoints"))]
+        if fail {
+            return Err(Error::MakeCurrentFailed(WindowingApiError::Failed));
+        }
         let guard = CurrentContextGuard::new();
-        self.make_context_current(context)?;
+        self.make_context_current_inner(context)?;
         Ok(guard)
+    }
+
+    /// Fail the next `times` calls to temporarily make a context current.
+    /// This is only available in tests and with the `sm-failpoints` feature.
+    #[cfg(any(test, feature = "sm-failpoints"))]
+    #[doc(hidden)]
+    pub fn fail_make_context_current_for_testing(&self, times: u32) {
+        self.fail_make_context_current_after_for_testing(0, times);
+    }
+
+    /// Skip `successes` temporary make-current calls, then fail the next
+    /// `failures` calls. Only available in tests with `sm-failpoints`.
+    #[cfg(any(test, feature = "sm-failpoints"))]
+    #[doc(hidden)]
+    pub fn fail_make_context_current_after_for_testing(&self, successes: u32, failures: u32) {
+        FAIL_MAKE_CURRENT_STATE.with(|state| state.set((successes, failures)));
+    }
+
+    /// Fail make-current inside `destroy_surface` without depending on the
+    /// number of make-current calls made by callers.
+    #[cfg(any(test, feature = "sm-failpoints"))]
+    #[doc(hidden)]
+    pub fn fail_destroy_surface_make_current_for_testing(&self, times: u32) {
+        FAIL_DESTROY_SURFACE_MAKE_CURRENT_COUNT.with(|count| count.set(times));
+    }
+
+    /// Fail make-current inside `unbind_surface_from_context` without
+    /// depending on the number of make-current calls made by callers.
+    #[cfg(any(test, feature = "sm-failpoints"))]
+    #[doc(hidden)]
+    pub fn fail_unbind_surface_make_current_for_testing(&self, times: u32) {
+        FAIL_UNBIND_SURFACE_MAKE_CURRENT_COUNT.with(|count| count.set(times));
+    }
+
+    /// Detach the context surface and then return an error from `unbind_surface_from_context`
+    /// for the next `times` calls.
+    #[cfg(any(test, feature = "sm-failpoints"))]
+    #[doc(hidden)]
+    pub fn fail_unbind_surface_after_detach_for_testing(&self, times: u32) {
+        FAIL_UNBIND_SURFACE_AFTER_DETACH_COUNT.with(|count| count.set(times));
+    }
+
+    /// Make `destroy_surface` fail for the next `times` calls, simulating a
+    /// backend that could not destroy a surface even after detaching it.
+    #[cfg(any(test, feature = "sm-failpoints"))]
+    #[doc(hidden)]
+    pub fn fail_destroy_surface_for_testing(&self, times: u32) {
+        FAIL_DESTROY_SURFACE_COUNT.with(|count| count.set(times));
+    }
+
+    /// Make `bind_surface_to_context` fail for the next `times` calls without
+    /// changing the context framebuffer.
+    #[cfg(any(test, feature = "sm-failpoints"))]
+    #[doc(hidden)]
+    pub fn fail_bind_surface_for_testing(&self, times: u32) {
+        FAIL_BIND_SURFACE_COUNT.with(|count| count.set(times));
+    }
+
+    /// Fail the next `times` direct `make_context_current` calls without
+    /// affecting the internal temporary make-current path.
+    #[cfg(any(test, feature = "sm-failpoints"))]
+    #[doc(hidden)]
+    pub fn fail_make_context_current_call_for_testing(&self, times: u32) {
+        FAIL_MAKE_CONTEXT_CURRENT_CALL_COUNT.with(|count| count.set(times));
+    }
+
+    /// Reset all make-current and surface failpoint counters on this thread.
+    #[cfg(any(test, feature = "sm-failpoints"))]
+    #[doc(hidden)]
+    pub fn clear_make_current_failpoints_for_testing(&self) {
+        FAIL_MAKE_CURRENT_STATE.with(|state| state.set((0, 0)));
+        FAIL_DESTROY_SURFACE_MAKE_CURRENT_COUNT.with(|count| count.set(0));
+        FAIL_UNBIND_SURFACE_MAKE_CURRENT_COUNT.with(|count| count.set(0));
+        FAIL_UNBIND_SURFACE_AFTER_DETACH_COUNT.with(|count| count.set(0));
+        FAIL_DESTROY_SURFACE_COUNT.with(|count| count.set(0));
+        FAIL_BIND_SURFACE_COUNT.with(|count| count.set(0));
+        FAIL_MAKE_CONTEXT_CURRENT_CALL_COUNT.with(|count| count.set(0));
     }
 
     /// Attaches a surface to a context for rendering.
@@ -323,6 +454,21 @@ impl Device {
             return Err((Error::IncompatibleSurface, new_surface));
         }
 
+        #[cfg(any(test, feature = "sm-failpoints"))]
+        let fail = FAIL_BIND_SURFACE_COUNT.with(|count| {
+            let remaining = count.get();
+            if remaining > 0 {
+                count.set(remaining - 1);
+                true
+            } else {
+                false
+            }
+        });
+        #[cfg(any(test, feature = "sm-failpoints"))]
+        if fail {
+            return Err((Error::Failed, new_surface));
+        }
+
         context.framebuffer = Framebuffer::Surface(new_surface);
         Ok(())
     }
@@ -337,30 +483,67 @@ impl Device {
     ) -> Result<Option<Surface>, Error> {
         match context.framebuffer {
             Framebuffer::External(_) => return Err(Error::ExternalRenderTarget),
-            Framebuffer::None | Framebuffer::Surface(_) => {}
+            Framebuffer::None => return Ok(None),
+            Framebuffer::Surface(_) => {}
         }
 
-        match mem::replace(&mut context.framebuffer, Framebuffer::None) {
-            Framebuffer::External(_) => unreachable!(),
-            Framebuffer::None => Ok(None),
-            Framebuffer::Surface(surface) => {
-                // Make sure all changes are synchronized. Apple requires this.
-                //
-                // TODO(pcwalton): Use `glClientWaitSync` instead to avoid starving the window
-                // server.
-
-                let _guard = self.temporarily_make_context_current(context)?;
-                let gl = &context.gl;
-                unsafe {
-                    gl.flush();
-                }
-
-                if let Some(framebuffer) = surface.framebuffer_object {
-                    gl_utils::unbind_framebuffer_if_necessary(gl, framebuffer);
-                }
-                Ok(Some(surface))
+        // Make the context current before detaching the surface. If this fails,
+        // the surface stays attached to the context and is not dropped without
+        // `destroy_surface` (which would panic).
+        #[cfg(any(test, feature = "sm-failpoints"))]
+        let fail_make_current = FAIL_UNBIND_SURFACE_MAKE_CURRENT_COUNT.with(|count| {
+            let remaining = count.get();
+            if remaining > 0 {
+                count.set(remaining - 1);
+                true
+            } else {
+                false
             }
+        });
+        #[cfg(any(test, feature = "sm-failpoints"))]
+        let make_current_result = if fail_make_current {
+            Err(Error::MakeCurrentFailed(WindowingApiError::Failed))
+        } else {
+            self.temporarily_make_context_current(context)
+        };
+        #[cfg(not(any(test, feature = "sm-failpoints")))]
+        let make_current_result = self.temporarily_make_context_current(context);
+        let _guard = make_current_result?;
+        let gl = context.gl.clone();
+        // Make sure all changes are synchronized. Apple requires this.
+        //
+        // TODO(pcwalton): Use `glClientWaitSync` instead to avoid starving the window
+        // server.
+        unsafe {
+            gl.flush();
         }
+
+        let Framebuffer::Surface(surface) =
+            mem::replace(&mut context.framebuffer, Framebuffer::None)
+        else {
+            unreachable!()
+        };
+
+        #[cfg(any(test, feature = "sm-failpoints"))]
+        let fail_after_detach = FAIL_UNBIND_SURFACE_AFTER_DETACH_COUNT.with(|count| {
+            let remaining = count.get();
+            if remaining > 0 {
+                count.set(remaining - 1);
+                true
+            } else {
+                false
+            }
+        });
+        #[cfg(any(test, feature = "sm-failpoints"))]
+        if fail_after_detach {
+            mem::forget(surface);
+            return Err(Error::Failed);
+        }
+
+        if let Some(framebuffer) = surface.framebuffer_object {
+            gl_utils::unbind_framebuffer_if_necessary(&gl, framebuffer);
+        }
+        Ok(Some(surface))
     }
 
     /// Displays the contents of the currently bound surface to the screen, if
@@ -369,16 +552,25 @@ impl Device {
     /// Widget surfaces are internally double-buffered, so changes to them don't
     /// show up in their associated widgets until this method is called.
     pub fn present_bound_surface(&self, context: &mut Context) -> Result<(), Error> {
-        if let Framebuffer::Surface(surface) = &mut context.framebuffer {
-            // Presenting the surface is not a GL operation on macOS, it's just
-            // CoreAnimation and IOSurface management. This means that it will
-            // leave any unprocessed OpenGL commands in the pipeline. Flushing
-            // here ensures that doesn't happen.
-            unsafe { context.gl.flush() };
-
-            self.0.present_surface(&mut surface.system_surface)?;
-            surface.bind_to_texture(&context.gl);
+        if !matches!(context.framebuffer, Framebuffer::Surface(_)) {
+            return Ok(());
         }
+
+        // GL object names and CGLTexImageIOSurface2D are local to the current
+        // context, so make the owning context current before flushing or
+        // rebinding the IOSurface.
+        let _guard = self.temporarily_make_context_current(context)?;
+        let Framebuffer::Surface(surface) = &mut context.framebuffer else {
+            return Ok(());
+        };
+        // Presenting the surface is not a GL operation on macOS, it's just
+        // CoreAnimation and IOSurface management. This means that it will
+        // leave any unprocessed OpenGL commands in the pipeline. Flushing
+        // here ensures that doesn't happen.
+        unsafe { context.gl.flush() };
+
+        self.0.present_surface(&mut surface.system_surface)?;
+        surface.bind_to_texture(&context.gl);
         Ok(())
     }
 
@@ -388,13 +580,20 @@ impl Device {
         context: &mut Context,
         size: Size2D<i32>,
     ) -> Result<(), Error> {
-        let _guard = self.temporarily_make_context_current(context);
+        match context.framebuffer {
+            Framebuffer::External(_) => return Err(Error::ExternalRenderTarget),
+            Framebuffer::None => return Err(Error::Failed),
+            Framebuffer::Surface(_) => {}
+        }
+
+        let _guard = self.temporarily_make_context_current(context)?;
         let context_descriptor = self.context_descriptor(context);
         let context_attributes = self.context_descriptor_attributes(&context_descriptor);
-        if let Framebuffer::Surface(surface) = &mut context.framebuffer {
-            return self.resize_inner(surface, size, &context.gl, context_attributes);
+        let gl = context.gl.clone();
+        match &mut context.framebuffer {
+            Framebuffer::Surface(surface) => self.resize_inner(surface, size, &gl, context_attributes),
+            _ => unreachable!(),
         }
-        Ok(())
     }
 
     /// Returns the attributes that the context descriptor was created with.
@@ -499,7 +698,13 @@ impl Device {
         let mut system_surface = self.0.create_surface(access, surface_type)?;
         self.0.set_surface_flipped(&mut system_surface, true);
 
-        let _guard = self.temporarily_make_context_current(context);
+        let _guard = match self.temporarily_make_context_current(context) {
+            Ok(guard) => guard,
+            Err(error) => {
+                let _ = self.0.destroy_surface(&mut system_surface);
+                return Err(error);
+            },
+        };
         let gl = &context.gl;
         unsafe {
             let texture_object =
@@ -567,7 +772,10 @@ impl Device {
             return Err((Error::WidgetAttached, surface));
         }
 
-        let _guard = self.temporarily_make_context_current(context).unwrap();
+        let _guard = match self.temporarily_make_context_current(context) {
+            Ok(guard) => guard,
+            Err(error) => return Err((error, surface)),
+        };
 
         let texture_object = self.bind_to_gl_texture(
             &context.gl,
@@ -576,6 +784,7 @@ impl Device {
         );
         Ok(SurfaceTexture {
             surface,
+            context_id: context.id,
             texture_object: Some(texture_object),
             phantom: PhantomData,
         })
@@ -634,20 +843,71 @@ impl Device {
         context: &mut Context,
         surface: &mut Surface,
     ) -> Result<(), Error> {
-        let gl = &context.gl;
         if context.id != surface.context_id {
             return Err(Error::IncompatibleSurface);
         }
 
-        unsafe {
-            if let Some(fbo) = surface.framebuffer_object.take() {
-                gl_utils::destroy_framebuffer(gl, fbo);
+        #[cfg(any(test, feature = "sm-failpoints"))]
+        let fail = FAIL_DESTROY_SURFACE_COUNT.with(|count| {
+            let remaining = count.get();
+            if remaining > 0 {
+                count.set(remaining - 1);
+                true
+            } else {
+                false
             }
+        });
+        #[cfg(any(test, feature = "sm-failpoints"))]
+        if fail {
+            return Err(Error::Failed);
+        }
 
-            surface.renderbuffers.destroy(gl);
-            if let Some(texture) = surface.texture_object.take() {
-                gl.delete_texture(texture);
+        // Make the owning context current before deleting GL objects; otherwise
+        // their names would be looked up in whichever context happens to be
+        // current on this thread (for example a SoftwareRenderingContext).
+        // If switching fails, clear the ownership state without issuing GL
+        // calls (leaking the GL names until context destruction) and still
+        // destroy the native surface below so dropping it does not panic.
+        #[cfg(any(test, feature = "sm-failpoints"))]
+        let fail_make_current = FAIL_DESTROY_SURFACE_MAKE_CURRENT_COUNT.with(|count| {
+            let remaining = count.get();
+            if remaining > 0 {
+                count.set(remaining - 1);
+                true
+            } else {
+                false
             }
+        });
+        #[cfg(any(test, feature = "sm-failpoints"))]
+        let make_current_result = if fail_make_current {
+            Err(Error::MakeCurrentFailed(WindowingApiError::Failed))
+        } else {
+            self.temporarily_make_context_current(context)
+        };
+        #[cfg(not(any(test, feature = "sm-failpoints")))]
+        let make_current_result = self.temporarily_make_context_current(context);
+        match make_current_result {
+            Ok(_guard) => {
+                let gl = &context.gl;
+                unsafe {
+                    if let Some(fbo) = surface.framebuffer_object.take() {
+                        gl_utils::destroy_framebuffer(gl, fbo);
+                    }
+
+                    surface.renderbuffers.destroy(gl);
+                    if let Some(texture) = surface.texture_object.take() {
+                        gl.delete_texture(texture);
+                    }
+                }
+            },
+            Err(error) => {
+                warn!(
+                    "Could not make context current before destroying surface: {error:?}; leaking GL objects until context destruction"
+                );
+                surface.framebuffer_object = None;
+                surface.texture_object = None;
+                surface.renderbuffers.discard_without_gl();
+            },
         }
 
         self.0.destroy_surface(&mut surface.system_surface)
@@ -665,11 +925,24 @@ impl Device {
         context: &mut Context,
         mut surface_texture: SurfaceTexture,
     ) -> Result<Surface, (Error, SurfaceTexture)> {
-        let gl = &context.gl;
-        if let Some(texture) = surface_texture.texture_object.take() {
-            unsafe {
-                gl.delete_texture(texture);
-            }
+        if context.id != surface_texture.context_id {
+            return Err((Error::IncompatibleSurfaceTexture, surface_texture));
+        }
+
+        match self.temporarily_make_context_current(context) {
+            Ok(_guard) => {
+                if let Some(texture) = surface_texture.texture_object.take() {
+                    unsafe {
+                        context.gl.delete_texture(texture);
+                    }
+                }
+            },
+            Err(error) => {
+                warn!(
+                    "Could not make context current before destroying surface texture: {error:?}; leaking texture object"
+                );
+                surface_texture.texture_object = None;
+            },
         }
 
         Ok(surface_texture.surface)
@@ -699,6 +972,11 @@ impl Device {
     /// The supplied context must match the context the surface was created with, or an
     /// `IncompatibleSurface` error is returned.
     pub fn present_surface(&self, context: &Context, surface: &mut Surface) -> Result<(), Error> {
+        if context.id != surface.context_id {
+            return Err(Error::IncompatibleSurface);
+        }
+
+        let _guard = self.temporarily_make_context_current(context)?;
         self.0.present_surface(&mut surface.system_surface)?;
         surface.bind_to_texture(&context.gl);
         Ok(())
@@ -715,7 +993,7 @@ impl Device {
             return Err(Error::IncompatibleSurface);
         }
 
-        let _guard = self.temporarily_make_context_current(context);
+        let _guard = self.temporarily_make_context_current(context)?;
         let context_descriptor = self.context_descriptor(context);
         let context_attributes = self.context_descriptor_attributes(&context_descriptor);
         self.resize_inner(surface, size, &context.gl, context_attributes)
@@ -840,5 +1118,496 @@ impl Drop for FramebufferGuard {
             self.gl.bind_framebuffer(gl::READ_FRAMEBUFFER, self.read);
             self.gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, self.draw);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cgl::connection::Connection;
+    use crate::cgl::context::Context;
+    use crate::renderbuffers::Renderbuffers;
+    use euclid::default::Size2D;
+    use glow::HasContext;
+
+    fn create_software_device() -> Device {
+        let connection = Connection::new().expect("Failed to create CGL connection");
+        let adapter = connection
+            .create_software_adapter()
+            .expect("Failed to create software adapter");
+        connection
+            .create_device(&adapter)
+            .expect("Failed to create software device")
+    }
+
+    fn create_context(device: &Device, flags: ContextAttributeFlags) -> Context {
+        let descriptor = device
+            .create_context_descriptor(&ContextAttributes {
+                version: GLVersion::new(3, 0),
+                flags,
+            })
+            .expect("Failed to create context descriptor");
+        device
+            .create_context(&descriptor, None)
+            .expect("Failed to create context")
+    }
+
+    fn create_surface(device: &Device, context: &Context) -> Surface {
+        device
+            .create_surface(
+                context,
+                SurfaceAccess::GPUOnly,
+                SurfaceType::Generic {
+                    size: Size2D::new(16, 16),
+                },
+            )
+            .expect("Failed to create surface")
+    }
+
+    #[test]
+    fn destroy_surface_removes_own_gl_objects() {
+        let device = create_software_device();
+        let flags = ContextAttributeFlags::ALPHA
+            | ContextAttributeFlags::DEPTH
+            | ContextAttributeFlags::STENCIL;
+        let mut context = create_context(&device, flags);
+        device
+            .make_context_current(&context)
+            .expect("Failed to make context current");
+        let mut surface = create_surface(&device, &context);
+        let gl = context.gl.clone();
+        let framebuffer = surface
+            .framebuffer_object
+            .expect("Surface should have a framebuffer");
+        let texture = surface
+            .texture_object
+            .expect("Surface should have a texture");
+        let renderbuffer = match &surface.renderbuffers {
+            Renderbuffers::CombinedDepthStencil(Some(renderbuffer)) => *renderbuffer,
+            _ => panic!("Context with DEPTH|STENCIL should have a combined renderbuffer"),
+        };
+        unsafe {
+            assert!(gl.is_framebuffer(framebuffer));
+            assert!(gl.is_texture(texture));
+            assert!(gl.is_renderbuffer(renderbuffer));
+        }
+
+        device
+            .destroy_surface(&mut context, &mut surface)
+            .expect("Failed to destroy surface");
+        unsafe {
+            assert!(!gl.is_framebuffer(framebuffer));
+            assert!(!gl.is_texture(texture));
+            assert!(!gl.is_renderbuffer(renderbuffer));
+        }
+
+        device
+            .destroy_context(&mut context)
+            .expect("Failed to destroy context");
+    }
+
+    #[test]
+    fn destroy_surface_fallback_clears_state_without_gl_calls() {
+        let device = create_software_device();
+        device.clear_make_current_failpoints_for_testing();
+        let flags = ContextAttributeFlags::DEPTH | ContextAttributeFlags::STENCIL;
+        let mut context = create_context(&device, flags);
+        device
+            .make_context_current(&context)
+            .expect("Failed to make context current");
+        let mut surface = create_surface(&device, &context);
+        assert!(surface.framebuffer_object.is_some());
+        assert!(surface.texture_object.is_some());
+        assert!(matches!(
+            &surface.renderbuffers,
+            Renderbuffers::CombinedDepthStencil(Some(_))
+        ));
+
+        device.fail_destroy_surface_make_current_for_testing(1);
+        device
+            .destroy_surface(&mut context, &mut surface)
+            .expect("Fallback destroy should succeed");
+        assert!(surface.framebuffer_object.is_none());
+        assert!(surface.texture_object.is_none());
+        assert!(matches!(
+            &surface.renderbuffers,
+            Renderbuffers::CombinedDepthStencil(None)
+        ));
+        assert!(surface.system_surface.destroyed);
+        drop(surface);
+
+        // Simulate a failed create_surface_texture followed by the cleanup
+        // performed by RenderingContext::create_texture when make-current keeps
+        // failing: the returned surface must not panic in Surface::drop.
+        let surface = create_surface(&device, &context);
+        device.fail_make_context_current_for_testing(1);
+        device.fail_destroy_surface_make_current_for_testing(1);
+        let (error, surface) = device
+            .create_surface_texture(&mut context, surface)
+            .expect_err("Surface texture creation should fail");
+        assert!(matches!(error, Error::MakeCurrentFailed(_)));
+        let mut surface = surface;
+        device
+            .destroy_surface(&mut context, &mut surface)
+            .expect("Fallback destroy should succeed");
+        drop(surface);
+
+        device.clear_make_current_failpoints_for_testing();
+        device
+            .destroy_context(&mut context)
+            .expect("Failed to destroy context");
+    }
+
+    #[test]
+    fn destroy_surface_texture_checks_owner_and_uses_own_context() {
+        let device = create_software_device();
+        device.clear_make_current_failpoints_for_testing();
+        let mut context = create_context(&device, ContextAttributeFlags::empty());
+        let mut second_context = create_context(&device, ContextAttributeFlags::empty());
+
+        // Successful destruction from a foreign current context must switch to
+        // the texture's owning context before deleting the GL texture.
+        let surface = create_surface(&device, &context);
+        let texture = device
+            .create_surface_texture(&mut second_context, surface)
+            .expect("Failed to create surface texture");
+        let texture_name = device
+            .surface_texture_object(&texture)
+            .expect("Surface texture should have a GL texture");
+        device
+            .make_context_current(&context)
+            .expect("Failed to make first context current");
+        let surface = device
+            .destroy_surface_texture(&mut second_context, texture)
+            .expect("Failed to destroy surface texture");
+        device
+            .make_context_current(&second_context)
+            .expect("Failed to make second context current");
+        assert!(!unsafe { second_context.gl.is_texture(texture_name) });
+        let mut surface = surface;
+        device
+            .destroy_surface(&mut context, &mut surface)
+            .expect("Failed to destroy surface");
+
+        // Wrong owning context returns the texture untouched; a subsequent
+        // make-current failure must not panic or drop the underlying surface.
+        let surface = create_surface(&device, &context);
+        let texture = device
+            .create_surface_texture(&mut second_context, surface)
+            .expect("Failed to create surface texture");
+        let (error, texture) = device
+            .destroy_surface_texture(&mut context, texture)
+            .expect_err("Wrong context must be rejected");
+        assert!(matches!(error, Error::IncompatibleSurfaceTexture));
+        assert!(device.surface_texture_object(&texture).is_some());
+        device.fail_make_context_current_for_testing(1);
+        let surface = device
+            .destroy_surface_texture(&mut second_context, texture)
+            .expect("Fallback destruction should return the surface");
+        device.clear_make_current_failpoints_for_testing();
+        let mut surface = surface;
+        device
+            .destroy_surface(&mut context, &mut surface)
+            .expect("Failed to destroy surface");
+
+        device
+            .destroy_context(&mut second_context)
+            .expect("Failed to destroy second context");
+        device
+            .destroy_context(&mut context)
+            .expect("Failed to destroy context");
+    }
+
+    #[test]
+    fn clear_surface_detached_restores_state_and_surfaces_on_error() {
+        use crate::chains::{SwapChains, SwapChainsAPI};
+
+        let device = create_software_device();
+        device.clear_make_current_failpoints_for_testing();
+        let mut context = create_context(&device, ContextAttributeFlags::empty());
+        let chains = SwapChains::<u32, Device>::new();
+        chains
+            .create_detached_swap_chain(
+                1,
+                Size2D::new(16, 16),
+                &device,
+                &mut context,
+                SurfaceAccess::GPUOnly,
+            )
+            .expect("Failed to create detached swap chain");
+
+        let attached_surface = create_surface(&device, &context);
+        device
+            .bind_surface_to_context(&mut context, attached_surface)
+            .map_err(|(error, _)| error)
+            .expect("Failed to bind context surface");
+        device
+            .make_context_current(&context)
+            .expect("Failed to make context current");
+        let attached_id = device
+            .context_surface_info(&context)
+            .expect("Failed to query context surface")
+            .expect("Context surface must be present")
+            .id;
+        let gl = context.gl.clone();
+        let chain = chains.get(1).expect("Detached swap chain must exist");
+
+        unsafe {
+            gl.enable(gl::SCISSOR_TEST);
+            gl.stencil_mask_separate(gl::FRONT, 0x0F);
+            gl.stencil_mask_separate(gl::BACK, 0xF0);
+        }
+        device.fail_unbind_surface_make_current_for_testing(1);
+        let error = chain
+            .clear_surface(&device, &mut context, gl.as_ref(), [0.0; 4])
+            .expect_err("make-current failure must fail clear_surface");
+        assert!(matches!(error, Error::MakeCurrentFailed(_)));
+        assert!(
+            unsafe { gl.is_enabled(gl::SCISSOR_TEST) },
+            "clear_surface must restore GL state on error"
+        );
+        assert_eq!(unsafe { gl.get_parameter_i32(gl::STENCIL_WRITEMASK) }, 0x0F);
+        assert_eq!(
+            unsafe { gl.get_parameter_i32(gl::STENCIL_BACK_WRITEMASK) },
+            0xF0
+        );
+        assert_eq!(
+            device
+                .context_surface_info(&context)
+                .expect("Failed to query context surface")
+                .expect("Context surface must remain attached")
+                .id,
+            attached_id
+        );
+
+        chain
+            .clear_surface(&device, &mut context, gl.as_ref(), [0.0; 4])
+            .expect("Retry after rollback should succeed");
+        assert!(unsafe { gl.is_enabled(gl::SCISSOR_TEST) });
+        assert_eq!(unsafe { gl.get_parameter_i32(gl::STENCIL_WRITEMASK) }, 0x0F);
+        assert_eq!(
+            unsafe { gl.get_parameter_i32(gl::STENCIL_BACK_WRITEMASK) },
+            0xF0
+        );
+        assert_eq!(
+            device
+                .context_surface_info(&context)
+                .expect("Failed to query context surface")
+                .expect("Context surface must remain attached")
+                .id,
+            attached_id
+        );
+        unsafe {
+            gl.disable(gl::SCISSOR_TEST);
+            gl.stencil_mask(0xFFFFFFFF);
+        }
+        device.clear_make_current_failpoints_for_testing();
+        chains
+            .destroy(1, &device, &mut context)
+            .expect("Failed to destroy detached swap chain");
+        device
+            .destroy_context(&mut context)
+            .expect("Failed to destroy context");
+    }
+
+    #[test]
+    fn destroy_with_wrong_context_preserves_swap_chain_and_destroys_cleanly() {
+        use crate::chains::{PreserveBuffer, SwapChains, SwapChainsAPI};
+
+        let device = create_software_device();
+        device.clear_make_current_failpoints_for_testing();
+        let mut context = create_context(&device, ContextAttributeFlags::empty());
+        let mut wrong_context = create_context(&device, ContextAttributeFlags::empty());
+        let chains = SwapChains::<u32, Device>::new();
+        chains
+            .create_detached_swap_chain(
+                1,
+                Size2D::new(16, 16),
+                &device,
+                &mut context,
+                SurfaceAccess::GPUOnly,
+            )
+            .expect("Failed to create detached swap chain");
+
+        let surface = create_surface(&device, &context);
+        device
+            .bind_surface_to_context(&mut context, surface)
+            .map_err(|(error, _)| error)
+            .expect("Failed to bind surface for attached swap chain");
+        chains
+            .create_attached_swap_chain(2, &device, &mut context, SurfaceAccess::GPUOnly)
+            .expect("Failed to create attached swap chain");
+        let attached = chains.get(2).expect("Attached swap chain must exist");
+        attached
+            .swap_buffers(&device, &mut context, PreserveBuffer::No)
+            .expect("Failed to populate pending surface");
+
+        for id in [1, 2] {
+            let error = chains
+                .destroy(id, &device, &mut wrong_context)
+                .expect_err("Wrong context must be rejected");
+            assert!(matches!(error, Error::IncompatibleContext));
+            assert!(
+                chains.get(id).is_some(),
+                "Swap chain must remain registered after wrong-context destroy"
+            );
+        }
+
+        chains
+            .destroy(1, &device, &mut context)
+            .expect("Failed to destroy detached swap chain");
+        chains
+            .destroy(2, &device, &mut context)
+            .expect("Failed to destroy attached swap chain");
+        device
+            .destroy_context(&mut wrong_context)
+            .expect("Failed to destroy wrong context");
+        device
+            .destroy_context(&mut context)
+            .expect("Failed to destroy context");
+    }
+
+    #[test]
+    fn destroy_retains_swap_chain_after_cleanup_error_and_retries() {
+        use crate::chains::{SwapChains, SwapChainsAPI};
+
+        let device = create_software_device();
+        device.clear_make_current_failpoints_for_testing();
+        let mut context = create_context(&device, ContextAttributeFlags::empty());
+        let surface = create_surface(&device, &context);
+        device
+            .bind_surface_to_context(&mut context, surface)
+            .map_err(|(error, _)| error)
+            .expect("Failed to bind surface");
+        device
+            .make_context_current(&context)
+            .expect("Failed to make context current");
+        let chains = SwapChains::<u32, Device>::new();
+        chains
+            .create_attached_swap_chain(1, &device, &mut context, SurfaceAccess::GPUOnly)
+            .expect("Failed to create attached swap chain");
+
+        device.fail_destroy_surface_for_testing(1);
+        let error = chains
+            .destroy(1, &device, &mut context)
+            .expect_err("cleanup failure must fail destroy");
+        assert!(matches!(error, Error::Failed));
+        assert!(
+            chains.get(1).is_some(),
+            "failed destroy must retain the swap chain for retry"
+        );
+        assert!(
+            device.context_surface_info(&context).unwrap().is_none(),
+            "the failed destroy detached the context surface"
+        );
+        // Creating a new attached chain without a context surface must return an
+        // error instead of panicking in SwapChain::create_attached.
+        assert!(matches!(
+            chains.create_attached_swap_chain(2, &device, &mut context, SurfaceAccess::GPUOnly),
+            Err(Error::Failed)
+        ));
+
+        chains
+            .destroy(1, &device, &mut context)
+            .expect("retry after cleanup failure must finish destroying the chain");
+        assert!(chains.get(1).is_none());
+        assert_eq!(chains.iter(&device, &mut context).count(), 0);
+        device
+            .destroy_context(&mut context)
+            .expect("Failed to destroy context");
+    }
+
+    #[test]
+    fn destroy_retains_swap_chain_after_unbind_error_and_retries() {
+        use crate::chains::{SwapChains, SwapChainsAPI};
+
+        let device = create_software_device();
+        device.clear_make_current_failpoints_for_testing();
+        let mut context = create_context(&device, ContextAttributeFlags::empty());
+        let surface = create_surface(&device, &context);
+        device
+            .bind_surface_to_context(&mut context, surface)
+            .map_err(|(error, _)| error)
+            .expect("Failed to bind surface");
+        let chains = SwapChains::<u32, Device>::new();
+        chains
+            .create_attached_swap_chain(1, &device, &mut context, SurfaceAccess::GPUOnly)
+            .expect("Failed to create attached swap chain");
+
+        device.fail_unbind_surface_make_current_for_testing(1);
+        let error = chains
+            .destroy(1, &device, &mut context)
+            .expect_err("unbind failure must fail destroy");
+        assert!(matches!(error, Error::MakeCurrentFailed(_)));
+        assert!(
+            chains.get(1).is_some(),
+            "failed destroy must retain the swap chain for retry"
+        );
+        assert!(
+            device.context_surface_info(&context).unwrap().is_some(),
+            "the context surface must remain attached after a failed unbind"
+        );
+
+        chains
+            .destroy(1, &device, &mut context)
+            .expect("retry after unbind failure must destroy the chain");
+        assert!(chains.get(1).is_none());
+        assert!(device.context_surface_info(&context).unwrap().is_none());
+        device
+            .destroy_context(&mut context)
+            .expect("Failed to destroy context");
+    }
+
+    #[test]
+    fn destroy_retries_after_unbind_detaches_before_error() {
+        use crate::chains::{SwapChains, SwapChainsAPI};
+
+        let device = create_software_device();
+        device.clear_make_current_failpoints_for_testing();
+        let mut context = create_context(&device, ContextAttributeFlags::empty());
+        let surface = create_surface(&device, &context);
+        device
+            .bind_surface_to_context(&mut context, surface)
+            .map_err(|(error, _)| error)
+            .expect("Failed to bind surface");
+        let chains = SwapChains::<u32, Device>::new();
+        chains
+            .create_attached_swap_chain(1, &device, &mut context, SurfaceAccess::GPUOnly)
+            .expect("Failed to create attached swap chain");
+
+        device.fail_unbind_surface_after_detach_for_testing(1);
+        let error = chains
+            .destroy(1, &device, &mut context)
+            .expect_err("unbind failure after detach must fail destroy");
+        assert!(matches!(error, Error::Failed));
+        assert!(
+            chains.get(1).is_some(),
+            "failed destroy must retain the swap chain for retry"
+        );
+        assert!(
+            device.context_surface_info(&context).unwrap().is_none(),
+            "the backend detached the surface before reporting the error"
+        );
+
+        chains
+            .destroy(1, &device, &mut context)
+            .expect("retry must retire the poisoned chain");
+        assert!(chains.get(1).is_none());
+        assert_eq!(chains.iter(&device, &mut context).count(), 0);
+
+        let replacement = create_surface(&device, &context);
+        device
+            .bind_surface_to_context(&mut context, replacement)
+            .map_err(|(error, _)| error)
+            .expect("Failed to bind replacement surface");
+        chains
+            .create_attached_swap_chain(2, &device, &mut context, SurfaceAccess::GPUOnly)
+            .expect("replacement swap chain must be creatable after retry");
+        chains
+            .destroy(2, &device, &mut context)
+            .expect("Failed to destroy replacement swap chain");
+        device
+            .destroy_context(&mut context)
+            .expect("Failed to destroy context");
     }
 }

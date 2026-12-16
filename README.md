@@ -120,3 +120,46 @@ cargo test --locked -p servo-net -- --test-threads=1
 
 The C integration suite in `tests/capi` additionally requires `cargo-c` to build
 and link an embedding application against the exported library and headers.
+Run it with:
+
+```sh
+cargo test -p servo-capi-tests
+```
+
+## Embedder contract and reference shell
+
+The normative embedder contract (threading, event loop, handle lifetimes,
+callback reentrancy, error conventions, ABI/versioning, C-vs-Rust parity and the
+complete exported C API inventory) is in
+[`docs/EMBEDDER-CONTRACT.md`](docs/EMBEDDER-CONTRACT.md).
+
+A minimal Rust reference embedder lives in `examples/reference-shell`. It uses
+`WindowRenderingContext` with `winit`, handles the `--content-process <token>`
+child handshake before creating Servo, forwards input, paints on frame-ready,
+answers permission prompts with a deny-by-default policy, and exits cleanly in
+`--smoke` mode. Build and smoke it with:
+
+```sh
+cargo build -p reference-shell
+cargo run -p reference-shell -- --smoke
+```
+
+Automated gates are collected in `scripts/ci.sh` and mirrored in
+`.github/workflows/ci.yml`: locked engine and C API checks, sandbox probes,
+functional pages, crash handling, C API contract/integration tests, the
+reference-shell smoke (Xvfb on headless Linux, packaged `.app` on macOS), a
+bounded C API libFuzzer run on Linux, and a Linux nightly ASan/UBSan job that
+instruments both the Rust C API library and the C test compilation units.
+`.config/nextest.toml` configures `cargo nextest` (one process per test) for
+local runs of tests that create a Servo instance; CI runs `cargo test`, where
+the C API suites are already one test binary per file and the multiprocess test
+uses a custom single-process harness. `scripts/package-macos-app.sh` wraps the
+reference shell in a minimal `.app` bundle (honours `CARGO_TARGET_DIR`, reads
+the version from the workspace manifest and fails on codesign errors) and runs
+the packaged smoke test. `scripts/fuzz-capi.sh` builds the C API with
+`cargo cinstall --locked` and runs the libFuzzer harness in
+`fuzz/c_api_boundary_fuzz.c`; SanitizerCoverage instruments the C harness,
+while the Rust shared library is built without fuzzer-coverage instrumentation
+and is covered by the ASan/UBSan job instead. `scripts/ci.sh` skips the slow
+fuzz and sanitizer gates unless the required tools and `SECRO_RUN_FUZZ=1` /
+`SECRO_RUN_SANITIZERS=1` are provided.

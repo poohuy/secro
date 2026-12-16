@@ -910,6 +910,57 @@ impl Paint {
             .request_screenshot(webview_id, rect, callback);
     }
 
+    /// Remove all pending and completed screenshot callbacks without invoking
+    /// them. The returned actions must be dropped by the caller after this
+    /// `Paint` borrow (and any painter borrow) is released so captured handles
+    /// cannot re-enter a borrowed `RefCell`.
+    pub fn take_pending_screenshot_callbacks(&self) -> Vec<Box<dyn FnOnce()>> {
+        let mut callbacks = Vec::new();
+        for painter in &self.painters {
+            let painter_callbacks = painter.borrow().take_pending_screenshot_callbacks();
+            callbacks.extend(painter_callbacks);
+        }
+        callbacks
+    }
+
+    /// Remove pending and completed screenshot callbacks for `webview_id`
+    /// without invoking them. The returned actions must be dropped by the
+    /// caller after this `Paint` borrow is released.
+    pub fn take_pending_screenshot_callbacks_for_webview(
+        &self,
+        webview_id: WebViewId,
+    ) -> Vec<Box<dyn FnOnce()>> {
+        let mut callbacks = Vec::new();
+        for painter in &self.painters {
+            let painter_callbacks = painter
+                .borrow()
+                .take_pending_screenshot_callbacks_for_webview(webview_id);
+            callbacks.extend(painter_callbacks);
+        }
+        callbacks
+    }
+
+    /// Take completed screenshot callbacks paired with their `WebViewId`. The
+    /// caller must run the returned actions after this `Paint` borrow is
+    /// released and must skip entries whose `WebView` is no longer alive.
+    /// Dropping an entry without invoking it cancels that callback.
+    pub fn take_completed_screenshot_callbacks(&self) -> Vec<(WebViewId, Box<dyn FnOnce()>)> {
+        let mut callbacks = Vec::new();
+        for painter in &self.painters {
+            let painter_callbacks = painter.borrow().take_completed_screenshot_callbacks();
+            callbacks.extend(painter_callbacks);
+        }
+        callbacks
+    }
+
+    /// Test helper reporting whether a screenshot request for `webview_id` has
+    /// reached the final wait-for-frame phase.
+    #[doc(hidden)]
+    pub fn screenshot_request_is_waiting_on_frame(&self, webview_id: WebViewId) -> bool {
+        self.maybe_painter(webview_id.into())
+            .is_some_and(|painter| painter.screenshot_request_is_waiting_on_frame(webview_id))
+    }
+
     pub fn notify_input_event_handled(
         &self,
         webview_id: WebViewId,

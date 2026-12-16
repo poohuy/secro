@@ -42,8 +42,10 @@ pub use servo::DiagnosticsLoggingOption;
 /// must free it using [`servo_options_free`].
 #[unsafe(no_mangle)]
 pub extern "C" fn servo_options_create() -> *mut ServoOptions {
-    let options = Box::new(servo::Opts::default());
-    Box::into_raw(options)
+    crate::catch_unwind_or(std::ptr::null_mut(), || {
+        let options = Box::new(servo::Opts::default());
+        Box::into_raw(options)
+    })
 }
 
 /// Enables and configures Servo's time profiler to write profiling data in TSV
@@ -71,22 +73,27 @@ pub unsafe extern "C" fn servo_options_enable_time_profiling_to_file(
     file_path: *const c_char,
 ) {
     if options.is_null() {
+        crate::set_last_error("servo_options: null options");
         return;
     }
     if file_path.is_null() {
+        crate::set_last_error("servo_options: null file path");
         return;
     }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `file_path` documented above.
     let Ok(filename) = (unsafe { CStr::from_ptr(file_path) }).to_str() else {
+        crate::set_last_error("servo_options: invalid UTF-8 file path");
         return;
     };
     let filename = filename.to_string();
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
-    unsafe { &mut *options }.time_profiling = Some(servo::OutputOptions::FileName(filename));
+    crate::catch_unwind_or((), || {
+        unsafe { &mut *options }.time_profiling = Some(servo::OutputOptions::FileName(filename));
+    });
 }
 
 /// Sets the path to dump a self-contained HTML file visualizing the
@@ -115,22 +122,27 @@ pub unsafe extern "C" fn servo_options_set_time_profiler_trace_path(
     trace_path: *const c_char,
 ) {
     if options.is_null() {
+        crate::set_last_error("servo_options: null options");
         return;
     }
     if trace_path.is_null() {
+        crate::set_last_error("servo_options: null trace path");
         return;
     }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `trace_path` documented above.
     let Ok(trace_path) = (unsafe { CStr::from_ptr(trace_path) }).to_str() else {
+        crate::set_last_error("servo_options: invalid UTF-8 trace path");
         return;
     };
     let trace_path = trace_path.to_string();
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
-    unsafe { &mut *options }.time_profiler_trace_path = Some(trace_path);
+    crate::catch_unwind_or((), || {
+        unsafe { &mut *options }.time_profiler_trace_path = Some(trace_path);
+    });
 }
 
 /// Enables and configures Servo's time profiler to write profiling data to
@@ -151,12 +163,16 @@ pub unsafe extern "C" fn servo_options_enable_time_profiling_to_stdout(
     interval_seconds: f64,
 ) {
     if options.is_null() {
+        crate::set_last_error("servo_options: null options");
         return;
     }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
-    unsafe { &mut *options }.time_profiling = Some(servo::OutputOptions::Stdout(interval_seconds));
+    crate::catch_unwind_or((), || {
+        unsafe { &mut *options }.time_profiling =
+            Some(servo::OutputOptions::Stdout(interval_seconds));
+    });
 }
 
 /// Enables or diables the hard fail option. When enabled Servo exits
@@ -174,12 +190,13 @@ pub unsafe extern "C" fn servo_options_enable_time_profiling_to_stdout(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_options_set_hard_fail(options: *mut ServoOptions, hard_fail: bool) {
     if options.is_null() {
+        crate::set_last_error("servo_options: null options");
         return;
     }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
-    unsafe { &mut *options }.hard_fail = hard_fail;
+    crate::catch_unwind_or((), || unsafe { &mut *options }.hard_fail = hard_fail);
 }
 
 /// Enables or disables the multiprocess mode.
@@ -207,12 +224,13 @@ pub unsafe extern "C" fn servo_options_set_multiprocess(
     multiprocess: bool,
 ) {
     if options.is_null() {
+        crate::set_last_error("servo_options: null options");
         return;
     }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
-    unsafe { &mut *options }.multiprocess = multiprocess;
+    crate::catch_unwind_or((), || unsafe { &mut *options }.multiprocess = multiprocess);
 }
 
 /// Enables or disables the force IPC option. When enabled
@@ -231,12 +249,13 @@ pub unsafe extern "C" fn servo_options_set_multiprocess(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_options_set_force_ipc(options: *mut ServoOptions, force_ipc: bool) {
     if options.is_null() {
+        crate::set_last_error("servo_options: null options");
         return;
     }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
-    unsafe { &mut *options }.force_ipc = force_ipc;
+    crate::catch_unwind_or((), || unsafe { &mut *options }.force_ipc = force_ipc);
 }
 
 /// Enables or disables the background hang monitor.
@@ -256,12 +275,16 @@ pub unsafe extern "C" fn servo_options_set_background_hang_monitor(
     background_hang_monitor: bool,
 ) {
     if options.is_null() {
+        crate::set_last_error("servo_options: null options");
         return;
     }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
-    unsafe { &mut *options }.background_hang_monitor = background_hang_monitor;
+    crate::catch_unwind_or(
+        (),
+        || unsafe { &mut *options }.background_hang_monitor = background_hang_monitor,
+    );
 }
 
 /// Enables or disables Servo's sandbox.
@@ -285,12 +308,13 @@ pub unsafe extern "C" fn servo_options_set_background_hang_monitor(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_options_set_sandbox(options: *mut ServoOptions, sandbox: bool) {
     if options.is_null() {
+        crate::set_last_error("servo_options: null options");
         return;
     }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
-    unsafe { &mut *options }.sandbox = sandbox;
+    crate::catch_unwind_or((), || unsafe { &mut *options }.sandbox = sandbox);
 }
 
 /// Enables or disables the option to ignore SSL certificate
@@ -315,12 +339,16 @@ pub unsafe extern "C" fn servo_options_set_ignore_certificate_errors(
     ignore_certificate_errors: bool,
 ) {
     if options.is_null() {
+        crate::set_last_error("servo_options: null options");
         return;
     }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
-    unsafe { &mut *options }.ignore_certificate_errors = ignore_certificate_errors;
+    crate::catch_unwind_or(
+        (),
+        || unsafe { &mut *options }.ignore_certificate_errors = ignore_certificate_errors,
+    );
 }
 
 /// Enables or disables the unminification of JavaScript for debugging.
@@ -340,12 +368,13 @@ pub unsafe extern "C" fn servo_options_set_unminify_js(
     unminify_js: bool,
 ) {
     if options.is_null() {
+        crate::set_last_error("servo_options: null options");
         return;
     }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
-    unsafe { &mut *options }.unminify_js = unminify_js;
+    crate::catch_unwind_or((), || unsafe { &mut *options }.unminify_js = unminify_js);
 }
 
 /// Enables or disables the unminification of stylesheets for debugging.
@@ -365,12 +394,13 @@ pub unsafe extern "C" fn servo_options_set_unminify_css(
     unminify_css: bool,
 ) {
     if options.is_null() {
+        crate::set_last_error("servo_options: null options");
         return;
     }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
-    unsafe { &mut *options }.unminify_css = unminify_css;
+    crate::catch_unwind_or((), || unsafe { &mut *options }.unminify_css = unminify_css);
 }
 
 /// Sets the PEM-encoded SSL CA certificate store path.
@@ -398,22 +428,28 @@ pub unsafe extern "C" fn servo_options_set_certificate_path(
     certificate_path: *const c_char,
 ) {
     if options.is_null() {
+        crate::set_last_error("servo_options: null options");
         return;
     }
     if certificate_path.is_null() {
+        crate::set_last_error("servo_options: null certificate path");
         return;
     }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `certificate_path` documented above.
     let Ok(path) = (unsafe { CStr::from_ptr(certificate_path) }).to_str() else {
+        crate::set_last_error("servo_options: invalid UTF-8 certificate path");
         return;
     };
     let path = path.to_string();
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
-    unsafe { &mut *options }.certificate_path = Some(path);
+    crate::catch_unwind_or(
+        (),
+        || unsafe { &mut *options }.certificate_path = Some(path),
+    );
 }
 
 /// Sets the directory path that was created with 'unminify-js'.
@@ -441,22 +477,136 @@ pub unsafe extern "C" fn servo_options_set_local_script_source(
     local_script_source: *const c_char,
 ) {
     if options.is_null() {
+        crate::set_last_error("servo_options: null options");
         return;
     }
     if local_script_source.is_null() {
+        crate::set_last_error("servo_options: null local script source");
         return;
     }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `local_script_source` documented above.
     let Ok(path) = (unsafe { CStr::from_ptr(local_script_source) }).to_str() else {
+        crate::set_last_error("servo_options: invalid UTF-8 local script source");
         return;
     };
     let path = path.to_string();
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
-    unsafe { &mut *options }.local_script_source_override = Some(path);
+    crate::catch_unwind_or(
+        (),
+        || unsafe { &mut *options }.local_script_source_override = Some(path),
+    );
+}
+
+/// Sets the path to a hosts file (like `/etc/hosts`) used for host name
+/// resolution. The final path component must not be a symlink and the file
+/// must be a regular file no larger than 1 MiB.
+///
+/// Validation is deferred until Servo first reads the file for name
+/// resolution: the path is opened with `O_NOFOLLOW` (on Windows,
+/// `FILE_FLAG_OPEN_REPARSE_POINT`), the opened descriptor is checked with
+/// `fstat` to be a regular file, and the read is bounded to 1 MiB. The file
+/// therefore does not need to exist when this setter is called. The embedder
+/// remains responsible for pointing at a private path with no symlink traps.
+///
+/// `options` is a handle to a `ServoOptions` object.
+/// The ownership of `options` remains with the caller after the call.
+///
+/// `host_file` is a NUL terminated UTF-8 string.
+/// Invalid UTF-8 or a null handle is rejected and recorded in
+/// [`crate::servo_last_error`].
+///
+/// # Safety
+///
+/// The caller must ensure that:
+///
+/// - `options` is a non-null pointer to a `ServoOptions` previously
+///   returned by `servo_options_create` and has not yet been freed nor
+///   passed to another API that takes ownership of it.
+/// - `host_file` is a non-null pointer to a C string that remains
+///   unmodified for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn servo_options_set_host_file(
+    options: *mut ServoOptions,
+    host_file: *const c_char,
+) {
+    if options.is_null() {
+        crate::set_last_error("servo_options_set_host_file: null options");
+        return;
+    }
+    if host_file.is_null() {
+        crate::set_last_error("servo_options_set_host_file: null host file");
+        return;
+    }
+
+    // SAFETY: The caller is assumed to uphold the safety requirements
+    // for `host_file` documented above.
+    let Ok(path) = (unsafe { CStr::from_ptr(host_file) }).to_str() else {
+        crate::set_last_error("servo_options_set_host_file: invalid UTF-8 host file");
+        return;
+    };
+    let path = path.to_string();
+
+    // SAFETY: The caller is assumed to uphold the safety requirements
+    // for `options` documented above.
+    crate::catch_unwind_or(
+        (),
+        || unsafe { &mut *options }.host_file = Some(PathBuf::from(path)),
+    );
+}
+
+/// Sets the directory where unminified JavaScript and CSS are written when
+/// unminification is enabled. If not set, a temporary directory is used.
+///
+/// `options` is a handle to a `ServoOptions` object.
+/// The ownership of `options` remains with the caller after the call.
+///
+/// `directory` is a NUL terminated UTF-8 string.
+/// Invalid UTF-8 or a null handle is rejected and recorded in
+/// [`crate::servo_last_error`].
+///
+/// # Safety
+///
+/// The caller must ensure that:
+///
+/// - `options` is a non-null pointer to a `ServoOptions` previously
+///   returned by `servo_options_create` and has not yet been freed nor
+///   passed to another API that takes ownership of it.
+/// - `directory` is a non-null pointer to a C string that remains
+///   unmodified for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn servo_options_set_unminification_output_directory(
+    options: *mut ServoOptions,
+    directory: *const c_char,
+) {
+    if options.is_null() {
+        crate::set_last_error("servo_options_set_unminification_output_directory: null options");
+        return;
+    }
+    if directory.is_null() {
+        crate::set_last_error("servo_options_set_unminification_output_directory: null directory");
+        return;
+    }
+
+    // SAFETY: The caller is assumed to uphold the safety requirements
+    // for `directory` documented above.
+    let Ok(path) = (unsafe { CStr::from_ptr(directory) }).to_str() else {
+        crate::set_last_error(
+            "servo_options_set_unminification_output_directory: invalid UTF-8 directory",
+        );
+        return;
+    };
+    let path = path.to_string();
+
+    // SAFETY: The caller is assumed to uphold the safety requirements
+    // for `options` documented above.
+    crate::catch_unwind_or(
+        (),
+        || unsafe { &mut *options }.unminification_output_directory = Some(PathBuf::from(path)),
+    );
 }
 
 /// Sets the path to load WebRender shaders from disk.
@@ -483,22 +633,28 @@ pub unsafe extern "C" fn servo_options_set_shaders_path(
     shaders_path: *const c_char,
 ) {
     if options.is_null() {
+        crate::set_last_error("servo_options: null options");
         return;
     }
     if shaders_path.is_null() {
+        crate::set_last_error("servo_options: null shaders path");
         return;
     }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `shaders_path` documented above.
     let Ok(path) = (unsafe { CStr::from_ptr(shaders_path) }).to_str() else {
+        crate::set_last_error("servo_options: invalid UTF-8 shaders path");
         return;
     };
     let path = path.to_string();
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
-    unsafe { &mut *options }.shaders_path = Some(PathBuf::from(path));
+    crate::catch_unwind_or(
+        (),
+        || unsafe { &mut *options }.shaders_path = Some(PathBuf::from(path)),
+    );
 }
 
 /// Sets the path to the storage directory.
@@ -525,22 +681,28 @@ pub unsafe extern "C" fn servo_options_set_storage_dir(
     storage_directory: *const c_char,
 ) {
     if options.is_null() {
+        crate::set_last_error("servo_options: null options");
         return;
     }
     if storage_directory.is_null() {
+        crate::set_last_error("servo_options: null storage directory");
         return;
     }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `storage_directory` documented above.
     let Ok(path) = (unsafe { CStr::from_ptr(storage_directory) }).to_str() else {
+        crate::set_last_error("servo_options: invalid UTF-8 storage directory");
         return;
     };
     let path = path.to_string();
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
-    unsafe { &mut *options }.storage_directory = Some(PathBuf::from(path));
+    crate::catch_unwind_or(
+        (),
+        || unsafe { &mut *options }.storage_directory = Some(PathBuf::from(path)),
+    );
 }
 
 /// Sets the path to the cache directory.
@@ -567,22 +729,28 @@ pub unsafe extern "C" fn servo_options_set_cache_dir(
     cache_directory: *const c_char,
 ) {
     if options.is_null() {
+        crate::set_last_error("servo_options: null options");
         return;
     }
     if cache_directory.is_null() {
+        crate::set_last_error("servo_options: null cache directory");
         return;
     }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `cache_directory` documented above.
     let Ok(path) = (unsafe { CStr::from_ptr(cache_directory) }).to_str() else {
+        crate::set_last_error("servo_options: invalid UTF-8 cache directory");
         return;
     };
     let path = path.to_string();
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
-    unsafe { &mut *options }.cache_directory = Some(PathBuf::from(path));
+    crate::catch_unwind_or(
+        (),
+        || unsafe { &mut *options }.cache_directory = Some(PathBuf::from(path)),
+    );
 }
 
 /// Sets the probability of randomly closing a pipeline. This is
@@ -603,12 +771,23 @@ pub unsafe extern "C" fn servo_options_set_random_pipeline_closure_probability(
     probability: f32,
 ) {
     if options.is_null() {
+        crate::set_last_error("servo_options: null options");
+        return;
+    }
+
+    if !probability.is_finite() || !(0.0..=1.0).contains(&probability) {
+        crate::set_last_error(
+            "servo_options_set_random_pipeline_closure_probability: probability must be finite and between 0.0 and 1.0",
+        );
         return;
     }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
-    unsafe { &mut *options }.random_pipeline_closure_probability = Some(probability);
+    crate::catch_unwind_or(
+        (),
+        || unsafe { &mut *options }.random_pipeline_closure_probability = Some(probability),
+    );
 }
 
 /// Sets the seed for the random number generator used to randomly close
@@ -630,12 +809,16 @@ pub unsafe extern "C" fn servo_options_set_random_pipeline_closure_seed(
     seed: usize,
 ) {
     if options.is_null() {
+        crate::set_last_error("servo_options: null options");
         return;
     }
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
-    unsafe { &mut *options }.random_pipeline_closure_seed = Some(seed);
+    crate::catch_unwind_or(
+        (),
+        || unsafe { &mut *options }.random_pipeline_closure_seed = Some(seed),
+    );
 }
 
 /// Enables or disables a specific diagnostics option.
@@ -658,18 +841,24 @@ pub unsafe extern "C" fn servo_options_set_debug_option(
     enabled: bool,
 ) {
     if options.is_null() {
+        crate::set_last_error("servo_options: null options");
         return;
     }
     let Ok(diagnostics_option) = DiagnosticsLoggingOption::try_from(option) else {
+        crate::set_last_error(&format!(
+            "servo_options_set_debug_option: invalid diagnostics option value {option}"
+        ));
         warn!("invalid diagnostics option value: {option}");
         return;
     };
 
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `options` documented above.
-    unsafe { &mut *options }
-        .debug
-        .toggle_option(diagnostics_option, enabled);
+    crate::catch_unwind_or((), || {
+        unsafe { &mut *options }
+            .debug
+            .toggle_option(diagnostics_option, enabled);
+    });
 }
 
 /// Destroys `servo_options` and frees its memory.
@@ -689,9 +878,11 @@ pub unsafe extern "C" fn servo_options_free(servo_options: *mut ServoOptions) {
         return;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `servo_options` documented above.
-    unsafe {
-        let _ = Box::from_raw(servo_options);
-    }
+    crate::catch_unwind_or((), || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `servo_options` documented above.
+        unsafe {
+            let _ = Box::from_raw(servo_options);
+        }
+    });
 }

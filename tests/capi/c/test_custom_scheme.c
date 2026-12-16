@@ -94,7 +94,20 @@ static void on_protocol_request(const ServoProtocolRequest* request,
     }
 
     const char* page = "<html><body></body></html>";
+    // Invalid header names/values are ignored without corrupting the response.
+    servo_protocol_response_add_header(response, "Invalid Header", "x");
+    servo_protocol_response_add_header(response, "Content-Type", "bad\r\nvalue");
     servo_protocol_response_add_header(response, "Content-Type", "text/html");
+    servo_protocol_response_set_status(response, 200);
+    // Bodies over the 32 MiB limit are rejected.
+    servo_clear_last_error();
+    servo_protocol_response_set_body(
+        response, (const uint8_t*)"x", (size_t)32 * 1024 * 1024 + 1);
+    if (servo_last_error() == NULL
+        || strstr(servo_last_error(), "32 MiB") == NULL) {
+        fprintf(stderr, "  FAIL: oversized protocol body was not rejected\n");
+        abort();
+    }
     servo_protocol_response_set_body(response, (const uint8_t*)page, strlen(page));
     atomic_store(&page_served, 1);
 }

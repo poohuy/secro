@@ -114,6 +114,23 @@ impl Drop for SurfmanRenderingContext {
     }
 }
 
+fn destroy_surface_or_forget(
+    device: &Device,
+    context: &mut Context,
+    mut surface: Surface,
+) -> Result<(), Error> {
+    match device.destroy_surface(context, &mut surface) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            warn!(
+                "Failed to destroy surface: {error:?}; leaking it to avoid panicking during drop"
+            );
+            std::mem::forget(surface);
+            Err(error)
+        },
+    }
+}
+
 impl SurfmanRenderingContext {
     fn new(
         connection: &Connection,
@@ -122,9 +139,9 @@ impl SurfmanRenderingContext {
     ) -> Result<Self, Error> {
         let device = connection.create_device(adapter)?;
 
-        let flags = ContextAttributeFlags::ALPHA |
-            ContextAttributeFlags::DEPTH |
-            ContextAttributeFlags::STENCIL;
+        let flags = ContextAttributeFlags::ALPHA
+            | ContextAttributeFlags::DEPTH
+            | ContextAttributeFlags::STENCIL;
         let gl_api = connection.gl_api();
         let version = match &gl_api {
             GLApi::GLES => surfman::GLVersion { major: 3, minor: 0 },
@@ -185,8 +202,8 @@ impl SurfmanRenderingContext {
         let context = &mut self.context.borrow_mut();
         device
             .bind_surface_to_context(context, surface)
-            .map_err(|(err, mut surface)| {
-                let _ = device.destroy_surface(context, &mut surface);
+            .map_err(|(err, surface)| {
+                let _ = destroy_surface_or_forget(device, context, surface);
                 err
             })?;
         Ok(())
@@ -204,7 +221,9 @@ impl SurfmanRenderingContext {
             return Err(Error::Failed);
         }
 
-        let size = Size2D::new(size.width as i32, size.height as i32);
+        let width = i32::try_from(size.width).map_err(|_| Error::Failed)?;
+        let height = i32::try_from(size.height).map_err(|_| Error::Failed)?;
+        let size = Size2D::new(width, height);
         self.device
             .borrow()
             .resize_bound_surface(&mut self.context.borrow_mut(), size)
@@ -223,6 +242,12 @@ impl SurfmanRenderingContext {
             .context_surface_info(context)
             .unwrap_or(None)
             .and_then(|info| info.framebuffer_object)
+    }
+
+    fn has_bound_surface(&self) -> bool {
+        let device = &self.device.borrow();
+        let context = &self.context.borrow();
+        matches!(device.context_surface_info(context), Ok(Some(_)))
     }
 
     fn prepare_for_rendering(&self) {
@@ -258,7 +283,14 @@ impl SurfmanRenderingContext {
             ..
         } = device.surface_info(&surface);
         debug!("... getting texture for surface {:?}", front_buffer_id);
-        let surface_texture = device.create_surface_texture(context, surface).unwrap();
+        let surface_texture = match device.create_surface_texture(context, surface) {
+            Ok(surface_texture) => surface_texture,
+            Err((error, surface)) => {
+                warn!("Failed to create surface texture: {error:?}");
+                let _ = destroy_surface_or_forget(device, context, surface);
+                return None;
+            },
+        };
         let gl_texture = device
             .surface_texture_object(&surface_texture)
             .map(|tex| tex.0.get())
@@ -269,10 +301,16 @@ impl SurfmanRenderingContext {
     fn destroy_texture(&self, surface_texture: SurfaceTexture) -> Option<Surface> {
         let device = &self.device.borrow();
         let context = &mut self.context.borrow_mut();
-        device
-            .destroy_surface_texture(context, surface_texture)
-            .map_err(|(error, _)| error)
-            .ok()
+        match device.destroy_surface_texture(context, surface_texture) {
+            Ok(surface) => Some(surface),
+            Err((error, surface_texture)) => {
+                warn!("Failed to destroy surface texture: {error:?}");
+                // This context created the texture, so a mismatch indicates a
+                // broken invariant. Leak it rather than panicking in Surface::drop.
+                std::mem::forget(surface_texture);
+                None
+            },
+        }
     }
 
     fn connection(&self) -> Option<Connection> {
@@ -348,7 +386,9 @@ impl Drop for SoftwareRenderingContext {
     fn drop(&mut self) {
         let device = &mut self.surfman_rendering_info.device.borrow_mut();
         let context = &mut self.surfman_rendering_info.context.borrow_mut();
-        let _ = self.swap_chain.destroy(device, context);
+        if let Err(error) = self.swap_chain.destroy(device, context) {
+            warn!("Error destroying software swap chain: {error:?}");
+        }
     }
 }
 
@@ -376,9 +416,14 @@ impl RenderingContext for SoftwareRenderingContext {
 
         let device = &mut self.surfman_rendering_info.device.borrow_mut();
         let context = &mut self.surfman_rendering_info.context.borrow_mut();
-        match self.swap_chain.resize(device, context, surface_size) {
-            Ok(()) => self.size.set(size),
-            Err(error) => warn!("Error resizing software surface: {error:?}"),
+        let result = self.swap_chain.resize(device, context, surface_size);
+        // The swap chain may have attached the new back buffer before failing
+        // to destroy an old surface, in which case its size is authoritative.
+        if self.swap_chain.size() == surface_size {
+            self.size.set(size);
+        }
+        if let Err(error) = result {
+            warn!("Error resizing software surface: {error:?}");
         }
     }
 
@@ -386,9 +431,12 @@ impl RenderingContext for SoftwareRenderingContext {
     fn present(&self) {
         let device = &mut self.surfman_rendering_info.device.borrow_mut();
         let context = &mut self.surfman_rendering_info.context.borrow_mut();
-        let _ = self
+        if let Err(error) = self
             .swap_chain
-            .swap_buffers(device, context, PreserveBuffer::No);
+            .swap_buffers(device, context, PreserveBuffer::No)
+        {
+            warn!("Error presenting software surface: {error:?}");
+        }
     }
 
     fn make_current(&self) -> Result<(), Error> {
@@ -442,6 +490,14 @@ pub struct WindowRenderingContext {
 }
 
 impl WindowRenderingContext {
+    /// Creates a new rendering context for the given display and window.
+    ///
+    /// The native objects referenced by `display_handle` and `window_handle`
+    /// are borrowed by Surfman and must remain valid for the entire lifetime
+    /// of the returned context: the display until the context is dropped, and
+    /// the window until the context is dropped or [`Self::set_window`]
+    /// successfully replaces it. Passing handles to already-destroyed native
+    /// objects results in undefined behavior on later rendering operations.
     pub fn new(
         display_handle: DisplayHandle,
         window_handle: WindowHandle,
@@ -450,6 +506,9 @@ impl WindowRenderingContext {
         Self::new_with_optional_refresh_driver(display_handle, window_handle, size, None)
     }
 
+    /// Like [`Self::new`], but starts frames from `refresh_driver`.
+    ///
+    /// The native handle lifetime requirements are identical to [`Self::new`].
     pub fn new_with_refresh_driver(
         display_handle: DisplayHandle,
         window_handle: WindowHandle,
@@ -464,29 +523,30 @@ impl WindowRenderingContext {
         )
     }
 
+    fn window_size(size: PhysicalSize<u32>) -> Result<UntypedSize2D<i32>, Error> {
+        if size.width == 0 || size.height == 0 {
+            log::error!("Unable to use WindowRenderingContext size under 1x1 ({size:?} provided)");
+            return Err(Error::Failed);
+        }
+        let width = i32::try_from(size.width).map_err(|_| Error::Failed)?;
+        let height = i32::try_from(size.height).map_err(|_| Error::Failed)?;
+        Ok(UntypedSize2D::new(width, height))
+    }
+
     fn new_with_optional_refresh_driver(
         display_handle: DisplayHandle,
         window_handle: WindowHandle,
         size: PhysicalSize<u32>,
         refresh_driver: Option<Rc<dyn RefreshDriver>>,
     ) -> Result<Self, Error> {
-        if size.width == 0 || size.height == 0 {
-            log::error!(
-                "Unable to create WindowRenderingContext with size under 1x1 ({size:?} provided)"
-            );
-            return Err(Error::Failed);
-        }
+        let surface_size = Self::window_size(size)?;
 
         let connection = Connection::from_display_handle(display_handle)?;
         let adapter = connection.create_adapter()?;
         let surfman_context = SurfmanRenderingContext::new(&connection, &adapter, refresh_driver)?;
 
-        let native_widget = connection
-            .create_native_widget_from_window_handle(
-                window_handle,
-                Size2D::new(size.width as i32, size.height as i32),
-            )
-            .expect("Failed to create native widget");
+        let native_widget =
+            connection.create_native_widget_from_window_handle(window_handle, surface_size)?;
 
         let surface = surfman_context.create_surface(SurfaceType::Widget { native_widget })?;
         surfman_context.bind_surface(surface)?;
@@ -508,17 +568,41 @@ impl WindowRenderingContext {
     /// Stop rendering to the window that was used to create this `WindowRenderingContext`
     /// or last set with [`Self::set_window`].
     ///
+    /// Returns an error if no native window surface is currently attached or
+    /// if unbinding or destroying the surface fails. Once unbinding succeeds,
+    /// or if the backend detaches the surface before returning an error, the
+    /// reported size is reset to `0x0`, even if destroying the detached surface
+    /// subsequently fails.
+    ///
     /// TODO: This should be removed once `WebView`s can replace their `RenderingContext`s.
     pub fn take_window(&self) -> Result<(), Error> {
         let device = self.surfman_context.device.borrow_mut();
         let mut context = self.surfman_context.context.borrow_mut();
-        let mut surface = device.unbind_surface_from_context(&mut context)?.unwrap();
-        device.destroy_surface(&mut context, &mut surface)?;
-        Ok(())
+        let surface = match device.unbind_surface_from_context(&mut context) {
+            Ok(Some(surface)) => surface,
+            Ok(None) => return Err(Error::Failed),
+            Err(error) => {
+                if matches!(device.context_surface_info(&context), Ok(None)) {
+                    self.size.set(PhysicalSize::new(0, 0));
+                }
+                return Err(error);
+            },
+        };
+        self.size.set(PhysicalSize::new(0, 0));
+        destroy_surface_or_forget(&device, &mut context, surface)
     }
 
     /// Replace the window that this [`WindowRenderingContext`] renders to and give it a new
-    /// size.
+    /// size. On failure, the previous window and size are restored when surfman can roll back;
+    /// if the new surface cannot be unbound, it stays attached and the reported size is updated
+    /// to match it even though an error is returned.
+    ///
+    /// On success, a failure to destroy the previous surface is logged and the
+    /// new surface and reported size remain installed; the method still returns
+    /// `Ok(())` because the replacement itself succeeded.
+    ///
+    /// The new `window_handle` must remain valid until the context is dropped or
+    /// another successful call to [`Self::set_window`] replaces it.
     ///
     /// TODO: This should be removed once `WebView`s can replace their `RenderingContext`s.
     pub fn set_window(
@@ -526,28 +610,103 @@ impl WindowRenderingContext {
         window_handle: WindowHandle,
         size: PhysicalSize<u32>,
     ) -> Result<(), Error> {
+        let surface_size = Self::window_size(size)?;
         let device = self.surfman_context.device.borrow_mut();
         let mut context = self.surfman_context.context.borrow_mut();
 
         let native_widget = device
             .connection()
-            .create_native_widget_from_window_handle(
-                window_handle,
-                Size2D::new(size.width as i32, size.height as i32),
-            )
-            .expect("Failed to create native widget");
+            .create_native_widget_from_window_handle(window_handle, surface_size)?;
 
         let surface_access = SurfaceAccess::GPUOnly;
         let surface_type = SurfaceType::Widget { native_widget };
-        let surface = device.create_surface(&context, surface_access, surface_type)?;
+        let new_surface = device.create_surface(&context, surface_access, surface_type)?;
+        self.replace_bound_surface(&device, &mut context, new_surface, size)
+    }
 
-        device
-            .bind_surface_to_context(&mut context, surface)
-            .map_err(|(err, mut surface)| {
-                let _ = device.destroy_surface(&mut context, &mut surface);
-                err
-            })?;
-        device.make_context_current(&context)?;
+    fn replace_bound_surface(
+        &self,
+        device: &Device,
+        context: &mut Context,
+        new_surface: Surface,
+        size: PhysicalSize<u32>,
+    ) -> Result<(), Error> {
+        let mut old_surface = match device.unbind_surface_from_context(context) {
+            Ok(old_surface) => old_surface,
+            Err(error) => {
+                let _ = destroy_surface_or_forget(device, context, new_surface);
+                if matches!(device.context_surface_info(context), Ok(None)) {
+                    self.size.set(PhysicalSize::new(0, 0));
+                }
+                return Err(error);
+            },
+        };
+
+        if let Err((error, new_surface)) = device.bind_surface_to_context(context, new_surface) {
+            let _ = destroy_surface_or_forget(device, context, new_surface);
+            if let Some(old_surface) = old_surface.take() {
+                if let Err((_, returned_surface)) =
+                    device.bind_surface_to_context(context, old_surface)
+                {
+                    let _ = destroy_surface_or_forget(device, context, returned_surface);
+                } else if let Err(error) = device.make_context_current(context) {
+                    warn!("Failed to make restored window context current: {error:?}");
+                }
+            }
+            if matches!(device.context_surface_info(context), Ok(None)) {
+                self.size.set(PhysicalSize::new(0, 0));
+            }
+            return Err(error);
+        }
+
+        if let Err(error) = device.make_context_current(context) {
+            let new_surface_unbound = match device.unbind_surface_from_context(context) {
+                Ok(Some(new_surface)) => {
+                    let _ = destroy_surface_or_forget(device, context, new_surface);
+                    true
+                },
+                Ok(None) => true,
+                Err(unbind_error) => {
+                    // Some backends detach the surface before failing; only
+                    // attempt to restore the previous surface when the context
+                    // is known to be free of an attachment.
+                    warn!("Failed to unbind new window surface during rollback: {unbind_error:?}");
+                    matches!(device.context_surface_info(context), Ok(None))
+                },
+            };
+            if new_surface_unbound {
+                if let Some(old_surface) = old_surface.take() {
+                    if let Err((bind_error, returned_surface)) =
+                        device.bind_surface_to_context(context, old_surface)
+                    {
+                        warn!("Failed to restore previous window surface: {bind_error:?}");
+                        let _ = destroy_surface_or_forget(device, context, returned_surface);
+                    } else if let Err(error) = device.make_context_current(context) {
+                        warn!("Failed to make restored window context current: {error:?}");
+                    }
+                }
+            } else {
+                if let Some(old_surface) = old_surface.take() {
+                    let _ = destroy_surface_or_forget(device, context, old_surface);
+                }
+                if matches!(device.context_surface_info(context), Ok(Some(_))) {
+                    // The new surface could not be unbound and remains attached
+                    // to the context; keep the reported size consistent with it.
+                    self.size.set(size);
+                }
+            }
+            if matches!(device.context_surface_info(context), Ok(None)) {
+                self.size.set(PhysicalSize::new(0, 0));
+            }
+            return Err(error);
+        }
+
+        if let Some(old_surface) = old_surface {
+            if let Err(error) = destroy_surface_or_forget(device, context, old_surface) {
+                warn!("Failed to destroy previous window surface: {error:?}");
+            }
+        }
+        self.size.set(size);
         Ok(())
     }
 
@@ -573,6 +732,10 @@ impl RenderingContext for WindowRenderingContext {
     }
 
     fn resize(&self, size: PhysicalSize<u32>) {
+        if !self.surfman_context.has_bound_surface() {
+            warn!("Ignoring resize without an attached surface: {size:?}");
+            return;
+        }
         match self.surfman_context.resize_bound_surface(size) {
             Ok(..) => self.size.set(size),
             Err(error) => warn!("Error resizing surface: {error:?}"),
@@ -986,14 +1149,38 @@ fn print_diagnostics_information_on_context_creation_failure(
 
 #[cfg(test)]
 mod test {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use dpi::PhysicalSize;
     use euclid::{Box2D, Point2D, Size2D};
     use gleam::gl;
     use image::Rgba;
-    use surfman::{Connection, ContextAttributeFlags, ContextAttributes, Error, GLApi, GLVersion};
+    use surfman::chains::PreserveBuffer;
+    use surfman::{
+        Connection, ContextAttributeFlags, ContextAttributes, Error, GLApi, GLVersion,
+        SurfaceAccess, SurfaceType,
+    };
 
-    use super::Framebuffer;
-    use crate::rendering_context::SoftwareRenderingContext;
+    use super::{Framebuffer, SurfmanRenderingContext, WindowRenderingContext};
+    use crate::rendering_context::{RenderingContext, SoftwareRenderingContext};
+
+    struct FailpointReset {
+        device: surfman::Device,
+    }
+
+    impl Drop for FailpointReset {
+        fn drop(&mut self) {
+            self.device.clear_make_current_failpoints_for_testing();
+        }
+    }
+
+    fn reset_failpoints(device: &surfman::Device) -> FailpointReset {
+        device.clear_make_current_failpoints_for_testing();
+        FailpointReset {
+            device: device.clone(),
+        }
+    }
 
     #[test]
     #[expect(unsafe_code)]
@@ -1042,6 +1229,686 @@ mod test {
     }
 
     #[test]
+    fn test_take_window_resets_size_and_ignores_resize_without_surface() -> Result<(), Error> {
+        let connection = Connection::new()?;
+        let adapter = connection.create_software_adapter()?;
+        let surfman_context = SurfmanRenderingContext::new(&connection, &adapter, None)?;
+        let surface = surfman_context.create_surface(SurfaceType::Generic {
+            size: Size2D::new(16, 16),
+        })?;
+        surfman_context.bind_surface(surface)?;
+        surfman_context.make_current()?;
+
+        let window = WindowRenderingContext {
+            size: Cell::new(PhysicalSize::new(16, 16)),
+            surfman_context,
+        };
+        window.take_window()?;
+        assert_eq!(window.size(), PhysicalSize::new(0, 0));
+        assert!(matches!(window.take_window(), Err(Error::Failed)));
+
+        window.resize(PhysicalSize::new(32, 32));
+        assert_eq!(window.size(), PhysicalSize::new(0, 0));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_take_window_fallback_resets_size_when_destroy_make_current_fails() -> Result<(), Error>
+    {
+        let connection = Connection::new()?;
+        let adapter = connection.create_software_adapter()?;
+        let surfman_context = SurfmanRenderingContext::new(&connection, &adapter, None)?;
+        let surface = surfman_context.create_surface(SurfaceType::Generic {
+            size: Size2D::new(16, 16),
+        })?;
+        surfman_context.bind_surface(surface)?;
+        surfman_context.make_current()?;
+        let device = surfman_context.device.borrow().clone();
+        let _failpoints = reset_failpoints(&device);
+
+        // Fail make-current specifically inside destroy_surface. take_window
+        // must still succeed, clear the surface without panicking, and reset
+        // the reported size.
+        device.fail_destroy_surface_make_current_for_testing(1);
+        let window = WindowRenderingContext {
+            size: Cell::new(PhysicalSize::new(16, 16)),
+            surfman_context,
+        };
+        window.take_window()?;
+        assert_eq!(window.size(), PhysicalSize::new(0, 0));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn create_window_test_context(
+        size: PhysicalSize<u32>,
+    ) -> Result<(WindowRenderingContext, surfman::Device), Error> {
+        let connection = Connection::new()?;
+        let adapter = connection.create_software_adapter()?;
+        let surfman_context = SurfmanRenderingContext::new(&connection, &adapter, None)?;
+        let surface = surfman_context.create_surface(SurfaceType::Generic {
+            size: Size2D::new(size.width as i32, size.height as i32),
+        })?;
+        surfman_context.bind_surface(surface)?;
+        surfman_context.make_current()?;
+        let device = surfman_context.device.borrow().clone();
+        Ok((
+            WindowRenderingContext {
+                size: std::cell::Cell::new(size),
+                surfman_context,
+            },
+            device,
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_swap_chain_resize_succeeds_when_destroying_old_surface_fails() -> Result<(), Error> {
+        let software = SoftwareRenderingContext::new(PhysicalSize::new(16, 16))?;
+        software.make_current()?;
+        let device = software.surfman_rendering_info.device.borrow().clone();
+        let _failpoints = reset_failpoints(&device);
+        device.fail_destroy_surface_for_testing(1);
+
+        let result = {
+            let device = software.surfman_rendering_info.device.borrow();
+            let mut context = software.surfman_rendering_info.context.borrow_mut();
+            software
+                .swap_chain
+                .resize(&device, &mut context, Size2D::new(32, 32))
+        };
+        assert!(
+            result.is_ok(),
+            "cleanup failure after an applied resize must not return an error: {result:?}"
+        );
+        assert_eq!(software.swap_chain.size(), Size2D::new(32, 32));
+        software.present();
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_software_present_and_resize_recover_from_make_current_failure() -> Result<(), Error> {
+        let software = SoftwareRenderingContext::new(PhysicalSize::new(16, 16))?;
+        software.make_current()?;
+        let device = software.surfman_rendering_info.device.borrow().clone();
+        let _failpoints = reset_failpoints(&device);
+
+        // A failed unbind during swap_buffers must destroy the newly created
+        // back buffer and leave the attached back buffer usable.
+        device.fail_unbind_surface_make_current_for_testing(1);
+        software.present();
+        software.present();
+
+        // The same failure during resize must clean up the new surface and
+        // keep the old size so a later resize can succeed.
+        device.fail_unbind_surface_make_current_for_testing(1);
+        software.resize(PhysicalSize::new(32, 32));
+        assert_eq!(software.size(), PhysicalSize::new(16, 16));
+        software.resize(PhysicalSize::new(32, 32));
+        assert_eq!(software.size(), PhysicalSize::new(32, 32));
+        software.present();
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_take_window_resets_size_when_unbind_detaches_before_error() -> Result<(), Error> {
+        let (window, device) = create_window_test_context(PhysicalSize::new(16, 16))?;
+        let _failpoints = reset_failpoints(&device);
+        device.fail_unbind_surface_after_detach_for_testing(1);
+        let error = window
+            .take_window()
+            .expect_err("unbind failure must be reported");
+        assert!(matches!(error, Error::Failed));
+        assert_eq!(window.size(), PhysicalSize::new(0, 0));
+        {
+            let context = window.surfman_context.context.borrow();
+            assert!(matches!(device.context_surface_info(&context), Ok(None)));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_take_window_resets_size_when_destroy_fails() -> Result<(), Error> {
+        let (window, device) = create_window_test_context(PhysicalSize::new(16, 16))?;
+        let _failpoints = reset_failpoints(&device);
+        device.fail_destroy_surface_for_testing(1);
+        let error = window
+            .take_window()
+            .expect_err("destroy failure must be reported");
+        assert!(matches!(error, Error::Failed));
+        assert_eq!(window.size(), PhysicalSize::new(0, 0));
+        assert!(matches!(window.take_window(), Err(Error::Failed)));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_software_resize_updates_size_when_destroying_old_surface_fails() -> Result<(), Error> {
+        let software = SoftwareRenderingContext::new(PhysicalSize::new(16, 16))?;
+        software.make_current()?;
+        let device = software.surfman_rendering_info.device.borrow().clone();
+        let _failpoints = reset_failpoints(&device);
+
+        device.fail_destroy_surface_for_testing(1);
+        software.resize(PhysicalSize::new(32, 32));
+        assert_eq!(software.size(), PhysicalSize::new(32, 32));
+        assert_eq!(software.swap_chain.size(), Size2D::new(32, 32));
+        software.present();
+        assert_eq!(software.size(), PhysicalSize::new(32, 32));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_software_present_failed_bind_poisons_back_buffer() -> Result<(), Error> {
+        let software = SoftwareRenderingContext::new(PhysicalSize::new(16, 16))?;
+        software.make_current()?;
+        let device = software.surfman_rendering_info.device.borrow().clone();
+        let _failpoints = reset_failpoints(&device);
+        device.fail_bind_surface_for_testing(1);
+
+        {
+            let device = software.surfman_rendering_info.device.borrow();
+            let mut context = software.surfman_rendering_info.context.borrow_mut();
+            let error = software
+                .swap_chain
+                .swap_buffers(&device, &mut context, PreserveBuffer::No)
+                .expect_err("bind failure must fail swap_buffers");
+            assert!(matches!(error, Error::Failed));
+            // The poisoned state must reject reuse instead of pretending to be
+            // attached with no surface; dropping it must also not panic.
+            assert!(matches!(
+                software
+                    .swap_chain
+                    .resize(&device, &mut context, Size2D::new(32, 32)),
+                Err(Error::Failed)
+            ));
+            assert!(matches!(
+                software
+                    .swap_chain
+                    .swap_buffers(&device, &mut context, PreserveBuffer::No),
+                Err(Error::Failed)
+            ));
+        }
+        drop(software);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_set_window_restores_surface_when_bind_fails() -> Result<(), Error> {
+        let (window, device) = create_window_test_context(PhysicalSize::new(16, 16))?;
+        let _failpoints = reset_failpoints(&device);
+        let new_surface = {
+            let context = window.surfman_context.context.borrow();
+            device.create_surface(
+                &context,
+                SurfaceAccess::GPUOnly,
+                SurfaceType::Generic {
+                    size: Size2D::new(32, 32),
+                },
+            )?
+        };
+        device.fail_bind_surface_for_testing(1);
+        let mut context = window.surfman_context.context.borrow_mut();
+        let error = window
+            .replace_bound_surface(
+                &device,
+                &mut context,
+                new_surface,
+                PhysicalSize::new(32, 32),
+            )
+            .expect_err("bind failure must be reported");
+        assert!(matches!(error, Error::Failed));
+        assert_eq!(window.size(), PhysicalSize::new(16, 16));
+        let info = device
+            .context_surface_info(&context)?
+            .expect("old surface must be restored");
+        assert_eq!(info.size, Size2D::new(16, 16));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_set_window_resets_size_when_bind_and_restore_fail() -> Result<(), Error> {
+        let (window, device) = create_window_test_context(PhysicalSize::new(16, 16))?;
+        let _failpoints = reset_failpoints(&device);
+        let new_surface = {
+            let context = window.surfman_context.context.borrow();
+            device.create_surface(
+                &context,
+                SurfaceAccess::GPUOnly,
+                SurfaceType::Generic {
+                    size: Size2D::new(32, 32),
+                },
+            )?
+        };
+        device.fail_bind_surface_for_testing(2);
+        let mut context = window.surfman_context.context.borrow_mut();
+        let error = window
+            .replace_bound_surface(
+                &device,
+                &mut context,
+                new_surface,
+                PhysicalSize::new(32, 32),
+            )
+            .expect_err("both bind attempts must fail");
+        assert!(matches!(error, Error::Failed));
+        assert_eq!(window.size(), PhysicalSize::new(0, 0));
+        assert!(matches!(device.context_surface_info(&context), Ok(None)));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_set_window_resets_size_when_unbind_detaches_before_error() -> Result<(), Error> {
+        let (window, device) = create_window_test_context(PhysicalSize::new(16, 16))?;
+        let _failpoints = reset_failpoints(&device);
+        let new_surface = {
+            let context = window.surfman_context.context.borrow();
+            device.create_surface(
+                &context,
+                SurfaceAccess::GPUOnly,
+                SurfaceType::Generic {
+                    size: Size2D::new(32, 32),
+                },
+            )?
+        };
+        device.fail_unbind_surface_after_detach_for_testing(1);
+        let mut context = window.surfman_context.context.borrow_mut();
+        let error = window
+            .replace_bound_surface(
+                &device,
+                &mut context,
+                new_surface,
+                PhysicalSize::new(32, 32),
+            )
+            .expect_err("unbind failure must be reported");
+        assert!(matches!(error, Error::Failed));
+        assert_eq!(window.size(), PhysicalSize::new(0, 0));
+        assert!(matches!(device.context_surface_info(&context), Ok(None)));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_set_window_keeps_new_surface_when_destroying_old_fails() -> Result<(), Error> {
+        let (window, device) = create_window_test_context(PhysicalSize::new(16, 16))?;
+        let _failpoints = reset_failpoints(&device);
+        let new_surface = {
+            let context = window.surfman_context.context.borrow();
+            device.create_surface(
+                &context,
+                SurfaceAccess::GPUOnly,
+                SurfaceType::Generic {
+                    size: Size2D::new(32, 32),
+                },
+            )?
+        };
+        device.fail_destroy_surface_for_testing(1);
+        let mut context = window.surfman_context.context.borrow_mut();
+        window.replace_bound_surface(
+            &device,
+            &mut context,
+            new_surface,
+            PhysicalSize::new(32, 32),
+        )?;
+        assert_eq!(window.size(), PhysicalSize::new(32, 32));
+        let info = device
+            .context_surface_info(&context)?
+            .expect("new surface must remain attached");
+        assert_eq!(info.size, Size2D::new(32, 32));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_set_window_rolls_back_when_make_current_fails_after_bind() -> Result<(), Error> {
+        let (window, device) = create_window_test_context(PhysicalSize::new(16, 16))?;
+        let _failpoints = reset_failpoints(&device);
+        let new_surface = {
+            let context = window.surfman_context.context.borrow();
+            device.create_surface(
+                &context,
+                SurfaceAccess::GPUOnly,
+                SurfaceType::Generic {
+                    size: Size2D::new(32, 32),
+                },
+            )?
+        };
+        device.fail_make_context_current_call_for_testing(1);
+        let mut context = window.surfman_context.context.borrow_mut();
+        let error = window
+            .replace_bound_surface(
+                &device,
+                &mut context,
+                new_surface,
+                PhysicalSize::new(32, 32),
+            )
+            .expect_err("make-current failure must be reported");
+        assert!(matches!(error, Error::MakeCurrentFailed(_)));
+        assert_eq!(window.size(), PhysicalSize::new(16, 16));
+        let info = device
+            .context_surface_info(&context)?
+            .expect("old surface must be restored after rollback");
+        assert_eq!(info.size, Size2D::new(16, 16));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_software_drop_survives_make_current_failure() -> Result<(), Error> {
+        let software = SoftwareRenderingContext::new(PhysicalSize::new(16, 16))?;
+        software.make_current()?;
+        let device = software.surfman_rendering_info.device.borrow().clone();
+        let _failpoints = reset_failpoints(&device);
+
+        // Fail unbind during swap-chain destruction and make-current during
+        // context teardown. Dropping the context must not panic.
+        device.fail_unbind_surface_make_current_for_testing(1);
+        device.fail_destroy_surface_make_current_for_testing(1);
+        drop(software);
+        Ok(())
+    }
+
+    #[test]
+    fn test_offscreen_child_context() -> Result<(), Error> {
+        let connection = Connection::new()?;
+        let adapter = connection.create_software_adapter()?;
+        let surfman_context = SurfmanRenderingContext::new(&connection, &adapter, None)?;
+        let surface = surfman_context.create_surface(SurfaceType::Generic {
+            size: Size2D::new(16, 16),
+        })?;
+        surfman_context.bind_surface(surface)?;
+        surfman_context.make_current()?;
+
+        let window = Rc::new(WindowRenderingContext {
+            size: Cell::new(PhysicalSize::new(16, 16)),
+            surfman_context,
+        });
+        let offscreen = window.offscreen_context(PhysicalSize::new(8, 8));
+        assert_eq!(offscreen.size(), PhysicalSize::new(8, 8));
+        assert!(std::ptr::eq(offscreen.parent_context(), window.as_ref()));
+        offscreen.make_current()?;
+        offscreen.prepare_for_rendering();
+        let rect = Box2D::from_origin_and_size(Point2D::zero(), Size2D::new(8, 8));
+        let image = offscreen
+            .read_to_image(rect.to_i32())
+            .expect("offscreen context should be readable");
+        assert_eq!((image.width(), image.height()), (8, 8));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[expect(unsafe_code)]
+    fn test_destroy_surface_switches_to_own_context() -> Result<(), Error> {
+        let connection = Connection::new()?;
+        let adapter = connection.create_software_adapter()?;
+        let device = connection.create_device(&adapter)?;
+        let context_descriptor = device.create_context_descriptor(&ContextAttributes {
+            version: GLVersion::new(3, 0),
+            flags: ContextAttributeFlags::empty(),
+        })?;
+        let mut context = device.create_context(&context_descriptor, None)?;
+        device.make_context_current(&context)?;
+        let gl = match connection.gl_api() {
+            GLApi::GL => unsafe {
+                gl::GlFns::load_with(|symbol| device.get_proc_address(&context, symbol))
+            },
+            GLApi::GLES => unsafe {
+                gl::GlesFns::load_with(|symbol| device.get_proc_address(&context, symbol))
+            },
+        };
+        let mut surface = device.create_surface(
+            &context,
+            SurfaceAccess::GPUOnly,
+            SurfaceType::Generic {
+                size: Size2D::new(16, 16),
+            },
+        )?;
+        let surface_framebuffer = device
+            .surface_info(&surface)
+            .framebuffer_object
+            .expect("surface should have a framebuffer");
+
+        // Creating a second context makes it current; the first context's
+        // surface remains attached but its GL objects must not be deleted from
+        // the second context.
+        let second_descriptor = device.create_context_descriptor(&ContextAttributes {
+            version: GLVersion::new(3, 0),
+            flags: ContextAttributeFlags::empty(),
+        })?;
+        let mut second_context = device.create_context(&second_descriptor, None)?;
+        device.make_context_current(&second_context)?;
+        let marker_framebuffer = gl.gen_framebuffers(1)[0];
+        gl.bind_framebuffer(gl::FRAMEBUFFER, marker_framebuffer);
+        let marker_texture = gl.gen_textures(1)[0];
+        gl.bind_texture(gl::TEXTURE_2D, marker_texture);
+        gl.bind_texture(gl::TEXTURE_2D, 0);
+        gl.bind_framebuffer(gl::FRAMEBUFFER, 0);
+        assert_ne!(gl.is_framebuffer(marker_framebuffer), 0);
+        assert_ne!(gl.is_texture(marker_texture), 0);
+
+        device.destroy_surface(&mut context, &mut surface)?;
+
+        assert_ne!(gl.is_framebuffer(marker_framebuffer), 0);
+        assert_ne!(gl.is_texture(marker_texture), 0);
+
+        device.make_context_current(&context)?;
+        assert_eq!(gl.is_framebuffer(surface_framebuffer.0.get()), 0);
+
+        device.make_context_current(&second_context)?;
+        gl.delete_textures(&[marker_texture]);
+        gl.delete_framebuffers(&[marker_framebuffer]);
+        device.destroy_context(&mut second_context)?;
+        device.destroy_context(&mut context)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_failed_make_current_during_texture_creation_cleans_surface() -> Result<(), Error> {
+        let connection = Connection::new()?;
+        let adapter = connection.create_software_adapter()?;
+        let surfman_context = SurfmanRenderingContext::new(&connection, &adapter, None)?;
+        surfman_context.make_current()?;
+        let surface = surfman_context.create_surface(SurfaceType::Generic {
+            size: Size2D::new(16, 16),
+        })?;
+
+        // The first failure aborts `create_surface_texture`; the cleanup
+        // `destroy_surface` then takes its non-GL fallback path. This must
+        // clear the surface state without panicking in `Surface::drop`.
+        let device = surfman_context.device.borrow().clone();
+        let _failpoints = reset_failpoints(&device);
+        device.fail_make_context_current_for_testing(1);
+        device.fail_destroy_surface_make_current_for_testing(1);
+        assert!(surfman_context.create_texture(surface).is_none());
+        surfman_context.make_current()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[expect(unsafe_code)]
+    fn test_destroy_surface_texture_checks_owner_and_switches_context() -> Result<(), Error> {
+        let connection = Connection::new()?;
+        let adapter = connection.create_software_adapter()?;
+        let device = connection.create_device(&adapter)?;
+        let descriptor = device.create_context_descriptor(&ContextAttributes {
+            version: GLVersion::new(3, 0),
+            flags: ContextAttributeFlags::empty(),
+        })?;
+        let mut context = device.create_context(&descriptor, None)?;
+        let mut second_context = device.create_context(&descriptor, None)?;
+        let surface = device.create_surface(
+            &context,
+            SurfaceAccess::GPUOnly,
+            SurfaceType::Generic {
+                size: Size2D::new(16, 16),
+            },
+        )?;
+        let texture = device
+            .create_surface_texture(&mut second_context, surface)
+            .map_err(|(error, _)| error)?;
+        let texture_name = device
+            .surface_texture_object(&texture)
+            .expect("surface texture should have a GL texture");
+        device.make_context_current(&context)?;
+
+        let (error, texture) = device
+            .destroy_surface_texture(&mut context, texture)
+            .expect_err("wrong context must be rejected");
+        assert!(matches!(error, Error::IncompatibleSurfaceTexture));
+        assert!(device.surface_texture_object(&texture).is_some());
+
+        let mut surface = device
+            .destroy_surface_texture(&mut second_context, texture)
+            .map_err(|(error, _)| error)?;
+        device.make_context_current(&second_context)?;
+        let gl = match connection.gl_api() {
+            GLApi::GL => unsafe {
+                gl::GlFns::load_with(|symbol| device.get_proc_address(&second_context, symbol))
+            },
+            GLApi::GLES => unsafe {
+                gl::GlesFns::load_with(|symbol| device.get_proc_address(&second_context, symbol))
+            },
+        };
+        assert_eq!(gl.is_texture(texture_name.0.get()), 0);
+        device.destroy_surface(&mut context, &mut surface)?;
+
+        let surface = device.create_surface(
+            &context,
+            SurfaceAccess::GPUOnly,
+            SurfaceType::Generic {
+                size: Size2D::new(16, 16),
+            },
+        )?;
+        let texture = device
+            .create_surface_texture(&mut second_context, surface)
+            .map_err(|(error, _)| error)?;
+        let _failpoints = reset_failpoints(&device);
+        device.fail_make_context_current_for_testing(1);
+        let mut surface = device
+            .destroy_surface_texture(&mut second_context, texture)
+            .expect("make-current fallback should still return the surface");
+        device.destroy_surface(&mut context, &mut surface)?;
+        device.destroy_context(&mut second_context)?;
+        device.destroy_context(&mut context)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[expect(unsafe_code)]
+    fn test_present_switches_to_owning_context_and_preserves_other_context() -> Result<(), Error> {
+        let connection = Connection::new()?;
+        let adapter = connection.create_software_adapter()?;
+        let device = connection.create_device(&adapter)?;
+        let descriptor = device.create_context_descriptor(&ContextAttributes {
+            version: GLVersion::new(3, 0),
+            flags: ContextAttributeFlags::empty(),
+        })?;
+        let mut context = device.create_context(&descriptor, None)?;
+        let mut second_context = device.create_context(&descriptor, None)?;
+        let surface = device.create_surface(
+            &context,
+            SurfaceAccess::GPUOnly,
+            SurfaceType::Generic {
+                size: Size2D::new(16, 16),
+            },
+        )?;
+        device
+            .bind_surface_to_context(&mut context, surface)
+            .map_err(|(error, _)| error)?;
+
+        device.make_context_current(&second_context)?;
+        let gl = match connection.gl_api() {
+            GLApi::GL => unsafe {
+                gl::GlFns::load_with(|symbol| device.get_proc_address(&second_context, symbol))
+            },
+            GLApi::GLES => unsafe {
+                gl::GlesFns::load_with(|symbol| device.get_proc_address(&second_context, symbol))
+            },
+        };
+        let marker_framebuffer = gl.gen_framebuffers(1)[0];
+        gl.bind_framebuffer(gl::FRAMEBUFFER, marker_framebuffer);
+        let marker_texture = gl.gen_textures(1)[0];
+        gl.bind_texture(gl::TEXTURE_2D, marker_texture);
+        gl.bind_texture(gl::TEXTURE_2D, 0);
+        gl.bind_framebuffer(gl::FRAMEBUFFER, 0);
+        assert_ne!(gl.is_framebuffer(marker_framebuffer), 0);
+        assert_ne!(gl.is_texture(marker_texture), 0);
+
+        let _failpoints = reset_failpoints(&device);
+        assert!(matches!(
+            device.present_bound_surface(&mut context),
+            Err(Error::NoWidgetAttached)
+        ));
+        assert_ne!(gl.is_framebuffer(marker_framebuffer), 0);
+        assert_ne!(gl.is_texture(marker_texture), 0);
+
+        device.fail_make_context_current_for_testing(1);
+        assert!(matches!(
+            device.present_bound_surface(&mut context),
+            Err(Error::MakeCurrentFailed(_))
+        ));
+        assert_ne!(gl.is_framebuffer(marker_framebuffer), 0);
+        assert_ne!(gl.is_texture(marker_texture), 0);
+
+        let mut surface = device
+            .unbind_surface_from_context(&mut context)?
+            .expect("surface should be attached");
+        assert!(matches!(
+            device.present_surface(&second_context, &mut surface),
+            Err(Error::IncompatibleSurface)
+        ));
+        device.fail_make_context_current_for_testing(1);
+        assert!(matches!(
+            device.present_surface(&context, &mut surface),
+            Err(Error::MakeCurrentFailed(_))
+        ));
+        assert!(matches!(
+            device.present_surface(&context, &mut surface),
+            Err(Error::NoWidgetAttached)
+        ));
+        assert_ne!(gl.is_framebuffer(marker_framebuffer), 0);
+        assert_ne!(gl.is_texture(marker_texture), 0);
+
+        gl.delete_textures(&[marker_texture]);
+        gl.delete_framebuffers(&[marker_framebuffer]);
+        device.destroy_surface(&mut context, &mut surface)?;
+        device.destroy_context(&mut second_context)?;
+        device.destroy_context(&mut context)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_destroy_context_cleans_attached_surface_on_make_current_failure() -> Result<(), Error> {
+        let connection = Connection::new()?;
+        let adapter = connection.create_software_adapter()?;
+        let surfman_context = SurfmanRenderingContext::new(&connection, &adapter, None)?;
+        surfman_context.make_current()?;
+        let surface = surfman_context.create_surface(SurfaceType::Generic {
+            size: Size2D::new(16, 16),
+        })?;
+        surfman_context.bind_surface(surface)?;
+        let device = surfman_context.device.borrow().clone();
+        let _failpoints = reset_failpoints(&device);
+        device.fail_destroy_surface_make_current_for_testing(1);
+        // Dropping the rendering context must release the attached CGL context
+        // and clear the surface state even though make-current fails.
+        drop(surfman_context);
+        Ok(())
+    }
+
+    #[test]
     fn test_minimum_size_error() {
         let result = SoftwareRenderingContext::new(PhysicalSize {
             width: 0,
@@ -1051,5 +1918,20 @@ mod test {
             Err(surfman::Error::Failed) => (),
             _ => panic!("Expected {:?}", surfman::Error::Failed),
         }
+    }
+
+    #[test]
+    fn test_window_size_bounds() {
+        let size = WindowRenderingContext::window_size(PhysicalSize::new(800, 600))
+            .expect("valid window size should be accepted");
+        assert_eq!((size.width, size.height), (800, 600));
+
+        assert!(WindowRenderingContext::window_size(PhysicalSize::new(0, 10)).is_err());
+        assert!(WindowRenderingContext::window_size(PhysicalSize::new(10, 0)).is_err());
+        assert!(WindowRenderingContext::window_size(PhysicalSize::new(u32::MAX, 10)).is_err());
+        assert!(
+            WindowRenderingContext::window_size(PhysicalSize::new(10, i32::MAX as u32 + 1))
+                .is_err()
+        );
     }
 }

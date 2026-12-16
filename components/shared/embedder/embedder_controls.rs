@@ -221,7 +221,11 @@ pub struct SelectElementRequest {
 /// Response from the embedder to an [`EmbedderControlRequest`].
 #[derive(Debug, Deserialize, Serialize)]
 pub enum EmbedderControlResponse {
-    SelectElement(Vec<usize>),
+    /// `Some` applies the selected option indices; `None` cancels/dismisses
+    /// the picker without changing the current selection.
+    SelectElement(Option<Vec<usize>>),
+    /// `Some` applies the selected color; `None` cancels/dismisses the picker
+    /// without changing the current value.
     ColorPicker(Option<RgbColor>),
     FilePicker(Option<Vec<SelectedFile>>),
     ContextMenu(Option<ContextMenuAction>),

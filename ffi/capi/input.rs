@@ -155,18 +155,21 @@ pub unsafe extern "C" fn servo_webview_notify_mouse_move(
     y: f32,
 ) -> ServoInputEventId {
     if webview.is_null() {
+        crate::set_last_error("servo_webview_notify_mouse_move: null webview");
         return SERVO_INPUT_EVENT_ID_INVALID;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `webview` documented above.
-    let webview = unsafe { &*webview };
+    crate::catch_unwind_or(SERVO_INPUT_EVENT_ID_INVALID, || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `webview` documented above.
+        let webview = unsafe { &*webview };
 
-    webview
-        .notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(
-            DevicePoint::new(x, y).into(),
-        )))
-        .into()
+        webview
+            .notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(
+                DevicePoint::new(x, y).into(),
+            )))
+            .into()
+    })
 }
 
 /// Notifies the `WebView` that a mouse button was pressed or released at
@@ -204,29 +207,43 @@ pub unsafe extern "C" fn servo_webview_notify_mouse_button(
     y: f32,
 ) -> ServoInputEventId {
     if webview.is_null() {
+        crate::set_last_error("servo_webview_notify_mouse_button: null webview");
         return SERVO_INPUT_EVENT_ID_INVALID;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `webview` documented above.
-    let webview = unsafe { &*webview };
+    crate::catch_unwind_or(SERVO_INPUT_EVENT_ID_INVALID, || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `webview` documented above.
+        let webview = unsafe { &*webview };
 
-    let action = match action {
-        action if action == ServoMouseButtonAction::Down as c_int => MouseButtonAction::Down,
-        action if action == ServoMouseButtonAction::Up as c_int => MouseButtonAction::Up,
-        _ => {
-            warn!("invalid mouse button action value: {action}");
+        let action = match action {
+            action if action == ServoMouseButtonAction::Down as c_int => MouseButtonAction::Down,
+            action if action == ServoMouseButtonAction::Up as c_int => MouseButtonAction::Up,
+            _ => {
+                warn!("invalid mouse button action value: {action}");
+                crate::set_last_error_args(format_args!(
+                    "servo_webview_notify_mouse_button: invalid mouse button action {action}"
+                ));
+                return SERVO_INPUT_EVENT_ID_INVALID;
+            },
+        };
+
+        if !(0..=4).contains(&button) {
+            warn!("invalid mouse button value: {button}");
+            crate::set_last_error_args(format_args!(
+                "servo_webview_notify_mouse_button: invalid mouse button {button} (expected 0-4)"
+            ));
             return SERVO_INPUT_EVENT_ID_INVALID;
-        },
-    };
+        }
 
-    webview
-        .notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
-            action,
-            MouseButton::from(button),
-            DevicePoint::new(x, y).into(),
-        )))
-        .into()
+        webview
+            .notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
+                action,
+                MouseButton::from(button),
+                DevicePoint::new(x, y).into(),
+            )))
+            .into()
+    })
 }
 
 /// Notifies the `WebView` that the mouse wheel was turned at (`x`, `y`), in
@@ -263,36 +280,42 @@ pub unsafe extern "C" fn servo_webview_notify_wheel(
     y: f32,
 ) -> ServoInputEventId {
     if webview.is_null() {
+        crate::set_last_error("servo_webview_notify_wheel: null webview");
         return SERVO_INPUT_EVENT_ID_INVALID;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `webview` documented above.
-    let webview = unsafe { &*webview };
+    crate::catch_unwind_or(SERVO_INPUT_EVENT_ID_INVALID, || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `webview` documented above.
+        let webview = unsafe { &*webview };
 
-    let mode = match mode {
-        mode if mode == ServoWheelMode::Pixel as c_int => WheelMode::DeltaPixel,
-        mode if mode == ServoWheelMode::Line as c_int => WheelMode::DeltaLine,
-        mode if mode == ServoWheelMode::Page as c_int => WheelMode::DeltaPage,
-        _ => {
-            warn!("invalid wheel mode value: {mode}");
-            return SERVO_INPUT_EVENT_ID_INVALID;
-        },
-    };
-    let delta = WheelDelta {
-        x: delta_x,
-        y: delta_y,
-        z: delta_z,
-        mode,
-    };
+        let mode = match mode {
+            mode if mode == ServoWheelMode::Pixel as c_int => WheelMode::DeltaPixel,
+            mode if mode == ServoWheelMode::Line as c_int => WheelMode::DeltaLine,
+            mode if mode == ServoWheelMode::Page as c_int => WheelMode::DeltaPage,
+            _ => {
+                warn!("invalid wheel mode value: {mode}");
+                crate::set_last_error_args(format_args!(
+                    "servo_webview_notify_wheel: invalid wheel mode {mode}"
+                ));
+                return SERVO_INPUT_EVENT_ID_INVALID;
+            },
+        };
+        let delta = WheelDelta {
+            x: delta_x,
+            y: delta_y,
+            z: delta_z,
+            mode,
+        };
 
-    webview
-        .notify_input_event(InputEvent::Wheel(WheelEvent::new(
-            delta,
-            DevicePoint::new(x, y).into(),
-            Modifiers::default(),
-        )))
-        .into()
+        webview
+            .notify_input_event(InputEvent::Wheel(WheelEvent::new(
+                delta,
+                DevicePoint::new(x, y).into(),
+                Modifiers::default(),
+            )))
+            .into()
+    })
 }
 
 /// Notifies the `WebView` that a key was pressed or released.
@@ -307,13 +330,13 @@ pub unsafe extern "C" fn servo_webview_notify_wheel(
 ///
 /// `key` is a NUL terminated UTF-8 string with the value of the key as in
 /// the DOM's `KeyboardEvent.key`, such as `a`, `A` or `Enter`.
-/// The function panics if it is not a valid UTF-8 string.
+/// Invalid UTF-8 is rejected with `SERVO_INPUT_EVENT_ID_INVALID`.
 /// The ownership of `key` remains with the caller after the call.
 ///
 /// `code` is a NUL terminated UTF-8 string with the physical key as in the
 /// DOM's `KeyboardEvent.code`, such as `KeyA` or `Enter`, or `NULL` if it
-/// is not known.
-/// The function panics if it is not a valid UTF-8 string.
+/// is not known. Invalid UTF-8 is rejected with
+/// `SERVO_INPUT_EVENT_ID_INVALID`.
 /// The ownership of `code` remains with the caller after the call.
 ///
 /// `modifiers` is a combination of the `SERVO_KEY_MODIFIER_*` constants of
@@ -342,60 +365,72 @@ pub unsafe extern "C" fn servo_webview_notify_keyboard(
     modifiers: u32,
 ) -> ServoInputEventId {
     if webview.is_null() {
+        crate::set_last_error("servo_webview_notify_keyboard: null webview");
         return SERVO_INPUT_EVENT_ID_INVALID;
     }
     if key.is_null() {
+        crate::set_last_error("servo_webview_notify_keyboard: null key");
         return SERVO_INPUT_EVENT_ID_INVALID;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `webview` documented above.
-    let webview = unsafe { &*webview };
-
-    let state = match state {
-        state if state == ServoKeyState::Down as c_int => KeyState::Down,
-        state if state == ServoKeyState::Up as c_int => KeyState::Up,
-        _ => {
-            warn!("invalid key state value: {state}");
-            return SERVO_INPUT_EVENT_ID_INVALID;
-        },
-    };
-
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `key` documented above.
-    let Ok(key) = (unsafe { CStr::from_ptr(key) }).to_str() else {
-        return SERVO_INPUT_EVENT_ID_INVALID;
-    };
-    let Ok(key) = Key::from_str(key) else {
-        warn!("invalid key value: {key}");
-        return SERVO_INPUT_EVENT_ID_INVALID;
-    };
-
-    let code = if code.is_null() {
-        Code::Unidentified
-    } else {
+    crate::catch_unwind_or(SERVO_INPUT_EVENT_ID_INVALID, || {
         // SAFETY: The caller is assumed to uphold the safety requirements
-        // for `code` documented above.
-        let Ok(code) = (unsafe { CStr::from_ptr(code) }).to_str() else {
+        // for `webview` documented above.
+        let webview = unsafe { &*webview };
+
+        let state = match state {
+            state if state == ServoKeyState::Down as c_int => KeyState::Down,
+            state if state == ServoKeyState::Up as c_int => KeyState::Up,
+            _ => {
+                warn!("invalid key state value: {state}");
+                crate::set_last_error_args(format_args!(
+                    "servo_webview_notify_keyboard: invalid key state {state}"
+                ));
+                return SERVO_INPUT_EVENT_ID_INVALID;
+            },
+        };
+
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `key` documented above.
+        let Ok(key) = (unsafe { CStr::from_ptr(key) }).to_str() else {
+            crate::set_last_error("servo_webview_notify_keyboard: invalid UTF-8 key");
             return SERVO_INPUT_EVENT_ID_INVALID;
         };
-        Code::from_str(code).unwrap_or(Code::Unidentified)
-    };
+        let Ok(key) = Key::from_str(key) else {
+            warn!("invalid key value: {key}");
+            crate::set_last_error_args(format_args!(
+                "servo_webview_notify_keyboard: invalid key value '{key}'"
+            ));
+            return SERVO_INPUT_EVENT_ID_INVALID;
+        };
 
-    let modifiers = MODIFIERS
-        .into_iter()
-        .filter(|(modifier, _)| modifiers & (*modifier as u32) != 0)
-        .fold(Modifiers::empty(), |all, (_, modifier)| all | modifier);
+        let code = if code.is_null() {
+            Code::Unidentified
+        } else {
+            // SAFETY: The caller is assumed to uphold the safety requirements
+            // for `code` documented above.
+            let Ok(code) = (unsafe { CStr::from_ptr(code) }).to_str() else {
+                crate::set_last_error("servo_webview_notify_keyboard: invalid UTF-8 code");
+                return SERVO_INPUT_EVENT_ID_INVALID;
+            };
+            Code::from_str(code).unwrap_or(Code::Unidentified)
+        };
 
-    webview
-        .notify_input_event(InputEvent::Keyboard(KeyboardEvent::new_without_event(
-            state,
-            key,
-            code,
-            Location::Standard,
-            modifiers,
-            false,
-            false,
-        )))
-        .into()
+        let modifiers = MODIFIERS
+            .into_iter()
+            .filter(|(modifier, _)| modifiers & (*modifier as u32) != 0)
+            .fold(Modifiers::empty(), |all, (_, modifier)| all | modifier);
+
+        webview
+            .notify_input_event(InputEvent::Keyboard(KeyboardEvent::new_without_event(
+                state,
+                key,
+                code,
+                Location::Standard,
+                modifiers,
+                false,
+                false,
+            )))
+            .into()
+    })
 }

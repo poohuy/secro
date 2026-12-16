@@ -9,10 +9,11 @@
 
 Full role instructions live in the project skills under `.agents/skills/`:
 
+- `senior-rust` — general senior Rust developer: verify and fix reported problems across the engine, using subagents.
 - `security-red` — red team: find new vulnerabilities and attempt exploitation, write markdown reports; does not edit code.
 - `security-blue` — blue team: parse red-team reports, update the threat model, and fix vulnerabilities.
 - `performance` — find and fix performance issues.
-- `logic-cleaning` — review code for correctness, logic, and cleanliness.
+- `logic-cleaning` — review code for correctness, logic, and cleanliness, and write reports; does not edit code.
 - `qa` — test methodology and QA planning; does not edit code.
 
 When the user names a role (for example, "security-red" or "ты security-blue"),

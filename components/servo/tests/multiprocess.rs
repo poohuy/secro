@@ -4,10 +4,10 @@
 
 //! Unit tests exercising Servo API functionality with multiprocess mode enabled.
 //!
-//! Since all Servo tests must run serially on the same thread, it is important
-//! that tests never panic. In order to ensure this, use `anyhow::ensure!` instead
-//! of `assert!` for test assertions. `ensure!` will produce a `Result::Err` in
-//! place of panicking.
+//! Servo options are process-global and only one Servo instance can be built
+//! per process, so the custom `main` harness below runs each scenario in its
+//! own child process (see `.config/nextest.toml`). Assertions may panic only
+//! on test failure.
 
 mod common;
 
@@ -32,7 +32,12 @@ fn test_multiprocess_preference_observer() {
             })
             .opts(opts::Opts {
                 multiprocess: true,
-                sandbox: cfg!(target_os = "macos"),
+                // Production default: exercise the OS sandbox on supported
+                // platforms (macOS Seatbelt, Linux 6.7+/Landlock ABI v4+).
+                // Unsupported platforms/kernels fail closed as required, so
+                // this test runs only where a supported backend exists (CI
+                // Linux runners use a Landlock-enabled kernel).
+                sandbox: true,
                 storage_directory: Some(profile.path().into()),
                 ..Default::default()
             })
@@ -230,12 +235,23 @@ fn main() {
     // ```
     if args.contains(&String::from("--list")) {
         println!("test_multiprocess_preference_observer: test");
+        #[cfg(target_os = "macos")]
+        println!("test_seatbelt_webview: test");
         return;
     }
 
     #[cfg(target_os = "macos")]
-    if !args.iter().any(|arg| arg == "--run-seatbelt-webview") {
-        return test_seatbelt_webview();
+    {
+        let requested_preference = args
+            .iter()
+            .any(|arg| arg == "test_multiprocess_preference_observer");
+        if !args.iter().any(|arg| arg == "--run-seatbelt-webview") {
+            if requested_preference {
+                test_multiprocess_preference_observer();
+                return;
+            }
+            return test_seatbelt_webview();
+        }
     }
     test_multiprocess_preference_observer();
 }

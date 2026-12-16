@@ -98,7 +98,8 @@ static void visit_object_entry(const char* key, size_t key_length,
 {
     object_visit_state_t* state = (object_visit_state_t*)user_data;
     state->visited++;
-    if (key_length == 4 && memcmp(key, "blah", 4) == 0
+    if (key != NULL && key_length == 4 && memcmp(key, "blah", 4) == 0
+        && value != NULL
         && servo_js_value_kind(value) == SERVO_JS_VALUE_KIND_NUMBER
         && servo_js_value_number(value) == 123.0) {
         state->matches++;
@@ -133,73 +134,189 @@ static void on_javascript_result(const ServoJSValue* value, int32_t error, void*
     }
 
     const ServoJSValue* item = servo_js_value_array_item(value, 0);
-    if (servo_js_value_kind(item) != SERVO_JS_VALUE_KIND_UNDEFINED) {
+    if (item == NULL || servo_js_value_kind(item) != SERVO_JS_VALUE_KIND_UNDEFINED) {
         log("  [javascript] item 0 is not undefined\n");
         return;
     }
     item = servo_js_value_array_item(value, 1);
-    if (servo_js_value_kind(item) != SERVO_JS_VALUE_KIND_NULL) {
+    if (item == NULL || servo_js_value_kind(item) != SERVO_JS_VALUE_KIND_NULL) {
         log("  [javascript] item 1 is not null\n");
         return;
     }
     item = servo_js_value_array_item(value, 2);
-    if (servo_js_value_kind(item) != SERVO_JS_VALUE_KIND_BOOLEAN || !servo_js_value_boolean(item)) {
+    if (item == NULL || servo_js_value_kind(item) != SERVO_JS_VALUE_KIND_BOOLEAN
+        || !servo_js_value_boolean(item)) {
         log("  [javascript] item 2 is not true\n");
         return;
     }
     item = servo_js_value_array_item(value, 3);
-    if (servo_js_value_kind(item) != SERVO_JS_VALUE_KIND_NUMBER
+    if (item == NULL || servo_js_value_kind(item) != SERVO_JS_VALUE_KIND_NUMBER
         || servo_js_value_number(item) != 7.0) {
         log("  [javascript] item 3 is not 7\n");
         return;
     }
     item = servo_js_value_array_item(value, 4);
     uintptr_t length = 0;
-    if (servo_js_value_kind(item) != SERVO_JS_VALUE_KIND_STRING) {
+    if (item == NULL || servo_js_value_kind(item) != SERVO_JS_VALUE_KIND_STRING) {
         log("  [javascript] item 4 is not a string\n");
         return;
     }
     const char* string = servo_js_value_string(item, &length);
-    if (length != 3 || memcmp(string, "abc", 3) != 0) {
+    if (string == NULL || length != 3 || memcmp(string, "abc", 3) != 0) {
         log("  [javascript] item 4 is not 'abc'\n");
         return;
     }
     item = servo_js_value_array_item(value, 5);
-    if (servo_js_value_kind(item) != SERVO_JS_VALUE_KIND_OBJECT
+    if (item == NULL
+        || servo_js_value_kind(item) != SERVO_JS_VALUE_KIND_OBJECT
         || servo_js_value_length(item) != 1) {
         log("  [javascript] item 5 is not an object with 1 entry\n");
         return;
     }
     object_visit_state_t visit = {0, 0};
+    // A null visitor is a no-op and non-object values are ignored.
+    servo_js_value_object_visit(item, NULL, NULL);
+    servo_js_value_object_visit(servo_js_value_array_item(value, 0), visit_object_entry, &visit);
+    if (visit.visited != 0) {
+        log("  [javascript] object visitor visited a non-object\n");
+        return;
+    }
     servo_js_value_object_visit(item, visit_object_entry, &visit);
     if (visit.visited != 1 || visit.matches != 1) {
         log("  [javascript] item 5 is not {blah: 123}\n");
         return;
     }
+    // Also exercise direct key/value indexed access.
+    size_t key_length = 0;
+    const char* key = servo_js_value_object_key(item, 0, &key_length);
+    if (key == NULL || key_length != 4 || memcmp(key, "blah", 4) != 0) {
+        log("  [javascript] item 5 key 0 is not 'blah'\n");
+        return;
+    }
+    const ServoJSValue* object_value = servo_js_value_object_value(item, 0);
+    if (servo_js_value_kind(object_value) != SERVO_JS_VALUE_KIND_NUMBER
+        || servo_js_value_number(object_value) != 123.0) {
+        log("  [javascript] item 5 value 0 is not 123\n");
+        return;
+    }
+    if (servo_js_value_object_key(item, 1, &key_length) != NULL || key_length != 0) {
+        log("  [javascript] item 5 out-of-range key did not return NULL\n");
+        return;
+    }
+    if (servo_js_value_object_value(item, 1) != NULL) {
+        log("  [javascript] item 5 out-of-range value did not return NULL\n");
+        return;
+    }
+    if (servo_js_value_object_key(item, 0, NULL) != NULL) {
+        log("  [javascript] object key accepted a NULL length pointer\n");
+        return;
+    }
+    const ServoJSValue* non_object = servo_js_value_array_item(value, 0);
+    if (non_object == NULL) {
+        log("  [javascript] missing non-object item\n");
+        return;
+    }
+    key_length = 7;
+    if (servo_js_value_object_key(non_object, 0, &key_length) != NULL || key_length != 0) {
+        log("  [javascript] object key accepted a non-object value\n");
+        return;
+    }
+    if (servo_js_value_object_value(non_object, 0) != NULL) {
+        log("  [javascript] object value accepted a non-object value\n");
+        return;
+    }
+    if (servo_js_value_array_item(value, 8) != NULL) {
+        log("  [javascript] out-of-range array item did not return NULL\n");
+        return;
+    }
     // Identifiers differ between runs, so only check that there is one.
     item = servo_js_value_array_item(value, 6);
-    if (servo_js_value_kind(item) != SERVO_JS_VALUE_KIND_WINDOW) {
+    if (item == NULL || servo_js_value_kind(item) != SERVO_JS_VALUE_KIND_WINDOW) {
         log("  [javascript] item 6 is not a window\n");
         return;
     }
-    servo_js_value_string(item, &length);
-    if (length == 0) {
+    length = 0;
+    const char* window_id = servo_js_value_string(item, &length);
+    if (window_id == NULL || length == 0) {
         log("  [javascript] item 6 has no identifier\n");
         return;
     }
     item = servo_js_value_array_item(value, 7);
-    if (servo_js_value_kind(item) != SERVO_JS_VALUE_KIND_ELEMENT) {
+    if (item == NULL || servo_js_value_kind(item) != SERVO_JS_VALUE_KIND_ELEMENT) {
         log("  [javascript] item 7 is not an element\n");
         return;
     }
-    servo_js_value_string(item, &length);
-    if (length == 0) {
+    length = 0;
+    const char* element_id = servo_js_value_string(item, &length);
+    if (element_id == NULL || length == 0) {
         log("  [javascript] item 7 has no identifier\n");
         return;
     }
 
     state->failed = 0;
     log("  [javascript] all values verified\n");
+}
+
+typedef struct {
+    struct WebView* webview;
+    struct Servo* servo;
+    int outer_done;
+    int outer_ok;
+    int inner_done;
+    int inner_ok;
+    int spin_ok;
+} reentrant_evaluation_state_t;
+
+static int javascript_number_equals(const ServoJSValue* value, int32_t error, double expected)
+{
+    return error == 0 && value != NULL
+        && servo_js_value_kind(value) == SERVO_JS_VALUE_KIND_NUMBER
+        && servo_js_value_number(value) == expected;
+}
+
+static void on_reentrant_inner_result(const ServoJSValue* value, int32_t error, void* user_data)
+{
+    reentrant_evaluation_state_t* state = (reentrant_evaluation_state_t*)user_data;
+    state->inner_ok = javascript_number_equals(value, error, 42.0);
+    state->inner_done = 1;
+}
+
+static void on_reentrant_outer_result(const ServoJSValue* value, int32_t error, void* user_data)
+{
+    reentrant_evaluation_state_t* state = (reentrant_evaluation_state_t*)user_data;
+    state->outer_ok = javascript_number_equals(value, error, 7.0);
+    state->outer_done = 1;
+
+    // Queue nested work before reentrant spin and verify that the nested spin
+    // delivers it while this callback is still on the stack. An implementation
+    // that silently early-returns from reentrant spin would leave
+    // `inner_done` false here and fail the test.
+    servo_clear_last_error();
+    servo_webview_evaluate_javascript(
+        state->webview, "42", on_reentrant_inner_result, state);
+    const char* nested_error = servo_last_error();
+    if (nested_error != NULL) {
+        log("  [javascript] reentrant evaluate failed: %s\n", nested_error);
+        state->inner_ok = 0;
+        state->inner_done = 1;
+        state->spin_ok = 0;
+        return;
+    }
+
+    int spin_ok = 1;
+    int elapsed_ms = 0;
+    while (elapsed_ms < 5000 && !state->inner_done) {
+        servo_clear_last_error();
+        servo_spin_event_loop(state->servo);
+        if (servo_last_error() != NULL) {
+            log("  [javascript] reentrant spin failed: %s\n", servo_last_error());
+            spin_ok = 0;
+            break;
+        }
+        sleep_ms(1);
+        elapsed_ms++;
+    }
+    state->spin_ok = spin_ok && state->inner_done;
 }
 
 /* Integration test that
@@ -336,6 +453,31 @@ int test_webview_evaluate_javascript(void)
     }
     if (javascript_state.failed) {
         log("  FAIL: unexpected evaluation result\n");
+        goto cleanup;
+    }
+
+    // Reentrant spin and evaluation from the JavaScript result callback.
+    reentrant_evaluation_state_t reentrant = {0};
+    reentrant.webview = webview;
+    reentrant.servo = servo;
+    servo_webview_evaluate_javascript(
+        webview, "7", on_reentrant_outer_result, &reentrant);
+    {
+        int elapsed_ms = 0;
+        int poll_ms = 15;
+        while (elapsed_ms < 30000
+            && !(reentrant.outer_done && reentrant.inner_done)) {
+            servo_spin_event_loop(servo);
+            sleep_ms(poll_ms);
+            elapsed_ms += poll_ms;
+        }
+    }
+    if (!reentrant.outer_done || !reentrant.outer_ok || !reentrant.inner_done
+        || !reentrant.inner_ok || !reentrant.spin_ok) {
+        log("  FAIL: reentrant callback behavior failed "
+            "(outer_done=%d outer_ok=%d inner_done=%d inner_ok=%d spin_ok=%d)\n",
+            reentrant.outer_done, reentrant.outer_ok, reentrant.inner_done,
+            reentrant.inner_ok, reentrant.spin_ok);
         goto cleanup;
     }
 

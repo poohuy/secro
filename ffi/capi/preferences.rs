@@ -3,9 +3,11 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::ffi::{CStr, c_char};
-use std::{ptr, slice};
+use std::slice;
 
 use servo::{PrefValue, Preferences};
+
+use crate::types::create_c_string;
 
 /// An opaque struct representing a Servo preferences object.
 /// Refer to the documentation of the corresponding
@@ -25,8 +27,10 @@ pub type ServoPreferences = servo::Preferences;
 /// the default values.
 #[unsafe(no_mangle)]
 pub extern "C" fn servo_preferences_create() -> *mut ServoPreferences {
-    let preferences = Box::new(servo::Preferences::default());
-    Box::into_raw(preferences)
+    crate::catch_unwind_or(std::ptr::null_mut(), || {
+        let preferences = Box::new(servo::Preferences::default());
+        Box::into_raw(preferences)
+    })
 }
 
 /// Destroys `preferences` and frees its memory.
@@ -46,11 +50,13 @@ pub unsafe extern "C" fn servo_preferences_free(preferences: *mut ServoPreferenc
         return;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `preferences` documented above.
-    unsafe {
-        let _ = Box::from_raw(preferences);
-    }
+    crate::catch_unwind_or((), || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `preferences` documented above.
+        unsafe {
+            let _ = Box::from_raw(preferences);
+        }
+    });
 }
 
 /// Sets a boolean preference by name.
@@ -96,9 +102,11 @@ pub unsafe extern "C" fn servo_preferences_set_bool(
         return;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `preferences` documented above.
-    unsafe { &mut *preferences }.set_value(name, PrefValue::Bool(value));
+    crate::catch_unwind_or((), || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `preferences` documented above.
+        unsafe { &mut *preferences }.set_value(name, PrefValue::Bool(value));
+    });
 }
 
 /// Gets a boolean preference by name.
@@ -143,12 +151,14 @@ pub unsafe extern "C" fn servo_preferences_get_bool(
         return false;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `preferences` documented above.
-    match unsafe { &*preferences }.get_value(name) {
-        PrefValue::Bool(value) => value,
-        _ => false,
-    }
+    crate::catch_unwind_or(false, || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `preferences` documented above.
+        match unsafe { &*preferences }.get_value(name) {
+            PrefValue::Bool(value) => value,
+            _ => false,
+        }
+    })
 }
 
 /// Sets a string preference by name.
@@ -208,9 +218,11 @@ pub unsafe extern "C" fn servo_preferences_set_string(
         return;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `preferences` documented above.
-    unsafe { &mut *preferences }.set_value(name, PrefValue::Str(value));
+    crate::catch_unwind_or((), || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `preferences` documented above.
+        unsafe { &mut *preferences }.set_value(name, PrefValue::Str(value));
+    });
 }
 
 /// Gets a string preference by name.
@@ -222,11 +234,11 @@ pub unsafe extern "C" fn servo_preferences_set_string(
 /// Invalid UTF-8, unknown or mistyped preference names are ignored (getters return a default value).
 /// The ownership of `name` remains with the caller after the call.
 ///
-/// Returns a newly allocated NUL terminated UTF-8 string.
-/// The ownership of the returned string is transferred to the caller, who
-/// must free it using the system allocator i.e., C standard library's `free()`.
-/// This can be NULL if allocation fails or the string is large enough
-/// to cause an overflow.
+/// Returns a newly allocated NUL terminated UTF-8 string. Interior NUL bytes
+/// are normalized to spaces. The ownership of the returned string is
+/// transferred to the caller, who must free it with
+/// [`crate::servo_string_free`] or `free()`. This can be NULL if allocation
+/// fails or the string is large enough to cause an overflow.
 ///
 /// # Safety
 ///
@@ -261,43 +273,14 @@ pub unsafe extern "C" fn servo_preferences_get_string(
         return std::ptr::null_mut();
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `preferences` documented above.
-    match unsafe { &*preferences }.get_value(name) {
-        PrefValue::Str(value) => create_libc_string(&value),
-        _ => std::ptr::null_mut(),
-    }
-}
-
-/// Allocates a new NUL-terminated copy of `string` using the system allocator
-/// (`libc::malloc`).  Returns a NULL pointer if the allocation fails or
-/// if `string` is too large.
-fn create_libc_string(string: &str) -> *mut c_char {
-    let Some(buffer_size) = string.len().checked_add(1) else {
-        return ptr::null_mut();
-    };
-
-    // SAFETY: calling `malloc` is safe.
-    let dest_buffer = unsafe { libc::malloc(buffer_size) as *mut u8 };
-
-    if dest_buffer.is_null() {
-        return ptr::null_mut();
-    }
-
-    let source_buffer = string.as_ptr();
-
-    // SAFETY: `source_buffer` is derived from a valid Rust `&str` of length
-    // `buffer_size - 1` and does not include a NUL terminator.
-    // `dest_buffer` is a freshly allocated, non-null memory block of
-    // size `buffer_size` and includes space for the NUL terminator.
-    // `buffer_size - 1` is valid because we used `checked_add` above,
-    //  so `buffer_size >= 1`.
-    unsafe {
-        ptr::copy_nonoverlapping(source_buffer, dest_buffer, buffer_size - 1);
-        dest_buffer.add(buffer_size - 1).write(0);
-    }
-
-    dest_buffer as *mut c_char
+    crate::catch_unwind_or(std::ptr::null_mut(), || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `preferences` documented above.
+        match unsafe { &*preferences }.get_value(name) {
+            PrefValue::Str(value) => create_c_string(&value),
+            _ => std::ptr::null_mut(),
+        }
+    })
 }
 
 /// Sets an i64 preference by name.
@@ -343,9 +326,11 @@ pub unsafe extern "C" fn servo_preferences_set_i64(
         return;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `preferences` documented above.
-    unsafe { &mut *preferences }.set_value(name, PrefValue::Int(value));
+    crate::catch_unwind_or((), || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `preferences` documented above.
+        unsafe { &mut *preferences }.set_value(name, PrefValue::Int(value));
+    });
 }
 
 /// Gets an i64 preference by name.
@@ -390,12 +375,14 @@ pub unsafe extern "C" fn servo_preferences_get_i64(
         return 0;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `preferences` documented above.
-    match unsafe { &*preferences }.get_value(name) {
-        PrefValue::Int(value) => value,
-        _ => 0,
-    }
+    crate::catch_unwind_or(0, || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `preferences` documented above.
+        match unsafe { &*preferences }.get_value(name) {
+            PrefValue::Int(value) => value,
+            _ => 0,
+        }
+    })
 }
 
 /// Sets a u64 preference by name.
@@ -441,9 +428,11 @@ pub unsafe extern "C" fn servo_preferences_set_u64(
         return;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `preferences` documented above.
-    unsafe { &mut *preferences }.set_value(name, PrefValue::UInt(value));
+    crate::catch_unwind_or((), || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `preferences` documented above.
+        unsafe { &mut *preferences }.set_value(name, PrefValue::UInt(value));
+    });
 }
 
 /// Gets a u64 preference by name.
@@ -488,12 +477,14 @@ pub unsafe extern "C" fn servo_preferences_get_u64(
         return 0;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `preferences` documented above.
-    match unsafe { &*preferences }.get_value(name) {
-        PrefValue::UInt(value) => value,
-        _ => 0,
-    }
+    crate::catch_unwind_or(0, || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `preferences` documented above.
+        match unsafe { &*preferences }.get_value(name) {
+            PrefValue::UInt(value) => value,
+            _ => 0,
+        }
+    })
 }
 
 /// Sets an f64 preference by name.
@@ -539,9 +530,11 @@ pub unsafe extern "C" fn servo_preferences_set_f64(
         return;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `preferences` documented above.
-    unsafe { &mut *preferences }.set_value(name, PrefValue::Float(value));
+    crate::catch_unwind_or((), || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `preferences` documented above.
+        unsafe { &mut *preferences }.set_value(name, PrefValue::Float(value));
+    });
 }
 
 /// Gets an f64 preference by name.
@@ -586,12 +579,14 @@ pub unsafe extern "C" fn servo_preferences_get_f64(
         return 0.0;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `preferences` documented above.
-    match unsafe { &*preferences }.get_value(name) {
-        PrefValue::Float(value) => value,
-        _ => 0.0,
-    }
+    crate::catch_unwind_or(0.0, || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `preferences` documented above.
+        match unsafe { &*preferences }.get_value(name) {
+            PrefValue::Float(value) => value,
+            _ => 0.0,
+        }
+    })
 }
 
 /// Sets an f64 array preference by name, e.g. `shell_background_color_rgba`.
@@ -660,13 +655,15 @@ pub unsafe extern "C" fn servo_preferences_set_f64_array(
         return;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `values` documented above.
-    let values = unsafe { slice::from_raw_parts(values, count) };
-    preferences.set_value(
-        name,
-        PrefValue::Array(values.iter().copied().map(PrefValue::Float).collect()),
-    );
+    crate::catch_unwind_or((), || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `values` documented above.
+        let values = unsafe { slice::from_raw_parts(values, count) };
+        preferences.set_value(
+            name,
+            PrefValue::Array(values.iter().copied().map(PrefValue::Float).collect()),
+        );
+    });
 }
 
 /// Gets an f64 array preference by name, e.g. `shell_background_color_rgba`.
@@ -719,22 +716,27 @@ pub unsafe extern "C" fn servo_preferences_get_f64_array(
         return 0;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `preferences` documented above.
-    let PrefValue::Array(current) = unsafe { &*preferences }.get_value(name) else {
-        return 0;
-    };
-    // Validate every element before writing so a malformed array never
-    // leaves the caller with a partially written buffer.
-    if !current.iter().all(|value| matches!(value, PrefValue::Float(_))) {
-        return 0;
-    }
-    for (index, value) in current.iter().take(capacity).enumerate() {
-        if let PrefValue::Float(value) = value {
-            // SAFETY: The caller is assumed to uphold the safety requirements
-            // for `values` documented above, and `index` is below `capacity`.
-            unsafe { values.add(index).write(*value) };
+    crate::catch_unwind_or(0, || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `preferences` documented above.
+        let PrefValue::Array(current) = unsafe { &*preferences }.get_value(name) else {
+            return 0;
+        };
+        // Validate every element before writing so a malformed array never
+        // leaves the caller with a partially written buffer.
+        if !current
+            .iter()
+            .all(|value| matches!(value, PrefValue::Float(_)))
+        {
+            return 0;
         }
-    }
-    current.len()
+        for (index, value) in current.iter().take(capacity).enumerate() {
+            if let PrefValue::Float(value) = value {
+                // SAFETY: The caller is assumed to uphold the safety requirements
+                // for `values` documented above, and `index` is below `capacity`.
+                unsafe { values.add(index).write(*value) };
+            }
+        }
+        current.len()
+    })
 }

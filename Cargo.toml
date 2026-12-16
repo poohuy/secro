@@ -1,6 +1,14 @@
 [workspace]
 resolver = "2"
-members = ["components/servo", "components/svg", "components/webdriver_server", "ffi/capi", "tests/capi", "tests/unit/*"]
+members = [
+    "components/servo",
+    "components/svg",
+    "components/webdriver_server",
+    "examples/reference-shell",
+    "ffi/capi",
+    "tests/capi",
+    "tests/unit/*",
+]
 default-members = ["components/servo"]
 exclude = [
     # Built through the engine webgpu feature so both sides of its IPC agree.

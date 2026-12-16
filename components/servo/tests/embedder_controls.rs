@@ -22,6 +22,180 @@ use crate::common::{
 };
 
 #[test]
+fn select_control_options_use_flat_ids_for_optgroups() {
+    let servo_test = ServoTest::new();
+    let delegate = Rc::new(WebViewDelegateImpl::default());
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate.clone())
+        .url(
+            Url::parse(
+                "data:text/html,\
+                    <!DOCTYPE html>\
+                    <select id=select style=\"position: absolute; top: 20px; left: 10px; width: 120px; height: 100px\">\
+                        <option>Zero</option>\
+                        <optgroup label=\"Group\">\
+                            <option>One</option>\
+                            <option>Two</option>\
+                        </optgroup>\
+                        <option selected>Three</option>\
+                    </select>",
+            )
+            .unwrap(),
+        )
+        .build();
+    show_webview_and_wait_for_rendering_to_be_ready(&servo_test, &webview, &delegate);
+    // Focus first so the subsequent click does not fire a focus event that
+    // hides the freshly opened select control.
+    evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "document.getElementById('select').focus()",
+    )
+    .unwrap();
+    click_at_point(&webview, Point2D::new(50., 50.), MouseButton::Primary);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    servo_test.spin(|| delegate.number_of_controls_shown.get() == 0 && Instant::now() < deadline);
+    assert_eq!(delegate.number_of_controls_shown.get(), 1);
+
+    let control = delegate
+        .controls_shown
+        .borrow_mut()
+        .pop()
+        .expect("expected a select element control");
+    let EmbedderControl::SelectElement(mut select) = control else {
+        panic!("expected a select element control");
+    };
+
+    let mut labels = Vec::new();
+    let mut next_id = 0;
+    for option in select.options() {
+        match option {
+            servo::SelectElementOptionOrOptgroup::Option(option) => {
+                assert_eq!(option.id, next_id);
+                labels.push(option.label.clone());
+                next_id += 1;
+            },
+            servo::SelectElementOptionOrOptgroup::Optgroup { options, .. } => {
+                for option in options {
+                    assert_eq!(option.id, next_id);
+                    labels.push(option.label.clone());
+                    next_id += 1;
+                }
+            },
+        }
+    }
+    assert_eq!(labels, ["Zero", "One", "Two", "Three"]);
+    assert_eq!(select.selected_options(), vec![3]);
+
+    // Out-of-range identifiers are ignored, and flat identifiers map to the
+    // expected option when submitted.
+    select.select(vec![2, 99]);
+    assert_eq!(select.selected_options(), vec![2]);
+    select.submit();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let selected_index = evaluate_javascript(
+            &servo_test,
+            webview.clone(),
+            "document.getElementById('select').selectedIndex",
+        )
+        .unwrap();
+        if selected_index == servo::JSValue::Number(2.0) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "select response was not applied");
+        servo_test.servo().spin_event_loop();
+    }
+}
+
+#[test]
+fn select_control_options_include_wrapped_options() {
+    let servo_test = ServoTest::new();
+    // Script-created DOM may place an option inside a wrapper element; option
+    // ids and selected indices must still come from the same option traversal.
+    let wrapped_delegate = Rc::new(WebViewDelegateImpl::default());
+    let wrapped = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(wrapped_delegate.clone())
+        .url(
+            Url::parse(
+                "data:text/html,\
+                    <!DOCTYPE html>\
+                    <select id=select style=\"position: absolute; top: 20px; left: 10px; width: 120px; height: 100px\">\
+                        <option>Placeholder</option>\
+                    </select>\
+                    <script>\
+                        const select = document.getElementById('select');\
+                        select.innerHTML = '';\
+                        const wrapper = document.createElement('div');\
+                        select.appendChild(wrapper);\
+                        wrapper.appendChild(new Option('Hidden'));\
+                        select.appendChild(new Option('Visible'));\
+                        select.selectedIndex = 1;\
+                    </script>",
+            )
+            .unwrap(),
+        )
+        .build();
+    show_webview_and_wait_for_rendering_to_be_ready(&servo_test, &wrapped, &wrapped_delegate);
+    evaluate_javascript(
+        &servo_test,
+        wrapped.clone(),
+        "document.getElementById('select').focus()",
+    )
+    .unwrap();
+    click_at_point(&wrapped, Point2D::new(50., 50.), MouseButton::Primary);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    servo_test
+        .spin(|| wrapped_delegate.number_of_controls_shown.get() == 0 && Instant::now() < deadline);
+    assert_eq!(wrapped_delegate.number_of_controls_shown.get(), 1);
+
+    let control = wrapped_delegate
+        .controls_shown
+        .borrow_mut()
+        .pop()
+        .expect("expected a wrapped select element control");
+    let EmbedderControl::SelectElement(mut select) = control else {
+        panic!("expected a wrapped select element control");
+    };
+    let mut labels = Vec::new();
+    let mut next_id = 0;
+    for option in select.options() {
+        match option {
+            servo::SelectElementOptionOrOptgroup::Option(option) => {
+                assert_eq!(option.id, next_id);
+                labels.push(option.label.clone());
+                next_id += 1;
+            },
+            servo::SelectElementOptionOrOptgroup::Optgroup { options, .. } => {
+                for option in options {
+                    assert_eq!(option.id, next_id);
+                    labels.push(option.label.clone());
+                    next_id += 1;
+                }
+            },
+        }
+    }
+    assert_eq!(labels, ["Hidden", "Visible"]);
+    assert_eq!(select.selected_options(), vec![1]);
+    select.select(vec![0]);
+    select.submit();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let selected_index = evaluate_javascript(
+            &servo_test,
+            wrapped.clone(),
+            "document.getElementById('select').selectedIndex",
+        )
+        .unwrap();
+        if selected_index == servo::JSValue::Number(0.0) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "select response was not applied");
+        servo_test.servo().spin_event_loop();
+    }
+}
+
+#[test]
 fn test_control_show_and_hide() {
     let servo_test = ServoTest::new();
     let delegate = Rc::new(WebViewDelegateImpl::default());

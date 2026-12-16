@@ -7,6 +7,9 @@ use std::future::Future;
 use std::pin::Pin;
 
 use http::{HeaderName, HeaderValue, StatusCode};
+
+/// Maximum accepted protocol response body size (32 MiB).
+pub(crate) const MAX_PROTOCOL_RESPONSE_BODY_LENGTH: usize = 32 * 1024 * 1024;
 use servo_api::protocol_handler::{
     DoneChannel, FetchContext, HttpStatus, NetworkError, ProtocolHandler, Request,
     ResourceFetchTiming, Response, ResponseBody,
@@ -104,6 +107,10 @@ pub unsafe extern "C" fn servo_protocol_request_method(
 
 /// Sets the HTTP status code of `response`.
 ///
+/// `status` must be in the valid HTTP range `100..=599`. Invalid values are
+/// rejected without modifying the response and are recorded in
+/// [`crate::servo_last_error`].
+///
 /// # Safety
 ///
 /// The caller must ensure that `response` is a non-null pointer to a
@@ -115,24 +122,34 @@ pub unsafe extern "C" fn servo_protocol_response_set_status(
     status: u16,
 ) {
     if response.is_null() {
+        crate::set_last_error("servo_protocol_response_set_status: null response");
+        return;
+    }
+    if !(100..=599).contains(&status) {
+        crate::set_last_error_args(format_args!(
+            "servo_protocol_response_set_status: invalid status code {status} (must be 100-599)"
+        ));
         return;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `response` documented above.
-    let response = unsafe { &mut *response };
+    crate::catch_unwind_or((), || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `response` documented above.
+        let response = unsafe { &mut *response };
 
-    let reason = StatusCode::from_u16(status)
-        .ok()
-        .and_then(|code| code.canonical_reason())
-        .unwrap_or_default();
-    response.response.status = HttpStatus::new_raw(status, reason.as_bytes().to_vec());
+        let reason = StatusCode::from_u16(status)
+            .ok()
+            .and_then(|code| code.canonical_reason())
+            .unwrap_or_default();
+        response.response.status = HttpStatus::new_raw(status, reason.as_bytes().to_vec());
+    });
 }
 
 /// Adds a header to `response`.
 ///
-/// `name` and `value` are NUL terminated strings.
-/// The function panics if they are not a valid header name and value.
+/// `name` and `value` are NUL terminated byte strings. Header values are raw
+/// HTTP bytes and may contain non-UTF-8 obs-text octets (`0x80..=0xFF`).
+/// Invalid header names or values are ignored.
 /// The ownership of `name` and `value` remains with the caller after the
 /// call.
 ///
@@ -157,24 +174,29 @@ pub unsafe extern "C" fn servo_protocol_response_add_header(
         return;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `response` documented above.
-    let response = unsafe { &mut *response };
+    crate::catch_unwind_or((), || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `response` documented above.
+        let response = unsafe { &mut *response };
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `name` and `value` documented above.
-    let (name, value) = unsafe { (CStr::from_ptr(name), CStr::from_ptr(value)) };
-    let Ok(name) = HeaderName::from_bytes(name.to_bytes()) else {
-        return;
-    };
-    let Ok(value) = HeaderValue::from_bytes(value.to_bytes()) else {
-        return;
-    };
-    response.response.headers.append(name, value);
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `name` and `value` documented above.
+        let (name, value) = unsafe { (CStr::from_ptr(name), CStr::from_ptr(value)) };
+        let Ok(name) = HeaderName::from_bytes(name.to_bytes()) else {
+            return;
+        };
+        let Ok(value) = HeaderValue::from_bytes(value.to_bytes()) else {
+            return;
+        };
+        response.response.headers.append(name, value);
+    });
 }
 
 /// Sets the body of `response` to `length` bytes from `data`, which are
 /// copied.
+///
+/// Bodies larger than 32 MiB are rejected (the previous body is kept and an
+/// error is recorded in [`crate::servo_last_error`]).
 ///
 /// # Safety
 ///
@@ -194,20 +216,27 @@ pub unsafe extern "C" fn servo_protocol_response_set_body(
         return;
     }
     if data.is_null() && length != 0 {
+        crate::set_last_error("servo_protocol_response_set_body: null data with non-zero length");
+        return;
+    }
+    if length > MAX_PROTOCOL_RESPONSE_BODY_LENGTH {
+        crate::set_last_error("servo_protocol_response_set_body: body exceeds 32 MiB limit");
         return;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `response` documented above.
-    let response = unsafe { &mut *response };
-
-    response.body = if length == 0 {
-        Vec::new()
-    } else {
+    crate::catch_unwind_or((), || {
         // SAFETY: The caller is assumed to uphold the safety requirements
-        // for `data` documented above.
-        unsafe { std::slice::from_raw_parts(data, length) }.to_vec()
-    };
+        // for `response` documented above.
+        let response = unsafe { &mut *response };
+
+        response.body = if length == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: The caller is assumed to uphold the safety requirements
+            // for `data` documented above.
+            unsafe { std::slice::from_raw_parts(data, length) }.to_vec()
+        };
+    });
 }
 
 pub(crate) struct CallbackProtocolHandler {

@@ -13,6 +13,11 @@ use servo_api::Servo;
 /// The ownership of `servo` is transferred to the function. The caller
 /// must not use or free `servo` again.
 ///
+/// Pending asynchronous callbacks registered on this `Servo` (for example
+/// site-data cookie clearing or JavaScript evaluations) are cancelled and
+/// will not be invoked after this function returns, even if other internal
+/// handles keep the underlying engine state alive until they are freed.
+///
 /// # Safety
 ///
 /// The caller must ensure that:
@@ -28,11 +33,13 @@ pub unsafe extern "C" fn servo_free(servo: *mut Servo) {
         return;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `servo` documented above.
-    unsafe {
-        let _: Box<Servo> = Box::from_raw(servo);
-    }
+    crate::catch_unwind_or((), || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `servo` documented above.
+        let servo = unsafe { Box::from_raw(servo) };
+        servo.cancel_pending_async_callbacks();
+        drop(servo);
+    });
 }
 
 /// Spin the Servo event loop once. The embedder should call this
@@ -57,11 +64,13 @@ pub unsafe extern "C" fn servo_spin_event_loop(servo: *mut Servo) {
         return;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `servo` documented above.
-    let servo = unsafe { &*servo };
+    crate::catch_unwind_or((), || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `servo` documented above.
+        let servo = unsafe { &*servo };
 
-    servo.spin_event_loop();
+        servo.spin_event_loop();
+    });
 }
 
 /// Entry point for a multiprocess content process.
@@ -87,20 +96,22 @@ pub unsafe extern "C" fn servo_spin_event_loop(servo: *mut Servo) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_run_content_process(token: *const c_char) {
     if token.is_null() {
-        eprintln!("Secro: missing content-process token");
+        crate::write_stderr(format_args!("Secro: missing content-process token"));
         std::process::exit(1);
     }
     // SAFETY: the caller guarantees `token` is a valid NUL-terminated string.
     let Ok(token) = (unsafe { CStr::from_ptr(token) }).to_str() else {
-        eprintln!("Secro: invalid content-process token");
+        crate::write_stderr(format_args!("Secro: invalid content-process token"));
         std::process::exit(1);
     };
     let token = token.to_owned();
+    let suppression = servo_base::panic_hook::PanicHookSuppressionGuard::new();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         servo_api::run_content_process(token)
     }));
+    drop(suppression);
     if result.is_err() {
-        eprintln!("Secro: content process failed");
+        crate::write_stderr(format_args!("Secro: content process failed"));
         std::process::exit(1);
     }
 }
@@ -125,9 +136,11 @@ pub unsafe extern "C" fn servo_setup_logging(servo: *mut Servo) {
         return;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `servo` documented above.
-    let servo = unsafe { &*servo };
+    crate::catch_unwind_or((), || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `servo` documented above.
+        let servo = unsafe { &*servo };
 
-    servo.setup_logging();
+        servo.setup_logging();
+    });
 }

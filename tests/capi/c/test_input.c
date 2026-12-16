@@ -211,12 +211,12 @@ int test_webview_input_events(void)
         goto cleanup;
     }
 
-    ServoWebViewDelegate delegate = {
-        &state,
-        on_load_status_changed,
-        on_new_frame_ready,
-        on_input_event_handled,
-    };
+    ServoWebViewDelegate delegate;
+    memset(&delegate, 0, sizeof(delegate));
+    delegate.user_data = &state;
+    delegate.notify_load_status_changed = on_load_status_changed;
+    delegate.notify_new_frame_ready = on_new_frame_ready;
+    delegate.notify_input_event_handled = on_input_event_handled;
     servo_webview_builder_set_delegate(webview_builder, delegate);
 
     const char* url = "data:text/html,<html><body><input autofocus></body></html>";

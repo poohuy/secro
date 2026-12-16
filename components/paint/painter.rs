@@ -1573,6 +1573,29 @@ impl Painter {
             .unwrap_or_default()
     }
 
+    pub(crate) fn take_pending_screenshot_callbacks(&self) -> Vec<Box<dyn FnOnce()>> {
+        self.screenshot_taker.take_pending_callbacks()
+    }
+
+    pub(crate) fn take_pending_screenshot_callbacks_for_webview(
+        &self,
+        webview_id: WebViewId,
+    ) -> Vec<Box<dyn FnOnce()>> {
+        self.screenshot_taker
+            .take_pending_callbacks_for_webview(webview_id)
+    }
+
+    pub(crate) fn take_completed_screenshot_callbacks(
+        &self,
+    ) -> Vec<(WebViewId, Box<dyn FnOnce()>)> {
+        self.screenshot_taker.take_completed_callbacks()
+    }
+
+    pub(crate) fn screenshot_request_is_waiting_on_frame(&self, webview_id: WebViewId) -> bool {
+        self.screenshot_taker
+            .has_request_waiting_on_frame(webview_id)
+    }
+
     pub(crate) fn request_screenshot(
         &self,
         webview_id: WebViewId,

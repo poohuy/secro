@@ -245,8 +245,11 @@ impl DeviceAPI for HeadlessDevice {
             .destroy_layer(context_id, layer_id)
     }
 
-    fn begin_animation_frame(&mut self, layers: &[(ContextId, LayerId)]) -> Option<Frame> {
-        let sub_images = self.layer_manager().ok()?.begin_frame(layers).ok()?;
+    fn begin_animation_frame(
+        &mut self,
+        layers: &[(ContextId, LayerId)],
+    ) -> Result<Option<Frame>, Error> {
+        let sub_images = self.layer_manager()?.begin_frame(layers)?;
         let mut data = self.data.lock().unwrap();
         let mut frame = data.get_frame(
             data.sessions.iter().find(|s| s.id == self.id).unwrap(),
@@ -286,12 +289,13 @@ impl DeviceAPI for HeadlessDevice {
                 .push(FrameUpdateEvent::UpdateFloorTransform(data.floor_transform));
             data.needs_floor_update = false;
         }
-        Some(frame)
+        Ok(Some(frame))
     }
 
-    fn end_animation_frame(&mut self, layers: &[(ContextId, LayerId)]) {
-        let _ = self.layer_manager().unwrap().end_frame(layers);
+    fn end_animation_frame(&mut self, layers: &[(ContextId, LayerId)]) -> Result<(), Error> {
+        let result = self.layer_manager()?.end_frame(layers);
         thread::sleep(std::time::Duration::from_millis(20));
+        result
     }
 
     fn initial_inputs(&self) -> Vec<InputSource> {

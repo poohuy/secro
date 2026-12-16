@@ -56,7 +56,7 @@ pub struct Opts {
     ///
     /// Enabled by default on all platforms except iOS. Requires `multiprocess`; startup fails
     /// closed if `multiprocess` is disabled or if the platform/kernel has no working sandbox
-    /// backend (macOS, Linux 6.2+/Landlock ABI v3+, and Android are supported; Windows and
+    /// backend (macOS, Linux 6.7+/Landlock ABI v4+, and GrapheneOS/Android 16+ are supported; Windows and
     /// FreeBSD currently fail closed). Set both `sandbox` and `multiprocess` to `false` only when
     /// the embedder provides another isolation boundary.
     pub sandbox: bool,
@@ -217,8 +217,8 @@ impl DiagnosticsLogging {
         #[cfg(debug_assertions)]
         {
             let mut config: DiagnosticsLogging = Default::default();
-            if let Ok(diagnostics_var) = std::env::var("SERVO_DIAGNOSTICS") &&
-                let Err(error) = config.extend_from_string(&diagnostics_var)
+            if let Ok(diagnostics_var) = std::env::var("SERVO_DIAGNOSTICS")
+                && let Err(error) = config.extend_from_string(&diagnostics_var)
             {
                 eprintln!("Could not parse debug logging option: {error}");
             };

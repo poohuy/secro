@@ -46,5 +46,8 @@ surfman = { workspace = true, features = ["sm-x11"] }
 tracing = { workspace = true, optional = true }
 webrender_api = { workspace = true }
 
+[dev-dependencies]
+surfman = { workspace = true, features = ["sm-x11", "sm-failpoints"] }
+
 [lints]
 workspace = true

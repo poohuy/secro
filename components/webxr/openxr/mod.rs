@@ -428,12 +428,18 @@ struct OpenXrLayerManager {
 }
 
 struct OpenXrLayer {
+    context_id: ContextId,
     swapchain: Swapchain<Backend>,
     depth_stencil_texture: Option<gl::NativeTexture>,
     size: Size2D<i32, Viewport>,
     images: Vec<<Backend as Graphics>::SwapchainImage>,
     surface_textures: Vec<Option<SurfaceTexture>>,
+    /// True only after `wait_image` succeeded and until `release_image` succeeds.
     waited: bool,
+    /// Set when the swapchain cannot be used again (for example, `wait_image`
+    /// failed after a successful `acquire_image`); the session must quit and
+    /// the layer must not attempt another frame or `release_image`.
+    failed: bool,
 }
 
 impl OpenXrLayerManager {
@@ -459,10 +465,239 @@ impl OpenXrLayerManager {
             passthrough_layer,
         }
     }
+
+    fn release_layer_image(
+        contexts: &mut dyn GLContexts<SurfmanGL>,
+        openxr_layer: &mut OpenXrLayer,
+    ) -> Result<(), Error> {
+        let mut first_error = None;
+        if let Some(gl) = contexts.bindings(openxr_layer.context_id) {
+            // Submit pending GL writes to the shared image before releasing
+            // its keyed mutex to the OpenXR runtime.
+            unsafe {
+                gl.flush();
+            }
+        } else {
+            error!("Missing GL bindings for OpenXR layer context");
+            first_error = Some(Error::NoMatchingDevice);
+        }
+
+        if let Some(device) = contexts.device(openxr_layer.context_id) {
+            // Keyed mutexes must be released before handing the images back
+            // to the OpenXR runtime, otherwise the compositor cannot acquire
+            // them to display the next frame. Keep going after an error so all
+            // cached images are attempted and release_image is still called.
+            for surface_texture in openxr_layer.surface_textures.iter_mut().flatten() {
+                if let Err(error) = device.release_surface_texture_keyed_mutex(surface_texture) {
+                    error!("Failed to release SurfaceTexture keyed mutex: {error:?}");
+                    if first_error.is_none() {
+                        first_error = Some(Error::BackendSpecific(format!(
+                            "SurfaceTexture keyed mutex release {error:?}"
+                        )));
+                    }
+                }
+            }
+        } else {
+            error!("Missing Surfman device for OpenXR layer context");
+            if first_error.is_none() {
+                first_error = Some(Error::NoMatchingDevice);
+            }
+        }
+
+        // Only release an image that was successfully waited. `openxr`'s
+        // Swapchain asserts on release_image unless wait_image succeeded, and
+        // keeps its internal waited flag set if release_image fails. Mirror
+        // that state so destroy_layer can retry safely.
+        if openxr_layer.waited {
+            match openxr_layer.swapchain.release_image() {
+                Ok(()) => openxr_layer.waited = false,
+                Err(error) => {
+                    error!("Failed to release OpenXR swapchain image: {:?}", error);
+                    if first_error.is_none() {
+                        first_error = Some(Error::BackendSpecific(format!(
+                            "Session::release_image {:?}",
+                            error
+                        )));
+                    }
+                },
+            }
+        }
+
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn end_empty_frame(
+        frame_stream: &mut FrameStream<Backend>,
+        data: &SharedData,
+    ) -> Result<(), Error> {
+        let frame_state = data.frame_state.as_ref().ok_or_else(|| {
+            Error::BackendSpecific("Cannot finalize OpenXR frame without frame state".into())
+        })?;
+        let empty_layers: [&CompositionLayerBase<Backend>; 0] = [];
+        if data.secondary.is_some() && data.secondary_active {
+            frame_stream
+                .end_secondary(
+                    frame_state.predicted_display_time,
+                    data.primary_blend_mode,
+                    &empty_layers,
+                    SecondaryEndInfo {
+                        ty: ViewConfigurationType::SECONDARY_MONO_FIRST_PERSON_OBSERVER_MSFT,
+                        environment_blend_mode: data
+                            .secondary_blend_mode
+                            .unwrap_or(data.primary_blend_mode),
+                        layers: &empty_layers,
+                    },
+                )
+                .map_err(|e| {
+                    Error::BackendSpecific(format!(
+                        "FrameStream::end_secondary (empty frame) {:?}",
+                        e
+                    ))
+                })
+        } else {
+            frame_stream
+                .end(
+                    frame_state.predicted_display_time,
+                    data.primary_blend_mode,
+                    &empty_layers,
+                )
+                .map_err(|e| {
+                    Error::BackendSpecific(format!("FrameStream::end (empty frame) {:?}", e))
+                })
+        }
+    }
+
+    fn rollback_waited_layers(
+        contexts: &mut dyn GLContexts<SurfmanGL>,
+        openxr_layers: &mut HashMap<LayerId, OpenXrLayer>,
+    ) -> Result<(), Error> {
+        let mut first_error = None;
+        for openxr_layer in openxr_layers.values_mut() {
+            if !openxr_layer.waited {
+                continue;
+            }
+            if let Err(error) = Self::release_layer_image(contexts, openxr_layer) &&
+                first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn begin_layer(
+        contexts: &mut dyn GLContexts<SurfmanGL>,
+        data: &SharedData,
+        openxr_layer: &mut OpenXrLayer,
+        clearer: &mut GlClearer,
+        context_id: ContextId,
+        layer_id: LayerId,
+    ) -> Result<SubImages, Error> {
+        if context_id != openxr_layer.context_id {
+            return Err(Error::BackendSpecific(format!(
+                "OpenXR layer context mismatch: requested {context_id:?}, layer uses {:?}",
+                openxr_layer.context_id
+            )));
+        }
+        if openxr_layer.failed {
+            return Err(Error::BackendSpecific(
+                "OpenXR layer swapchain is unusable after an earlier frame error".into(),
+            ));
+        }
+        if openxr_layer.waited {
+            return Err(Error::BackendSpecific(
+                "OpenXR swapchain image already acquired".into(),
+            ));
+        }
+        let layer_context_id = openxr_layer.context_id;
+        let device = contexts
+            .device(layer_context_id)
+            .ok_or(Error::NoMatchingDevice)?;
+        let context = contexts
+            .context(layer_context_id)
+            .ok_or(Error::NoMatchingDevice)?;
+
+        let image = openxr_layer.swapchain.acquire_image().map_err(|e| {
+            Error::BackendSpecific(format!("Swapchain::acquire_image {:?}", e))
+        })?;
+        if let Err(error) = openxr_layer
+            .swapchain
+            .wait_image(openxr::Duration::INFINITE)
+        {
+            // `openxr` only marks the image as waited after wait_image
+            // succeeds, so release_image would assert. The acquired image
+            // cannot be released safely; poison the swapchain and let the
+            // session quit/tear it down without releasing or reusing it.
+            openxr_layer.failed = true;
+            error!("OpenXR wait_image failed; marking swapchain unusable: {:?}", error);
+            return Err(Error::BackendSpecific(format!(
+                "Swapchain::wait_image {:?}",
+                error
+            )));
+        }
+        openxr_layer.waited = true;
+
+        let image_index = image as usize;
+        let color_surface_texture = openxr_layer
+            .get_surface_texture(&device, context, image_index)
+            .map_err(|e| {
+                Error::BackendSpecific(format!("Layer::get_surface_texture {:?}", e))
+            })?;
+        device
+            .acquire_surface_texture_keyed_mutex(color_surface_texture)
+            .map_err(|error| {
+                Error::BackendSpecific(format!(
+                    "Layer::acquire_surface_texture_keyed_mutex {error:?}"
+                ))
+            })?;
+        let color_texture = device.surface_texture_object(color_surface_texture);
+        let color_target = device.surface_gl_texture_target();
+        let depth_stencil_texture = openxr_layer.depth_stencil_texture;
+        let texture_array_index = None;
+        let origin = Point2D::new(0, 0);
+        let texture_size = openxr_layer.size;
+        let sub_image = Some(SubImage {
+            color_texture: color_texture.map(|t| t.0),
+            depth_stencil_texture: depth_stencil_texture.map(|t| t.0),
+            texture_array_index,
+            viewport: Rect::new(origin, texture_size),
+        });
+        let view_sub_images = data
+            .viewports()
+            .viewports
+            .iter()
+            .map(|&viewport| SubImage {
+                color_texture: color_texture.map(|t| t.0),
+                depth_stencil_texture: depth_stencil_texture.map(|t| t.0),
+                texture_array_index,
+                viewport,
+            })
+            .collect();
+        clearer.clear(
+            contexts,
+            layer_context_id,
+            layer_id,
+            color_texture,
+            color_target,
+            openxr_layer.depth_stencil_texture,
+        );
+        Ok(SubImages {
+            layer_id,
+            sub_image,
+            view_sub_images,
+        })
+    }
 }
 
 impl OpenXrLayer {
     fn new(
+        context_id: ContextId,
         swapchain: Swapchain<Backend>,
         depth_stencil_texture: Option<gl::NativeTexture>,
         size: Size2D<i32, Viewport>,
@@ -471,15 +706,18 @@ impl OpenXrLayer {
             .enumerate_images()
             .map_err(|e| Error::BackendSpecific(format!("Session::enumerate_images {:?}", e)))?;
         let waited = false;
+        let failed = false;
         let mut surface_textures = Vec::new();
         surface_textures.resize_with(images.len(), || None);
         Ok(OpenXrLayer {
+            context_id,
             swapchain,
             depth_stencil_texture,
             size,
             images,
             surface_textures,
             waited,
+            failed,
         })
     }
 
@@ -488,22 +726,21 @@ impl OpenXrLayer {
         device: &SurfmanDevice,
         context: &mut SurfmanContext,
         index: usize,
-    ) -> Result<&SurfaceTexture, SurfmanError> {
+    ) -> Result<&mut SurfaceTexture, SurfmanError> {
         let result = self
             .surface_textures
             .get_mut(index)
             .ok_or(SurfmanError::Failed)?;
-        if let Some(result) = result {
-            return Ok(result);
+        if result.is_none() {
+            let surface_texture = GraphicsProvider::surface_texture_from_swapchain_texture(
+                self.images[index],
+                device,
+                context,
+                &self.size.to_untyped(),
+            )?;
+            *result = Some(surface_texture);
         }
-        let surface_texture = GraphicsProvider::surface_texture_from_swapchain_texture(
-            self.images[index],
-            device,
-            context,
-            &self.size.to_untyped(),
-        )?;
-        *result = Some(surface_texture);
-        result.as_ref().ok_or(SurfmanError::Failed)
+        result.as_mut().ok_or(SurfmanError::Failed)
     }
 }
 
@@ -571,7 +808,8 @@ impl LayerManagerAPI<SurfmanGL> for OpenXrLayerManager {
         };
 
         let layer_id = LayerId::default();
-        let openxr_layer = OpenXrLayer::new(swapchain, depth_stencil_texture, texture_size)?;
+        let openxr_layer =
+            OpenXrLayer::new(context_id, swapchain, depth_stencil_texture, texture_size)?;
         self.layers.push((context_id, layer_id));
         self.openxr_layers.insert(layer_id, openxr_layer);
         Ok(layer_id)
@@ -583,25 +821,57 @@ impl LayerManagerAPI<SurfmanGL> for OpenXrLayerManager {
         context_id: ContextId,
         layer_id: LayerId,
     ) {
-        self.clearer.destroy_layer(contexts, context_id, layer_id);
-        self.layers.retain(|&ids| ids != (context_id, layer_id));
-        if let Some(mut layer) = self.openxr_layers.remove(&layer_id) {
-            if let Some(depth_stencil_texture) = layer.depth_stencil_texture {
-                let gl = contexts.bindings(context_id).unwrap();
-                unsafe { gl.delete_texture(depth_stencil_texture) };
+        self.layers.retain(|&(_, id)| id != layer_id);
+        let Some(mut layer) = self.openxr_layers.remove(&layer_id) else {
+            self.clearer.destroy_layer(contexts, context_id, layer_id);
+            return;
+        };
+        let layer_context_id = layer.context_id;
+        self.clearer
+            .destroy_layer(contexts, layer_context_id, layer_id);
+        if layer.waited {
+            if let Err(error) = Self::release_layer_image(contexts, &mut layer) {
+                error!(
+                    "Failed to release OpenXR layer image while destroying layer: {:?}",
+                    error
+                );
             }
-            let device = contexts
-                .device(context_id)
-                .expect("missing device for context");
-            let context = contexts.context(context_id).expect("missing GL context");
-            for surface_texture in std::mem::take(&mut layer.surface_textures)
-                .into_iter()
-                .flatten()
-            {
-                let mut surface = device
-                    .destroy_surface_texture(context, surface_texture)
-                    .unwrap();
-                device.destroy_surface(context, &mut surface).unwrap();
+        }
+
+        if let Some(depth_stencil_texture) = layer.depth_stencil_texture.take() {
+            if let Some(gl) = contexts.bindings(layer_context_id) {
+                unsafe { gl.delete_texture(depth_stencil_texture) };
+            } else {
+                warn!("Missing GL bindings while destroying OpenXR layer depth-stencil texture");
+            }
+        }
+
+        let surface_textures = std::mem::take(&mut layer.surface_textures);
+        let (Some(device), Some(context)) = (
+            contexts.device(layer_context_id),
+            contexts.context(layer_context_id),
+        ) else {
+            warn!(
+                "Missing Surfman device or context while destroying OpenXR layer; leaking its surface textures"
+            );
+            for surface_texture in surface_textures.into_iter().flatten() {
+                std::mem::forget(surface_texture);
+            }
+            return;
+        };
+
+        for surface_texture in surface_textures.into_iter().flatten() {
+            match device.destroy_surface_texture(context, surface_texture) {
+                Ok(mut surface) => {
+                    if let Err(error) = device.destroy_surface(context, &mut surface) {
+                        warn!("Failed to destroy OpenXR layer surface: {error:?}");
+                        std::mem::forget(surface);
+                    }
+                },
+                Err((error, surface_texture)) => {
+                    warn!("Failed to destroy OpenXR layer surface texture: {error:?}");
+                    std::mem::forget(surface_texture);
+                },
             }
         }
     }
@@ -612,20 +882,24 @@ impl LayerManagerAPI<SurfmanGL> for OpenXrLayerManager {
 
     fn end_frame(
         &mut self,
-        _contexts: &mut dyn GLContexts<SurfmanGL>,
+        contexts: &mut dyn GLContexts<SurfmanGL>,
         layers: &[(ContextId, LayerId)],
     ) -> Result<(), Error> {
         let guard = self.shared_data.lock().unwrap();
         let data = guard.as_ref().unwrap();
 
         // At this point the frame contents have been rendered, so we can release access to the texture
-        // in preparation for displaying it.
+        // in preparation for displaying it. Attempt to release every waited layer even if an
+        // earlier flush/mutex release fails, and always finish the OpenXR frame below.
+        let mut first_error = None;
         for openxr_layer in self.openxr_layers.values_mut() {
-            if openxr_layer.waited {
-                openxr_layer.swapchain.release_image().map_err(|e| {
-                    Error::BackendSpecific(format!("Session::release_image {:?}", e))
-                })?;
-                openxr_layer.waited = false;
+            if !openxr_layer.waited {
+                continue;
+            }
+            if let Err(error) = Self::release_layer_image(contexts, openxr_layer) &&
+                first_error.is_none()
+            {
+                first_error = Some(error);
             }
         }
 
@@ -698,7 +972,9 @@ impl LayerManagerAPI<SurfmanGL> for OpenXrLayerManager {
             }
         }
 
-        if let (Some(secondary), true) = (data.secondary.as_ref(), data.secondary_active) {
+        let frame_result = if let (Some(secondary), true) =
+            (data.secondary.as_ref(), data.secondary_active)
+        {
             let mut s_fov = secondary.view.fov;
             std::mem::swap(&mut s_fov.angle_up, &mut s_fov.angle_down);
             let secondary_views = layers
@@ -749,7 +1025,7 @@ impl LayerManagerAPI<SurfmanGL> for OpenXrLayerManager {
                 )
                 .map_err(|e| {
                     Error::BackendSpecific(format!("FrameStream::end_secondary {:?}", e))
-                })?;
+                })
         } else {
             self.frame_stream
                 .end(
@@ -757,9 +1033,19 @@ impl LayerManagerAPI<SurfmanGL> for OpenXrLayerManager {
                     data.primary_blend_mode,
                     &primary_layers[..],
                 )
-                .map_err(|e| Error::BackendSpecific(format!("FrameStream::end {:?}", e)))?;
+                .map_err(|e| Error::BackendSpecific(format!("FrameStream::end {:?}", e)))
+        };
+
+        if let Some(error) = first_error {
+            if let Err(frame_error) = frame_result {
+                error!(
+                    "Failed to finalize OpenXR frame after image release error: {:?}",
+                    frame_error
+                );
+            }
+            return Err(error);
         }
-        Ok(())
+        frame_result
     }
 
     fn begin_frame(
@@ -774,71 +1060,46 @@ impl LayerManagerAPI<SurfmanGL> for OpenXrLayerManager {
         self.frame_stream
             .begin()
             .map_err(|e| Error::BackendSpecific(format!("FrameStream::begin {:?}", e)))?;
-        layers
-            .iter()
-            .map(|&(context_id, layer_id)| {
-                let device = contexts.device(context_id).ok_or(Error::NoMatchingDevice)?;
-                let context = contexts
-                    .context(context_id)
-                    .ok_or(Error::NoMatchingDevice)?;
-                let openxr_layer = openxr_layers
-                    .get_mut(&layer_id)
-                    .ok_or(Error::NoMatchingDevice)?;
 
-                let image = openxr_layer.swapchain.acquire_image().map_err(|e| {
-                    Error::BackendSpecific(format!("Swapchain::acquire_image {:?}", e))
-                })?;
-                openxr_layer
-                    .swapchain
-                    .wait_image(openxr::Duration::INFINITE)
-                    .map_err(|e| {
-                        Error::BackendSpecific(format!("Swapchain::wait_image {:?}", e))
-                    })?;
-                openxr_layer.waited = true;
-
-                let color_surface_texture = openxr_layer
-                    .get_surface_texture(&device, context, image as usize)
-                    .map_err(|e| {
-                        Error::BackendSpecific(format!("Layer::get_surface_texture {:?}", e))
-                    })?;
-                let color_texture = device.surface_texture_object(color_surface_texture);
-                let color_target = device.surface_gl_texture_target();
-                let depth_stencil_texture = openxr_layer.depth_stencil_texture;
-                let texture_array_index = None;
-                let origin = Point2D::new(0, 0);
-                let texture_size = openxr_layer.size;
-                let sub_image = Some(SubImage {
-                    color_texture: color_texture.map(|t| t.0),
-                    depth_stencil_texture: depth_stencil_texture.map(|t| t.0),
-                    texture_array_index,
-                    viewport: Rect::new(origin, texture_size),
-                });
-                let view_sub_images = data
-                    .viewports()
-                    .viewports
-                    .iter()
-                    .map(|&viewport| SubImage {
-                        color_texture: color_texture.map(|t| t.0),
-                        depth_stencil_texture: depth_stencil_texture.map(|t| t.0),
-                        texture_array_index,
-                        viewport,
-                    })
-                    .collect();
-                clearer.clear(
+        let mut sub_images = Vec::with_capacity(layers.len());
+        for &(context_id, layer_id) in layers {
+            let layer_result = match openxr_layers.get_mut(&layer_id) {
+                Some(openxr_layer) => Self::begin_layer(
                     contexts,
+                    data,
+                    openxr_layer,
+                    clearer,
                     context_id,
                     layer_id,
-                    color_texture,
-                    color_target,
-                    openxr_layer.depth_stencil_texture,
-                );
-                Ok(SubImages {
-                    layer_id,
-                    sub_image,
-                    view_sub_images,
-                })
-            })
-            .collect()
+                ),
+                None => Err(Error::NoMatchingDevice),
+            };
+            match layer_result {
+                Ok(sub_image) => sub_images.push(sub_image),
+                Err(error) => {
+                    if let Err(rollback_error) =
+                        Self::rollback_waited_layers(contexts, openxr_layers)
+                    {
+                        error!(
+                            "Failed to roll back OpenXR frame images after begin_frame error: {:?}",
+                            rollback_error
+                        );
+                    }
+                    // frame_stream.begin() succeeded before layer setup failed.
+                    // Finalize the begun frame with an empty layer list so the
+                    // OpenXR frame loop is not left in a begun state before the
+                    // session quits.
+                    if let Err(end_error) = Self::end_empty_frame(&mut self.frame_stream, data) {
+                        error!(
+                            "Failed to finalize OpenXR frame after begin_frame error: {:?}",
+                            end_error
+                        );
+                    }
+                    return Err(error);
+                },
+            }
+        }
+        Ok(sub_images)
     }
 }
 
@@ -1095,7 +1356,31 @@ impl OpenXrDevice {
         })
     }
 
-    fn handle_openxr_events(&mut self) -> bool {
+    fn abort_waited_frame(&mut self) {
+        // xrWaitFrame succeeded but no composed frame was submitted. Run an
+        // empty xrBeginFrame/xrEndFrame pair so the OpenXR runtime does not
+        // observe an unfinished wait/begin sequence before the session quits.
+        match self.layer_manager.begin_frame(&[]) {
+            Ok(_) => {
+                if let Err(error) = self.layer_manager.end_frame(&[]) {
+                    error!("Failed to end aborted OpenXR frame: {:?}", error);
+                }
+            },
+            Err(error) => {
+                error!("Failed to begin aborted OpenXR frame: {:?}", error);
+            },
+        }
+    }
+
+    fn finish_session_cleanup(&mut self) {
+        self.events.callback(Event::SessionEnd);
+        // We clear this data to remove the outstanding reference to XrSpace,
+        // which keeps other OpenXR objects alive.
+        *self.shared_data.lock().unwrap() = None;
+        self.session_active.store(false, Ordering::Relaxed);
+    }
+
+    fn handle_openxr_events(&mut self) -> Result<bool, Error> {
         use openxr::Event::*;
         let mut stopped = false;
         loop {
@@ -1104,14 +1389,17 @@ impl OpenXrDevice {
                 Ok(event) => event,
                 Err(e) => {
                     error!("Error polling events: {:?}", e);
-                    return false;
+                    return Err(Error::BackendSpecific(format!(
+                        "Instance::poll_event {:?}",
+                        e
+                    )));
                 },
             };
             match event {
                 Some(SessionStateChanged(session_change)) => match session_change.state() {
                     openxr::SessionState::EXITING | openxr::SessionState::LOSS_PENDING => {
-                        self.events.callback(Event::SessionEnd);
-                        return false;
+                        self.finish_session_cleanup();
+                        return Ok(false);
                     },
                     openxr::SessionState::STOPPING => {
                         self.events
@@ -1142,8 +1430,8 @@ impl OpenXrDevice {
                     },
                 },
                 Some(InstanceLossPending(_)) => {
-                    self.events.callback(Event::SessionEnd);
-                    return false;
+                    self.finish_session_cleanup();
+                    return Ok(false);
                 },
                 Some(InteractionProfileChanged(_)) => {
                     let path = self.instance.string_to_path("/user/hand/right").unwrap();
@@ -1199,7 +1487,7 @@ impl OpenXrDevice {
                 },
             }
         }
-        true
+        Ok(true)
     }
 }
 
@@ -1261,17 +1549,20 @@ impl DeviceAPI for OpenXrDevice {
         self.layer_manager.destroy_layer(context_id, layer_id)
     }
 
-    fn begin_animation_frame(&mut self, layers: &[(ContextId, LayerId)]) -> Option<Frame> {
-        if !self.handle_openxr_events() {
+    fn begin_animation_frame(
+        &mut self,
+        layers: &[(ContextId, LayerId)],
+    ) -> Result<Option<Frame>, Error> {
+        if !self.handle_openxr_events()? {
             warn!("no frame, session isn't running");
             // Session is not running anymore.
-            return None;
+            return Ok(None);
         }
         if let Some(ref context_menu_future) = self.context_menu_future {
             match context_menu_future.poll() {
                 ContextMenuResult::ExitSession => {
                     self.quit();
-                    return None;
+                    return Ok(None);
                 },
                 ContextMenuResult::Dismissed => self.context_menu_future = None,
                 ContextMenuResult::Pending => (),
@@ -1283,7 +1574,10 @@ impl DeviceAPI for OpenXrDevice {
                 Ok(frame_state) => frame_state,
                 Err(e) => {
                     error!("Error waiting on frame: {:?}", e);
-                    return None;
+                    return Err(Error::BackendSpecific(format!(
+                        "FrameWaiter::wait_secondary {:?}",
+                        e
+                    )));
                 },
             };
 
@@ -1297,83 +1591,115 @@ impl DeviceAPI for OpenXrDevice {
                 Ok(frame_state) => (frame_state, None),
                 Err(e) => {
                     error!("Error waiting on frame: {:?}", e);
-                    return None;
+                    return Err(Error::BackendSpecific(format!(
+                        "FrameWaiter::wait {:?}",
+                        e
+                    )));
                 },
             }
         };
 
-        // We get the subimages before grabbing the lock,
-        // since otherwise we'll deadlock
-        let sub_images = self.layer_manager.begin_frame(layers).ok()?;
+        // Every fallible per-frame OpenXR query runs while shared frame state is
+        // updated, before acquiring swapchain images. Publish frame_state first so
+        // a failed query can still close the waited OpenXR frame with an empty
+        // begin/end pair below.
+        let prepared: Result<_, Error> = 'prepare: {
+            let mut guard = self.shared_data.lock().unwrap();
+            let data = guard.as_mut().unwrap();
+            data.frame_state = Some(frame_state);
+            // Publish the secondary activity from this wait before any fallible
+            // query so both normal and abort frame finalization use the current
+            // frame's view configuration, never the previous frame's flag.
+            if let Some(secondary_state) = secondary_state.as_ref() {
+                data.secondary_active = secondary_state.active;
+            }
 
-        let mut guard = self.shared_data.lock().unwrap();
-        let data = guard.as_mut().unwrap();
-
-        // XXXManishearth should we check frame_state.should_render?
-        let (_view_flags, mut views) = match self.session.locate_views(
-            ViewConfigurationType::PRIMARY_STEREO,
-            frame_state.predicted_display_time,
-            &data.space,
-        ) {
-            Ok(data) => data,
-            Err(e) => {
-                error!("Error locating views: {:?}", e);
-                return None;
-            },
-        };
-        if !self.supports_mutable_fov {
-            views.iter_mut().for_each(|v| {
-                std::mem::swap(&mut v.fov.angle_up, &mut v.fov.angle_down);
-            });
-        }
-        data.left.set_view(views[0], self.clip_planes);
-        data.right.set_view(views[1], self.clip_planes);
-        let pose = match self
-            .viewer_space
-            .locate(&data.space, frame_state.predicted_display_time)
-        {
-            Ok(pose) => pose,
-            Err(e) => {
-                error!("Error locating viewer space: {:?}", e);
-                return None;
-            },
-        };
-        let transform = transform(&pose.pose);
-
-        if let Some(secondary_state) = secondary_state.as_ref() {
-            data.secondary_active = secondary_state.active;
-        }
-        if let (Some(secondary), true) = (data.secondary.as_mut(), data.secondary_active) {
-            let view = match self.session.locate_views(
-                ViewConfigurationType::SECONDARY_MONO_FIRST_PERSON_OBSERVER_MSFT,
+            // XXXManishearth should we check frame_state.should_render?
+            let (_view_flags, mut views) = match self.session.locate_views(
+                ViewConfigurationType::PRIMARY_STEREO,
                 frame_state.predicted_display_time,
                 &data.space,
             ) {
-                Ok(v) => v.1[0],
+                Ok(data) => data,
                 Err(e) => {
                     error!("Error locating views: {:?}", e);
-                    return None;
+                    break 'prepare Err(Error::BackendSpecific(format!(
+                        "Session::locate_views {:?}",
+                        e
+                    )));
                 },
             };
-            secondary.set_view(view, self.clip_planes);
-        }
+            if !self.supports_mutable_fov {
+                views.iter_mut().for_each(|v| {
+                    std::mem::swap(&mut v.fov.angle_up, &mut v.fov.angle_down);
+                });
+            }
+            data.left.set_view(views[0], self.clip_planes);
+            data.right.set_view(views[1], self.clip_planes);
+            let pose = match self
+                .viewer_space
+                .locate(&data.space, frame_state.predicted_display_time)
+            {
+                Ok(pose) => pose,
+                Err(e) => {
+                    error!("Error locating viewer space: {:?}", e);
+                    break 'prepare Err(Error::BackendSpecific(format!("Space::locate {:?}", e)));
+                },
+            };
+            let transform = transform(&pose.pose);
 
-        let active_action_set = ActiveActionSet::new(&self.action_set);
+            if let (Some(secondary), true) = (data.secondary.as_mut(), data.secondary_active) {
+                let view = match self.session.locate_views(
+                    ViewConfigurationType::SECONDARY_MONO_FIRST_PERSON_OBSERVER_MSFT,
+                    frame_state.predicted_display_time,
+                    &data.space,
+                ) {
+                    Ok(v) => v.1[0],
+                    Err(e) => {
+                        error!("Error locating views: {:?}", e);
+                        break 'prepare Err(Error::BackendSpecific(format!(
+                            "Session::locate_views {:?}",
+                            e
+                        )));
+                    },
+                };
+                secondary.set_view(view, self.clip_planes);
+            }
 
-        if let Err(e) = self.session.sync_actions(&[active_action_set]) {
-            error!("Error syncing actions: {:?}", e);
-            return None;
-        }
+            let active_action_set = ActiveActionSet::new(&self.action_set);
 
-        let mut right = self
-            .right_hand
-            .frame(&self.session, &frame_state, &data.space, &transform);
-        let mut left = self
-            .left_hand
-            .frame(&self.session, &frame_state, &data.space, &transform);
+            if let Err(e) = self.session.sync_actions(&[active_action_set]) {
+                error!("Error syncing actions: {:?}", e);
+                break 'prepare Err(Error::BackendSpecific(format!(
+                    "Session::sync_actions {:?}",
+                    e
+                )));
+            }
 
-        data.frame_state = Some(frame_state);
-        let views = data.views();
+            let right = self
+                .right_hand
+                .frame(&self.session, &frame_state, &data.space, &transform);
+            let left = self
+                .left_hand
+                .frame(&self.session, &frame_state, &data.space, &transform);
+            let predicted_display_time = frame_state.predicted_display_time.as_nanos() as f64;
+            let views = data.views();
+            Ok((transform, views, right, left, predicted_display_time))
+        };
+        let (transform, views, mut right, mut left, predicted_display_time) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // xrWaitFrame succeeded above but frame_stream.begin was not called
+                // yet; close the waited frame with an empty begin/end pair before
+                // returning the error so the session can quit cleanly.
+                self.abort_waited_frame();
+                return Err(error);
+            },
+        };
+
+        // We get the subimages before grabbing the lock,
+        // since otherwise we'll deadlock
+        let sub_images = self.layer_manager.begin_frame(layers)?;
 
         if let Some(ref context_menu_provider) = self.context_menu_provider {
             if (left.menu_selected || right.menu_selected) && self.context_menu_future.is_none() {
@@ -1402,7 +1728,7 @@ impl DeviceAPI for OpenXrDevice {
             events: vec![],
             sub_images,
             hit_test_results: vec![],
-            predicted_display_time: frame_state.predicted_display_time.as_nanos() as f64,
+            predicted_display_time,
         };
 
         if let Some(right_select) = right.select {
@@ -1445,15 +1771,16 @@ impl DeviceAPI for OpenXrDevice {
             self.events
                 .callback(Event::InputChanged(InputId(0), frame.inputs[0].clone()))
         }
-        Some(frame)
+        Ok(Some(frame))
     }
 
-    fn end_animation_frame(&mut self, layers: &[(ContextId, LayerId)]) {
+    fn end_animation_frame(&mut self, layers: &[(ContextId, LayerId)]) -> Result<(), Error> {
         // We tell OpenXR to display the frame in the layer manager.
         // Due to threading issues we can't call D3D11 APIs on the openxr thread as the
         // WebGL thread might be using the device simultaneously, so this method delegates
-        // everything to the layer manager.
-        let _ = self.layer_manager.end_frame(layers);
+        // everything to the layer manager. Errors are propagated so the session can quit
+        // cleanly instead of silently exiting on the next frame.
+        self.layer_manager.end_frame(layers)
     }
 
     fn initial_inputs(&self) -> Vec<InputSource> {
@@ -1468,34 +1795,36 @@ impl DeviceAPI for OpenXrDevice {
     }
 
     fn quit(&mut self) {
-        self.session.request_exit().unwrap();
-        loop {
-            let mut buffer = openxr::EventDataBuffer::new();
-            let event = match self.instance.poll_event(&mut buffer) {
-                Ok(e) => e,
-                Err(e) => {
-                    error!("Error polling for event while quitting: {:?}", e);
-                    break;
-                },
-            };
-            if let Some(openxr::Event::SessionStateChanged(session_change)) = event {
-                match session_change.state() {
-                    openxr::SessionState::EXITING => break,
-                    openxr::SessionState::STOPPING => {
-                        if let Err(e) = self.session.end() {
-                            error!("Session failed to end while STOPPING: {:?}", e);
-                        }
-                    },
-                    _ => (),
-                }
-            }
-            thread::sleep(Duration::from_millis(30));
+        if self.shared_data.lock().unwrap().is_none() {
+            return;
         }
-        self.events.callback(Event::SessionEnd);
-        // We clear this data to remove the outstanding reference to XrSpace,
-        // which keeps other OpenXR objects alive.
-        *self.shared_data.lock().unwrap() = None;
-        self.session_active.store(false, Ordering::Relaxed);
+        if let Err(e) = self.session.request_exit() {
+            error!("Failed to request OpenXR session exit: {:?}", e);
+        } else {
+            loop {
+                let mut buffer = openxr::EventDataBuffer::new();
+                let event = match self.instance.poll_event(&mut buffer) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        error!("Error polling for event while quitting: {:?}", e);
+                        break;
+                    },
+                };
+                if let Some(openxr::Event::SessionStateChanged(session_change)) = event {
+                    match session_change.state() {
+                        openxr::SessionState::EXITING => break,
+                        openxr::SessionState::STOPPING => {
+                            if let Err(e) = self.session.end() {
+                                error!("Session failed to end while STOPPING: {:?}", e);
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+        }
+        self.finish_session_cleanup();
     }
 
     fn set_quitter(&mut self, _: Quitter) {

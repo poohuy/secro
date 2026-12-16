@@ -7,3 +7,7 @@ The goal is to allow Servo to be consumed by embedders in other languages and ev
 ### Testing
 The tests for the C API exposed by this crate live in the `servo-capi-tests` crate that lives in `tests/capi`.
 Refer to that crate's README.md for the rationale and how to run the tests.
+
+The normative embedding contract (ownership, threading, callbacks, error
+conventions, ABI and parity matrix, plus the complete exported function
+inventory) is in [`docs/EMBEDDER-CONTRACT.md`](../../docs/EMBEDDER-CONTRACT.md).

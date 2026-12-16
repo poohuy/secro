@@ -66,8 +66,11 @@ impl DeviceAPI for InlineDevice {
         Viewports { viewports: vec![] }
     }
 
-    fn begin_animation_frame(&mut self, _layers: &[(ContextId, LayerId)]) -> Option<Frame> {
-        Some(Frame {
+    fn begin_animation_frame(
+        &mut self,
+        _layers: &[(ContextId, LayerId)],
+    ) -> Result<Option<Frame>, Error> {
+        Ok(Some(Frame {
             pose: Some(ViewerPose {
                 transform: RigidTransform3D::identity(),
                 views: Views::Inline,
@@ -77,10 +80,10 @@ impl DeviceAPI for InlineDevice {
             sub_images: vec![],
             hit_test_results: vec![],
             predicted_display_time: 0.0,
-        })
+        }))
     }
 
-    fn end_animation_frame(&mut self, _layers: &[(ContextId, LayerId)]) {
+    fn end_animation_frame(&mut self, _layers: &[(ContextId, LayerId)]) -> Result<(), Error> {
         // Pace against an absolute 60 Hz deadline so callback duration and
         // wake jitter do not accumulate as drift.
         let interval = Duration::from_secs_f64(1.0 / 60.0);
@@ -96,6 +99,7 @@ impl DeviceAPI for InlineDevice {
         } else {
             next
         });
+        Ok(())
     }
 
     fn initial_inputs(&self) -> Vec<InputSource> {

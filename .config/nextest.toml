@@ -1,0 +1,22 @@
+# Secro test runner configuration.
+#
+# Servo options are process-global and only one Servo instance may be built
+# per process. `cargo nextest run` executes every test in its own process by
+# default, which provides the required process-per-test isolation for local
+# runs of the integration tests in `components/servo/tests` and `tests/unit/*`.
+# CI runs `cargo test` instead: the C API suites are split into one test binary
+# per file and `components/servo/tests/multiprocess.rs` uses a custom
+# single-process harness.
+[profile.default]
+fail-fast = false
+slow-timeout = { period = "120s", terminate-after = 2 }
+leak-timeout = "100ms"
+failure-output = "final"
+
+[profile.ci]
+inherits = "default"
+fail-fast = true
+retries = 0
+
+[profile.ci.junit]
+path = "junit.xml"

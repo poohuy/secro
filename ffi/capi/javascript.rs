@@ -178,11 +178,11 @@ pub unsafe extern "C" fn servo_js_value_string(
     // SAFETY: The caller is assumed to uphold the safety requirements
     // for `value` documented above.
     let string = match unsafe { &*value } {
-        JSValue::String(string) |
-        JSValue::Element(string) |
-        JSValue::ShadowRoot(string) |
-        JSValue::Frame(string) |
-        JSValue::Window(string) => string,
+        JSValue::String(string)
+        | JSValue::Element(string)
+        | JSValue::ShadowRoot(string)
+        | JSValue::Frame(string)
+        | JSValue::Window(string) => string,
         _ => {
             // SAFETY: `length` was checked above.
             unsafe { length.write(0) };
@@ -280,7 +280,14 @@ pub type ServoJSValueObjectVisitor = unsafe extern "C" fn(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_js_value_object_visit(
     value: *const ServoJSValue,
-    visitor: Option<ServoJSValueObjectVisitor>,
+    visitor: Option<
+        unsafe extern "C" fn(
+            key: *const c_char,
+            key_length: usize,
+            value: *const ServoJSValue,
+            user_data: *mut c_void,
+        ),
+    >,
     user_data: *mut c_void,
 ) {
     if value.is_null() {
@@ -289,24 +296,27 @@ pub unsafe extern "C" fn servo_js_value_object_visit(
     let Some(visitor) = visitor else {
         return;
     };
+    let visitor: ServoJSValueObjectVisitor = visitor;
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `value` documented above.
-    if let JSValue::Object(entries) = unsafe { &*value } {
-        for (key, entry) in entries {
-            // SAFETY: The visitor is assumed to uphold the safety
-            // requirements documented above. Pointers remain valid for
-            // the duration of the callback.
-            unsafe {
-                visitor(
-                    key.as_ptr() as *const c_char,
-                    key.len(),
-                    entry as *const ServoJSValue,
-                    user_data,
-                );
+    crate::catch_unwind_or((), || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `value` documented above.
+        if let JSValue::Object(entries) = unsafe { &*value } {
+            for (key, entry) in entries {
+                // SAFETY: The visitor is assumed to uphold the safety
+                // requirements documented above. Pointers remain valid for
+                // the duration of the callback.
+                unsafe {
+                    visitor(
+                        key.as_ptr() as *const c_char,
+                        key.len(),
+                        entry as *const ServoJSValue,
+                        user_data,
+                    );
+                }
             }
         }
-    }
+    });
 }
 
 /// Gets the key of the entry at `index` of an object `value`. Entries are

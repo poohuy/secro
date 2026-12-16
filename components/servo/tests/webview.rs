@@ -1732,3 +1732,445 @@ fn test_favicon_fallback_to_favicon_ico() {
 
     server.close();
 }
+
+#[test]
+fn test_callbacks_capturing_last_webview_handle_do_not_reborrow() {
+    let servo_test = ServoTest::new();
+
+    // Cancelling a pending JS evaluation whose callback owns the last WebView
+    // handle must release the evaluator borrow before dropping the callback.
+    let view =
+        WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone()).build();
+    let captured = view.clone();
+    view.evaluate_javascript("1", move |_| {
+        let _ = &captured;
+    });
+    drop(view);
+    servo_test.servo().cancel_pending_async_callbacks();
+
+    // Cancelling a pending screenshot whose callback owns the last WebView
+    // handle must also drop the callback after releasing the paint borrow.
+    let view =
+        WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone()).build();
+    let captured = view.clone();
+    view.take_screenshot(None, move |_| {
+        let _ = &captured;
+    });
+    drop(view);
+    servo_test.servo().cancel_pending_async_callbacks();
+
+    // Completing a JS evaluation whose callback owns the last WebView handle
+    // must invoke the callback outside the evaluator borrow as well.
+    let view =
+        WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone()).build();
+    let completed = Rc::new(Cell::new(false));
+    let completed_callback = completed.clone();
+    let captured = view.clone();
+    view.evaluate_javascript("1", move |_| {
+        completed_callback.set(true);
+        let _ = &captured;
+    });
+    drop(view);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let completed_wait = completed.clone();
+    servo_test.spin(move || !completed_wait.get() && Instant::now() < deadline);
+    assert!(
+        completed.get(),
+        "completed JavaScript evaluation callback did not run"
+    );
+
+    // A screenshot callback consuming the last handle of another WebView that
+    // shares the same RenderingContext/Painter must also run outside the
+    // paint-related RefCell borrows.
+    let delegate = Rc::new(WebViewDelegateImpl::default());
+    let view_a = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate)
+        .build();
+    let view_b =
+        WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone()).build();
+    wait_for_webview_scene_to_be_up_to_date(&servo_test, &view_a);
+
+    let screenshot_called = Rc::new(Cell::new(false));
+    let screenshot_callback = screenshot_called.clone();
+    let captured_b = view_b.clone();
+    view_a.take_screenshot(None, move |result| {
+        assert!(result.is_ok());
+        screenshot_callback.set(true);
+        let _ = &captured_b;
+    });
+    drop(view_b);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let screenshot_wait = screenshot_called.clone();
+    servo_test.spin(move || !screenshot_wait.get() && Instant::now() < deadline);
+    assert!(screenshot_called.get(), "screenshot callback did not run");
+}
+
+#[derive(Default)]
+struct NoPaintDelegate {
+    paint_enabled: Cell<bool>,
+    new_frame_seen: Cell<bool>,
+    load_complete: Cell<bool>,
+}
+
+fn wait_for_new_frame(servo_test: &ServoTest, delegate: &NoPaintDelegate) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !delegate.new_frame_seen.get() {
+        assert!(
+            Instant::now() < deadline,
+            "WebView did not produce a new frame"
+        );
+        servo_test.servo().spin_event_loop();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+struct DropFlag(Rc<Cell<bool>>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.set(true);
+    }
+}
+
+impl WebViewDelegate for NoPaintDelegate {
+    fn notify_load_status_changed(&self, _webview: WebView, status: LoadStatus) {
+        if matches!(status, LoadStatus::Complete | LoadStatus::Stopped) {
+            self.load_complete.set(true);
+        }
+    }
+
+    fn notify_new_frame_ready(&self, webview: WebView) {
+        self.new_frame_seen.set(true);
+        if self.paint_enabled.get() {
+            webview.paint();
+        }
+    }
+}
+
+#[test]
+fn test_shared_rendering_context_screenshot_cancelled_on_webview_drop() {
+    let servo_test = ServoTest::new();
+    let delegate_a = Rc::new(NoPaintDelegate::default());
+    let delegate_b = Rc::new(NoPaintDelegate::default());
+    let view_a = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate_a.clone())
+        .build();
+    let view_b = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate_b.clone())
+        .build();
+
+    let load_deadline = Instant::now() + Duration::from_secs(10);
+    servo_test.spin(|| {
+        (!delegate_a.load_complete.get() || !delegate_b.load_complete.get())
+            && Instant::now() < load_deadline
+    });
+    assert!(
+        delegate_a.load_complete.get() && delegate_b.load_complete.get(),
+        "WebViews did not finish loading"
+    );
+
+    // Render once so display-list epochs are ready, waiting for the frame
+    // notification instead of sleeping for a fixed number of iterations.
+    delegate_a.paint_enabled.set(true);
+    delegate_a.new_frame_seen.set(false);
+    view_a.paint();
+    wait_for_new_frame(&servo_test, &delegate_a);
+    delegate_a.paint_enabled.set(false);
+
+    let screenshot_called = Rc::new(Cell::new(false));
+    let screenshot_callback_dropped = Rc::new(Cell::new(false));
+    let screenshot_callback = screenshot_called.clone();
+    let drop_flag = DropFlag(screenshot_callback_dropped.clone());
+    view_a.take_screenshot(None, move |_| {
+        let _drop_flag = drop_flag;
+        screenshot_callback.set(true);
+    });
+    let view_a_id = view_a.id();
+
+    // WebView B keeps a pending screenshot request alive on the same shared
+    // Painter while A is closed.
+    let b_called = Rc::new(Cell::new(false));
+    let b_callback = b_called.clone();
+    view_b.take_screenshot(None, move |result| {
+        assert!(result.is_ok());
+        b_callback.set(true);
+    });
+    let view_b_id = view_b.id();
+
+    // Readiness requests a repaint without painting (paint is disabled), which
+    // puts both requests in `WaitingOnFrame`. Check the request phase explicitly
+    // so stale frame notifications cannot make this test pass vacuously.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !servo_test
+        .servo()
+        .screenshot_request_is_waiting_on_frame(view_a_id)
+        || !servo_test
+            .servo()
+            .screenshot_request_is_waiting_on_frame(view_b_id)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "screenshot requests never reached WaitingOnFrame"
+        );
+        servo_test.servo().spin_event_loop();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!screenshot_called.get());
+    assert!(!screenshot_callback_dropped.get());
+    assert!(!b_called.get());
+
+    // WebView A is closed while WebView B keeps the shared Painter alive. Its
+    // callback must be dropped immediately, its request removed, and B's
+    // pending request must remain unaffected.
+    drop(view_a);
+    assert!(
+        !servo_test
+            .servo()
+            .screenshot_request_is_waiting_on_frame(view_a_id)
+    );
+    assert!(
+        screenshot_callback_dropped.get(),
+        "closing WebView A must drop its pending screenshot callback"
+    );
+    assert!(
+        servo_test
+            .servo()
+            .screenshot_request_is_waiting_on_frame(view_b_id)
+    );
+    assert!(!screenshot_called.get());
+
+    // Painting B completes B's screenshot; A's cancelled callback still must
+    // not run.
+    let paint_deadline = Instant::now() + Duration::from_secs(10);
+    while !b_called.get() {
+        assert!(
+            Instant::now() < paint_deadline,
+            "screenshot callback for WebView B never ran"
+        );
+        view_b.paint();
+        servo_test.servo().spin_event_loop();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!screenshot_called.get());
+}
+
+#[test]
+fn test_cancel_pending_async_callbacks_prevents_cookie_js_and_screenshot_delivery() {
+    let servo_test = ServoTest::new();
+    let delegate = Rc::new(NoPaintDelegate::default());
+    let view = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate.clone())
+        .build();
+    let load_deadline = Instant::now() + Duration::from_secs(10);
+    servo_test.spin(|| !delegate.load_complete.get() && Instant::now() < load_deadline);
+    assert!(
+        delegate.load_complete.get(),
+        "WebView did not finish loading"
+    );
+
+    delegate.paint_enabled.set(true);
+    delegate.new_frame_seen.set(false);
+    view.paint();
+    wait_for_new_frame(&servo_test, &delegate);
+    delegate.paint_enabled.set(false);
+
+    let screenshot_called = Rc::new(Cell::new(false));
+    let screenshot_dropped = Rc::new(Cell::new(false));
+    let screenshot_callback = screenshot_called.clone();
+    let screenshot_flag = DropFlag(screenshot_dropped.clone());
+    view.take_screenshot(None, move |_| {
+        let _screenshot_flag = screenshot_flag;
+        screenshot_callback.set(true);
+    });
+    let view_id = view.id();
+
+    let waiting_deadline = Instant::now() + Duration::from_secs(10);
+    while !servo_test
+        .servo()
+        .screenshot_request_is_waiting_on_frame(view_id)
+    {
+        assert!(
+            Instant::now() < waiting_deadline,
+            "screenshot request never reached WaitingOnFrame"
+        );
+        servo_test.servo().spin_event_loop();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!screenshot_called.get());
+    assert!(!screenshot_dropped.get());
+
+    // Register the cookie and JavaScript callbacks only after the screenshot
+    // request has reached WaitingOnFrame, then cancel before the next spin so
+    // none of the callbacks can complete before cancellation.
+    let cookie_called = Rc::new(Cell::new(false));
+    let cookie_dropped = Rc::new(Cell::new(false));
+    let cookie_callback = cookie_called.clone();
+    let cookie_flag = DropFlag(cookie_dropped.clone());
+    servo_test
+        .servo()
+        .site_data_manager()
+        .clear_cookies_with_result(move |_| {
+            let _cookie_flag = cookie_flag;
+            cookie_callback.set(true);
+        });
+
+    let session_called = Rc::new(Cell::new(false));
+    let session_dropped = Rc::new(Cell::new(false));
+    let session_callback = session_called.clone();
+    let session_flag = DropFlag(session_dropped.clone());
+    servo_test
+        .servo()
+        .site_data_manager()
+        .clear_session_cookies_with_result(move |_| {
+            let _session_flag = session_flag;
+            session_callback.set(true);
+        });
+
+    let js_called = Rc::new(Cell::new(false));
+    let js_dropped = Rc::new(Cell::new(false));
+    let js_callback = js_called.clone();
+    let js_flag = DropFlag(js_dropped.clone());
+    view.evaluate_javascript("1", move |_| {
+        let _js_flag = js_flag;
+        js_callback.set(true);
+    });
+
+    assert!(!cookie_called.get());
+    assert!(!session_called.get());
+    assert!(!js_called.get());
+    assert!(!screenshot_called.get());
+
+    servo_test.servo().cancel_pending_async_callbacks();
+    assert!(
+        !servo_test
+            .servo()
+            .screenshot_request_is_waiting_on_frame(view_id)
+    );
+    assert!(cookie_dropped.get(), "cookie callback was not cancelled");
+    assert!(
+        session_dropped.get(),
+        "session cookie callback was not cancelled"
+    );
+    assert!(js_dropped.get(), "JavaScript callback was not cancelled");
+    assert!(
+        screenshot_dropped.get(),
+        "screenshot callback was not cancelled"
+    );
+
+    // Control operations prove the event loop still delivers results; late
+    // responses for the cancelled operations must not invoke their callbacks.
+    let control_cookie = Rc::new(Cell::new(false));
+    let control_cookie_flag = control_cookie.clone();
+    servo_test
+        .servo()
+        .site_data_manager()
+        .clear_cookies_with_result(move |_| control_cookie_flag.set(true));
+    let control_js = Rc::new(Cell::new(false));
+    let control_js_flag = control_js.clone();
+    view.evaluate_javascript("2", move |result| {
+        assert!(result.is_ok());
+        control_js_flag.set(true);
+    });
+    let control_deadline = Instant::now() + Duration::from_secs(10);
+    while !control_cookie.get() || !control_js.get() {
+        assert!(
+            Instant::now() < control_deadline,
+            "control callbacks never ran after cancellation"
+        );
+        servo_test.servo().spin_event_loop();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    view.paint();
+    servo_test.servo().spin_event_loop();
+    assert!(!cookie_called.get(), "cancelled cookie callback ran");
+    assert!(
+        !session_called.get(),
+        "cancelled session cookie callback ran"
+    );
+    assert!(!js_called.get(), "cancelled JavaScript callback ran");
+    assert!(
+        !screenshot_called.get(),
+        "cancelled screenshot callback ran"
+    );
+}
+
+#[test]
+fn test_completed_screenshot_batch_skips_callback_for_destroyed_webview() {
+    let servo_test = ServoTest::new();
+    let delegate_a = Rc::new(NoPaintDelegate::default());
+    let delegate_b = Rc::new(NoPaintDelegate::default());
+    let view_a = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate_a.clone())
+        .build();
+    let view_b = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate_b.clone())
+        .build();
+    let view_b_id = view_b.id();
+
+    let load_deadline = Instant::now() + Duration::from_secs(10);
+    servo_test.spin(|| {
+        (!delegate_a.load_complete.get() || !delegate_b.load_complete.get())
+            && Instant::now() < load_deadline
+    });
+    assert!(
+        delegate_a.load_complete.get() && delegate_b.load_complete.get(),
+        "WebViews did not finish loading"
+    );
+
+    delegate_a.paint_enabled.set(true);
+    delegate_a.new_frame_seen.set(false);
+    view_a.paint();
+    wait_for_new_frame(&servo_test, &delegate_a);
+    delegate_a.paint_enabled.set(false);
+
+    let a_called = Rc::new(Cell::new(false));
+    let b_called = Rc::new(Cell::new(false));
+    let b_handle = Rc::new(RefCell::new(Some(view_b.clone())));
+    let a_callback_called = a_called.clone();
+    let captured_b = b_handle.clone();
+    view_a.take_screenshot(None, move |result| {
+        assert!(result.is_ok());
+        a_callback_called.set(true);
+        // Drop the last handle to WebView B while the completed screenshot
+        // batch is still being flushed.
+        drop(captured_b.borrow_mut().take());
+    });
+    let b_callback_called = b_called.clone();
+    view_b.take_screenshot(None, move |_| {
+        b_callback_called.set(true);
+    });
+    drop(view_b);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !servo_test
+        .servo()
+        .screenshot_request_is_waiting_on_frame(view_a.id())
+        || !servo_test
+            .servo()
+            .screenshot_request_is_waiting_on_frame(view_b_id)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "both screenshot requests must reach WaitingOnFrame"
+        );
+        servo_test.servo().spin_event_loop();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!a_called.get());
+    assert!(!b_called.get());
+
+    let paint_deadline = Instant::now() + Duration::from_secs(10);
+    while !a_called.get() {
+        assert!(
+            Instant::now() < paint_deadline,
+            "screenshot callback for WebView A never ran"
+        );
+        view_a.paint();
+        servo_test.servo().spin_event_loop();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !b_called.get(),
+        "completed screenshot callback must not run after its WebView was destroyed"
+    );
+}

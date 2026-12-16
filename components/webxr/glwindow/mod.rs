@@ -185,7 +185,10 @@ impl DeviceAPI for GlWindowDevice {
             .destroy_layer(context_id, layer_id)
     }
 
-    fn begin_animation_frame(&mut self, layers: &[(ContextId, LayerId)]) -> Option<Frame> {
+    fn begin_animation_frame(
+        &mut self,
+        layers: &[(ContextId, LayerId)],
+    ) -> Result<Option<Frame>, Error> {
         log::debug!("Begin animation frame for layers {:?}", layers);
         let translation = Vector3D::from_untyped(self.window.get_translation());
         let translation: RigidTransform3D<_, _, Native> =
@@ -193,8 +196,8 @@ impl DeviceAPI for GlWindowDevice {
         let rotation = Rotation3D::from_untyped(&self.window.get_rotation());
         let rotation = RigidTransform3D::from_rotation(rotation);
         let transform = translation.then(&rotation);
-        let sub_images = self.layer_manager().ok()?.begin_frame(layers).ok()?;
-        Some(Frame {
+        let sub_images = self.layer_manager()?.begin_frame(layers)?;
+        Ok(Some(Frame {
             pose: Some(ViewerPose {
                 transform,
                 views: self.views(transform),
@@ -204,15 +207,15 @@ impl DeviceAPI for GlWindowDevice {
             sub_images,
             hit_test_results: vec![],
             predicted_display_time: 0.0,
-        })
+        }))
     }
 
-    fn end_animation_frame(&mut self, layers: &[(ContextId, LayerId)]) {
+    fn end_animation_frame(&mut self, layers: &[(ContextId, LayerId)]) -> Result<(), Error> {
         log::debug!("End animation frame for layers {:?}", layers);
         self.device.make_context_current(&self.context).unwrap();
         debug_assert_eq!(unsafe { self.gl.get_error() }, gl::NO_ERROR);
 
-        let _ = self.layer_manager().unwrap().end_frame(layers);
+        let layer_result = self.layer_manager()?.end_frame(layers);
 
         let window_size = self.window_size();
         let viewport_size = self.viewport_size();
@@ -245,7 +248,7 @@ impl DeviceAPI for GlWindowDevice {
             };
             let surface = match swap_chain.take_surface() {
                 Some(surface) => surface,
-                None => return,
+                None => continue,
             };
             let texture_size = self.device.surface_info(&surface).size;
             let surface_texture = self
@@ -300,6 +303,7 @@ impl DeviceAPI for GlWindowDevice {
         }
 
         debug_assert_eq!(unsafe { self.gl.get_error() }, gl::NO_ERROR);
+        layer_result
     }
 
     fn initial_inputs(&self) -> Vec<InputSource> {

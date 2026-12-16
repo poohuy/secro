@@ -35,6 +35,7 @@ sm-angle-builtin = ["mozangle"]
 sm-angle-default = ["sm-angle"]
 sm-no-wgl = ["sm-angle-default"]
 sm-test = []
+sm-failpoints = []
 sm-wayland-default = []
 sm-x11 = ["x11-dl"]
 

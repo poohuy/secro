@@ -1020,6 +1020,9 @@ pub struct Constellation<STF, SWF> {
     /// A list of URLs that can access privileged internal APIs.
     pub(crate) privileged_urls: Vec<ServoUrl>,
     pub(crate) unprivileged_document_urls: Vec<ServoUrl>,
+    /// Custom URL schemes registered by the embedder that may be loaded as
+    /// browser-owned navigations.
+    registered_schemes: Vec<String>,
 
     /// The [`ImageCacheFactory`] to use for all `ScriptThread`s when we are running in
     /// single-process mode. In multi-process mode, each process will create its own
@@ -1095,6 +1098,9 @@ pub struct InitialConstellationState {
     /// A list of URLs that can access privileged internal APIs.
     pub privileged_urls: Vec<ServoUrl>,
     pub unprivileged_document_urls: Vec<ServoUrl>,
+    /// Custom URL schemes registered by the embedder that may be loaded as
+    /// browser-owned navigations.
+    pub registered_schemes: Vec<String>,
 
     /// The async runtime.
     pub async_runtime: Box<dyn AsyncRuntime>,
@@ -1266,6 +1272,7 @@ where
                     event_loop_join_handles: Default::default(),
                     privileged_urls: state.privileged_urls,
                     unprivileged_document_urls: state.unprivileged_document_urls,
+                    registered_schemes: state.registered_schemes,
                     image_cache_factory: Arc::new(ImageCacheFactoryImpl::new(
                         broken_image_icon_data,
                     )),
@@ -1526,14 +1533,22 @@ where
             target_snapshot_params,
             frame_name: name,
         };
-        if (matches!(
-            new_pipeline_info.load_data.url.scheme(),
-            "http" | "https" | "file" | "blob"
-        ) || self
-            .internal_page(&new_pipeline_info.load_data.url)
-            .is_some())
-            && new_pipeline_info.load_data.js_eval_result.is_none()
-        {
+        let scheme = new_pipeline_info.load_data.url.scheme();
+        // Browser-owned navigations are limited to an explicit set of standard
+        // and internal schemes, internal pages, or schemes explicitly
+        // registered by the embedder. `registered_schemes` excludes Servo's
+        // internal protocols, so adding a new internal protocol cannot
+        // accidentally make content navigation trust it.
+        let is_browser_owned_navigation =
+            matches!(scheme, "http" | "https" | "file" | "blob" | "data")
+                || self
+                    .registered_schemes
+                    .iter()
+                    .any(|registered| registered == scheme)
+                || self
+                    .internal_page(&new_pipeline_info.load_data.url)
+                    .is_some();
+        if is_browser_owned_navigation && new_pipeline_info.load_data.js_eval_result.is_none() {
             let load = &new_pipeline_info.load_data;
             let mut document = self.service_worker_document(
                 load,
@@ -2155,7 +2170,10 @@ where
             self.drop_sw_manager(&key);
             return;
         }
-        if self.shared_worker_manager_hosts.contains_key(&event_loop_id) {
+        if self
+            .shared_worker_manager_hosts
+            .contains_key(&event_loop_id)
+        {
             self.shared_worker_managers
                 .retain(|_, (id, _)| *id != event_loop_id);
             if let Some(host) = self.shared_worker_manager_hosts.remove(&event_loop_id) {
@@ -4881,13 +4899,11 @@ where
                     network_worker_token: Some(token),
                     network_document_token: None,
                     preloaded_resources: Default::default(),
-                    policy_container: Arc::new(
-                        net_traits::policy_container::PolicyContainer {
-                            permissions_policy:
-                                net_traits::policy_container::PermissionsPolicy::deny_all(),
-                            ..Default::default()
-                        },
-                    ),
+                    policy_container: Arc::new(net_traits::policy_container::PolicyContainer {
+                        permissions_policy:
+                            net_traits::policy_container::PermissionsPolicy::deny_all(),
+                        ..Default::default()
+                    }),
                     origin: net_traits::request::Origin::Origin(key.origin.clone()),
                     is_nested_browsing_context: context != view,
                     insecure_requests_policy:
@@ -6030,7 +6046,9 @@ where
             .private_resource_threads
             .browser
             .core_thread
-            .send(net_traits::CoreResourceMsg::ClearPrivateSession(Some(sender)))
+            .send(net_traits::CoreResourceMsg::ClearPrivateSession(Some(
+                sender,
+            )))
             .is_err()
         {
             return;
@@ -6149,9 +6167,11 @@ where
         if closed_private && !self.webviews.values().any(|view| view.is_private) {
             // 1 -> 0 private session transition: discard the private profile's
             // cookies, HSTS, caches, pools and pending client contexts.
-            let _ = self.private_resource_threads.browser.core_thread.send(
-                net_traits::CoreResourceMsg::ClearPrivateSession(None),
-            );
+            let _ = self
+                .private_resource_threads
+                .browser
+                .core_thread
+                .send(net_traits::CoreResourceMsg::ClearPrivateSession(None));
         }
 
         debug!("{webview_id}: Closed");

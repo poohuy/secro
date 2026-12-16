@@ -571,6 +571,9 @@ impl Drop for ContextMenu {
 }
 
 /// Represents a dialog triggered by clicking a `<select>` element.
+///
+/// Dropping a `SelectElement` without calling [`Self::submit`] or [`Self::dismiss`]
+/// cancels the prompt without changing the current selection.
 pub struct SelectElement {
     pub(crate) id: EmbedderControlId,
     pub(crate) position: DeviceIntRect,
@@ -592,24 +595,48 @@ impl SelectElement {
         self.position
     }
 
-    /// Consecutive `<option>` elements outside of an `<optgroup>` will be combined
-    /// into a single anonymous group without a label.
+    /// Returns the options grouped by `<optgroup>` for display.
+    ///
+    /// Options outside an `<optgroup>` are returned as [`SelectElementOptionOrOptgroup::Option`]
+    /// entries. Use [`SelectElementOption::id`][select_option_id] as the flat option
+    /// identifier accepted by [`Self::select`] and returned by [`Self::selected_options`];
+    /// flattening this array in order yields the same flat index space.
+    ///
+    /// [select_option_id]: embedder_traits::SelectElementOption::id
     pub fn options(&self) -> &[SelectElementOptionOrOptgroup] {
         &self.select_element_request.options
     }
 
+    fn option_count(&self) -> usize {
+        self.select_element_request
+            .options
+            .iter()
+            .map(|option| match option {
+                SelectElementOptionOrOptgroup::Option(_) => 1,
+                SelectElementOptionOrOptgroup::Optgroup { options, .. } => options.len(),
+            })
+            .sum()
+    }
+
     /// Set the options that are selected.
     ///
-    /// `selected_options` is a vector of indices into the array returned by [`Self::options`].
+    /// `selected_options` contains flat option identifiers as stored in
+    /// [`SelectElementOption::id`][select_option_id] (equivalent to flattening
+    /// [`Self::options`] in order). Out-of-range identifiers are ignored.
     ///
     /// If other options have previously been selected, this set of options
     /// will replace them.
+    ///
+    /// [select_option_id]: embedder_traits::SelectElementOption::id
     pub fn select(&mut self, selected_options: Vec<usize>) {
+        let option_count = self.option_count();
         self.select_element_request.selected_options = selected_options
+            .into_iter()
+            .filter(|index| *index < option_count)
+            .collect();
     }
 
-    /// Get the currently selected options, represented by indices into the array
-    /// returned by [`Self::options`].
+    /// Get the currently selected options as flat option identifiers (see [`Self::select`]).
     pub fn selected_options(&self) -> Vec<usize> {
         self.select_element_request.selected_options.clone()
     }
@@ -625,7 +652,17 @@ impl SelectElement {
         self.constellation_proxy
             .send(EmbedderToConstellationMessage::EmbedderControlResponse(
                 self.id,
-                EmbedderControlResponse::SelectElement(self.selected_options()),
+                EmbedderControlResponse::SelectElement(Some(self.selected_options())),
+            ));
+    }
+
+    /// Cancel the prompt without changing the current selection.
+    pub fn dismiss(mut self) {
+        self.response_sent = true;
+        self.constellation_proxy
+            .send(EmbedderToConstellationMessage::EmbedderControlResponse(
+                self.id,
+                EmbedderControlResponse::SelectElement(None),
             ));
     }
 }
@@ -636,13 +673,16 @@ impl Drop for SelectElement {
             self.constellation_proxy
                 .send(EmbedderToConstellationMessage::EmbedderControlResponse(
                     self.id,
-                    EmbedderControlResponse::SelectElement(self.selected_options()),
+                    EmbedderControlResponse::SelectElement(None),
                 ));
         }
     }
 }
 
 /// Represents a dialog triggered by clicking a `<input type=color>` element.
+///
+/// Dropping a `ColorPicker` without calling [`Self::submit`] or [`Self::dismiss`]
+/// cancels the prompt without changing the current value.
 pub struct ColorPicker {
     pub(crate) id: EmbedderControlId,
     pub(crate) current_color: Option<RgbColor>,
@@ -670,19 +710,33 @@ impl ColorPicker {
         self.current_color
     }
 
-    /// Set the selected color for this [`ColorPicker`]. Passing `None` behaves as if the default
-    /// color was selected.
+    /// Set the selected color for this [`ColorPicker`]. Passing `None` selects the default color
+    /// (`#000000`). Use [`Self::dismiss`] to cancel without changing the current value.
     pub fn select(&mut self, color: Option<RgbColor>) {
-        self.current_color = color;
+        self.current_color = Some(color.unwrap_or(RgbColor {
+            red: 0,
+            green: 0,
+            blue: 0,
+        }));
     }
 
-    /// Resolve the prompt with the options that have been selected by calling [`Self::select`] previously.
+    /// Resolve the prompt with the color that has been selected by calling [`Self::select`] previously.
     pub fn submit(mut self) {
         self.response_sent = true;
         self.constellation_proxy
             .send(EmbedderToConstellationMessage::EmbedderControlResponse(
                 self.id,
                 EmbedderControlResponse::ColorPicker(self.current_color),
+            ));
+    }
+
+    /// Cancel the prompt without changing the current value.
+    pub fn dismiss(mut self) {
+        self.response_sent = true;
+        self.constellation_proxy
+            .send(EmbedderToConstellationMessage::EmbedderControlResponse(
+                self.id,
+                EmbedderControlResponse::ColorPicker(None),
             ));
     }
 }
@@ -693,7 +747,7 @@ impl Drop for ColorPicker {
             self.constellation_proxy
                 .send(EmbedderToConstellationMessage::EmbedderControlResponse(
                     self.id,
-                    EmbedderControlResponse::ColorPicker(self.current_color),
+                    EmbedderControlResponse::ColorPicker(None),
                 ));
         }
     }
@@ -854,6 +908,8 @@ impl SimpleDialog {
     #[doc(hidden)]
     pub fn dismiss(self) {
         match self {
+            // An alert has only its acknowledge ("OK") action, so dismissing
+            // it sends the same acknowledgement as confirming.
             SimpleDialog::Alert(alert_dialog) => alert_dialog.confirm(),
             SimpleDialog::Confirm(confirm_dialog) => confirm_dialog.dismiss(),
             SimpleDialog::Prompt(prompt_dialog) => prompt_dialog.dismiss(),
@@ -1236,7 +1292,67 @@ impl WebViewDelegate for DefaultWebViewDelegate {}
 
 #[cfg(test)]
 mod test {
+    use servo_base::Epoch;
+    use servo_base::id::{
+        BrowsingContextId, EMBEDDER_PIPELINE_NAMESPACE_ID, Index, PipelineId, WebViewId,
+    };
+
     use super::*;
+
+    #[test]
+    fn dropping_embedder_controls_cancels_prompts() {
+        let webview_id = WebViewId::mock_for_testing(
+            BrowsingContextId::from_string("BrowsingContext(1,1)").unwrap(),
+        );
+        let id = EmbedderControlId {
+            webview_id,
+            pipeline_id: PipelineId {
+                namespace_id: EMBEDDER_PIPELINE_NAMESPACE_ID,
+                index: Index::new(1).unwrap(),
+            },
+            index: Epoch(0),
+        };
+        let (proxy, receiver) = ConstellationProxy::new();
+
+        drop(SelectElement {
+            id,
+            position: DeviceIntRect::zero(),
+            constellation_proxy: proxy.clone(),
+            select_element_request: SelectElementRequest {
+                options: vec![],
+                selected_options: vec![1],
+                allow_select_multiple: false,
+            },
+            response_sent: false,
+        });
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(EmbedderToConstellationMessage::EmbedderControlResponse(
+                control_id,
+                EmbedderControlResponse::SelectElement(None)
+            )) if control_id == id
+        ));
+
+        drop(ColorPicker {
+            id,
+            current_color: Some(RgbColor {
+                red: 1,
+                green: 2,
+                blue: 3,
+            }),
+            position: DeviceIntRect::zero(),
+            constellation_proxy: proxy,
+            response_sent: false,
+        });
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(EmbedderToConstellationMessage::EmbedderControlResponse(
+                control_id,
+                EmbedderControlResponse::ColorPicker(None)
+            )) if control_id == id
+        ));
+        assert!(receiver.try_recv().is_err());
+    }
 
     #[test]
     fn test_allow_deny_request() {

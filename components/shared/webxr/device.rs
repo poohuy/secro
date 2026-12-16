@@ -42,11 +42,14 @@ pub trait DeviceAPI: 'static {
 
     fn viewports(&self) -> Viewports;
 
-    /// Begin an animation frame.
-    fn begin_animation_frame(&mut self, layers: &[(ContextId, LayerId)]) -> Option<Frame>;
+    /// Begin an animation frame. Returns `Ok(None)` if the session is no longer running.
+    fn begin_animation_frame(
+        &mut self,
+        layers: &[(ContextId, LayerId)],
+    ) -> Result<Option<Frame>, Error>;
 
     /// End an animation frame, render the layer to the device, and block waiting for the next frame.
-    fn end_animation_frame(&mut self, layers: &[(ContextId, LayerId)]);
+    fn end_animation_frame(&mut self, layers: &[(ContextId, LayerId)]) -> Result<(), Error>;
 
     /// Inputs registered with the device on initialization. More may be added, which
     /// should be communicated through a yet-undecided event mechanism

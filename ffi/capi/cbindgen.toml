@@ -3,6 +3,8 @@ header = """/* This Source Code Form is subject to the terms of the Mozilla Publ
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */"""
 autogen_warning = """/* DO NOT MODIFY THIS MANUALLY! This file was generated using cbindgen. */"""
 language = "C"
+# Emit enums and helpers that compile cleanly as both C11/C17 and C++17.
+cpp_compat = true
 
 [parse]
 parse_deps = true
@@ -17,11 +19,17 @@ include = [
     "DiagnosticsLoggingOption",
     "LoadStatus",
     "ScreenshotCaptureError",
+    "ServoAccessibilityAction",
+    "ServoConsoleLogLevel",
     "ServoInputEventResult",
     "ServoJavaScriptEvaluationError",
     "ServoKeyModifier",
     "ServoKeyState",
+    "ServoMediaSessionAction",
     "ServoMouseButtonAction",
+    "ServoScrollKind",
+    "ServoTheme",
+    "ServoWakeLockType",
     "ServoWheelMode",
 ]
 

@@ -15,8 +15,11 @@ use crate::refresh_driver::ServoRefreshDriver;
 /// trait in the Rust API for more details.
 /// [servo::RenderingContext]: https://doc.servo.org/servo/trait.RenderingContext.html
 ///
-/// Handles to this object can be created using one of the
-/// [`servo_rendering_context_create_*`] functions.
+/// Handles to this object are returned by
+/// [`servo_rendering_context_create_software`],
+/// [`servo_rendering_context_create_software_with_refresh_driver`],
+/// [`servo_window_rendering_context_as_rendering_context`], and
+/// [`servo_window_rendering_context_create_offscreen`].
 ///
 /// # Thread safety
 /// The handle must be used only from the thread that created it.
@@ -37,16 +40,21 @@ pub extern "C" fn servo_rendering_context_create_software(
     width: u32,
     height: u32,
 ) -> *mut RenderingContext {
-    let size = dpi::PhysicalSize::new(width, height);
-    match SoftwareRenderingContext::new(size) {
-        Ok(context) => Box::into_raw(Box::new(RenderingContext {
-            inner: Rc::new(context),
-        })),
-        Err(error) => {
-            log::error!("Failed to create SoftwareRenderingContext: {error:?}");
-            std::ptr::null_mut()
-        },
-    }
+    crate::catch_unwind_or(std::ptr::null_mut(), || {
+        let size = dpi::PhysicalSize::new(width, height);
+        match SoftwareRenderingContext::new(size) {
+            Ok(context) => Box::into_raw(Box::new(RenderingContext {
+                inner: Rc::new(context),
+            })),
+            Err(error) => {
+                log::error!("Failed to create SoftwareRenderingContext: {error:?}");
+                crate::set_last_error_args(format_args!(
+                    "servo_rendering_context_create_software: {error:?}"
+                ));
+                std::ptr::null_mut()
+            },
+        }
+    })
 }
 
 /// Creates a new software rendering context for headless rendering, whose
@@ -72,23 +80,32 @@ pub unsafe extern "C" fn servo_rendering_context_create_software_with_refresh_dr
     refresh_driver: *mut ServoRefreshDriver,
 ) -> *mut RenderingContext {
     if refresh_driver.is_null() {
+        crate::set_last_error(
+            "servo_rendering_context_create_software_with_refresh_driver: null refresh driver",
+        );
         return std::ptr::null_mut();
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `refresh_driver` documented above.
-    let refresh_driver = unsafe { &*refresh_driver };
+    crate::catch_unwind_or(std::ptr::null_mut(), || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `refresh_driver` documented above.
+        let refresh_driver = unsafe { &*refresh_driver };
 
-    let size = dpi::PhysicalSize::new(width, height);
-    match SoftwareRenderingContext::new_with_refresh_driver(size, refresh_driver.inner.clone()) {
-        Ok(context) => Box::into_raw(Box::new(RenderingContext {
-            inner: Rc::new(context),
-        })),
-        Err(error) => {
-            log::error!("Failed to create SoftwareRenderingContext: {error:?}");
-            std::ptr::null_mut()
-        },
-    }
+        let size = dpi::PhysicalSize::new(width, height);
+        match SoftwareRenderingContext::new_with_refresh_driver(size, refresh_driver.inner.clone())
+        {
+            Ok(context) => Box::into_raw(Box::new(RenderingContext {
+                inner: Rc::new(context),
+            })),
+            Err(error) => {
+                log::error!("Failed to create SoftwareRenderingContext: {error:?}");
+                crate::set_last_error_args(format_args!(
+                    "servo_rendering_context_create_software_with_refresh_driver: {error:?}"
+                ));
+                std::ptr::null_mut()
+            },
+        }
+    })
 }
 
 /// Destroys `context` and frees its memory.
@@ -101,18 +118,24 @@ pub unsafe extern "C" fn servo_rendering_context_create_software_with_refresh_dr
 ///
 /// The caller must ensure that:
 ///
-/// - `context` was previously returned by one of the
-///   `servo_rendering_context_create_*` functions and has not yet been
+/// - `context` was previously returned by one of
+///   `servo_rendering_context_create_software`,
+///   `servo_rendering_context_create_software_with_refresh_driver`,
+///   `servo_window_rendering_context_as_rendering_context`, or
+///   `servo_window_rendering_context_create_offscreen`, and has not yet been
 ///   freed nor passed to another API that takes ownership of it.
+/// - The call is made from the thread that created `context`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_rendering_context_free(context: *mut RenderingContext) {
     if context.is_null() {
         return;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `context` documented above.
-    unsafe {
-        let _ = Box::from_raw(context);
-    }
+    crate::catch_unwind_or((), || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `context` documented above.
+        unsafe {
+            let _ = Box::from_raw(context);
+        }
+    });
 }

@@ -17,11 +17,33 @@ use webrender_api::units::{DeviceIntRect, DeviceRect};
 use crate::paint::RepaintReason;
 use crate::painter::Painter;
 
+pub(crate) type ScreenshotCallback =
+    Box<dyn FnOnce(Result<RgbaImage, ScreenshotCaptureError>) + 'static>;
+
 pub(crate) struct ScreenshotRequest {
     webview_id: WebViewId,
     rect: Option<DeviceRect>,
-    callback: Box<dyn FnOnce(Result<RgbaImage, ScreenshotCaptureError>) + 'static>,
+    callback: ScreenshotCallback,
     phase: ScreenshotRequestPhase,
+}
+
+struct CompletedScreenshot {
+    webview_id: WebViewId,
+    callback: ScreenshotCallback,
+    result: Result<RgbaImage, ScreenshotCaptureError>,
+}
+
+fn drop_callback_action(callback: ScreenshotCallback) -> Box<dyn FnOnce()> {
+    Box::new(move || {
+        drop(callback);
+    })
+}
+
+fn complete_callback_action(
+    callback: ScreenshotCallback,
+    result: Result<RgbaImage, ScreenshotCaptureError>,
+) -> Box<dyn FnOnce()> {
+    Box::new(move || callback(result))
 }
 
 /// Screenshots requests happen in three phases:
@@ -61,6 +83,10 @@ pub(crate) struct ScreenshotTaker {
     /// pages have finished loading all content and the rendering reflects the finished
     /// state. See [`ScreenshotRequestPhase`] for more information.
     requests: RefCell<Vec<ScreenshotRequest>>,
+    /// Completed screenshots whose callbacks must be invoked outside of any
+    /// `Paint`/`Painter`/`ScreenshotTaker` `RefCell` borrow, because the
+    /// callbacks may re-enter the engine or drop the last `WebView` handle.
+    completed: RefCell<Vec<CompletedScreenshot>>,
 }
 
 impl ScreenshotTaker {
@@ -68,7 +94,7 @@ impl ScreenshotTaker {
         &self,
         webview_id: WebViewId,
         rect: Option<DeviceRect>,
-        callback: Box<dyn FnOnce(Result<RgbaImage, ScreenshotCaptureError>) + 'static>,
+        callback: ScreenshotCallback,
     ) {
         self.requests.borrow_mut().push(ScreenshotRequest {
             webview_id,
@@ -76,6 +102,86 @@ impl ScreenshotTaker {
             callback,
             phase: ScreenshotRequestPhase::ConstellationRequest,
         });
+    }
+
+    /// Remove all pending and completed screenshot callbacks without invoking
+    /// them. The returned actions must be dropped by the caller after any
+    /// `Paint`/`Painter` borrow is released so dropping captured handles cannot
+    /// re-enter a borrowed `RefCell`.
+    pub(crate) fn take_pending_callbacks(&self) -> Vec<Box<dyn FnOnce()>> {
+        let requests = std::mem::take(&mut *self.requests.borrow_mut());
+        let completed = std::mem::take(&mut *self.completed.borrow_mut());
+        let mut callbacks = Vec::with_capacity(requests.len() + completed.len());
+        callbacks.extend(
+            requests
+                .into_iter()
+                .map(|request| drop_callback_action(request.callback)),
+        );
+        callbacks.extend(
+            completed
+                .into_iter()
+                .map(|screenshot| drop_callback_action(screenshot.callback)),
+        );
+        callbacks
+    }
+
+    /// Remove pending and completed screenshots for `webview_id` without
+    /// invoking their callbacks. The returned actions must be dropped after any
+    /// `Paint`/`Painter` borrow is released.
+    pub(crate) fn take_pending_callbacks_for_webview(
+        &self,
+        webview_id: WebViewId,
+    ) -> Vec<Box<dyn FnOnce()>> {
+        let mut callbacks = Vec::new();
+        {
+            let mut requests = self.requests.borrow_mut();
+            let mut kept_requests = Vec::with_capacity(requests.len());
+            for request in requests.drain(..) {
+                if request.webview_id == webview_id {
+                    callbacks.push(drop_callback_action(request.callback));
+                } else {
+                    kept_requests.push(request);
+                }
+            }
+            *requests = kept_requests;
+        }
+        {
+            let mut completed = self.completed.borrow_mut();
+            let mut kept_completed = Vec::with_capacity(completed.len());
+            for screenshot in completed.drain(..) {
+                if screenshot.webview_id == webview_id {
+                    callbacks.push(drop_callback_action(screenshot.callback));
+                } else {
+                    kept_completed.push(screenshot);
+                }
+            }
+            *completed = kept_completed;
+        }
+        callbacks
+    }
+
+    /// Take completed screenshot callbacks paired with their `WebViewId`. The
+    /// caller must run the returned actions after all `Paint`/`Painter` borrows
+    /// have been released and must skip callbacks whose `WebView` no longer
+    /// exists. Dropping an entry without invoking it cancels that callback.
+    pub(crate) fn take_completed_callbacks(&self) -> Vec<(WebViewId, Box<dyn FnOnce()>)> {
+        let completed = std::mem::take(&mut *self.completed.borrow_mut());
+        completed
+            .into_iter()
+            .map(|screenshot| {
+                (
+                    screenshot.webview_id,
+                    complete_callback_action(screenshot.callback, screenshot.result),
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn has_request_waiting_on_frame(&self, webview_id: WebViewId) -> bool {
+        self.requests.borrow().iter().any(|request| {
+            request.webview_id == webview_id
+                && matches!(request.phase, ScreenshotRequestPhase::WaitingOnFrame)
+        })
     }
 
     pub(crate) fn handle_screenshot_readiness_reply(
@@ -156,57 +262,64 @@ impl ScreenshotTaker {
             return;
         }
 
-        let mut requests = self.requests.borrow_mut();
+        let requests = std::mem::take(&mut *self.requests.borrow_mut());
         if requests.is_empty() {
             return;
         }
 
-        // TODO: This can eventually just be `extract_if`. We need to have ownership
-        // of the ScreenshotRequest in order to call the `FnOnce` callabck.
-        let screenshots = requests.drain(..);
-        *requests = screenshots
-            .filter_map(|screenshot_request| {
-                if !matches!(
-                    screenshot_request.phase,
-                    ScreenshotRequestPhase::WaitingOnFrame
-                ) {
-                    return Some(screenshot_request);
-                }
+        let mut pending_requests = Vec::with_capacity(requests.len());
+        let mut completed = Vec::new();
+        for screenshot_request in requests {
+            if !matches!(
+                screenshot_request.phase,
+                ScreenshotRequestPhase::WaitingOnFrame
+            ) {
+                pending_requests.push(screenshot_request);
+                continue;
+            }
 
-                let callback = screenshot_request.callback;
-                let Some(webview_renderer) =
-                    renderer.webview_renderer(screenshot_request.webview_id)
-                else {
-                    callback(Err(ScreenshotCaptureError::WebViewDoesNotExist));
-                    return None;
-                };
-
-                let viewport_rect = webview_renderer.rect.to_i32();
-                let viewport_size = viewport_rect.size();
-                let rect = screenshot_request.rect.map_or(viewport_rect, |rect| {
-                    // We need to convert to the bottom-left origin coordinate
-                    // system used by OpenGL
-                    // If dpi > 1, y can be computed to be -1 due to rounding issue, resulting in panic.
-                    // https://github.com/servo/servo/issues/39306#issuecomment-3342204869
-                    let x = rect.min.x as i32;
-                    let y = 0.max(
-                        (viewport_size.height as f32 - rect.min.y - rect.size().height) as i32,
-                    );
-                    let w = (rect.size().width as i32).min(viewport_size.width - x);
-                    let h = (rect.size().height as i32).min(viewport_size.height - y);
-
-                    DeviceIntRect::from_origin_and_size(Point2D::new(x, y), Size2D::new(w, h))
+            let webview_id = screenshot_request.webview_id;
+            let callback = screenshot_request.callback;
+            let Some(webview_renderer) = renderer.webview_renderer(webview_id) else {
+                completed.push(CompletedScreenshot {
+                    webview_id,
+                    callback,
+                    result: Err(ScreenshotCaptureError::WebViewDoesNotExist),
                 });
-                if let Err(error) = renderer.rendering_context.make_current() {
-                    error!("Failed to make the rendering context current: {error:?}");
-                }
-                let result = renderer
-                    .rendering_context
-                    .read_to_image(rect)
-                    .ok_or(ScreenshotCaptureError::CouldNotReadImage);
-                callback(result);
-                None
-            })
-            .collect();
+                continue;
+            };
+
+            let viewport_rect = webview_renderer.rect.to_i32();
+            let viewport_size = viewport_rect.size();
+            let rect = screenshot_request.rect.map_or(viewport_rect, |rect| {
+                // We need to convert to the bottom-left origin coordinate
+                // system used by OpenGL
+                // If dpi > 1, y can be computed to be -1 due to rounding issue, resulting in panic.
+                // https://github.com/servo/servo/issues/39306#issuecomment-3342204869
+                let x = rect.min.x as i32;
+                let y = 0.max(
+                    (viewport_size.height as f32 - rect.min.y - rect.size().height) as i32,
+                );
+                let w = (rect.size().width as i32).min(viewport_size.width - x);
+                let h = (rect.size().height as i32).min(viewport_size.height - y);
+
+                DeviceIntRect::from_origin_and_size(Point2D::new(x, y), Size2D::new(w, h))
+            });
+            if let Err(error) = renderer.rendering_context.make_current() {
+                error!("Failed to make the rendering context current: {error:?}");
+            }
+            let result = renderer
+                .rendering_context
+                .read_to_image(rect)
+                .ok_or(ScreenshotCaptureError::CouldNotReadImage);
+            completed.push(CompletedScreenshot {
+                webview_id,
+                callback,
+                result,
+            });
+        }
+
+        *self.requests.borrow_mut() = pending_requests;
+        self.completed.borrow_mut().extend(completed);
     }
 }

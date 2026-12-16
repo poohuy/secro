@@ -5,6 +5,7 @@ __pycache__/
 
 # Internal reports
 /PERFORMANCE-REGISTER*.md
+/QA-REPORT*.md
 /SECURITY-AUDIT.md
 
 # Internal agent roles

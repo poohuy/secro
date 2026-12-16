@@ -166,6 +166,19 @@ impl WebViewInner {
 impl Drop for WebViewInner {
     fn drop(&mut self) {
         self.cancel_document_permission();
+        // Take pending callbacks out while borrowing the evaluator/paint state,
+        // then drop them after the borrows are released: callbacks may capture
+        // the last handle to another WebView and enter this teardown path.
+        let pending_evaluations = self
+            .servo
+            .javascript_evaluator_mut()
+            .take_for_webview(self.id);
+        drop(pending_evaluations);
+        let pending_screenshots = self
+            .servo
+            .paint_mut()
+            .take_pending_screenshot_callbacks_for_webview(self.id);
+        drop(pending_screenshots);
         self.servo
             .constellation_proxy()
             .send(EmbedderToConstellationMessage::CloseWebView(self.id));
@@ -834,7 +847,10 @@ impl WebView {
 
     /// Paint the contents of this [`WebView`] into its [`RenderingContext`].
     pub fn paint(&self) {
-        self.servo().paint().render(self.id());
+        let servo = self.servo();
+        let id = self.id();
+        servo.paint().render(id);
+        servo.flush_completed_screenshot_callbacks();
     }
 
     /// Get the [`UserContentManager`] associated with this [`WebView`].
@@ -844,6 +860,9 @@ impl WebView {
 
     /// Evaluate the specified string of JavaScript code. Once execution is complete or an error
     /// occurs, Servo will call `callback`.
+    ///
+    /// If the last handle to this [`WebView`] is dropped before the evaluation completes,
+    /// the pending callback is dropped without being invoked.
     pub fn evaluate_javascript<T: ToString>(
         &self,
         script: T,
@@ -872,7 +891,8 @@ impl WebView {
     ///
     /// Once all these conditions are met and the rendering does not have any pending frames
     /// to render, the provided `callback` will be called with the results of the screenshot
-    /// operation.
+    /// operation. If the last handle to this [`WebView`] is dropped first, the pending callback
+    /// is dropped without being invoked.
     pub fn take_screenshot(
         &self,
         rect: Option<WebViewRect>,

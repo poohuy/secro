@@ -15,15 +15,21 @@ crate-type = ["cdylib"]
 
 [features]
 capi = [] # Needed by `cargo-c`.
+# Test-only JavaScript crash helpers (`ServoTestUtils`) used by the C crash
+# notification test. Not enabled in production builds.
+testbinding = ["servo/testbinding"]
 # TODO: Need to think about which features from servo can be
 # exposed here for conditional compilation of C API.
 
 [dependencies]
+cookie = { workspace = true }
 dpi = { workspace = true }
 euclid = { workspace = true }
 http = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
+raw-window-handle = { workspace = true }
+servo-base = { workspace = true }
 # TODO: We need 'baked-in-resources' as the `inventory` based `ResourceReader`
 # doesn't work when libservo is a cdylib.
 servo = { workspace = true, features = ["aws-lc-rs", "baked-in-resources", "bundled_freetype", "js_jit", "multiprocess"] }

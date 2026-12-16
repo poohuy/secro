@@ -326,6 +326,9 @@ impl ServoInner {
         if self.shutdown_state.get() == ShutdownState::FinishedShuttingDown {
             return false;
         }
+        if self.shutdown_state.get() == ShutdownState::ShuttingDown {
+            return self.spin_shutdown();
+        }
 
         {
             let paint = self.paint.borrow();
@@ -391,6 +394,7 @@ impl ServoInner {
         }
 
         self.paint.borrow_mut().perform_updates();
+        self.flush_completed_screenshot_callbacks();
         self.resend_accessibility_root_nodes_for_viewport_changes();
         self.send_new_frame_ready_messages();
         self.handle_delegate_errors();
@@ -464,10 +468,88 @@ impl ServoInner {
             .retain(|_webview_id, webview| webview.strong_count() > 0);
     }
 
+    /// Drain embedder channels during shutdown without invoking any embedder
+    /// callbacks. Pending callback state must already be cancelled because
+    /// handle-owned user data may have been freed before the last internal
+    /// `Servo` handle is dropped.
+    fn spin_shutdown(&self) -> bool {
+        // Paint still needs to answer synchronous shutdown messages (such as
+        // font/image key generation) to let the constellation finish, but its
+        // shutdown message handler never invokes embedder callbacks. Pending
+        // screenshot callbacks were already cancelled before entering shutdown.
+        {
+            let paint = self.paint.borrow();
+            let mut messages = self.paint_messages.take();
+            messages.clear();
+            while let Ok(message) = paint.receiver().try_recv() {
+                match message {
+                    Ok(message) => messages.push(message),
+                    Err(error) => {
+                        warn!("Router deserialization error: {error}. Ignoring this PaintMessage.")
+                    },
+                }
+            }
+            paint.handle_messages_drain(&mut messages);
+            *self.paint_messages.borrow_mut() = messages;
+        }
+        self.paint.borrow().perform_updates();
+        let completed_screenshots = self.paint.borrow().take_completed_screenshot_callbacks();
+        drop(completed_screenshots);
+
+        // Drop queued embedder and network messages without invoking embedder
+        // callbacks; only the constellation shutdown completion is needed.
+        while self.embedder_receiver.try_recv().is_ok() {}
+        while self.net_embedder_receiver.try_recv().is_ok() {}
+        while let Ok(message) = self.constellation_embedder_receiver.try_recv() {
+            if matches!(message, ConstellationToEmbedderMsg::ShutdownComplete) {
+                self.finish_shutting_down();
+                return false;
+            }
+        }
+
+        if self.constellation_proxy.disconnected() {
+            warn!(
+                "Constellation disconnected during shutdown; completing shutdown without callbacks"
+            );
+            self.finish_shutting_down();
+            return false;
+        }
+
+        true
+    }
+
     fn finish_shutting_down(&self) {
         debug!("Servo received message that Constellation shutdown is complete");
         self.shutdown_state.set(ShutdownState::FinishedShuttingDown);
         self.paint.borrow_mut().finish_shutting_down();
+    }
+
+    /// Invoke screenshot callbacks that were completed by a render without
+    /// holding the `Paint`/`Painter` borrow. Callbacks may re-enter the engine
+    /// or drop the last `WebView` handle. Because an earlier callback may
+    /// destroy another `WebView`, liveness is re-checked immediately before
+    /// each invocation; callbacks for destroyed WebViews are dropped without
+    /// being called.
+    fn flush_completed_screenshot_callbacks(&self) {
+        let callbacks = self
+            .paint
+            .borrow_mut()
+            .take_completed_screenshot_callbacks();
+        for (webview_id, callback) in callbacks {
+            if self.get_webview_handle(webview_id).is_none() {
+                continue;
+            }
+            callback();
+        }
+    }
+
+    /// Cancel all pending asynchronous embedder callbacks without invoking them.
+    fn cancel_pending_async_callbacks(&self) {
+        self.site_data_manager.cancel_pending_callbacks();
+        let pending_evaluations = self.javascript_evaluator.borrow_mut().take_pending();
+        drop(pending_evaluations);
+        let pending_screenshots = self.paint.borrow_mut().take_pending_screenshot_callbacks();
+        drop(pending_screenshots);
     }
 
     fn handle_net_embedder_message(&self, message: NetToEmbedderMsg) {
@@ -1009,9 +1091,13 @@ impl ServoInner {
                 }
             },
             ConstellationToEmbedderMsg::FinishJavaScriptEvaluation(evaluation_id, result) => {
-                self.javascript_evaluator
+                let callback = self
+                    .javascript_evaluator
                     .borrow_mut()
-                    .finish_evaluation(evaluation_id, result);
+                    .take_finished(evaluation_id);
+                if let Some(callback) = callback {
+                    callback(result);
+                }
             },
             ConstellationToEmbedderMsg::InputEventsHandled(webview_id, event_outcomes) => {
                 let webview = self.get_webview_handle(webview_id);
@@ -1096,6 +1182,7 @@ impl ServoInner {
 
 impl Drop for ServoInner {
     fn drop(&mut self) {
+        self.cancel_pending_async_callbacks();
         self.constellation_proxy
             .send(EmbedderToConstellationMessage::Exit);
         self.shutdown_state.set(ShutdownState::ShuttingDown);
@@ -1122,7 +1209,56 @@ type DevtoolsMessage = ();
 #[derive(Clone)]
 pub struct Servo(Rc<ServoInner>);
 
+static DEFAULT_PANIC_HOOK_INSTALLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Installs a process-wide panic hook that forwards panic messages to the
+/// logging pipeline so embedders (including C API embedders that cannot set a
+/// Rust panic hook) receive `WebViewDelegate::notify_crashed` events when
+/// logging is initialized (`Servo::setup_logging` or `servo_setup_logging`).
+/// For non-suppressed panics the previous hook is preserved and still invoked.
+/// Panics explicitly suppressed for contained decoder/media failures or caught
+/// C API panics are neither reported as content crashes nor forwarded to the
+/// previous hook.
+fn install_default_panic_hook() {
+    if DEFAULT_PANIC_HOOK_INSTALLED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if servo_base::panic_hook::should_panic_hook_suppress_termination() {
+            return;
+        }
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown panic payload");
+        let location = info
+            .location()
+            .map(|location| {
+                format!(
+                    "{}:{}:{}",
+                    location.file(),
+                    location.line(),
+                    location.column()
+                )
+            })
+            .unwrap_or_else(|| "unknown location".to_owned());
+        log::error!("Panic at {location}: {message}");
+        previous_hook(info);
+    }));
+}
+
 fn validate_options(opts: &Opts) -> Result<(), String> {
+    if let Some(probability) = opts.random_pipeline_closure_probability
+        && (!probability.is_finite() || !(0.0..=1.0).contains(&probability))
+    {
+        return Err(format!(
+            "random_pipeline_closure_probability must be finite and between 0.0 and 1.0 (got {probability})"
+        ));
+    }
     if opts.sandbox && !opts.multiprocess {
         return Err(
             "sandbox=true requires multiprocess=true; refusing to start without OS isolation \
@@ -1174,8 +1310,7 @@ fn warn_visible(message: &str) {
 impl Servo {
     #[servo_tracing::instrument(name = "Servo::new", skip(builder))]
     fn new(builder: ServoBuilder) -> Self {
-        Self::try_new(builder)
-            .unwrap_or_else(|error| panic!("Failed to build Servo: {error}"))
+        Self::try_new(builder).unwrap_or_else(|error| panic!("Failed to build Servo: {error}"))
     }
 
     fn try_new(builder: ServoBuilder) -> Result<Self, String> {
@@ -1190,6 +1325,7 @@ impl Servo {
             );
         }
         let opts = opts::get();
+        install_default_panic_hook();
 
         if opts.multiprocess && !opts.sandbox {
             warn_visible(
@@ -1409,6 +1545,25 @@ impl Servo {
         self.0.spin_event_loop();
     }
 
+    /// Test helper reporting whether a screenshot request for `webview_id` has
+    /// reached the final wait-for-frame phase.
+    #[doc(hidden)]
+    pub fn screenshot_request_is_waiting_on_frame(&self, webview_id: WebViewId) -> bool {
+        self.0
+            .paint
+            .borrow()
+            .screenshot_request_is_waiting_on_frame(webview_id)
+    }
+
+    /// Cancel pending asynchronous embedder callbacks without invoking them.
+    ///
+    /// The C API calls this from `servo_free` so callbacks registered with
+    /// raw callback pointers and `user_data` are not dispatched after the
+    /// embedder has freed the `Servo` handle.
+    pub fn cancel_pending_async_callbacks(&self) {
+        self.0.cancel_pending_async_callbacks();
+    }
+
     pub fn setup_logging(&self) {
         let constellation_chan = self.0.constellation_proxy.sender();
         let env = env_logger::Env::default();
@@ -1471,6 +1626,10 @@ impl Servo {
 
     pub(crate) fn paint_mut<'a>(&'a self) -> RefMut<'a, Paint> {
         self.0.paint.borrow_mut()
+    }
+
+    pub(crate) fn flush_completed_screenshot_callbacks(&self) {
+        self.0.flush_completed_screenshot_callbacks();
     }
 
     pub(crate) fn event_loop_waker(&self) -> &dyn EventLoopWaker {
@@ -1586,6 +1745,7 @@ fn create_constellation(
 
     let privileged_urls = protocols.privileged_urls();
     let unprivileged_document_urls = protocols.unprivileged_document_urls();
+    let registered_schemes = protocols.registered_schemes();
 
     let system_font_service = SystemFontServiceProxy::new(&SystemFontService::spawn(
         paint_proxy.cross_process_paint_api.clone(),
@@ -1620,6 +1780,7 @@ fn create_constellation(
         async_runtime,
         privileged_urls,
         unprivileged_document_urls,
+        registered_schemes,
         wake_lock_provider: Box::new(DefaultWakeLockDelegate),
     };
 
@@ -1686,6 +1847,7 @@ pub fn run_content_process(token: String) {
     let unprivileged_content = unprivileged_content_receiver.recv().unwrap();
     opts::initialize_options(unprivileged_content.opts());
     prefs::set(unprivileged_content.prefs().clone());
+    install_default_panic_hook();
 
     // Enter the sandbox if necessary.
     if opts::get().sandbox {
@@ -1857,6 +2019,24 @@ fn register_system_memory_reporter_for_event_loop(
 #[cfg(test)]
 mod option_validation_tests {
     use super::*;
+
+    #[test]
+    fn invalid_random_pipeline_closure_probability_is_rejected() {
+        for probability in [f32::NAN, f32::INFINITY, -0.1, 1.1] {
+            let mut opts = Opts::default();
+            opts.random_pipeline_closure_probability = Some(probability);
+            let error = validate_options(&opts).unwrap_err();
+            assert!(
+                error.contains("random_pipeline_closure_probability"),
+                "{error}"
+            );
+        }
+        for probability in [0.0, 0.5, 1.0] {
+            let mut opts = Opts::default();
+            opts.random_pipeline_closure_probability = Some(probability);
+            assert!(validate_options(&opts).is_ok());
+        }
+    }
 
     #[test]
     fn sandbox_without_multiprocess_is_rejected() {

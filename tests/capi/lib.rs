@@ -9,6 +9,13 @@ unsafe extern "C" {
     pub fn run_c_input_tests() -> i32;
     pub fn run_c_custom_scheme_tests() -> i32;
     pub fn run_c_javascript_tests() -> i32;
+    pub fn run_c_contract_tests() -> i32;
+    pub fn run_c_window_rendering_tests() -> i32;
+    pub fn run_c_webview_parity_tests() -> i32;
+    pub fn run_c_manager_tests() -> i32;
+    pub fn run_c_delegate_contract_tests() -> i32;
+    pub fn run_c_delegate_functional_tests() -> i32;
+    pub fn run_c_crash_tests() -> i32;
 }
 
 pub fn c_api_test(test_fn: unsafe extern "C" fn() -> i32) {

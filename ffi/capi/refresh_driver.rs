@@ -39,9 +39,11 @@ impl servo_api::RefreshDriver for EmbedderRefreshDriver {
         drop(start_frame_callbacks);
 
         if let Some(frame_requested) = self.frame_requested {
-            // SAFETY: The embedder is assumed to uphold the safety requirements
-            // documented on `servo_refresh_driver_create`.
-            unsafe { frame_requested(self.user_data) };
+            crate::catch_unwind_or((), || {
+                // SAFETY: The embedder is assumed to uphold the safety requirements
+                // documented on `servo_refresh_driver_create`.
+                unsafe { frame_requested(self.user_data) };
+            });
         }
     }
 }
@@ -70,13 +72,15 @@ pub unsafe extern "C" fn servo_refresh_driver_create(
     user_data: *mut c_void,
     frame_requested: Option<unsafe extern "C" fn(user_data: *mut c_void)>,
 ) -> *mut ServoRefreshDriver {
-    Box::into_raw(Box::new(ServoRefreshDriver {
-        inner: Rc::new(EmbedderRefreshDriver {
-            user_data,
-            frame_requested,
-            start_frame_callbacks: Default::default(),
-        }),
-    }))
+    crate::catch_unwind_or(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(ServoRefreshDriver {
+            inner: Rc::new(EmbedderRefreshDriver {
+                user_data,
+                frame_requested,
+                start_frame_callbacks: Default::default(),
+            }),
+        }))
+    })
 }
 
 /// Starts a frame of the `WebView`s whose rendering contexts were created with
@@ -85,6 +89,11 @@ pub unsafe extern "C" fn servo_refresh_driver_create(
 ///
 /// `refresh_driver` is a handle to a `ServoRefreshDriver` object.
 /// The ownership of `refresh_driver` remains with the caller after the call.
+///
+/// Each queued start-frame callback is invoked independently: a panic in one
+/// callback is caught and recorded in [`crate::servo_last_error`], remaining
+/// callbacks still run, and the callback queue is restored before returning.
+/// Callbacks must not unwind across the FFI boundary.
 ///
 /// # Safety
 ///
@@ -95,6 +104,7 @@ pub unsafe extern "C" fn servo_refresh_driver_create(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_refresh_driver_start_frame(refresh_driver: *mut ServoRefreshDriver) {
     if refresh_driver.is_null() {
+        crate::set_last_error("servo_refresh_driver_start_frame: null refresh driver");
         return;
     }
 
@@ -102,15 +112,32 @@ pub unsafe extern "C" fn servo_refresh_driver_start_frame(refresh_driver: *mut S
     // for `refresh_driver` documented above.
     let refresh_driver = unsafe { &*refresh_driver };
 
-    let mut start_frame_callbacks = refresh_driver.inner.start_frame_callbacks.take();
-    for start_frame_callback in start_frame_callbacks.drain(..) {
-        start_frame_callback();
-    }
-    // Reuse the allocation when no new callbacks were queued during the frame start.
-    let mut callbacks = refresh_driver.inner.start_frame_callbacks.borrow_mut();
-    if callbacks.is_empty() {
-        *callbacks = start_frame_callbacks;
-    }
+    crate::catch_unwind_or((), || {
+        struct RestoreCallbacks<'a> {
+            driver: &'a EmbedderRefreshDriver,
+            callbacks: Vec<Box<dyn Fn() + Send + 'static>>,
+        }
+
+        impl Drop for RestoreCallbacks<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut callbacks) = self.driver.start_frame_callbacks.try_borrow_mut() {
+                    if callbacks.is_empty() {
+                        *callbacks = std::mem::take(&mut self.callbacks);
+                    }
+                }
+            }
+        }
+
+        let mut guard = RestoreCallbacks {
+            driver: &refresh_driver.inner,
+            callbacks: refresh_driver.inner.start_frame_callbacks.take(),
+        };
+        for start_frame_callback in guard.callbacks.drain(..) {
+            crate::catch_unwind_or((), || start_frame_callback());
+        }
+        // RestoreCallbacks::drop reuses the allocation when no new callbacks
+        // were queued during the frame start.
+    });
 }
 
 /// Destroys `refresh_driver` and frees its memory. Rendering contexts
@@ -132,9 +159,11 @@ pub unsafe extern "C" fn servo_refresh_driver_free(refresh_driver: *mut ServoRef
         return;
     }
 
-    // SAFETY: The caller is assumed to uphold the safety requirements
-    // for `refresh_driver` documented above.
-    unsafe {
-        let _ = Box::from_raw(refresh_driver);
-    }
+    crate::catch_unwind_or((), || {
+        // SAFETY: The caller is assumed to uphold the safety requirements
+        // for `refresh_driver` documented above.
+        unsafe {
+            let _ = Box::from_raw(refresh_driver);
+        }
+    });
 }

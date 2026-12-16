@@ -6513,6 +6513,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "reference-shell"
+version = "0.9.0"
+dependencies = [
+ "dpi",
+ "env_logger",
+ "euclid",
+ "image",
+ "log",
+ "servo",
+ "url",
+ "winit",
+]
+
+[[package]]
 name = "regex"
 version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7342,12 +7356,15 @@ dependencies = [
 name = "servo-capi"
 version = "0.9.0"
 dependencies = [
+ "cookie",
  "dpi",
  "euclid",
  "http",
  "libc",
  "log",
+ "raw-window-handle",
  "servo",
+ "servo-base",
  "url",
 ]
 

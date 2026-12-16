@@ -53,8 +53,16 @@ pub struct Surface {
 /// `destroy_surface_texture()` method, or a panic will occur.
 pub struct SurfaceTexture {
     pub(crate) surface: Surface,
+    pub(crate) context_id: ContextID,
     pub(crate) local_egl_surface: EGLSurface,
+    /// Whether `local_egl_surface` is a temporary EGL surface created for this
+    /// texture and must be destroyed with it. When the texture wraps the
+    /// surface's own EGL surface (`create_surface_texture_from_texture`), the
+    /// surface retains ownership and destroys it in `destroy_surface`.
+    pub(crate) owns_local_egl_surface: bool,
     pub(crate) local_keyed_mutex: Option<ComPtr<IDXGIKeyedMutex>>,
+    /// Whether `local_keyed_mutex` is currently acquired by this texture.
+    pub(crate) keyed_mutex_acquired: bool,
     pub(crate) gl_texture: Option<glow::Texture>,
     pub(crate) phantom: PhantomData<*const ()>,
 }

@@ -5,6 +5,7 @@
 //! Preferences are the global configuration options that can be changed at runtime.
 
 use std::env::consts::ARCH;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{RwLock, RwLockReadGuard};
 use std::time::Duration;
 
@@ -24,7 +25,8 @@ pub trait PreferencesObserver: Send + Sync {
     fn prefs_changed(&self, _changes: &[(&'static str, PrefValue)]) {}
 }
 
-static OBSERVERS: RwLock<Vec<Box<dyn PreferencesObserver>>> = RwLock::new(Vec::new());
+static NEXT_OBSERVER_ID: AtomicUsize = AtomicUsize::new(1);
+static OBSERVERS: RwLock<Vec<(usize, Box<dyn PreferencesObserver>)>> = RwLock::new(Vec::new());
 
 #[inline]
 /// Get the current set of global preferences for Servo.
@@ -33,8 +35,25 @@ pub fn get() -> RwLockReadGuard<'static, Preferences> {
 }
 
 /// Subscribe to notifications about changes to the global preferences for the current process.
-pub fn add_observer(observer: Box<dyn PreferencesObserver>) {
-    OBSERVERS.write().unwrap().push(observer);
+/// Returns an observer id that can be passed to [`remove_observer`].
+pub fn add_observer(observer: Box<dyn PreferencesObserver>) -> usize {
+    let id = NEXT_OBSERVER_ID.fetch_add(1, Ordering::Relaxed);
+    OBSERVERS.write().unwrap().push((id, observer));
+    id
+}
+
+/// Unsubscribe the observer with `id` returned by [`add_observer`]. Returns `true` if the
+/// observer was removed.
+pub fn remove_observer(id: usize) -> bool {
+    let mut observers = OBSERVERS.write().unwrap();
+    let Some(index) = observers
+        .iter()
+        .position(|(observer_id, _)| *observer_id == id)
+    else {
+        return false;
+    };
+    observers.remove(index);
+    true
 }
 
 /// Update the values of the global preferences for the current process. This also notifies the
@@ -102,7 +121,7 @@ pub fn set(preferences: Preferences) {
 
     *PREFERENCES.write().unwrap() = preferences;
 
-    for observer in &*OBSERVERS.read().unwrap() {
+    for (_, observer) in &*OBSERVERS.read().unwrap() {
         observer.prefs_changed(&changed);
     }
 }
@@ -761,13 +780,141 @@ fn content_process_resource_limits_default_bounded() {
     let preferences = Preferences::default();
     assert!(preferences.content_process_memory_limit_mb > 0);
     assert!(
-        preferences.content_process_total_memory_limit_mb >=
-            preferences.content_process_memory_limit_mb
+        preferences.content_process_total_memory_limit_mb
+            >= preferences.content_process_memory_limit_mb
     );
     assert!(preferences.content_process_cpu_limit_percent > 0);
     assert!(preferences.content_process_cpu_burst_ms > 0);
     assert!(preferences.content_process_max_count > 0);
     assert!(preferences.dom_worker_script_timeout_ms > 0);
+}
+
+#[test]
+fn all_preferences_roundtrip_types_and_wrong_type_rejection() {
+    let mut preferences = Preferences::default();
+    let fields = Preferences::all_fields();
+    assert!(!fields.is_empty(), "no preferences registered");
+    assert!(!Preferences::exists("secro_unknown_preference"));
+    assert!(
+        preferences
+            .try_set_value("secro_unknown_preference", PrefValue::Bool(true))
+            .is_err()
+    );
+
+    let mut seen_types = [false; 6];
+    for name in fields {
+        assert!(Preferences::exists(name), "exists() missing {name}");
+        let value = preferences.get_value(name);
+        let type_name = Preferences::type_of(name);
+        let wrong_value = match &value {
+            PrefValue::Bool(_) => {
+                seen_types[0] = true;
+                assert!(type_name.ends_with("bool"), "{name}: {type_name}");
+                PrefValue::Str("not-a-bool".into())
+            },
+            PrefValue::Str(_) => {
+                seen_types[1] = true;
+                assert!(type_name.ends_with("String"), "{name}: {type_name}");
+                PrefValue::Int(1)
+            },
+            PrefValue::Int(_) => {
+                seen_types[2] = true;
+                assert!(type_name.ends_with("i64"), "{name}: {type_name}");
+                PrefValue::Str("not-an-int".into())
+            },
+            PrefValue::UInt(_) => {
+                seen_types[3] = true;
+                assert!(type_name.ends_with("u64"), "{name}: {type_name}");
+                PrefValue::Str("not-a-uint".into())
+            },
+            PrefValue::Float(_) => {
+                seen_types[4] = true;
+                assert!(type_name.ends_with("f64"), "{name}: {type_name}");
+                PrefValue::Str("not-a-float".into())
+            },
+            PrefValue::Array(_) => {
+                seen_types[5] = true;
+                assert!(type_name.contains("[f64; 4]"), "{name}: {type_name}");
+                PrefValue::Array(Vec::new())
+            },
+        };
+        preferences
+            .try_set_value(name, value.clone())
+            .unwrap_or_else(|error| panic!("roundtrip failed for {name}: {error}"));
+        assert_eq!(
+            preferences.get_value(name),
+            value,
+            "roundtrip changed {name}"
+        );
+        assert!(
+            preferences.try_set_value(name, wrong_value).is_err(),
+            "{name} accepted a value of the wrong type"
+        );
+    }
+    assert!(
+        seen_types.iter().all(|seen| *seen),
+        "preference types missing from all_fields: {seen_types:?}"
+    );
+
+    // Bool fields reject non-bool values as well.
+    assert!(
+        preferences
+            .try_set_value("container_timing_enabled", PrefValue::Str("yes".into()))
+            .is_err()
+    );
+}
+
+#[test]
+fn preference_observer_receives_changed_fields() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::prefs::{PreferencesObserver, add_observer, get, remove_observer, set};
+
+    struct RecordingObserver(Arc<Mutex<Vec<(&'static str, PrefValue)>>>);
+    impl PreferencesObserver for RecordingObserver {
+        fn prefs_changed(&self, changes: &[(&'static str, PrefValue)]) {
+            self.0
+                .lock()
+                .expect("observer lock poisoned")
+                .extend_from_slice(changes);
+        }
+    }
+
+    struct RestoreState {
+        observer_id: usize,
+        original: Option<crate::prefs::Preferences>,
+    }
+    impl Drop for RestoreState {
+        fn drop(&mut self) {
+            let _ = remove_observer(self.observer_id);
+            if let Some(original) = self.original.take() {
+                crate::prefs::set(original);
+            }
+        }
+    }
+
+    let original = get().clone();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let observer_id = add_observer(Box::new(RecordingObserver(recorded.clone())));
+    // Unregister the observer and restore global state even if an assertion below panics.
+    let _restore = RestoreState {
+        observer_id,
+        original: Some(original.clone()),
+    };
+    let mut updated = original.clone();
+    let new_value = !original.container_timing_enabled;
+    updated
+        .try_set_value("container_timing_enabled", PrefValue::Bool(new_value))
+        .expect("valid bool preference");
+    set(updated);
+
+    let changes = recorded.lock().expect("observer lock poisoned");
+    assert!(
+        changes.iter().any(|(name, value)| {
+            *name == "container_timing_enabled" && *value == PrefValue::Bool(new_value)
+        }),
+        "observer did not receive change: {changes:?}"
+    );
 }
 
 impl Default for Preferences {

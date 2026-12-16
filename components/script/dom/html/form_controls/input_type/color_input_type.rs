@@ -57,6 +57,10 @@ impl ColorInputType {
             "#{:0>2x}{:0>2x}{:0>2x}",
             selected_color.red, selected_color.green, selected_color.blue
         );
+        if input.Value().str() == formatted_color.as_str() {
+            // Confirming the current color must not mark the value as dirty.
+            return;
+        }
         let _ = input.set_value(cx, formatted_color.into(), true);
     }
 

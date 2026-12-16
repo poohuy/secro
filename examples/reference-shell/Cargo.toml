@@ -1,0 +1,21 @@
+[package]
+name = "reference-shell"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+publish = false
+description = "Minimal reference embedder for Secro using the production defaults."
+
+[dependencies]
+dpi = { workspace = true }
+env_logger = { workspace = true }
+euclid = { workspace = true }
+image = { workspace = true }
+log = { workspace = true }
+servo = { path = "../../components/servo" }
+url = { workspace = true }
+winit = { workspace = true }
+
+[lints]
+workspace = true

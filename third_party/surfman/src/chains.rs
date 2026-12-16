@@ -29,7 +29,7 @@ use fnv::{FnvHashMap, FnvHashSet};
 use glow as gl;
 use glow::Context as Gl;
 use glow::HasContext;
-use log::debug;
+use log::{debug, warn};
 use std::collections::hash_map::Entry;
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -50,6 +50,9 @@ struct SwapChainData<Device: DeviceAPI> {
     pending_surface: Option<Device::Surface>,
     // All of the surfaces that have already been displayed, ready to be recycled.
     recycled_surfaces: Vec<Device::Surface>,
+    // Whether cleanup has already consumed the chain's surfaces, possibly with a
+    // logged destruction error, so a retry can finish removing the chain.
+    destroyed: bool,
 }
 
 pub enum PreserveBuffer<'a> {
@@ -62,6 +65,130 @@ enum BackBuffer<Device: DeviceAPI> {
     Detached(Device::Surface),
     TakenAttached,
     TakenDetached,
+    Poisoned,
+}
+
+fn destroy_surface_or_leak<Device: DeviceAPI>(
+    device: &Device,
+    context: &mut Device::Context,
+    mut surface: Device::Surface,
+) -> Result<(), Error> {
+    match device.destroy_surface(context, &mut surface) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            warn!("Failed to destroy surface: {error:?}; leaking it to avoid panicking during drop");
+            mem::forget(surface);
+            Err(error)
+        },
+    }
+}
+
+/// Restores the GL state saved by `clear_surface` on every exit path, including
+/// early errors during rollback, so failed clears do not leak FBO, clear-value,
+/// mask, scissor, or rasterizer state into the caller's context.
+struct ClearSurfaceStateGuard<'a> {
+    gl: &'a Gl,
+    draw_fbo: Option<glow::NativeFramebuffer>,
+    read_fbo: Option<glow::NativeFramebuffer>,
+    clear_color: [f32; 4],
+    clear_depth: f32,
+    clear_stencil: i32,
+    color_mask: [bool; 4],
+    depth_mask: bool,
+    stencil_front_mask: i32,
+    stencil_back_mask: i32,
+    scissor_enabled: bool,
+    rasterizer_enabled: bool,
+}
+
+impl<'a> ClearSurfaceStateGuard<'a> {
+    fn new(gl: &'a Gl) -> Self {
+        let mut clear_color = [0., 0., 0., 0.];
+        let mut clear_depth = [0.];
+        let mut clear_stencil = [0];
+        let mut stencil_front_mask = [0];
+        let mut stencil_back_mask = [0];
+        let scissor_enabled = unsafe { gl.is_enabled(gl::SCISSOR_TEST) };
+        let rasterizer_enabled = unsafe { gl.is_enabled(gl::RASTERIZER_DISCARD) };
+        let (
+            draw_fbo,
+            read_fbo,
+            clear_depth,
+            clear_stencil,
+            depth_mask,
+            stencil_front_mask,
+            stencil_back_mask,
+            color_mask,
+        ) = unsafe {
+            let draw_fbo = gl.get_parameter_framebuffer(gl::DRAW_FRAMEBUFFER_BINDING);
+            let read_fbo = gl.get_parameter_framebuffer(gl::READ_FRAMEBUFFER_BINDING);
+            gl.get_parameter_f32_slice(gl::COLOR_CLEAR_VALUE, &mut clear_color[..]);
+            gl.get_parameter_f32_slice(gl::DEPTH_CLEAR_VALUE, &mut clear_depth[..]);
+            gl.get_parameter_i32_slice(gl::STENCIL_CLEAR_VALUE, &mut clear_stencil[..]);
+            let depth_mask = gl.get_parameter_bool(gl::DEPTH_WRITEMASK);
+            gl.get_parameter_i32_slice(gl::STENCIL_WRITEMASK, &mut stencil_front_mask[..]);
+            gl.get_parameter_i32_slice(gl::STENCIL_BACK_WRITEMASK, &mut stencil_back_mask[..]);
+            let color_mask = gl.get_parameter_bool_array::<4>(gl::COLOR_WRITEMASK);
+            (
+                draw_fbo,
+                read_fbo,
+                clear_depth[0],
+                clear_stencil[0],
+                depth_mask,
+                stencil_front_mask[0],
+                stencil_back_mask[0],
+                color_mask,
+            )
+        };
+        Self {
+            gl,
+            draw_fbo,
+            read_fbo,
+            clear_color,
+            clear_depth,
+            clear_stencil,
+            color_mask,
+            depth_mask,
+            stencil_front_mask,
+            stencil_back_mask,
+            scissor_enabled,
+            rasterizer_enabled,
+        }
+    }
+}
+
+impl Drop for ClearSurfaceStateGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            self.gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, self.draw_fbo);
+            self.gl.bind_framebuffer(gl::READ_FRAMEBUFFER, self.read_fbo);
+            self.gl.clear_color(
+                self.clear_color[0],
+                self.clear_color[1],
+                self.clear_color[2],
+                self.clear_color[3],
+            );
+            self.gl.color_mask(
+                self.color_mask[0],
+                self.color_mask[1],
+                self.color_mask[2],
+                self.color_mask[3],
+            );
+            self.gl.clear_depth(self.clear_depth as f64);
+            self.gl.clear_stencil(self.clear_stencil);
+            self.gl.depth_mask(self.depth_mask);
+            self.gl
+                .stencil_mask_separate(gl::FRONT, self.stencil_front_mask as _);
+            self.gl
+                .stencil_mask_separate(gl::BACK, self.stencil_back_mask as _);
+            if self.scissor_enabled {
+                self.gl.enable(gl::SCISSOR_TEST);
+            }
+            if self.rasterizer_enabled {
+                self.gl.enable(gl::RASTERIZER_DISCARD);
+            }
+        }
+    }
 }
 
 impl<Device: DeviceAPI> BackBuffer<Device> {
@@ -70,17 +197,45 @@ impl<Device: DeviceAPI> BackBuffer<Device> {
         device: &Device,
         context: &mut Device::Context,
     ) -> Result<Device::Surface, Error> {
-        let new_back_buffer = match self {
-            BackBuffer::Attached => BackBuffer::TakenAttached,
-            BackBuffer::Detached(_) => BackBuffer::TakenDetached,
-            _ => return Err(Error::Failed),
-        };
-        let surface = match mem::replace(self, new_back_buffer) {
-            BackBuffer::Attached => device.unbind_surface_from_context(context)?.unwrap(),
-            BackBuffer::Detached(surface) => surface,
-            _ => unreachable!(),
-        };
-        Ok(surface)
+        if matches!(self, BackBuffer::Attached) {
+            // Unbind before changing the state so a failed make-current leaves
+            // the back buffer attached and usable for a later retry.
+            match device.unbind_surface_from_context(context) {
+                Ok(Some(surface)) => {
+                    *self = BackBuffer::TakenAttached;
+                    return Ok(surface);
+                },
+                Ok(None) => {
+                    // The back buffer claimed to be attached, but the context has
+                    // no surface to take. Poison it so destroy can still finish.
+                    *self = BackBuffer::Poisoned;
+                    return Err(Error::Failed);
+                },
+                Err(error) => {
+                    // Some backends detach the surface before reporting an error.
+                    // In that case the attached surface is gone, so poison the
+                    // back buffer instead of leaving destroy stuck retrying an
+                    // attached/empty mismatch forever.
+                    if matches!(device.context_surface_info(context), Ok(None)) {
+                        warn!(
+                            "Surface unbind failed after detaching; poisoning swap-chain back buffer"
+                        );
+                        *self = BackBuffer::Poisoned;
+                    }
+                    return Err(error);
+                },
+            }
+        }
+
+        if matches!(self, BackBuffer::Detached(_)) {
+            let BackBuffer::Detached(surface) = mem::replace(self, BackBuffer::TakenDetached)
+            else {
+                unreachable!();
+            };
+            return Ok(surface);
+        }
+
+        Err(Error::Failed)
     }
     fn take_surface_texture(
         &mut self,
@@ -103,9 +258,12 @@ impl<Device: DeviceAPI> BackBuffer<Device> {
     ) -> Result<(), Error> {
         let new_back_buffer = match self {
             BackBuffer::TakenAttached => {
-                if let Err((err, mut surface)) = device.bind_surface_to_context(context, surface) {
+                if let Err((err, surface)) = device.bind_surface_to_context(context, surface) {
                     debug!("Oh no, destroying surface");
-                    let _ = device.destroy_surface(context, &mut surface);
+                    // The surface could not be attached, so the swap chain can no
+                    // longer provide a usable back buffer until it is recreated.
+                    *self = BackBuffer::Poisoned;
+                    let _ = destroy_surface_or_leak(device, context, surface);
                     return Err(err);
                 }
                 BackBuffer::Attached
@@ -122,9 +280,16 @@ impl<Device: DeviceAPI> BackBuffer<Device> {
         context: &mut Device::Context,
         surface_texture: Device::SurfaceTexture,
     ) -> Result<(), Error> {
-        let surface = device
-            .destroy_surface_texture(context, surface_texture)
-            .map_err(|(err, _)| err)?;
+        let surface = match device.destroy_surface_texture(context, surface_texture) {
+            Ok(surface) => surface,
+            Err((err, surface_texture)) => {
+                warn!(
+                    "Failed to destroy surface texture: {err:?}; leaking it to avoid panicking during drop"
+                );
+                mem::forget(surface_texture);
+                return Err(err);
+            },
+        };
         self.replace_surface(device, context, surface)
     }
 }
@@ -187,9 +352,20 @@ impl<Device: DeviceAPI> SwapChainData<Device> {
             device.surface_info(&new_back_buffer).id,
             self.context_id
         );
-        let new_front_buffer = self.back_buffer.take_surface(device, context)?;
-        self.back_buffer
-            .replace_surface(device, context, new_back_buffer)?;
+        let new_front_buffer = match self.back_buffer.take_surface(device, context) {
+            Ok(surface) => surface,
+            Err(error) => {
+                let _ = destroy_surface_or_leak(device, context, new_back_buffer);
+                return Err(error);
+            },
+        };
+        if let Err(error) = self
+            .back_buffer
+            .replace_surface(device, context, new_back_buffer)
+        {
+            let _ = destroy_surface_or_leak(device, context, new_front_buffer);
+            return Err(error);
+        }
 
         if let PreserveBuffer::Yes(gl) = preserve_buffer {
             let front_info = device.surface_info(&new_front_buffer);
@@ -237,10 +413,33 @@ impl<Device: DeviceAPI> SwapChainData<Device> {
         self.validate_context(device, context)?;
         other.validate_context(device, context)?;
         let our_surface = self.back_buffer.take_surface(device, context)?;
-        let their_surface = other.back_buffer.take_surface(device, context)?;
+        let their_surface = match other.back_buffer.take_surface(device, context) {
+            Ok(surface) => surface,
+            Err(error) => {
+                if let Err(restore_error) =
+                    self.back_buffer.replace_surface(device, context, our_surface)
+                {
+                    warn!(
+                        "Failed to restore back buffer after failed attachment swap: {restore_error:?}"
+                    );
+                }
+                return Err(error);
+            },
+        };
         mem::swap(&mut self.back_buffer, &mut other.back_buffer);
-        self.back_buffer
-            .replace_surface(device, context, our_surface)?;
+        if let Err(error) = self
+            .back_buffer
+            .replace_surface(device, context, our_surface)
+        {
+            if let Err(restore_error) =
+                other.back_buffer.replace_surface(device, context, their_surface)
+            {
+                warn!(
+                    "Failed to restore other back buffer after failed attachment swap: {restore_error:?}"
+                );
+            }
+            return Err(error);
+        }
         other
             .back_buffer
             .replace_surface(device, context, their_surface)?;
@@ -270,14 +469,34 @@ impl<Device: DeviceAPI> SwapChainData<Device> {
         }
         let surface_type = SurfaceType::Generic { size };
         let new_back_buffer = device.create_surface(context, self.surface_access, surface_type)?;
-        let mut old_back_buffer = self.back_buffer.take_surface(device, context)?;
-        self.back_buffer
-            .replace_surface(device, context, new_back_buffer)?;
-        device.destroy_surface(context, &mut old_back_buffer)?;
-        for mut surface in self.recycled_surfaces.drain(..) {
-            device.destroy_surface(context, &mut surface)?;
+        let old_back_buffer = match self.back_buffer.take_surface(device, context) {
+            Ok(surface) => surface,
+            Err(error) => {
+                let _ = destroy_surface_or_leak(device, context, new_back_buffer);
+                return Err(error);
+            },
+        };
+        if let Err(error) = self
+            .back_buffer
+            .replace_surface(device, context, new_back_buffer)
+        {
+            let _ = destroy_surface_or_leak(device, context, old_back_buffer);
+            return Err(error);
         }
+        // The new back buffer is already attached and the swap chain has
+        // adopted the new size. Cleanup failures for the replaced surfaces are
+        // reported only via the log: returning an error here would make callers
+        // abandon framebuffer/WebRender updates even though the resize is live.
         self.size = size;
+        if let Err(error) = destroy_surface_or_leak(device, context, old_back_buffer) {
+            warn!("Failed to destroy old back buffer after resize: {error:?}");
+        }
+        let recycled_surfaces: Vec<_> = self.recycled_surfaces.drain(..).collect();
+        for surface in recycled_surfaces {
+            if let Err(error) = destroy_surface_or_leak(device, context, surface) {
+                warn!("Failed to destroy recycled surface after resize: {error:?}");
+            }
+        }
         Ok(())
     }
 
@@ -333,6 +552,83 @@ impl<Device: DeviceAPI> SwapChainData<Device> {
         self.recycled_surfaces.push(surface)
     }
 
+    fn rollback_detached_surface_binding(
+        &mut self,
+        device: &Device,
+        context: &mut Device::Context,
+        reattach: Option<Device::Surface>,
+    ) -> Result<(), Error> {
+        let mut reattach = reattach;
+        let old_surface = match device.unbind_surface_from_context(context) {
+            Ok(Some(old_surface)) => old_surface,
+            Ok(None) => {
+                warn!("Cleared swap-chain surface was not attached during clear_surface rollback");
+                if let Some(reattach_surface) = reattach.take() {
+                    if let Err((restore_error, returned_surface)) =
+                        device.bind_surface_to_context(context, reattach_surface)
+                    {
+                        warn!(
+                            "Failed to restore previous context surface during clear_surface rollback: {restore_error:?}"
+                        );
+                        // Do not destroy a surface whose context rollback could
+                        // not be confirmed; leaking is safer than double-free.
+                        mem::forget(returned_surface);
+                    }
+                }
+                self.back_buffer = BackBuffer::Poisoned;
+                return Err(Error::Failed);
+            },
+            Err(error) => {
+                warn!(
+                    "Failed to unbind cleared swap-chain surface during clear_surface rollback: {error:?}; marking back buffer attached"
+                );
+                // The context still owns this swap chain's surface, so it is
+                // attached rather than poisoned.
+                self.back_buffer = BackBuffer::Attached;
+                if let Some(reattach_surface) = reattach.take() {
+                    warn!(
+                        "Cannot restore previous context surface while the cleared surface remains attached; leaking it"
+                    );
+                    mem::forget(reattach_surface);
+                }
+                return Err(error);
+            },
+        };
+
+        if let Some(reattach_surface) = reattach.take() {
+            if let Err((bind_error, returned_surface)) =
+                device.bind_surface_to_context(context, reattach_surface)
+            {
+                warn!(
+                    "Failed to restore previous context surface after clear_surface: {bind_error:?}"
+                );
+                // Confirm the swap-chain rollback before disposing of the
+                // surface that failed to reattach.
+                if let Err(restore_error) =
+                    self.back_buffer.replace_surface(device, context, old_surface)
+                {
+                    warn!(
+                        "Failed to restore swap-chain back buffer after clear_surface: {restore_error:?}; poisoning back buffer"
+                    );
+                    self.back_buffer = BackBuffer::Poisoned;
+                    mem::forget(returned_surface);
+                } else {
+                    let _ = destroy_surface_or_leak(device, context, returned_surface);
+                }
+                return Err(bind_error);
+            }
+        }
+
+        if let Err(restore_error) = self.back_buffer.replace_surface(device, context, old_surface) {
+            warn!(
+                "Failed to restore swap-chain back buffer after clear_surface: {restore_error:?}; poisoning back buffer"
+            );
+            self.back_buffer = BackBuffer::Poisoned;
+            return Err(restore_error);
+        }
+        Ok(())
+    }
+
     // Clear the current back buffer.
     // Called by the producer.
     // Returns an error if `context` is not the producer context for this swap chain.
@@ -344,52 +640,99 @@ impl<Device: DeviceAPI> SwapChainData<Device> {
         color: [f32; 4],
     ) -> Result<(), Error> {
         self.validate_context(device, context)?;
-
-        // Save the current GL state
-        let draw_fbo;
-        let read_fbo;
-        let mut clear_color = [0., 0., 0., 0.];
-        let mut clear_depth = [0.];
-        let mut clear_stencil = [0];
-        let color_mask;
-        let depth_mask;
-        let mut stencil_mask = [0];
-        let scissor_enabled = unsafe { gl.is_enabled(gl::SCISSOR_TEST) };
-        let rasterizer_enabled = unsafe { gl.is_enabled(gl::RASTERIZER_DISCARD) };
-        unsafe {
-            draw_fbo = gl.get_parameter_framebuffer(gl::DRAW_FRAMEBUFFER_BINDING);
-            read_fbo = gl.get_parameter_framebuffer(gl::READ_FRAMEBUFFER_BINDING);
-            gl.get_parameter_f32_slice(gl::COLOR_CLEAR_VALUE, &mut clear_color[..]);
-            gl.get_parameter_f32_slice(gl::DEPTH_CLEAR_VALUE, &mut clear_depth[..]);
-            gl.get_parameter_i32_slice(gl::STENCIL_CLEAR_VALUE, &mut clear_stencil[..]);
-            depth_mask = gl.get_parameter_bool(gl::DEPTH_WRITEMASK);
-            gl.get_parameter_i32_slice(gl::STENCIL_WRITEMASK, &mut stencil_mask[..]);
-            color_mask = gl.get_parameter_bool_array::<4>(gl::COLOR_WRITEMASK);
-        }
+        let _gl_state = ClearSurfaceStateGuard::new(gl);
 
         // Make the back buffer the current surface
-        let reattach = if self.is_attached() {
+        let detached = !self.is_attached();
+        let reattach = if !detached {
             None
         } else {
             let surface = self.back_buffer.take_surface(device, context)?;
-            let mut reattach = device.unbind_surface_from_context(context)?;
-            if let Err((err, mut surface)) = device.bind_surface_to_context(context, surface) {
-                debug!("Oh no, destroying surfaces");
-                let _ = device.destroy_surface(context, &mut surface);
-                if let Some(ref mut reattach) = reattach {
-                    let _ = device.destroy_surface(context, reattach);
+            let reattach = match device.unbind_surface_from_context(context) {
+                Ok(reattach) => reattach,
+                Err(error) => {
+                    if let Err(restore_error) =
+                        self.back_buffer.replace_surface(device, context, surface)
+                    {
+                        warn!(
+                            "Failed to restore detached back buffer after unbind failure: {restore_error:?}; poisoning back buffer"
+                        );
+                        self.back_buffer = BackBuffer::Poisoned;
+                    }
+                    return Err(error);
+                },
+            };
+            if let Err((bind_error, returned_surface)) =
+                device.bind_surface_to_context(context, surface)
+            {
+                debug!("Oh no, restoring detached swap-chain surface after bind failure");
+                let swap_chain_restored = match self
+                    .back_buffer
+                    .replace_surface(device, context, returned_surface)
+                {
+                    Ok(()) => true,
+                    Err(restore_error) => {
+                        warn!(
+                            "Failed to restore detached back buffer after bind failure: {restore_error:?}; poisoning back buffer"
+                        );
+                        self.back_buffer = BackBuffer::Poisoned;
+                        false
+                    },
+                };
+                if let Some(reattach_surface) = reattach {
+                    if let Err((restore_err, returned_surface)) =
+                        device.bind_surface_to_context(context, reattach_surface)
+                    {
+                        warn!(
+                            "Failed to restore previous surface after clear_surface bind failure: {restore_err:?}"
+                        );
+                        if swap_chain_restored {
+                            let _ = destroy_surface_or_leak(device, context, returned_surface);
+                        } else {
+                            mem::forget(returned_surface);
+                        }
+                    } else if let Err(error) = device.make_context_current(context) {
+                        warn!("Failed to make restored context current: {error:?}");
+                    }
                 }
-                return Err(err);
+                return Err(bind_error);
             }
             reattach
         };
 
         // Clear it
-        let fbo = device
-            .context_surface_info(context)
-            .unwrap()
-            .unwrap()
-            .framebuffer_object;
+        let surface_info = match device.context_surface_info(context) {
+            Ok(Some(surface_info)) => surface_info,
+            Ok(None) => {
+                if detached {
+                    if let Err(rollback_error) = self.rollback_detached_surface_binding(
+                        device,
+                        context,
+                        reattach,
+                    ) {
+                        warn!(
+                            "Failed to roll back clear_surface after missing context surface: {rollback_error:?}"
+                        );
+                    }
+                }
+                return Err(Error::Failed);
+            },
+            Err(error) => {
+                if detached {
+                    if let Err(rollback_error) = self.rollback_detached_surface_binding(
+                        device,
+                        context,
+                        reattach,
+                    ) {
+                        warn!(
+                            "Failed to roll back clear_surface after surface info error: {rollback_error:?}"
+                        );
+                    }
+                }
+                return Err(error);
+            },
+        };
+        let fbo = surface_info.framebuffer_object;
         unsafe {
             gl.bind_framebuffer(gl::FRAMEBUFFER, fbo);
             gl.clear_color(color[0], color[1], color[2], color[3]);
@@ -402,40 +745,9 @@ impl<Device: DeviceAPI> SwapChainData<Device> {
             gl.color_mask(true, true, true, true);
             gl.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT | gl::STENCIL_BUFFER_BIT);
         }
-        // Reattach the old surface
-        if let Some(surface) = reattach {
-            let mut old_surface = device.unbind_surface_from_context(context)?.unwrap();
-            if let Err((err, mut surface)) = device.bind_surface_to_context(context, surface) {
-                debug!("Oh no, destroying surface");
-                let _ = device.destroy_surface(context, &mut surface);
-                let _ = device.destroy_surface(context, &mut old_surface);
-                return Err(err);
-            }
-            self.back_buffer
-                .replace_surface(device, context, old_surface)?;
-        }
 
-        // Restore the GL state
-        unsafe {
-            gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, draw_fbo);
-            gl.bind_framebuffer(gl::READ_FRAMEBUFFER, read_fbo);
-            gl.clear_color(
-                clear_color[0],
-                clear_color[1],
-                clear_color[2],
-                clear_color[3],
-            );
-            gl.color_mask(color_mask[0], color_mask[1], color_mask[2], color_mask[3]);
-            gl.clear_depth(clear_depth[0] as f64);
-            gl.clear_stencil(clear_stencil[0]);
-            gl.depth_mask(depth_mask);
-            gl.stencil_mask(stencil_mask[0] as _);
-            if scissor_enabled {
-                gl.enable(gl::SCISSOR_TEST);
-            }
-            if rasterizer_enabled {
-                gl.enable(gl::RASTERIZER_DISCARD);
-            }
+        if detached {
+            self.rollback_detached_surface_binding(device, context, reattach)?;
         }
 
         Ok(())
@@ -445,7 +757,7 @@ impl<Device: DeviceAPI> SwapChainData<Device> {
     fn is_attached(&self) -> bool {
         match self.back_buffer {
             BackBuffer::Attached | BackBuffer::TakenAttached => true,
-            BackBuffer::Detached(_) | BackBuffer::TakenDetached => false,
+            BackBuffer::Detached(_) | BackBuffer::TakenDetached | BackBuffer::Poisoned => false,
         }
     }
 
@@ -454,16 +766,50 @@ impl<Device: DeviceAPI> SwapChainData<Device> {
     // Returns an error if `context` is not the producer context for this swap chain.
     fn destroy(&mut self, device: &Device, context: &mut Device::Context) -> Result<(), Error> {
         self.validate_context(device, context)?;
-        let surfaces = self
-            .pending_surface
-            .take()
-            .into_iter()
-            .chain(self.back_buffer.take_surface(device, context))
-            .chain(self.recycled_surfaces.drain(..));
-        for mut surface in surfaces {
-            device.destroy_surface(context, &mut surface)?;
+        if self.destroyed {
+            return Ok(());
         }
-        Ok(())
+
+        // Unbind/take the back buffer first. If unbinding fails, leave the
+        // pending and recycled surfaces in place so a retry can finish cleanup
+        // with the context still attached.
+        let back_buffer = match self.back_buffer {
+            BackBuffer::Attached | BackBuffer::Detached(_) => match self
+                .back_buffer
+                .take_surface(device, context)
+            {
+                Ok(surface) => {
+                    self.back_buffer = BackBuffer::Poisoned;
+                    self.destroyed = true;
+                    Some(surface)
+                }
+                Err(error) => return Err(error),
+            },
+            BackBuffer::Poisoned => {
+                self.destroyed = true;
+                None
+            }
+            BackBuffer::TakenAttached | BackBuffer::TakenDetached => return Err(Error::Failed),
+        };
+
+        let mut first_error = None;
+        let pending_surface = self.pending_surface.take();
+        let recycled_surfaces: Vec<_> = self.recycled_surfaces.drain(..).collect();
+        for surface in pending_surface
+            .into_iter()
+            .chain(back_buffer)
+            .chain(recycled_surfaces)
+        {
+            if let Err(error) = destroy_surface_or_leak(device, context, surface) {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
@@ -481,6 +827,14 @@ impl<Device: DeviceAPI> SwapChain<Device> {
     // Guarantee unique access to the swap chain data
     fn lock(&self) -> MutexGuard<'_, SwapChainData<Device>> {
         self.0.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn context_id(&self) -> ContextID {
+        self.lock().context_id
+    }
+
+    fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// Swap the back and front buffers.
@@ -589,7 +943,10 @@ impl<Device: DeviceAPI> SwapChain<Device> {
         context: &mut Device::Context,
         surface_access: SurfaceAccess,
     ) -> Result<SwapChain<Device>, Error> {
-        let size = device.context_surface_info(context).unwrap().unwrap().size;
+        let size = device
+            .context_surface_info(context)?
+            .ok_or(Error::Failed)?
+            .size;
         Ok(SwapChain(Arc::new(Mutex::new(SwapChainData {
             size,
             context_id: device.context_id(context),
@@ -597,6 +954,7 @@ impl<Device: DeviceAPI> SwapChain<Device> {
             back_buffer: BackBuffer::Attached,
             pending_surface: None,
             recycled_surfaces: Vec::new(),
+            destroyed: false,
         }))))
     }
 
@@ -616,6 +974,7 @@ impl<Device: DeviceAPI> SwapChain<Device> {
             back_buffer: BackBuffer::Detached(surface),
             pending_surface: None,
             recycled_surfaces: Vec::new(),
+            destroyed: false,
         }))))
     }
 }
@@ -697,7 +1056,8 @@ where
         context: &mut Device::Context,
         surface_access: SurfaceAccess,
     ) -> Result<(), Error> {
-        match self.table_mut().entry(id.clone()) {
+        let mut table = self.table_mut();
+        match table.entry(id.clone()) {
             Entry::Occupied(_) => Err(Error::Failed)?,
             Entry::Vacant(entry) => {
                 entry.insert(SwapChain::create_attached(device, context, surface_access)?)
@@ -720,7 +1080,8 @@ where
         context: &mut Device::Context,
         surface_access: SurfaceAccess,
     ) -> Result<(), Error> {
-        match self.table_mut().entry(id.clone()) {
+        let mut table = self.table_mut();
+        match table.entry(id.clone()) {
             Entry::Occupied(_) => Err(Error::Failed)?,
             Entry::Vacant(entry) => entry.insert(SwapChain::create_detached(
                 device,
@@ -745,11 +1106,34 @@ where
         device: &Device,
         context: &mut Device::Context,
     ) -> Result<(), Error> {
-        if let Some(swap_chain) = self.table_mut().remove(&id) {
-            swap_chain.destroy(device, context)?;
-        }
-        if let Some(ids) = self.ids().get_mut(&device.context_id(context)) {
-            ids.remove(&id);
+        let context_id = device.context_id(context);
+        let swap_chain = {
+            let table = self.table();
+            let Some(swap_chain) = table.get(&id) else {
+                return Ok(());
+            };
+            if swap_chain.context_id() != context_id {
+                // Do not remove the chain when it belongs to another context:
+                // dropping it here would drop live surfaces without destroy.
+                return Err(Error::IncompatibleContext);
+            }
+            swap_chain.clone()
+        };
+
+        // Keep the chain registered until cleanup succeeds so a failed destroy
+        // can be retried and callers cannot create a replacement for an ID whose
+        // cleanup is still pending.
+        swap_chain.destroy(device, context)?;
+
+        let mut table = self.table_mut();
+        if table
+            .get(&id)
+            .is_some_and(|current| current.ptr_eq(&swap_chain))
+        {
+            table.remove(&id);
+            if let Some(ids) = self.ids().get_mut(&context_id) {
+                ids.remove(&id);
+            }
         }
         Ok(())
     }
@@ -761,11 +1145,17 @@ where
         device: &Device,
         context: &mut Device::Context,
     ) -> impl Iterator<Item = (SwapChainID, SwapChain<Device>)> {
-        self.ids()
-            .get(&device.context_id(context))
-            .iter()
-            .flat_map(|ids| ids.iter())
-            .filter_map(|id| Some((id.clone(), self.table().get(id)?.clone())))
+        let context_id = device.context_id(context);
+        // Copy the ids while holding only the ids lock so we never take the
+        // table and ids locks in opposite orders.
+        let ids: Vec<SwapChainID> = {
+            let ids = self.ids();
+            ids.get(&context_id)
+                .map(|ids| ids.iter().cloned().collect())
+                .unwrap_or_default()
+        };
+        ids.into_iter()
+            .filter_map(|id| Some((id.clone(), self.table().get(&id)?.clone())))
             .collect::<Vec<_>>()
             .into_iter()
     }

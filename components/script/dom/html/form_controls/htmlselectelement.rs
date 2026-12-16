@@ -486,43 +486,52 @@ impl HTMLSelectElement {
     }
 
     pub(crate) fn show_menu(&self, cx: &mut JSContext) {
-        // Collect list of optgroups and options
-        let mut index = 0;
-        let mut embedder_option_from_option = |no_gc: &NoGC, option: &HTMLOptionElement| {
+        let no_gc = cx.no_gc();
+        // Build the embedder-visible option list from the same spec traversal
+        // (`list_of_options`) used for `selected_options` and
+        // `handle_embedder_response`. This keeps option ids, selected indices,
+        // and flattened option positions in one flat index space even for
+        // script-created DOM that places options inside wrappers or optgroups.
+        let mut options: Vec<SelectElementOptionOrOptgroup> = Vec::new();
+        let mut current_group: Option<(String, Vec<SelectElementOption>)> = None;
+        for (index, option) in self.list_of_options(no_gc).enumerate() {
             let embedder_option = SelectElementOption {
                 id: index,
                 label: option.displayed_label().into(),
                 is_disabled: option.is_option_disabled(no_gc),
             };
-            index += 1;
-            embedder_option
-        };
-        let options = self
-            .upcast::<Node>()
-            .children()
-            .flat_map(|child| {
-                if let Some(option) = child.downcast::<HTMLOptionElement>() {
-                    return Some(embedder_option_from_option(cx.no_gc(), option).into());
-                }
-
-                if let Some(optgroup) = child.downcast::<HTMLOptGroupElement>() {
-                    let options = optgroup
-                        .upcast::<Node>()
-                        .children()
-                        .flat_map(DomRoot::downcast::<HTMLOptionElement>)
-                        .map(|option| embedder_option_from_option(cx.no_gc(), &option))
-                        .collect();
-                    let label = optgroup.Label().into();
-
-                    return Some(SelectElementOptionOrOptgroup::Optgroup { label, options });
-                }
-
-                None
-            })
-            .collect();
+            let group_label = nearest_ancestor_optgroup_label(no_gc, option.upcast::<Node>());
+            match (group_label, current_group.take()) {
+                (Some(label), Some((current_label, mut group_options)))
+                    if current_label == label =>
+                {
+                    group_options.push(embedder_option);
+                    current_group = Some((current_label, group_options));
+                },
+                (group_label, current) => {
+                    if let Some((label, group_options)) = current {
+                        options.push(SelectElementOptionOrOptgroup::Optgroup {
+                            label,
+                            options: group_options,
+                        });
+                    }
+                    if let Some(label) = group_label {
+                        current_group = Some((label, vec![embedder_option]));
+                    } else {
+                        options.push(SelectElementOptionOrOptgroup::Option(embedder_option));
+                    }
+                },
+            }
+        }
+        if let Some((label, group_options)) = current_group.take() {
+            options.push(SelectElementOptionOrOptgroup::Optgroup {
+                label,
+                options: group_options,
+            });
+        }
 
         let selected_options = self
-            .list_of_options(cx.no_gc())
+            .list_of_options(no_gc)
             .enumerate()
             .filter(|(_, option)| option.Selected())
             .map(|(index, _)| index)
@@ -543,8 +552,18 @@ impl HTMLSelectElement {
         self.upcast::<Element>().set_open_state(cx.no_gc(), true);
     }
 
-    pub(crate) fn handle_embedder_response(&self, cx: &mut JSContext, selected_values: Vec<usize>) {
+    pub(crate) fn handle_embedder_response(
+        &self,
+        cx: &mut JSContext,
+        selected_values: Option<Vec<usize>>,
+    ) {
         self.upcast::<Element>().set_open_state(cx.no_gc(), false);
+
+        let Some(selected_values) = selected_values else {
+            // The embedder dismissed the picker without confirming a new
+            // selection, so leave the existing selection unchanged.
+            return;
+        };
 
         let selected_values = if self.Multiple() {
             selected_values
@@ -1142,4 +1161,18 @@ fn has_ancestor_optgroup_between_self_and_select(no_gc: &NoGC, node: &Node) -> b
         }
     }
     false
+}
+
+/// Returns the label of the nearest `<optgroup>` ancestor between `node` and
+/// its originating `<select>`, if any.
+fn nearest_ancestor_optgroup_label(no_gc: &NoGC, node: &Node) -> Option<String> {
+    for ancestor in node.ancestors_unrooted(no_gc) {
+        if ancestor.is::<HTMLSelectElement>() {
+            return None;
+        }
+        if let Some(optgroup) = UnrootedDom::downcast::<HTMLOptGroupElement>(ancestor) {
+            return Some(optgroup.Label().into());
+        }
+    }
+    None
 }

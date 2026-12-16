@@ -13,7 +13,7 @@ use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::request::Request;
 use net_traits::response::Response;
 use net_traits::{DiscardFetch, NetworkError};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use servo_url::ServoUrl;
 use url::Position;
 
@@ -29,8 +29,8 @@ use file::FileProtocolHander;
 
 type FutureResponse<'a> = Pin<Box<dyn Future<Output = Response> + Send + 'a>>;
 
-// The set of schemes that can't be registered.
-static FORBIDDEN_SCHEMES: [&str; 4] = ["http", "https", "chrome", "about"];
+// The set of schemes that can't be registered by the embedder.
+static FORBIDDEN_SCHEMES: [&str; 7] = ["http", "https", "chrome", "about", "data", "blob", "file"];
 
 pub trait ProtocolHandler: Send + Sync {
     /// A list of schema-less URLs that can be resolved against this handler's
@@ -82,29 +82,47 @@ pub trait ProtocolHandler: Send + Sync {
 #[derive(Default)]
 pub struct ProtocolRegistry {
     pub(crate) handlers: FxHashMap<String, Box<dyn ProtocolHandler>>, // Maps scheme -> handler
+    /// Schemes installed by Servo itself. They must never be treated as
+    /// embedder-registered navigation schemes.
+    internal_schemes: FxHashSet<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum ProtocolRegisterError {
     ForbiddenScheme,
+    InvalidScheme,
     SchemeAlreadyRegistered,
+}
+
+/// Normalizes and validates a URL scheme. Schemes are case-insensitive and
+/// compared in their lower-case form throughout the registry. Valid schemes
+/// follow RFC 3986 (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`).
+fn normalized_scheme(scheme: &str) -> Result<String, ProtocolRegisterError> {
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return Err(ProtocolRegisterError::InvalidScheme);
+    };
+    if !first.is_ascii_alphabetic()
+        || !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        return Err(ProtocolRegisterError::InvalidScheme);
+    }
+    Ok(scheme.to_ascii_lowercase())
 }
 
 impl ProtocolRegistry {
     pub fn with_internal_protocols() -> Self {
         let mut registry = Self::default();
-        // We just created a new registry, and know that we aren't using
-        // any forbidden schemes, so this should never panic.
+        registry.register_internal("data", DataProtocolHander::default());
+        registry.register_internal("blob", BlobProtocolHander::default());
+        registry.register_internal("file", FileProtocolHander::default());
         registry
-            .register("data", DataProtocolHander::default())
-            .expect("Infallible");
-        registry
-            .register("blob", BlobProtocolHander::default())
-            .expect("Infallible");
-        registry
-            .register("file", FileProtocolHander::default())
-            .expect("Infallible");
-        registry
+    }
+
+    fn register_internal(&mut self, scheme: &str, handler: impl ProtocolHandler + 'static) {
+        let scheme = scheme.to_ascii_lowercase();
+        self.handlers.insert(scheme.clone(), Box::new(handler));
+        self.internal_schemes.insert(scheme);
     }
 
     /// Do not allow users to enter an arbitrary protocol as this can lead to slowdowns.
@@ -113,12 +131,13 @@ impl ProtocolRegistry {
         scheme: &str,
         handler: impl ProtocolHandler + 'static,
     ) -> Result<(), ProtocolRegisterError> {
-        if FORBIDDEN_SCHEMES.contains(&scheme) {
+        let scheme = normalized_scheme(scheme)?;
+        if FORBIDDEN_SCHEMES.contains(&scheme.as_str()) {
             error!("Protocol handler for '{scheme}' is not allowed to be registered.");
             return Err(ProtocolRegisterError::ForbiddenScheme);
         }
 
-        if let Entry::Vacant(entry) = self.handlers.entry(scheme.into()) {
+        if let Entry::Vacant(entry) = self.handlers.entry(scheme.clone()) {
             entry.insert(Box::new(handler));
             Ok(())
         } else {
@@ -132,6 +151,7 @@ impl ProtocolRegistry {
         scheme: String,
         url: String,
     ) -> Result<(), ProtocolRegisterError> {
+        let scheme = normalized_scheme(&scheme)?;
         self.register(
             &scheme.clone(),
             WebPageContentProtocolHandler { url, scheme },
@@ -139,30 +159,60 @@ impl ProtocolRegistry {
     }
 
     pub fn get(&self, scheme: &str) -> Option<&dyn ProtocolHandler> {
-        self.handlers.get(scheme).map(|e| e.as_ref())
+        self.handlers
+            .get(scheme)
+            .or_else(|| self.handlers.get(&scheme.to_ascii_lowercase()))
+            .map(|handler| handler.as_ref())
     }
 
-    pub fn merge(&mut self, mut other: ProtocolRegistry) {
-        for (scheme, handler) in other.handlers.drain() {
+    /// Names of embedder-registered protocol schemes, excluding internal
+    /// Servo protocols (`data`, `blob`, `file`, and any future internal
+    /// scheme installed via [`Self::with_internal_protocols`]).
+    pub fn registered_schemes(&self) -> Vec<String> {
+        self.handlers
+            .keys()
+            .filter(|scheme| !self.internal_schemes.contains(*scheme))
+            .cloned()
+            .collect()
+    }
+
+    pub fn merge(&mut self, other: ProtocolRegistry) {
+        let ProtocolRegistry {
+            mut handlers,
+            internal_schemes,
+        } = other;
+        for (scheme, handler) in handlers.drain() {
+            let Ok(scheme) = normalized_scheme(&scheme) else {
+                error!("Protocol handler for '{scheme}' has an invalid scheme name.");
+                continue;
+            };
+            if internal_schemes.contains(&scheme) {
+                if self.internal_schemes.contains(&scheme) {
+                    continue;
+                }
+                // Internal handlers always win over an embedder registration
+                // with the same scheme name.
+                self.handlers.insert(scheme.clone(), handler);
+                self.internal_schemes.insert(scheme);
+                continue;
+            }
             if FORBIDDEN_SCHEMES.contains(&scheme.as_str()) {
                 error!("Protocol handler for '{scheme}' is not allowed to be registered.");
                 continue;
             }
-
-            self.handlers.entry(scheme).or_insert(handler);
+            if let Entry::Vacant(entry) = self.handlers.entry(scheme) {
+                entry.insert(handler);
+            }
         }
     }
 
     pub fn is_fetchable(&self, scheme: &str) -> bool {
-        self.handlers
-            .get(scheme)
+        self.get(scheme)
             .is_some_and(|handler| handler.is_fetchable())
     }
 
     pub fn is_secure(&self, scheme: &str) -> bool {
-        self.handlers
-            .get(scheme)
-            .is_some_and(|handler| handler.is_secure())
+        self.get(scheme).is_some_and(|handler| handler.is_secure())
     }
 
     pub fn privileged_urls(&self) -> Vec<ServoUrl> {
@@ -204,7 +254,11 @@ impl ProtocolHandler for WebPageContentProtocolHandler {
     ) -> FutureResponse<'a> {
         let mut url = request.current_url();
         // Step 1. Assert: inputURL's scheme is normalizedScheme.
-        assert!(url.scheme() == self.scheme);
+        if url.scheme() != self.scheme {
+            return Box::pin(future::ready(Response::network_error(
+                NetworkError::ProtocolHandlerSubstitutionError,
+            )));
+        }
         // Step 2. Set the username given inputURL and the empty string.
         //
         // Ignore errors if no username can be set, which depending on the
@@ -236,7 +290,11 @@ impl ProtocolHandler for WebPageContentProtocolHandler {
             )));
         };
         // Ensure we did a proper substitution with a HTTP result
-        assert!(matches!(result_url.scheme(), "http" | "https"));
+        if !matches!(result_url.scheme(), "http" | "https") {
+            return Box::pin(future::ready(Response::network_error(
+                NetworkError::ProtocolHandlerSubstitutionError,
+            )));
+        }
         // Step 9. Navigate an appropriate navigable to resultURL.
         request
             .url_list
@@ -298,6 +356,102 @@ pub(crate) fn file_byte_range(
 
 pub fn partial_content(response: &mut Response) {
     response.status = StatusCode::PARTIAL_CONTENT.into();
+}
+
+#[cfg(test)]
+struct TestProtocolHandler;
+
+#[cfg(test)]
+impl ProtocolHandler for TestProtocolHandler {
+    fn load<'a>(
+        &'a self,
+        _request: &'a mut Request,
+        _done_chan: &mut DoneChannel,
+        _context: &FetchContext,
+    ) -> FutureResponse<'a> {
+        Box::pin(future::ready(Response::network_error(
+            NetworkError::ResourceLoadError("test handler".to_owned()),
+        )))
+    }
+}
+
+#[test]
+fn internal_protocols_are_not_reported_as_embedder_schemes() {
+    let internal = ProtocolRegistry::with_internal_protocols();
+    assert!(internal.registered_schemes().is_empty());
+    assert!(internal.get("data").is_some());
+    assert!(internal.get("blob").is_some());
+    assert!(internal.get("file").is_some());
+
+    let mut embedder = ProtocolRegistry::default();
+    embedder
+        .register("test", TestProtocolHandler)
+        .expect("test scheme should register");
+    for scheme in ["data", "blob", "file", "DATA", "Blob", "File"] {
+        assert!(matches!(
+            embedder.register(scheme, TestProtocolHandler),
+            Err(ProtocolRegisterError::ForbiddenScheme)
+        ));
+    }
+    let mut merged = ProtocolRegistry::with_internal_protocols();
+    merged.merge(embedder);
+    assert_eq!(merged.registered_schemes(), vec!["test".to_owned()]);
+    assert!(merged.get("test").is_some());
+    assert!(merged.get("data").is_some());
+    assert!(merged.internal_schemes.contains("data"));
+
+    // Merging an internal registry into a registry that already contains a
+    // non-internal handler with an internal scheme name must let the internal
+    // handler win and must not report the scheme as embedder-registered.
+    let mut preexisting = ProtocolRegistry::default();
+    preexisting
+        .handlers
+        .insert("data".to_owned(), Box::new(TestProtocolHandler));
+    preexisting
+        .register("test", TestProtocolHandler)
+        .expect("test scheme should register");
+    preexisting.merge(ProtocolRegistry::with_internal_protocols());
+    assert_eq!(preexisting.registered_schemes(), vec!["test".to_owned()]);
+    assert!(preexisting.get("test").is_some());
+    assert!(preexisting.get("data").is_some());
+    assert!(preexisting.internal_schemes.contains("data"));
+}
+
+#[test]
+fn protocol_registration_rejects_forbidden_and_duplicate_schemes() {
+    let mut registry = ProtocolRegistry::default();
+    for scheme in [
+        "http", "https", "chrome", "about", "data", "blob", "file", "HTTP", "HTTPS", "DATA",
+        "File", "BLOB", "About", "CHROME",
+    ] {
+        assert!(matches!(
+            registry.register(scheme, TestProtocolHandler),
+            Err(ProtocolRegisterError::ForbiddenScheme)
+        ));
+    }
+    for scheme in ["", ":", "foo:", "bad scheme", "1abc", "a/b", "a_b", "тест"] {
+        assert!(
+            matches!(
+                registry.register(scheme, TestProtocolHandler),
+                Err(ProtocolRegisterError::InvalidScheme)
+            ),
+            "scheme {scheme:?} should be rejected as invalid"
+        );
+    }
+    registry
+        .register("TeSt", TestProtocolHandler)
+        .expect("mixed-case registration should succeed");
+    assert!(matches!(
+        registry.register("test", TestProtocolHandler),
+        Err(ProtocolRegisterError::SchemeAlreadyRegistered)
+    ));
+    assert!(matches!(
+        registry.register("TEST", TestProtocolHandler),
+        Err(ProtocolRegisterError::SchemeAlreadyRegistered)
+    ));
+    assert!(registry.get("test").is_some());
+    assert!(registry.get("TEST").is_some());
+    assert_eq!(registry.registered_schemes(), vec!["test".to_owned()]);
 }
 
 #[test]

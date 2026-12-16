@@ -67,6 +67,17 @@ Global conventions:
 
 ## 3. C API coverage matrix
 
+Current surface: 266 exported `servo_*` functions (plus the default event-loop
+waker callback). The complete per-function
+inventory, ownership/threading contract and C-vs-Rust parity matrix are in
+[`docs/EMBEDDER-CONTRACT.md`](../docs/EMBEDDER-CONTRACT.md).
+`tests/capi/tests/c_api_coverage.rs` enforces that every exported function is
+referenced by a C test and present in the contract inventory, and that every
+`ServoWebViewDelegate`/`ServoServoDelegate` callback field is referenced by C
+tests. `tests/capi/build.rs` enforces C11/C17/C++17/Objective-C header
+compilation, installed header/pkg-config/library layout and header/export
+drift.
+
 ### 3.1 Standard contract suites (apply to every C API function where relevant)
 
 | Suite ID | Checks |
@@ -88,18 +99,18 @@ Global conventions:
 | `servo_builder_set_preferences` | `test_api.c` | std; null prefs; replace prefs; ownership after set |
 | `servo_builder_set_options` | all C tests | std; null options; replace options; sandbox/multiprocess invalid combinations |
 | `servo_builder_set_event_loop_waker` | all C tests | std; null callback; wake invoked from Servo thread; waker clone/drop during spin |
-| `servo_builder_add_protocol_handler` | `test_custom_scheme.c` (blocked by header bug) | header fix; null builder/scheme/callback; invalid/empty scheme; `:` in scheme; reserved schemes (`http`, `https`, `file`, `data`, `blob`, `about`, ...); duplicate scheme; `is_fetchable` true/false; handler thread affinity; malformed handler responses |
+| `servo_builder_add_protocol_handler` | `test_custom_scheme.c`, `test_contract.c` | header fix; null builder/scheme/callback; invalid/empty scheme; `:` in scheme; reserved schemes (`http`, `https`, `file`, `data`, `blob`, `about`, ...); duplicate scheme; `is_fetchable` true/false; handler thread affinity; malformed handler responses |
 | `servo_builder_build` | all C tests | std; invalid options fail closed (NULL); builder freed/consumed; failed build frees cleanly |
 | `servo_builder_free` | `test_api.c`, `test_custom_scheme.c` | std; free after build; null free |
 | `default_event_loop_waker_wake_callback` | indirectly | default waker when not set; calling it is a no-op and does not crash |
 
-### 3.3 `options.rs` — Opts (21 symbols)
+### 3.3 `options.rs` — Opts (23 symbols)
 
 | Function | Existing C tests | Required coverage |
 |---|---|---|
 | `servo_options_create` / `servo_options_free` | all C tests | std; defaults match Rust `Opts::default()`; repeated free; mutation after free not tested as UB |
-| `servo_options_enable_time_profiling_to_file` | **none** | valid path, unwritable path, null path; profiling format documented |
-| `servo_options_set_time_profiler_trace_path` | **none** | valid/empty/null path; side effects |
+| `servo_options_enable_time_profiling_to_file` | `test_contract.c` | valid path, unwritable path, null path; profiling format documented |
+| `servo_options_set_time_profiler_trace_path` | `test_contract.c` | valid/empty/null path; side effects |
 | `servo_options_enable_time_profiling_to_stdout` | `test_api.c` | behavior with/without profiler |
 | `servo_options_set_hard_fail` | `test_api.c` | true/false; effect on content-process failure |
 | `servo_options_set_multiprocess` | all C tests | true/false; combined with sandbox (fail-closed matrix); iOS/macOS/Linux behavior |
@@ -108,16 +119,16 @@ Global conventions:
 | `servo_options_set_sandbox` | all C tests | true/false; fail-closed on unsupported platform; sandbox=true + multiprocess=false rejected |
 | `servo_options_set_ignore_certificate_errors` | `test_api.c` | false default; true only for test certificate fixture; never silently enabled |
 | `servo_options_set_unminify_js` / `set_unminify_css` | `test_api.c` | toggle + output dir behavior; sandbox compatibility |
-| `servo_options_set_certificate_path` | **none** | valid PEM, missing file, invalid PEM, null |
-| `servo_options_set_local_script_source` | **none** | null/empty/valid override; effect on script loading |
-| `servo_options_set_shaders_path` | **none** | valid/missing directory; shader load behavior |
-| `servo_options_set_storage_dir` | **none** | directory created/used; read-only/missing/disk-full; profile data location |
-| `servo_options_set_cache_dir` | **none** | cache location; private cache remains memory-only; missing/read-only |
+| `servo_options_set_certificate_path` | `test_contract.c` | valid PEM, missing file, invalid PEM, null |
+| `servo_options_set_local_script_source` | `test_contract.c` | null/empty/valid override; effect on script loading |
+| `servo_options_set_shaders_path` | `test_contract.c` | valid/missing directory; shader load behavior |
+| `servo_options_set_storage_dir` | `test_contract.c` | directory created/used; read-only/missing/disk-full; profile data location |
+| `servo_options_set_cache_dir` | `test_contract.c` | cache location; private cache remains memory-only; missing/read-only |
 | `servo_options_set_random_pipeline_closure_probability` | `test_api.c` | 0, valid fraction, >1 rejected; seed reproducibility |
-| `servo_options_set_random_pipeline_closure_seed` | **none** | deterministic closure sequence with fixed seed |
+| `servo_options_set_random_pipeline_closure_seed` | `test_contract.c` | deterministic closure sequence with fixed seed |
 | `servo_options_set_debug_option` | `test_api.c` | every `ServoDiagnosticsLoggingOption` value; invalid enum rejected |
 
-Also test `Opts` fields missing from C API (`host_file`, `unminification_output_directory`) — either implement setters or document Rust-only.
+`servo_options_set_host_file` and `servo_options_set_unminification_output_directory` implement the remaining `Opts` fields (tested in `test_contract.c`). Invalid probability/debug-option values and null/invalid UTF-8 inputs are rejected and recorded in `servo_last_error`.
 
 ### 3.4 `preferences.rs` — Preferences (14 symbols)
 
@@ -133,7 +144,7 @@ Also test `Opts` fields missing from C API (`host_file`, `unminification_output_
 
 Data-driven requirement in `PREF-01` (see §7).
 
-### 3.5 `rendering_context.rs` and `refresh_driver.rs` (6 symbols)
+### 3.5 `rendering_context.rs`, `refresh_driver.rs` and `window_rendering.rs` (13 symbols)
 
 | Function | Existing C tests | Required coverage |
 |---|---|---|
@@ -141,32 +152,32 @@ Data-driven requirement in `PREF-01` (see §7).
 | `servo_rendering_context_create_software_with_refresh_driver` | `test_refresh_driver.c` | null driver; driver frame-callback ordering; free with pending frame |
 | `servo_rendering_context_free` | `test_api.c` | null; free after WebView destroyed (document order); owner lifetime |
 | `servo_refresh_driver_create` / `start_frame` / `free` | `test_refresh_driver.c` | callback invocation, repeated start, free while pending, null |
-| Native/offscreen contexts | **none** | missing from C API; Rust macro-cell tests required (see §8) |
+| `servo_window_rendering_context_*` (7 symbols) | `test_window_rendering.c`, `test_webview_parity.c`, `components/shared/paint/rendering_context.rs` | native handle validation for all supported handle kinds, 1x1 minimum, refresh driver, null/error strings; positive software/surfman coverage for offscreen child contexts, `take_window` size/reset behavior including destroy failure, CGL GL-object deletion, CGL present owner/make-current isolation, `destroy_surface_texture` owner/current-context handling, swap-chain unbind/destroy failure cleanup and retry retention (present/resize/destroy/drop), resize cleanup error after an applied resize, poisoned back buffer after failed rebind, front/back stencil-mask restoration on `clear_surface` rollback, `set_window` bind/make-current rollback, initial-unbind detach size reset, and success-path old-surface destroy failure, make-current-failure fallbacks, and deterministic cancellation of cookie/JavaScript/screenshot callbacks via `cancel_pending_async_callbacks` in Rust tests. Windows/ANGLE surface-texture ownership and per-frame keyed-mutex acquire/release, including the `servo-webxr` OpenXR integration, are compile-checked by `surfman-windows-check` and require a Windows/ANGLE/OpenXR runtime to execute. Full native-window `create`/`set_window`/`take_window` roundtrips require a display and are validated manually/runtime on macOS. |
 
 ### 3.6 `servo.rs` (4 symbols)
 
 | Function | Existing C tests | Required coverage |
 |---|---|---|
 | `servo_free` | all C tests | std; free with no WebViews; free after WebView closed; callbacks stop |
-| `servo_spin_event_loop` | 5 C tests | null; no work; wake from another thread; reentrant call from callback (defined behavior); after free rejected |
-| `servo_run_content_process` | **none** | valid token handshake from packaged shell; invalid/missing/tampered token exits non-zero; sandbox activation failure exits non-zero; called before Servo creation; C argv parsing contract |
+| `servo_spin_event_loop` | 5 C tests incl. reentrant callback spin in `test_javascript.c` | null; no work; wake from another thread; reentrant call from callback (defined behavior); `NULL` is rejected; using a freed handle is undefined behavior and is not tested |
+| `servo_run_content_process` | `test_contract.c` | valid token handshake from packaged shell; invalid/missing/tampered token exits non-zero; sandbox activation failure exits non-zero; called before Servo creation; C argv parsing contract |
 | `servo_setup_logging` | `test_api.c`, `test_integration.c` | before build/after build/repeated; null; malformed RUST_LOG |
 
-### 3.7 `webview.rs` (13 symbols)
+### 3.7 `webview.rs` (16 symbols)
 
 | Function | Existing C tests | Required coverage |
 |---|---|---|
 | `servo_webview_builder_create` | all C tests | std; null servo/context; multiple builders from one Servo |
 | `servo_webview_builder_set_url` | all C tests | null; valid `https/http/data/about/file`; invalid URL; relative URL; non-UTF-8 |
-| `servo_webview_builder_set_delegate` | 5 C tests | null delegate/callbacks; delegate copied and valid for WebView lifetime; changing delegate not possible after build; callback on temporary webview handle |
-| `servo_webview_builder_build` | all C tests | std; build failure NULL; multiple WebViews; private flag if exposed; builder consumed |
+| `servo_webview_builder_set_delegate` | `test_api.c`, `test_delegates_functional.c`, `test_contract.c` | null delegate/callbacks; delegate copied and valid for WebView lifetime; changing delegate not possible after build; callback on temporary webview handle |
+| `servo_webview_builder_build` | all C tests | std; build failure NULL; multiple WebViews; private flag (`set_private`); user content manager (`set_user_content_manager`); HiDPI scale setter (`set_hidpi_scale_factor`); builder consumed |
 | `servo_webview_builder_free` | 5 C tests | null; free after build; free twice |
 | `servo_webview_paint` | 3 C tests | null; paint without new frame; paint after resize/DPI change |
 | `servo_webview_set_hidpi_scale_factor` / `get_hidpi_scale_factor` | `test_api.c` | std; 1.0/2.0/0/invalid; get reflects set; layout/paint scaling |
 | `servo_webview_resize` | `test_integration.c` | 0/1/large; resize event; paint after resize; screenshot dimensions |
-| `servo_webview_load` | **none** | valid URL, invalid URL, null, navigation events, relative URL, custom protocol URL |
-| `servo_webview_take_screenshot` | `test_input.c`, `test_integration.c` | std; callback invoked once; null callback; dimensions/format; screenshot after interactions; screenshot after WebView free is rejected/documented |
-| `servo_webview_evaluate_javascript` | `test_javascript.c` | all JSValue kinds, errors, long scripts, callback after free is rejected, reentrant evaluate from callback |
+| `servo_webview_load` | `test_contract.c`, `test_webview_parity.c` | valid URL, invalid URL, null, navigation events, relative URL, custom protocol URL |
+| `servo_webview_take_screenshot` | `test_input.c`, `test_integration.c` | std; callback invoked once; null callback; dimensions/format; screenshot after interactions; `NULL` is rejected; using a freed WebView handle is undefined behavior and is not tested |
+| `servo_webview_evaluate_javascript` | `test_javascript.c` (incl. reentrant evaluate/spin from callback) and `webview.rs` callback-lifecycle tests | all JSValue kinds, errors, long scripts; `NULL` arguments are rejected; using a freed WebView handle or callback after free is undefined behavior and is not tested; reentrant evaluate from callback |
 | `servo_webview_free` | all C tests | std; closes view, stops callbacks, last view shutdown, multiple views |
 
 ### 3.8 `input.rs` (4 symbols)
@@ -185,14 +196,14 @@ Data-driven requirement in `PREF-01` (see §7).
 | `servo_js_value_kind` | `test_javascript.c` | every kind: undefined, null, boolean, number, string, array, object, window, element, shadow root; wrong-kind null/value handles |
 | `servo_js_value_boolean` / `number` / `string` | `test_javascript.c` | wrong kind returns documented default; string invalid UTF-8/large value; number NaN/infinity; handle lifetime in callback |
 | `servo_js_value_length` / `array_item` | `test_javascript.c` | non-array, empty, index 0/last/out-of-range/negative; nested arrays |
-| `servo_js_value_object_visit` | `test_javascript.c` (blocked by header bug) | header fix; null visitor; empty object; multiple entries; keys with NUL/UTF-8; value alias inside callback |
-| `servo_js_value_object_key` / `object_value` | **none** | test all 9 JS functions (cover direct key/value access, bounds, wrong kind, lifetime) |
+| `servo_js_value_object_visit` | `test_javascript.c`, `test_contract.c` | header fix; null visitor; empty object; multiple entries; keys with NUL/UTF-8; value alias inside callback |
+| `servo_js_value_object_key` / `object_value` | `test_javascript.c`, `test_contract.c` | test all 9 JS functions (cover direct key/value access, bounds, wrong kind, lifetime) |
 
 ### 3.10 `protocol.rs` (5 symbols)
 
 | Function | Existing C tests | Required coverage |
 |---|---|---|
-| `servo_protocol_request_url` / `request_method` | `test_custom_scheme.c` (blocked) | null request; non-NUL-terminated/UTF-8 edge; method for GET/POST/HEAD; lifetime inside callback only |
+| `servo_protocol_request_url` / `request_method` | `test_custom_scheme.c`, `test_contract.c` | null request; non-NUL-terminated/UTF-8 edge; method for GET/POST/HEAD; lifetime inside callback only |
 | `servo_protocol_response_set_status` | `test_custom_scheme.c` | valid 200/204/301/404/500; invalid codes; repeated calls |
 | `servo_protocol_response_add_header` | `test_custom_scheme.c` | multiple headers, duplicate names, empty name/value, non-UTF-8, invalid header chars |
 | `servo_protocol_response_set_body` | `test_custom_scheme.c` | null body/zero length; body >32 MiB limit; repeated set; response after handler returned (invalid) |
@@ -201,8 +212,14 @@ Data-driven requirement in `PREF-01` (see §7).
 
 ### 4.1 `WebViewDelegate` callbacks (32)
 
-Current C API exposes only rows marked "yes" in the C column. Every row needs a
-`DEL-xx` Rust contract test and, if the C API exposes it, a C test.
+Status update: all 32 callbacks below are now exposed by
+`ServoWebViewDelegate` (plus `load_web_resource`, notifications, console,
+embedder controls, accessibility tree updates and crash notifications). C
+contract tests live in `test_delegate_contracts.c` and positive/ordering tests
+in `test_delegates_functional.c`; `tests/capi/tests/c_api_coverage.rs` enforces
+that every delegate callback field is referenced by a C test. The C API column
+below retains the initial planning baseline; the current contract matrix is in
+[`docs/EMBEDDER-CONTRACT.md`](../docs/EMBEDDER-CONTRACT.md).
 
 | Callback | C API | Trigger scenario / required checks |
 |---|---|---|
@@ -246,9 +263,11 @@ Current C API exposes only rows marked "yes" in the C column. Every row needs a
 `dismiss_devtools_connection_prompt`, `load_web_resource`,
 `show_notification`, `show_console_message`.
 
-Required: positive/negative/ordering/lifetime for each; error coverage for every
-`ServoError` variant; DevTools token/port/allow-deny/listener limits; C API
-exposure where the shell needs them (`DEL-10..18`).
+All 9 callbacks are exposed by `ServoServoDelegate` and installed in
+`tests/capi/c/test_delegates_functional.c`; `ServoError` variants map to
+`SERVO_ERROR_CODE_*` codes and `servo_last_error` diagnostics. Crash
+notification (`notify_crashed`) is covered by both the Rust crash test and the
+C API crash test (`tests/capi/c/test_crash.c`).
 
 ### 4.3 Other embedder traits and managers
 
@@ -336,9 +355,10 @@ existing security tests and add shell-level prompt checks (`PERM-01..17`,
   random_pipeline_closure_probability, random_pipeline_closure_seed,
   shaders_path, storage_directory, cache_directory, certificate_path,
   ignore_certificate_errors, unminify_js, unminify_css,
-  local_script_source_override.
-- **Gap:** `host_file` and `unminification_output_directory` have no C API
-  setter (implement or document Rust-only).
+  local_script_source_override, host_file (`servo_options_set_host_file`;
+  validation is deferred to the first lazy read with O_NOFOLLOW and a 1 MiB
+  bound) and unminification_output_directory
+  (`servo_options_set_unminification_output_directory`).
 
 Required tests (`OPT-01..20`): every field: default value; valid set; invalid
 value (null/empty/out-of-range/non-UTF-8); behavioral effect; combination
@@ -445,7 +465,7 @@ C API-level regression tests are required for every row.
 | T-07 file:// / FileScope | FileScope tests, `servo-net` | shell file picker + FileScope boundary, symlink escapes |
 | T-08 DevTools/profile | devtools limits/token tests | shell DevTools prompt/token, listener address/limit |
 | T-09 decoders/sandbox | sandbox probes, crash tests, multiprocess | packaged sandbox process launch, malicious image/media/font fixtures |
-| T-10 C API boundary | `tests/capi` (currently blocked) | full contract suite §3, ASan/UBSan, invoke from C/C++/ObjC |
+| T-10 C API boundary | `tests/capi` contract suites via `cargo test --locked -p servo-capi-tests` in the CI `capi` job; C API export coverage | full contract suite §3, ASan/UBSan CI job, invoke from C/C++/ObjC |
 | T-11 resource limits | cookies/cache/SW/WebCrypto tests | shell memory/fd/process counters, quota UI, disk-full |
 | T-12 identifiers/fingerprinting | out of scope | document accepted scope; ensure no shell-level leak |
 | T-13 permission UI binding | prompt binding tests | verify origin/document/focus/hidden, cancel/late responses |
@@ -509,19 +529,19 @@ C API-level regression tests are required for every row.
 
 ## 13. CI and release gates
 
-| ID | Gate | Contents |
+| ID | Gate | Contents / status in `.github/workflows/ci.yml` |
 |---|---|---|
-| `CI-01` | PR build gate | `cargo fmt --check`, `cargo clippy`, `cargo check --locked -p servo -p servo-capi`, header C/C++ compile |
-| `CI-02` | PR test gate | nextest unit + integration tests; functional pages with golden comparison (missing golden = explicit warning) |
-| `CI-03` | C API gate | `cargo test -p servo-capi-tests`; 100% exported `servo_*` symbols referenced; all delegate callback fields have tests; failure blocks merge |
-| `CI-04` | macOS nightly | PTF-01, PTF-02, PTF-07, PTF-08, packaged reference shell smoke |
-| `CI-05` | Linux nightly | PTF-03, PTF-05/06 fail-closed, sandbox/seccomp probes in container with ABI v4, packaged shell |
-| `CI-06` | Android/GrapheneOS job | cross-compile + emulator API37/API36 tests; device run gate before release |
-| `CI-07` | Sanitizers | ASan/UBSan for C API and reference shell; TSan for delegate/event-loop tests where supported |
-| `CI-08` | Fuzzing (time-boxed) | C API string/URL/JS/header inputs, protocol handler responses, IPC/network parser targets |
-| `CI-09` | Soak/leak job | `LIFE-15`, fd/thread/process/memory counters against baselines |
-| `CI-10` | Coverage/documentation gate | matrices updated; threat-model statuses match tests; C API parity report generated |
-| `CI-11` | Release gate | full supported platform matrix, packaged shell, C API tests, sandbox/multiprocess, functional goldens reviewed, no open S0/S1 |
+| `CI-01` | PR build gate | `cargo check --locked -p servo -p servo-capi` and `cargo check --locked -p servo-webxr --features glwindow,headless` on Ubuntu/macOS; Windows `surfman-windows-check` runs locked `cargo check --tests` for ANGLE with `sm-angle-default,sm-failpoints` and `cargo check --locked -p servo-webxr --features glwindow,headless,openxr-api`; `cargo fmt --check` and `cargo clippy` are local/optional gates, not CI jobs |
+| `CI-02` | PR test gate | `servo-sandbox`, `servo-paint-api` lib tests, exact WebView lifecycle tests with zero-test guard, `functional_pages`, `crash`, `multiprocess`; macOS-only locked `cgl::device::tests` with zero-test guard; nextest and golden comparison are local/optional, not CI jobs |
+| `CI-03` | C API gate | `cargo test --locked -p servo-capi-tests -- --nocapture` with cargo-c installed; includes export coverage; failure blocks merge |
+| `CI-04` | macOS checks | PR: packaged `.app` reference-shell smoke and locked Surfman CGL device unit tests with zero-test guard; nightly PTF-01/PTF-02/PTF-07/PTF-08 runs are manual/not configured |
+| `CI-05` | Linux checks | PR: build/tests, Xvfb reference-shell smoke, sandbox/functional; ABI4 container/seccomp nightly job is manual/not configured |
+| `CI-06` | Android/GrapheneOS job | not configured in `.github/workflows/ci.yml`; release prerequisite |
+| `CI-07` | Sanitizers | Linux CI job (push/pull_request; pinned `nightly-2026-12-01` toolchain, no `schedule` trigger) runs ASan/UBSan on `c_contract_tests` and `c_delegate_contract_tests`; reference-shell sanitizers and TSan are manual/not configured |
+| `CI-08` | Fuzzing (time-boxed) | Linux CI job runs `scripts/fuzz-capi.sh` for 30 seconds with libFuzzer; broader IPC/network parser fuzzing is manual/not configured |
+| `CI-09` | Soak/leak job | not configured in `.github/workflows/ci.yml`; manual/release prerequisite |
+| `CI-10` | Coverage/documentation gate | C API export coverage, contract inventory and generated-header declaration/compile checks run in the C API suite; QA matrices and threat-model status are maintained manually, not an automated CI gate |
+| `CI-11` | Release gate | manual: full supported platform matrix, packaged shell, C API tests, sandbox/multiprocess, functional goldens reviewed, no open S0/S1 |
 
 ## 14. Entry/exit criteria, severity and reporting
 
@@ -549,5 +569,9 @@ and threat/test IDs.
 
 **Maintenance:** any new exported function, callback, option, preference,
 control, permission, input variant or platform must add/update the matching
-matrix row and tests in the same change; CI checks that the matrices and the
-generated C header do not drift.
+matrix row and tests in the same change. The C API suite checks that exported
+functions are covered by C tests, that the `docs/EMBEDDER-CONTRACT.md`
+inventory matches exports, and that the generated header declares exports and
+compiles as C11/C17/C++17/ObjC (via `tests/capi/build.rs`); QA matrices and
+threat-model status are maintained manually and are not an automated CI drift
+gate.

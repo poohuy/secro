@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use euclid::{Point2D, Rect, RigidTransform3D, Size2D};
-use log::warn;
+use log::{error, warn};
 use malloc_size_of_derive::MallocSizeOf;
 use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
 use serde::{Deserialize, Serialize};
@@ -356,9 +356,14 @@ where
                     self.layers = layers;
                 }
                 let frame = match self.device.begin_animation_frame(&self.layers[..]) {
-                    Some(frame) => frame,
-                    None => {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => {
                         warn!("Device stopped providing frames, exiting");
+                        return false;
+                    },
+                    Err(error) => {
+                        error!("Error beginning animation frame: {:?}", error);
+                        self.quit();
                         return false;
                     },
                 };
@@ -369,7 +374,11 @@ where
             SessionMsg::RenderAnimationFrame => {
                 self.frame_count += 1;
 
-                self.device.end_animation_frame(&self.layers[..]);
+                if let Err(error) = self.device.end_animation_frame(&self.layers[..]) {
+                    error!("Error ending animation frame: {:?}", error);
+                    self.quit();
+                    return false;
+                }
 
                 if self.render_state == RenderState::PendingQuit {
                     self.quit();
@@ -381,9 +390,14 @@ where
                 }
                 #[expect(unused_mut)]
                 let mut frame = match self.device.begin_animation_frame(&self.layers[..]) {
-                    Some(frame) => frame,
-                    None => {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => {
                         warn!("Device stopped providing frames, exiting");
+                        return false;
+                    },
+                    Err(error) => {
+                        error!("Error beginning animation frame: {:?}", error);
+                        self.quit();
                         return false;
                     },
                 };

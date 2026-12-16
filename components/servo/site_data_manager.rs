@@ -464,10 +464,11 @@ impl SiteDataManager {
         id: CookieOperationId,
         response: CookieOperationResponse,
     ) {
+        let pending = self.pending_cookie_callbacks.borrow_mut().remove(&id);
         let Some(PendingCookieOperation {
             callback,
             cancel_deadline,
-        }) = self.pending_cookie_callbacks.borrow_mut().remove(&id)
+        }) = pending
         else {
             // A late backend acknowledgement or deadline can already be in the event queue.
             return;
@@ -519,6 +520,15 @@ impl SiteDataManager {
                 }
             },
         }
+    }
+
+    /// Drop all pending cookie-operation callbacks without invoking them.
+    ///
+    /// Used during Servo teardown so embedder callback pointers and user data
+    /// are not accessed after the corresponding handle has been freed.
+    pub fn cancel_pending_callbacks(&self) {
+        let pending = std::mem::take(&mut *self.pending_cookie_callbacks.borrow_mut());
+        drop(pending);
     }
 
     fn register_callback(&self, callback: CookieOperationCallback) -> CookieOperationId {
@@ -629,6 +639,27 @@ mod tests {
         manager
             .handle_cookie_response(id, CookieOperationResponse::Failed(SiteDataError::TimedOut));
         manager.handle_cookie_response(silent, CookieOperationResponse::Done(Ok(())));
+        assert_eq!(
+            *results.borrow(),
+            [
+                ("healthy", Ok(())),
+                ("silent", Err(SiteDataError::TimedOut))
+            ]
+        );
+
+        // Cancelling pending callbacks drops them without invoking or
+        // reporting results for late backend acknowledgements.
+        manager.clear_cookies_with_result(record("cancelled"));
+        let Ok(CoreResourceMsg::EmbedderClearCookies(cancelled)) = public_rx.try_recv() else {
+            panic!("expected a cookie clear request")
+        };
+        assert!(
+            matches!(private_rx.try_recv(), Ok(CoreResourceMsg::EmbedderClearCookies(id)) if id == cancelled)
+        );
+        manager.cancel_pending_callbacks();
+        assert!(manager.pending_cookie_callbacks.borrow().is_empty());
+        manager.handle_cookie_response(cancelled, CookieOperationResponse::Done(Ok(())));
+        manager.handle_cookie_response(cancelled, CookieOperationResponse::Done(Ok(())));
         assert_eq!(
             *results.borrow(),
             [

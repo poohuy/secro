@@ -19,9 +19,11 @@ use crate::egl::types::{EGLAttrib, EGLConfig, EGLDeviceEXT, EGLDisplay, EGLSurfa
 use crate::surface::Framebuffer;
 use crate::{
     egl, gl, ContextAttributes, Error, GLApi, Gl, SurfaceAccess, SurfaceInfo, SurfaceType,
+    WindowingApiError,
 };
 use euclid::default::Size2D;
 use glow::HasContext;
+use log::warn;
 use std::cell::{RefCell, RefMut};
 use std::marker::PhantomData;
 use std::mem;
@@ -45,6 +47,20 @@ const SURFACE_GL_TEXTURE_TARGET: u32 = gl::TEXTURE_2D;
 
 thread_local! {
     static DXGI_FACTORY: RefCell<Option<ComPtr<IDXGIFactory1>>> = RefCell::new(None);
+}
+
+#[cfg(any(test, feature = "sm-failpoints"))]
+thread_local! {
+    static FAIL_ANGLE_MAKE_CONTEXT_CURRENT_COUNT: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+    static FAIL_ANGLE_BIND_TEX_IMAGE_COUNT: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+    static EGL_DESTROY_SURFACE_CALL_COUNT: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+    static KEYED_MUTEX_ACQUIRE_CALL_COUNT: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+    static KEYED_MUTEX_RELEASE_CALL_COUNT: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Represents a hardware display adapter that can be used for rendering (including the CPU).
@@ -452,7 +468,13 @@ impl Device {
         }
 
         if let Ok(Some(mut surface)) = self.unbind_surface_from_context(context) {
-            self.destroy_surface(context, &mut surface)?;
+            if let Err(error) = self.destroy_surface(context, &mut surface) {
+                warn!("Failed to destroy surface during context destruction: {error:?}");
+                if surface.egl_surface != egl::NO_SURFACE {
+                    warn!("Leaking EGL surface during context destruction");
+                    surface.egl_surface = egl::NO_SURFACE;
+                }
+            }
         }
 
         EGL_FUNCTIONS.with(|egl| unsafe {
@@ -520,9 +542,63 @@ impl Device {
         &self,
         context: &Context,
     ) -> Result<CurrentContextGuard, Error> {
+        #[cfg(any(test, feature = "sm-failpoints"))]
+        let fail = FAIL_ANGLE_MAKE_CONTEXT_CURRENT_COUNT.with(|count| {
+            let remaining = count.get();
+            if remaining > 0 {
+                count.set(remaining - 1);
+                true
+            } else {
+                false
+            }
+        });
+        #[cfg(any(test, feature = "sm-failpoints"))]
+        if fail {
+            return Err(Error::MakeCurrentFailed(WindowingApiError::Failed));
+        }
         let guard = CurrentContextGuard::new();
         self.make_context_current(context)?;
         Ok(guard)
+    }
+
+    /// Fail the next `times` calls to temporarily make a context current.
+    #[cfg(any(test, feature = "sm-failpoints"))]
+    #[doc(hidden)]
+    pub fn fail_angle_make_context_current_for_testing(&self, times: u32) {
+        FAIL_ANGLE_MAKE_CONTEXT_CURRENT_COUNT.with(|count| count.set(times));
+    }
+
+    /// Fail the next `times` EGL `BindTexImage` calls during surface texture
+    /// creation, after the GL texture has been created.
+    #[cfg(any(test, feature = "sm-failpoints"))]
+    #[doc(hidden)]
+    pub fn fail_angle_bind_tex_image_for_testing(&self, times: u32) {
+        FAIL_ANGLE_BIND_TEX_IMAGE_COUNT.with(|count| count.set(times));
+    }
+
+    #[cfg(any(test, feature = "sm-failpoints"))]
+    #[doc(hidden)]
+    pub fn clear_angle_failpoints_for_testing(&self) {
+        FAIL_ANGLE_MAKE_CONTEXT_CURRENT_COUNT.with(|count| count.set(0));
+        FAIL_ANGLE_BIND_TEX_IMAGE_COUNT.with(|count| count.set(0));
+        EGL_DESTROY_SURFACE_CALL_COUNT.with(|count| count.set(0));
+        KEYED_MUTEX_ACQUIRE_CALL_COUNT.with(|count| count.set(0));
+        KEYED_MUTEX_RELEASE_CALL_COUNT.with(|count| count.set(0));
+    }
+
+    #[cfg(any(test, feature = "sm-failpoints"))]
+    #[doc(hidden)]
+    pub fn egl_destroy_surface_call_count_for_testing(&self) -> u32 {
+        EGL_DESTROY_SURFACE_CALL_COUNT.with(|count| count.get())
+    }
+
+    #[cfg(any(test, feature = "sm-failpoints"))]
+    #[doc(hidden)]
+    pub fn keyed_mutex_call_counts_for_testing(&self) -> (u32, u32) {
+        (
+            KEYED_MUTEX_ACQUIRE_CALL_COUNT.with(|count| count.get()),
+            KEYED_MUTEX_RELEASE_CALL_COUNT.with(|count| count.get()),
+        )
     }
 
     pub(crate) fn context_is_current(&self, context: &Context) -> bool {
@@ -878,6 +954,46 @@ impl Device {
         }
     }
 
+    fn cleanup_failed_surface_texture_resources(
+        &self,
+        local_egl_surface: EGLSurface,
+        local_keyed_mutex: &mut Option<ComPtr<IDXGIKeyedMutex>>,
+        release_tex_image: bool,
+        destroy_local_egl_surface: bool,
+    ) {
+        // Detach ANGLE's EGL resources before releasing the keyed mutex so the
+        // producer cannot acquire the shared texture while ANGLE is still
+        // tearing down its local texture binding/surface.
+        if release_tex_image || destroy_local_egl_surface {
+            EGL_FUNCTIONS.with(|egl| unsafe {
+                if release_tex_image {
+                    egl.ReleaseTexImage(
+                        self.egl_display,
+                        local_egl_surface,
+                        egl::BACK_BUFFER as _,
+                    );
+                }
+                if destroy_local_egl_surface {
+                    #[cfg(any(test, feature = "sm-failpoints"))]
+                    EGL_DESTROY_SURFACE_CALL_COUNT.with(|count| count.set(count.get() + 1));
+                    egl.DestroySurface(self.egl_display, local_egl_surface);
+                }
+            });
+        }
+        if let Some(keyed_mutex) = local_keyed_mutex.take() {
+            #[cfg(any(test, feature = "sm-failpoints"))]
+            KEYED_MUTEX_RELEASE_CALL_COUNT.with(|count| count.set(count.get() + 1));
+            unsafe {
+                let result = keyed_mutex.ReleaseSync(0);
+                if result != S_OK {
+                    warn!(
+                        "Failed to release keyed mutex after surface texture creation failure: {result:#x}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Creates a surface texture from an existing generic surface for use with the given context.
     ///
     /// The surface texture is local to the supplied context and takes ownership of the surface.
@@ -931,30 +1047,55 @@ impl Device {
                 }
 
                 let mut local_keyed_mutex: *mut IDXGIKeyedMutex = ptr::null_mut();
-                let eglQuerySurfacePointerANGLE =
-                    EGL_EXTENSION_FUNCTIONS.QuerySurfacePointerANGLE.unwrap();
+                let Some(eglQuerySurfacePointerANGLE) =
+                    EGL_EXTENSION_FUNCTIONS.QuerySurfacePointerANGLE
+                else {
+                    warn!("EGL QuerySurfacePointerANGLE is unavailable");
+                    #[cfg(any(test, feature = "sm-failpoints"))]
+                    EGL_DESTROY_SURFACE_CALL_COUNT.with(|count| count.set(count.get() + 1));
+                    egl.DestroySurface(self.egl_display, local_egl_surface);
+                    return Err((
+                        Error::SurfaceTextureCreationFailed(WindowingApiError::Failed),
+                        surface,
+                    ));
+                };
                 let result = eglQuerySurfacePointerANGLE(
                     self.egl_display,
                     local_egl_surface,
                     EGL_DXGI_KEYED_MUTEX_ANGLE as EGLint,
                     &mut local_keyed_mutex as *mut *mut IDXGIKeyedMutex as *mut *mut c_void,
                 );
-                let local_keyed_mutex = if result != egl::FALSE && !local_keyed_mutex.is_null() {
-                    let local_keyed_mutex = ComPtr::from_raw(local_keyed_mutex);
-                    local_keyed_mutex.AddRef();
+                let mut local_keyed_mutex =
+                    if result != egl::FALSE && !local_keyed_mutex.is_null() {
+                        let local_keyed_mutex = ComPtr::from_raw(local_keyed_mutex);
+                        local_keyed_mutex.AddRef();
 
-                    let result = local_keyed_mutex.AcquireSync(0, INFINITE);
-                    assert_eq!(result, S_OK);
+                        #[cfg(any(test, feature = "sm-failpoints"))]
+                        KEYED_MUTEX_ACQUIRE_CALL_COUNT.with(|count| count.set(count.get() + 1));
+                        let result = local_keyed_mutex.AcquireSync(0, INFINITE);
+                        if result != S_OK {
+                            warn!(
+                                "Failed to acquire keyed mutex for imported EGL surface: {result:#x}"
+                            );
+                            #[cfg(any(test, feature = "sm-failpoints"))]
+                            EGL_DESTROY_SURFACE_CALL_COUNT.with(|count| count.set(count.get() + 1));
+                            egl.DestroySurface(self.egl_display, local_egl_surface);
+                            return Err((
+                                Error::SurfaceTextureCreationFailed(WindowingApiError::Failed),
+                                surface,
+                            ));
+                        }
 
-                    Some(local_keyed_mutex)
-                } else {
-                    None
-                };
+                        Some(local_keyed_mutex)
+                    } else {
+                        None
+                    };
                 self.create_surface_texture_from_local_surface(
                     context,
                     surface,
                     local_egl_surface,
-                    local_keyed_mutex,
+                    &mut local_keyed_mutex,
+                    true,
                 )
             }
         })
@@ -965,21 +1106,79 @@ impl Device {
         context: &Context,
         surface: Surface,
         local_egl_surface: EGLSurface,
-        local_keyed_mutex: Option<ComPtr<IDXGIKeyedMutex>>,
+        local_keyed_mutex: &mut Option<ComPtr<IDXGIKeyedMutex>>,
+        owns_local_egl_surface: bool,
     ) -> Result<SurfaceTexture, (Error, Surface)> {
         EGL_FUNCTIONS.with(|egl| {
             unsafe {
-                let _guard = self.temporarily_make_context_current(context);
+                let _guard = match self.temporarily_make_context_current(context) {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        self.cleanup_failed_surface_texture_resources(
+                            local_egl_surface,
+                            local_keyed_mutex,
+                            false,
+                            owns_local_egl_surface,
+                        );
+                        return Err((error, surface));
+                    }
+                };
 
                 let gl = &context.gl;
-                // Then bind that surface to the texture.
-                let texture = gl.create_texture().unwrap();
+                let texture = match gl.create_texture() {
+                    Ok(texture) => texture,
+                    Err(error) => {
+                        warn!("Failed to create GL texture for surface texture: {error}");
+                        self.cleanup_failed_surface_texture_resources(
+                            local_egl_surface,
+                            local_keyed_mutex,
+                            false,
+                            owns_local_egl_surface,
+                        );
+                        return Err((
+                            Error::SurfaceTextureCreationFailed(WindowingApiError::Failed),
+                            surface,
+                        ));
+                    }
+                };
 
                 gl.bind_texture(gl::TEXTURE_2D, Some(texture));
-                if egl.BindTexImage(self.egl_display, local_egl_surface, egl::BACK_BUFFER as _)
-                    == egl::FALSE
-                {
+                #[cfg(any(test, feature = "sm-failpoints"))]
+                let fail_bind_tex_image = FAIL_ANGLE_BIND_TEX_IMAGE_COUNT.with(|count| {
+                    let remaining = count.get();
+                    if remaining > 0 {
+                        count.set(remaining - 1);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                #[cfg(any(test, feature = "sm-failpoints"))]
+                let bind_result = if fail_bind_tex_image {
+                    egl::FALSE
+                } else {
+                    egl.BindTexImage(self.egl_display, local_egl_surface, egl::BACK_BUFFER as _)
+                };
+                #[cfg(not(any(test, feature = "sm-failpoints")))]
+                let bind_result =
+                    egl.BindTexImage(self.egl_display, local_egl_surface, egl::BACK_BUFFER as _);
+                if bind_result == egl::FALSE {
+                    #[cfg(any(test, feature = "sm-failpoints"))]
+                    let windowing_api_error = if fail_bind_tex_image {
+                        WindowingApiError::Failed
+                    } else {
+                        egl.GetError().to_windowing_api_error()
+                    };
+                    #[cfg(not(any(test, feature = "sm-failpoints")))]
                     let windowing_api_error = egl.GetError().to_windowing_api_error();
+                    gl.bind_texture(gl::TEXTURE_2D, None);
+                    gl.delete_texture(texture);
+                    self.cleanup_failed_surface_texture_resources(
+                        local_egl_surface,
+                        local_keyed_mutex,
+                        false,
+                        owns_local_egl_surface,
+                    );
                     return Err((
                         Error::SurfaceTextureCreationFailed(windowing_api_error),
                         surface,
@@ -993,12 +1192,31 @@ impl Device {
                 gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as _);
 
                 gl.bind_texture(gl::TEXTURE_2D, None);
-                debug_assert_eq!(gl.get_error(), gl::NO_ERROR);
+                let gl_error = gl.get_error();
+                if gl_error != gl::NO_ERROR {
+                    warn!("GL error while initializing surface texture: {gl_error:#x}");
+                    gl.delete_texture(texture);
+                    self.cleanup_failed_surface_texture_resources(
+                        local_egl_surface,
+                        local_keyed_mutex,
+                        true,
+                        owns_local_egl_surface,
+                    );
+                    return Err((
+                        Error::SurfaceTextureCreationFailed(WindowingApiError::Failed),
+                        surface,
+                    ));
+                }
 
+                let local_keyed_mutex = local_keyed_mutex.take();
+                let keyed_mutex_acquired = local_keyed_mutex.is_some();
                 Ok(SurfaceTexture {
                     surface,
+                    context_id: context.id,
                     local_egl_surface,
+                    owns_local_egl_surface,
                     local_keyed_mutex,
+                    keyed_mutex_acquired,
                     gl_texture: Some(texture),
                     phantom: PhantomData,
                 })
@@ -1015,13 +1233,49 @@ impl Device {
         size: &Size2D<i32>,
         texture: ComPtr<d3d11::ID3D11Texture2D>,
     ) -> Result<SurfaceTexture, Error> {
-        let surface = self.create_pbuffer_surface(context, size, Some(texture))?;
+        let mut surface = self.create_pbuffer_surface(context, size, Some(texture))?;
         let local_egl_surface = surface.egl_surface;
-        self.create_surface_texture_from_local_surface(context, surface, local_egl_surface, None)
-            .map_err(|(err, mut surface)| {
-                let _ = self.destroy_surface(context, &mut surface);
-                err
-            })
+        let keyed_mutex = match &surface.win32_objects {
+            Win32Objects::Pbuffer {
+                synchronization: Synchronization::KeyedMutex(keyed_mutex),
+                ..
+            } => Some(keyed_mutex.clone()),
+            _ => None,
+        };
+        let mut local_keyed_mutex = if let Some(keyed_mutex) = keyed_mutex {
+            #[cfg(any(test, feature = "sm-failpoints"))]
+            KEYED_MUTEX_ACQUIRE_CALL_COUNT.with(|count| count.set(count.get() + 1));
+            let result = keyed_mutex.AcquireSync(0, INFINITE);
+            if result != S_OK {
+                warn!("Failed to acquire keyed mutex for texture surface: {result:#x}");
+                if let Err(destroy_err) = self.destroy_surface(context, &mut surface) {
+                    warn!(
+                        "Failed to destroy surface after keyed mutex acquisition failure: {destroy_err:?}"
+                    );
+                    mem::forget(surface);
+                }
+                return Err(Error::SurfaceTextureCreationFailed(WindowingApiError::Failed));
+            }
+            Some(keyed_mutex)
+        } else {
+            None
+        };
+        self.create_surface_texture_from_local_surface(
+            context,
+            surface,
+            local_egl_surface,
+            &mut local_keyed_mutex,
+            false,
+        )
+        .map_err(|(err, mut surface)| {
+            if let Err(destroy_err) = self.destroy_surface(context, &mut surface) {
+                warn!(
+                    "Failed to destroy surface after surface texture creation failure: {destroy_err:?}"
+                );
+                mem::forget(surface);
+            }
+            err
+        })
     }
 
     /// Destroys a surface.
@@ -1046,9 +1300,17 @@ impl Device {
                 if egl.GetCurrentSurface(egl::READ as EGLint) == surface.egl_surface
                     || egl.GetCurrentSurface(egl::DRAW as EGLint) == surface.egl_surface
                 {
-                    self.make_no_context_current()?;
+                    if let Err(error) = self.make_no_context_current() {
+                        warn!(
+                            "Could not make no context current before destroying surface: {error:?}; leaking EGL surface"
+                        );
+                        surface.egl_surface = egl::NO_SURFACE;
+                        return Err(error);
+                    }
                 }
 
+                #[cfg(any(test, feature = "sm-failpoints"))]
+                EGL_DESTROY_SURFACE_CALL_COUNT.with(|count| count.set(count.get() + 1));
                 egl.DestroySurface(self.egl_display, surface.egl_surface);
                 surface.egl_surface = egl::NO_SURFACE;
                 if let Win32Objects::Pbuffer {
@@ -1074,27 +1336,111 @@ impl Device {
         context: &mut Context,
         mut surface_texture: SurfaceTexture,
     ) -> Result<Surface, (Error, SurfaceTexture)> {
+        if context.id != surface_texture.context_id {
+            return Err((Error::IncompatibleSurfaceTexture, surface_texture));
+        }
+
+        match self.temporarily_make_context_current(context) {
+            Ok(_guard) => {
+                if let Some(texture) = surface_texture.gl_texture.take() {
+                    unsafe {
+                        context.gl.delete_texture(texture);
+                    }
+                }
+            },
+            Err(error) => {
+                warn!(
+                    "Could not make context current before destroying surface texture: {error:?}; leaking texture object"
+                );
+                surface_texture.gl_texture = None;
+            },
+        }
+
+        // Detach ANGLE's EGL resources before releasing the keyed mutex so the
+        // producer/compositor cannot acquire the shared texture while ANGLE is
+        // still releasing its texture binding or destroying the local surface.
         unsafe {
-            if let Some(texture) = surface_texture.gl_texture.take() {
-                context.gl.delete_texture(texture);
-            }
-
-            if let Some(ref local_keyed_mutex) = surface_texture.local_keyed_mutex {
-                let result = local_keyed_mutex.ReleaseSync(0);
-                assert_eq!(result, S_OK);
-            }
-
             EGL_FUNCTIONS.with(|egl| {
                 egl.ReleaseTexImage(
                     self.egl_display,
                     surface_texture.local_egl_surface,
                     egl::BACK_BUFFER as _,
                 );
-                egl.DestroySurface(self.egl_display, surface_texture.local_egl_surface);
+                if surface_texture.owns_local_egl_surface {
+                    #[cfg(any(test, feature = "sm-failpoints"))]
+                    EGL_DESTROY_SURFACE_CALL_COUNT.with(|count| count.set(count.get() + 1));
+                    egl.DestroySurface(self.egl_display, surface_texture.local_egl_surface);
+                }
             })
         }
 
+        if let Err(error) = self.release_surface_texture_keyed_mutex(&mut surface_texture) {
+            warn!(
+                "Failed to release keyed mutex after detaching surface texture: {error:?}; continuing teardown"
+            );
+            surface_texture.keyed_mutex_acquired = false;
+        }
+
         Ok(surface_texture.surface)
+    }
+
+    /// Acquires the keyed mutex associated with a surface texture created from a shared D3D11
+    /// texture, if any.
+    ///
+    /// Surface textures created with [`Self::create_surface_texture_from_texture`] start with the
+    /// keyed mutex acquired when the texture has one. Call
+    /// [`Self::release_surface_texture_keyed_mutex`] before returning the wrapped image to its
+    /// producer (for example, before `Swapchain::release_image` in OpenXR), and call this method
+    /// again before rendering to or reading from the texture on a later frame. This method is
+    /// idempotent: acquiring an already-acquired mutex, or calling it for a texture without a
+    /// keyed mutex, succeeds without doing anything.
+    pub fn acquire_surface_texture_keyed_mutex(
+        &self,
+        surface_texture: &mut SurfaceTexture,
+    ) -> Result<(), Error> {
+        if surface_texture.keyed_mutex_acquired {
+            return Ok(());
+        }
+        let Some(ref keyed_mutex) = surface_texture.local_keyed_mutex else {
+            return Ok(());
+        };
+        #[cfg(any(test, feature = "sm-failpoints"))]
+        KEYED_MUTEX_ACQUIRE_CALL_COUNT.with(|count| count.set(count.get() + 1));
+        let result = unsafe { keyed_mutex.AcquireSync(0, INFINITE) };
+        if result != S_OK {
+            warn!("Failed to acquire keyed mutex for surface texture: {result:#x}");
+            return Err(Error::Failed);
+        }
+        surface_texture.keyed_mutex_acquired = true;
+        Ok(())
+    }
+
+    /// Releases the keyed mutex associated with a surface texture, if it is currently acquired.
+    ///
+    /// Call this before handing a wrapped shared image back to its producer so the producer or
+    /// compositor can acquire the mutex, then call [`Self::acquire_surface_texture_keyed_mutex`]
+    /// again before using the texture on a later frame. This method is idempotent and also
+    /// succeeds for surface textures without a keyed mutex.
+    pub fn release_surface_texture_keyed_mutex(
+        &self,
+        surface_texture: &mut SurfaceTexture,
+    ) -> Result<(), Error> {
+        if !surface_texture.keyed_mutex_acquired {
+            return Ok(());
+        }
+        let Some(ref keyed_mutex) = surface_texture.local_keyed_mutex else {
+            surface_texture.keyed_mutex_acquired = false;
+            return Ok(());
+        };
+        #[cfg(any(test, feature = "sm-failpoints"))]
+        KEYED_MUTEX_RELEASE_CALL_COUNT.with(|count| count.set(count.get() + 1));
+        let result = unsafe { keyed_mutex.ReleaseSync(0) };
+        if result != S_OK {
+            warn!("Failed to release keyed mutex for surface texture: {result:#x}");
+            return Err(Error::Failed);
+        }
+        surface_texture.keyed_mutex_acquired = false;
+        Ok(())
     }
 
     /// Returns the OpenGL texture target needed to read from this surface texture.
@@ -1121,17 +1467,23 @@ impl Device {
     ///
     /// The supplied context must match the context the surface was created with, or an
     /// `IncompatibleSurface` error is returned.
-    pub fn present_surface(&self, _: &Context, surface: &mut Surface) -> Result<(), Error> {
+    pub fn present_surface(&self, context: &Context, surface: &mut Surface) -> Result<(), Error> {
+        if context.id != surface.context_id {
+            return Err(Error::IncompatibleSurface);
+        }
         surface.present(self)
     }
 
     /// Resizes a widget surface.
     pub fn resize_surface(
         &self,
-        _context: &Context,
+        context: &Context,
         surface: &mut Surface,
         size: Size2D<i32>,
     ) -> Result<(), Error> {
+        if context.id != surface.context_id {
+            return Err(Error::IncompatibleSurface);
+        }
         surface.resize(size);
         Ok(())
     }
@@ -1175,5 +1527,277 @@ impl Drop for Device {
                 })
             }
         }
+    }
+}
+
+#[cfg(all(test, windows_platform))]
+mod tests {
+    use super::*;
+    use crate::angle::connection::Connection;
+    use crate::{ContextAttributeFlags, GLVersion};
+
+    fn create_device_and_context() -> Result<(Connection, Device, Context), Error> {
+        let connection = Connection::new()?;
+        let adapter = connection.create_software_adapter()?;
+        let device = connection.create_device(&adapter)?;
+        let descriptor = device.create_context_descriptor(&ContextAttributes {
+            version: GLVersion::new(2, 0),
+            flags: ContextAttributeFlags::empty(),
+        })?;
+        let context = device.create_context(&descriptor, None)?;
+        Ok((connection, device, context))
+    }
+
+    fn create_test_surface(device: &Device, context: &Context) -> Surface {
+        device
+            .create_surface(
+                context,
+                SurfaceAccess::GPUOnly,
+                SurfaceType::Generic {
+                    size: Size2D::new(16, 16),
+                },
+            )
+            .expect("Failed to create ANGLE test surface")
+    }
+
+    fn create_shared_d3d11_texture(device: &Device) -> ComPtr<d3d11::ID3D11Texture2D> {
+        let description = d3d11::D3D11_TEXTURE2D_DESC {
+            Width: 16,
+            Height: 16,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: winapi::shared::dxgiformat::DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: winapi::shared::dxgitype::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: d3d11::D3D11_USAGE_DEFAULT,
+            BindFlags: d3d11::D3D11_BIND_SHADER_RESOURCE | d3d11::D3D11_BIND_RENDER_TARGET,
+            CPUAccessFlags: 0,
+            MiscFlags: d3d11::D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
+        };
+        let mut texture = ptr::null_mut();
+        let result = unsafe {
+            device
+                .d3d11_device
+                .CreateTexture2D(&description, ptr::null(), &mut texture)
+        };
+        assert!(
+            winerror::SUCCEEDED(result),
+            "CreateTexture2D failed: {result:#x}"
+        );
+        assert!(!texture.is_null());
+        unsafe { ComPtr::from_raw(texture) }
+    }
+
+    #[test]
+    fn surface_texture_make_current_failure_cleans_up_local_resources() {
+        let (_connection, device, mut context) =
+            create_device_and_context().expect("Failed to create ANGLE test device");
+        let surface = create_test_surface(&device, &context);
+        device.clear_angle_failpoints_for_testing();
+        device.fail_angle_make_context_current_for_testing(1);
+        let (error, mut surface) = device
+            .create_surface_texture(&mut context, surface)
+            .expect_err("make-current failure must fail texture creation");
+        assert!(matches!(error, Error::MakeCurrentFailed(_)));
+        device.clear_angle_failpoints_for_testing();
+        device
+            .destroy_surface(&mut context, &mut surface)
+            .expect("Original surface should remain destroyable");
+        device
+            .destroy_context(&mut context)
+            .expect("Context should be destroyable");
+    }
+
+    #[test]
+    fn surface_texture_from_texture_keeps_surface_egl_ownership() {
+        let (_connection, device, mut context) =
+            create_device_and_context().expect("Failed to create ANGLE test device");
+        let texture = create_shared_d3d11_texture(&device);
+        device.clear_angle_failpoints_for_testing();
+        let surface_texture = unsafe {
+            device.create_surface_texture_from_texture(
+                &mut context,
+                &Size2D::new(16, 16),
+                texture,
+            )
+        }
+        .expect("Failed to create surface texture from texture");
+
+        let original_egl_surface = surface_texture.surface.egl_surface;
+        assert_eq!(surface_texture.local_egl_surface, original_egl_surface);
+        assert!(!surface_texture.owns_local_egl_surface);
+        let had_keyed_mutex = matches!(
+            &surface_texture.surface.win32_objects,
+            Win32Objects::Pbuffer {
+                synchronization: Synchronization::KeyedMutex(_),
+                ..
+            }
+        );
+        assert!(
+            had_keyed_mutex,
+            "D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX texture must expose a keyed mutex through ANGLE"
+        );
+        assert!(
+            surface_texture.local_keyed_mutex.is_some(),
+            "surface texture must take the surface's keyed mutex"
+        );
+        assert!(
+            surface_texture.keyed_mutex_acquired,
+            "surface texture must acquire the keyed mutex on creation"
+        );
+        assert_eq!(device.egl_destroy_surface_call_count_for_testing(), 0);
+
+        let mut surface = device
+            .destroy_surface_texture(&mut context, surface_texture)
+            .map_err(|(error, _)| error)
+            .expect("Failed to destroy surface texture");
+        assert_eq!(
+            surface.egl_surface, original_egl_surface,
+            "destroy_surface_texture must not destroy the surface's own EGL surface"
+        );
+        assert_eq!(device.egl_destroy_surface_call_count_for_testing(), 0);
+
+        device
+            .destroy_surface(&mut context, &mut surface)
+            .expect("Failed to destroy surface");
+        assert_eq!(surface.egl_surface, egl::NO_SURFACE);
+        assert_eq!(device.egl_destroy_surface_call_count_for_testing(), 1);
+        device.clear_angle_failpoints_for_testing();
+        device
+            .destroy_context(&mut context)
+            .expect("Context should be destroyable");
+    }
+
+    #[test]
+    fn surface_texture_keyed_mutex_roundtrips_between_frames() {
+        let (_connection, device, mut context) =
+            create_device_and_context().expect("Failed to create ANGLE test device");
+        device.clear_angle_failpoints_for_testing();
+        let texture = create_shared_d3d11_texture(&device);
+        let mut surface_texture = unsafe {
+            device.create_surface_texture_from_texture(
+                &mut context,
+                &Size2D::new(16, 16),
+                texture,
+            )
+        }
+        .expect("Failed to create surface texture from texture");
+        let has_mutex = surface_texture.local_keyed_mutex.is_some();
+        assert!(
+            has_mutex,
+            "D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX texture must expose a keyed mutex through ANGLE"
+        );
+        assert!(surface_texture.keyed_mutex_acquired);
+        let (acquires, releases) = device.keyed_mutex_call_counts_for_testing();
+        assert_eq!(acquires, 1);
+        assert_eq!(releases, 0);
+
+        // The mutex must be releasable before the image is returned to the producer,
+        // then reacquired before the next frame without releasing twice.
+        device
+            .release_surface_texture_keyed_mutex(&mut surface_texture)
+            .expect("First release must succeed");
+        assert!(!surface_texture.keyed_mutex_acquired);
+        let (_, releases) = device.keyed_mutex_call_counts_for_testing();
+        assert_eq!(releases, 1);
+        device
+            .release_surface_texture_keyed_mutex(&mut surface_texture)
+            .expect("Second release must be a no-op");
+        let (_, releases) = device.keyed_mutex_call_counts_for_testing();
+        assert_eq!(releases, 1);
+
+        device
+            .acquire_surface_texture_keyed_mutex(&mut surface_texture)
+            .expect("Reacquire for the next frame must succeed");
+        assert!(surface_texture.keyed_mutex_acquired);
+        let (acquires, _) = device.keyed_mutex_call_counts_for_testing();
+        assert_eq!(acquires, 2);
+        device
+            .acquire_surface_texture_keyed_mutex(&mut surface_texture)
+            .expect("Repeated acquire must be a no-op");
+        let (acquires, _) = device.keyed_mutex_call_counts_for_testing();
+        assert_eq!(acquires, 2);
+
+        // Destroying an already-released texture must not release the mutex again.
+        device
+            .release_surface_texture_keyed_mutex(&mut surface_texture)
+            .expect("Release before destroy must succeed");
+        let (_, releases_before_destroy) = device.keyed_mutex_call_counts_for_testing();
+        assert_eq!(releases_before_destroy, 2);
+        let mut surface = device
+            .destroy_surface_texture(&mut context, surface_texture)
+            .map_err(|(error, _)| error)
+            .expect("Failed to destroy surface texture");
+        let (_, releases_after_destroy) = device.keyed_mutex_call_counts_for_testing();
+        assert_eq!(releases_after_destroy, releases_before_destroy);
+        device
+            .destroy_surface(&mut context, &mut surface)
+            .expect("Failed to destroy surface");
+
+        // Destroying a texture that is still acquired must release its mutex once.
+        device.clear_angle_failpoints_for_testing();
+        let texture = create_shared_d3d11_texture(&device);
+        let surface_texture = unsafe {
+            device.create_surface_texture_from_texture(
+                &mut context,
+                &Size2D::new(16, 16),
+                texture,
+            )
+        }
+        .expect("Failed to create second surface texture from texture");
+        assert!(
+            surface_texture.local_keyed_mutex.is_some(),
+            "second D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX texture must expose a keyed mutex through ANGLE"
+        );
+        let (_, releases_before_destroy) = device.keyed_mutex_call_counts_for_testing();
+        let mut surface = device
+            .destroy_surface_texture(&mut context, surface_texture)
+            .map_err(|(error, _)| error)
+            .expect("Failed to destroy second surface texture");
+        let (_, releases_after_destroy) = device.keyed_mutex_call_counts_for_testing();
+        assert_eq!(
+            releases_after_destroy,
+            releases_before_destroy + 1
+        );
+        device
+            .destroy_surface(&mut context, &mut surface)
+            .expect("Failed to destroy second surface");
+        device.clear_angle_failpoints_for_testing();
+        device
+            .destroy_context(&mut context)
+            .expect("Context should be destroyable");
+    }
+
+    #[test]
+    fn surface_texture_bind_tex_image_failure_releases_resources() {
+        let (_connection, device, mut context) =
+            create_device_and_context().expect("Failed to create ANGLE test device");
+        let surface = create_test_surface(&device, &context);
+        device.clear_angle_failpoints_for_testing();
+        device.fail_angle_bind_tex_image_for_testing(1);
+        let (error, surface) = device
+            .create_surface_texture(&mut context, surface)
+            .expect_err("BindTexImage failure must fail texture creation");
+        assert!(matches!(error, Error::SurfaceTextureCreationFailed(_)));
+        device.clear_angle_failpoints_for_testing();
+
+        // A retry must succeed, proving that the failed attempt released the
+        // local EGL surface, GL texture and keyed mutex.
+        let texture = device
+            .create_surface_texture(&mut context, surface)
+            .map_err(|(error, _)| error)
+            .expect("Retry after cleanup should succeed");
+        let mut surface = device
+            .destroy_surface_texture(&mut context, texture)
+            .map_err(|(error, _)| error)
+            .expect("Surface texture should be destroyable");
+        device
+            .destroy_surface(&mut context, &mut surface)
+            .expect("Surface should be destroyable");
+        device
+            .destroy_context(&mut context)
+            .expect("Context should be destroyable");
     }
 }

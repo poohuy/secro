@@ -125,6 +125,25 @@ impl Renderbuffers {
         }
     }
 
+    /// Release renderbuffer ownership without issuing GL calls. This leaves
+    /// the GL names leaked until the owning context is destroyed and is only
+    /// used when the owning context cannot be made current during teardown.
+    #[cfg(macos_platform)]
+    pub(crate) fn discard_without_gl(&mut self) {
+        match *self {
+            Renderbuffers::CombinedDepthStencil(ref mut renderbuffer) => {
+                *renderbuffer = None;
+            },
+            Renderbuffers::IndividualDepthStencil {
+                depth: ref mut depth_renderbuffer,
+                stencil: ref mut stencil_renderbuffer,
+            } => {
+                *depth_renderbuffer = None;
+                *stencil_renderbuffer = None;
+            },
+        }
+    }
+
     pub(crate) fn destroy(&mut self, gl: &Gl) {
         unsafe {
             gl.bind_renderbuffer(gl::RENDERBUFFER, None);
