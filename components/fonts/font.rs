@@ -958,11 +958,8 @@ struct ShapeCacheEntry {
 impl Font {
     #[servo_tracing::instrument(name = "Font::shape_text", skip_all)]
     pub fn shape_text(&self, text: &str, options: &ShapingOptions) -> Arc<ShapedText> {
-        let font_features: Box<[(Tag, u32)]> =
-            compute_used_font_features(options, self.template.borrow().font_face_rule.as_deref())
-                .collect();
-
         let mut lookup_key = None;
+        let mut uncached_features = None;
         if text.len() <= MAXIMUM_SHAPE_CACHE_STRING_BYTE_LENGTH {
             let key = ShapeCacheEntry {
                 text: text.to_owned(),
@@ -972,7 +969,10 @@ impl Font {
                 language: options.language.clone(),
                 language_override: options.language_override,
                 flags: options.flags,
-                font_features: font_features.clone(),
+                font_features: compute_used_font_features(
+                    options,
+                    self.template.borrow().font_face_rule.as_deref(),
+                ),
             };
 
             {
@@ -989,13 +989,25 @@ impl Font {
                 }
             }
             lookup_key = Some(key);
+        } else {
+            uncached_features = Some(compute_used_font_features(
+                options,
+                self.template.borrow().font_face_rule.as_deref(),
+            ));
         }
+
+        // Borrow the feature list from the cache key on the (cached) miss path
+        // instead of cloning it into a second allocation.
+        let font_features: &[(Tag, u32)] = match lookup_key.as_ref() {
+            Some(key) => &key.font_features,
+            None => uncached_features.as_deref().unwrap_or(&[]),
+        };
 
         let shaped_text = Arc::new(self.shaper.get_or_init(|| Shaper::new(self)).shape_text(
             self,
             text,
             options,
-            &font_features,
+            font_features,
         ));
 
         if let Some(lookup_key) = lookup_key {

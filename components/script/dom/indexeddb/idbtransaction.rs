@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
+use js::jsval::UndefinedValue;
 use profile_traits::generic_callback::GenericCallback;
 use profile_traits::generic_channel::channel;
 use script_bindings::cell::DomRefCell;
@@ -15,9 +16,10 @@ use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::reflect_dom_object;
 use servo_base::generic_channel::SendError;
 use servo_base::id::ScriptEventLoopId;
+use servo_constellation_traits::StructuredSerializedData;
 use storage_traits::indexeddb::{
-    BackendError, IndexedDBIndex, IndexedDBThreadMsg, IndexedDBTxnMode, KeyPath, SyncOperation,
-    TxnCompleteMsg,
+    AsyncSchemaOperation, BackendError, BackendResult, IndexBackfillChunk, IndexEntry, IndexedDBIndex,
+    IndexedDBThreadMsg, IndexedDBTxnMode, KeyPath, SyncOperation, TxnCompleteMsg,
 };
 use stylo_atoms::Atom;
 
@@ -35,15 +37,18 @@ use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::structuredclone;
 use crate::dom::domexception::DOMException;
 use crate::dom::domstringlist::DOMStringList;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::indexeddb::idbdatabase::IDBDatabase;
-use crate::dom::indexeddb::idbobjectstore::{IDBObjectStore, IDBObjectStoreAbortState};
+use crate::dom::indexeddb::idbobjectstore::{
+    IDBObjectStore, IDBObjectStoreAbortState, KeyPath as ScriptKeyPath,
+};
 use crate::dom::indexeddb::idbrequest::IDBRequest;
-use crate::dom::indexeddb::key::map_backend_error_to_dom_error;
+use crate::dom::indexeddb::key::{extract_index_keys, map_backend_error_to_dom_error};
 
 #[dom_struct]
 pub struct IDBTransaction {
@@ -332,20 +337,19 @@ impl IDBTransaction {
             let task_source = task_source.clone();
             task_source.queue(task!(handle_commit_result: move |cx| {
                 let this = this.root();
-                let message = message.expect("Could not unwrap message");
+                let Ok(message) = message else {
+                    return;
+                };
                 match message.result {
                     Ok(()) => {
                         this.finalize_commit();
                     }
                     Err(_err) => {
-                         // TODO: Map backend commit/rollback failure to an appropriate DOMException
+                        // Map backend commit/rollback failure to an appropriate DOMException.
                         this.initiate_abort(cx, Error::Operation(None));
-
                         this.finalize_abort();
                     }
                 }
-                // TODO: https://w3c.github.io/IndexedDB/#commit-a-transaction
-                // Backend commit/rollback is not yet atomic.
             }));
         })
         .expect("Could not create callback");
@@ -540,7 +544,9 @@ impl IDBTransaction {
             let task_source = task_source.clone();
             task_source.queue(task!(handle_abort_result: move || {
                 let this = this.root();
-                let _ = message.expect("Could not unwrap message");
+                let Ok(_message) = message else {
+                    return;
+                };
                 this.finalize_abort();
             }));
         })
@@ -754,6 +760,129 @@ impl IDBTransaction {
                 transaction.request_backend_abort();
             }));
         })
+        .expect("Could not create GenericCallback")
+    }
+
+    /// Callback for a backend `CreateIndex` operation. Existing records are
+    /// returned in chunks; script extracts the index keys and sends
+    /// `PopulateIndex` operations to keep index creation ordered with
+    /// subsequent requests in this transaction.
+    pub(crate) fn create_index_callback(
+        &self,
+        store_name: DOMString,
+        index_name: DOMString,
+        key_path: ScriptKeyPath,
+        multi_entry: bool,
+    ) -> GenericCallback<BackendResult<Option<IndexBackfillChunk>>> {
+        // DOMString is not Send, so move plain data into the task closure.
+        self.create_index_chunk_callback(
+            store_name.to_string(),
+            index_name.to_string(),
+            key_path.into(),
+            multi_entry,
+        )
+    }
+
+    fn create_index_chunk_callback(
+        &self,
+        store_name: String,
+        index_name: String,
+        key_path: KeyPath,
+        multi_entry: bool,
+    ) -> GenericCallback<BackendResult<Option<IndexBackfillChunk>>> {
+        let trusted_transaction = Trusted::new(self);
+        let task_source = self
+            .global()
+            .task_manager()
+            .storage_task_source()
+            .to_sendable();
+        GenericCallback::new(
+            move |message: Result<BackendResult<Option<IndexBackfillChunk>>, SendError>| {
+                let Ok(result) = message else {
+                    return;
+                };
+                let trusted_transaction = trusted_transaction.clone();
+                let task_source = task_source.clone();
+                let store_name = store_name.clone();
+                let index_name = index_name.clone();
+                let key_path = key_path.clone();
+                task_source.queue(task!(populate_index: move |cx| {
+                    let transaction = trusted_transaction.root();
+                    if transaction.finished.get() || transaction.abort_initiated.get() {
+                        return;
+                    }
+                    let chunk = match result {
+                        Ok(Some(chunk)) => chunk,
+                        Ok(None) => IndexBackfillChunk {
+                            records: Vec::new(),
+                            next_after: None,
+                        },
+                        Err(error) => {
+                            transaction.initiate_abort(cx, map_backend_error_to_dom_error(error));
+                            transaction.request_backend_abort();
+                            return;
+                        },
+                    };
+                    let global = transaction.global();
+                    let script_key_path: ScriptKeyPath = key_path.clone().into();
+                    let mut entries = Vec::new();
+                    for record in chunk.records {
+                        rooted!(&in(cx) let mut value = UndefinedValue());
+                        let read_result = postcard::from_bytes::<StructuredSerializedData>(&record.value)
+                            .map_err(|_| Error::Data(None))
+                            .and_then(|data| {
+                                structuredclone::read(cx, &global, data, value.handle_mut())
+                            });
+                        if let Err(error) = read_result {
+                            transaction.initiate_abort(cx, error);
+                            transaction.request_backend_abort();
+                            return;
+                        }
+                        match extract_index_keys(cx, value.handle(), &script_key_path, multi_entry) {
+                            Ok(keys) if keys.is_empty() => {},
+                            Ok(keys) => entries.push(IndexEntry {
+                                primary_key: record.primary_key,
+                                keys,
+                            }),
+                            Err(error) => {
+                                transaction.initiate_abort(cx, error);
+                                transaction.request_backend_abort();
+                                return;
+                            },
+                        }
+                    }
+                    let callback = transaction.create_index_chunk_callback(
+                        store_name.clone(),
+                        index_name.clone(),
+                        key_path,
+                        multi_entry,
+                    );
+                    let operation = AsyncSchemaOperation::PopulateIndex {
+                        callback,
+                        index_name,
+                        entries,
+                        after_primary_key: chunk.next_after,
+                    };
+                    let origin = transaction.global().origin().immutable().clone();
+                    let database_name = String::from(transaction.get_db().get_name());
+                    if transaction
+                        .global()
+                        .script_to_constellation_chan()
+                        .send_indexeddb(IndexedDBThreadMsg::AsyncSchemaOperation {
+                            origin,
+                            database_name,
+                            store_name,
+                            operation,
+                            transaction_serial_number: transaction.get_serial_number(),
+                        })
+                        .is_err()
+                    {
+                        transaction.initiate_abort(cx, Error::Operation(None));
+                        transaction.request_backend_abort();
+                    }
+                }));
+            },
+        )
         .expect("Could not create GenericCallback")
     }
 }

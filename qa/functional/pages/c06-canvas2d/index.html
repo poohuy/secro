@@ -1,0 +1,64 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>c06 canvas 2d</title>
+<script src="/__qa/qa.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 800px; height: 600px; background: #ffffff; font-family: sans-serif; }
+</style>
+<canvas id="c" width="400" height="200" style="position: absolute; left: 10px; top: 10px; border: 1px solid #000000;"></canvas>
+<script>
+  window.addEventListener("load", () => {
+    const qa = window.__qa;
+    const canvas = document.getElementById("c");
+    const context = canvas.getContext("2d");
+
+    context.setTransform(1, 0, 0, 1, 0, 0);
+    context.clearRect(0, 0, 400, 200);
+    context.fillStyle = "#ff0000";
+    context.fillRect(0, 0, 100, 100);
+    context.fillStyle = "#0000ff";
+    context.fillRect(100, 0, 100, 100);
+
+    const gradient = context.createLinearGradient(200, 0, 300, 0);
+    gradient.addColorStop(0, "#000000");
+    gradient.addColorStop(1, "#ffffff");
+    context.fillStyle = gradient;
+    context.fillRect(200, 0, 100, 100);
+
+    context.fillStyle = "#008000";
+    context.beginPath();
+    context.arc(350, 150, 30, 0, Math.PI * 2);
+    context.fill();
+
+    context.fillStyle = "#000000";
+    context.font = "20px sans-serif";
+    context.fillText("QA", 20, 150);
+
+    const pixel = (x, y) => Array.from(context.getImageData(x, y, 1, 1).data);
+    qa.eqRect("canvas-rect", "#c", [10, 10, 402, 202]);
+    qa.eq("red-fill", JSON.stringify(pixel(50, 50)), JSON.stringify([255, 0, 0, 255]));
+    qa.eq("blue-fill", JSON.stringify(pixel(150, 50)), JSON.stringify([0, 0, 255, 255]));
+
+    const left = pixel(202, 50);
+    const right = pixel(298, 50);
+    qa.check("gradient-dark-end", left[0] === left[1] && left[1] === left[2] && left[0] < 40,
+      JSON.stringify(left), "dark gray");
+    qa.check("gradient-light-end", right[0] === right[1] && right[1] === right[2] && right[0] > 215,
+      JSON.stringify(right), "light gray");
+    qa.eq("green-circle", JSON.stringify(pixel(350, 150)), JSON.stringify([0, 128, 0, 255]));
+    qa.check("text-measured", context.measureText("QA").width > 0,
+      context.measureText("QA").width, "> 0");
+
+    const textData = context.getImageData(20, 130, 50, 30).data;
+    let darkTextPixels = 0;
+    for (let i = 0; i < textData.length; i += 4) {
+      if (textData[i] < 80 && textData[i + 1] < 80 && textData[i + 2] < 80 && textData[i + 3] > 0) {
+        darkTextPixels++;
+      }
+    }
+    qa.check("text-drawn", darkTextPixels > 10, darkTextPixels, "> 10 dark pixels");
+
+    qa.finishPage();
+  });
+</script>

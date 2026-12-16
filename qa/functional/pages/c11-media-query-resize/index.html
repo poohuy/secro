@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>c11 media query and resize</title>
+<script src="/__qa/qa.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 100%; height: 100%; background: #ffffff; font-family: sans-serif; }
+  #probe { position: absolute; left: 0; top: 0; width: 800px; height: 40px; background: rgb(204, 51, 51); }
+  @media (max-width: 600px) {
+    #probe { width: 500px; background: rgb(0, 128, 0); }
+  }
+</style>
+<div id="probe"></div>
+<script>
+  window.addEventListener("load", () => {
+    const qa = window.__qa;
+
+    qa.eqRect("initial-probe", "#probe", [0, 0, 800, 40]);
+    qa.eq("initial-bg", getComputedStyle(document.getElementById("probe")).backgroundColor, "rgb(204, 51, 51)");
+    qa.eq("initial-media", matchMedia("(max-width: 600px)").matches, false);
+    qa.eq("initial-inner-width", window.innerWidth, 800);
+
+    let resized = false;
+    window.addEventListener("resize", () => {
+      if (resized) {
+        return;
+      }
+      resized = true;
+      qa.raf().then(() => {
+        const section = qa.section();
+        window.__qa.afterResize = section;
+        section.eqRect("resized-probe", "#probe", [0, 0, 500, 40]);
+        section.eq("resized-bg", getComputedStyle(document.getElementById("probe")).backgroundColor, "rgb(0, 128, 0)");
+        section.eq("resized-media", matchMedia("(max-width: 600px)").matches, true);
+        section.eq("resized-inner-width", window.innerWidth, 500);
+        section.finish();
+      });
+    });
+
+    qa.finishPage();
+  });
+</script>

@@ -5,13 +5,10 @@
 use js::context::JSContext;
 use rsa::pkcs1v15::{Signature, SigningKey, VerifyingKey};
 use rsa::signature::{SignatureEncoding, Signer, Verifier};
-use script_bindings::codegen::GenericBindings::CryptoKeyBinding::{
-    CryptoKeyPair, KeyType, KeyUsage,
-};
+use script_bindings::codegen::GenericBindings::CryptoKeyBinding::{KeyType, KeyUsage};
 use script_bindings::codegen::GenericBindings::SubtleCryptoBinding::KeyFormat;
 use script_bindings::error::Error;
 use script_bindings::root::DomRoot;
-use script_bindings::trace::RootedTraceableBox;
 use sha1::Sha1;
 use sha2::{Sha256, Sha384, Sha512};
 
@@ -19,7 +16,7 @@ use crate::cryptokey::{CryptoKeyData, CryptoKey, Handle};
 use crate::subtlecrypto::rsa_common::{self, RsaAlgorithm};
 use crate::subtlecrypto::{
     CryptoAlgorithm, ExportedKey, KeyAlgorithmAndDerivatives, NormalizedAlgorithm,
-    RsaHashedImportParams, RsaHashedKeyGenParams,
+    RsaHashedImportParams,
 };
 use crate::traits::Equivalence;
 
@@ -133,24 +130,6 @@ pub(crate) fn verify(
 
     // Step 4. Return result.
     Ok(result)
-}
-
-/// <https://w3c.github.io/webcrypto/#rsassa-pkcs1-operations-generate-key>
-pub(crate) fn generate_key<D: Equivalence>(
-    cx: &mut JSContext,
-    global: &D::GlobalScope,
-    normalized_algorithm: &RsaHashedKeyGenParams,
-    extractable: bool,
-    usages: Vec<KeyUsage>,
-) -> Result<RootedTraceableBox<CryptoKeyPair<D>>, Error> {
-    rsa_common::generate_key(
-        cx,
-        global,
-        RsaAlgorithm::RsassaPkcs1v1_5,
-        normalized_algorithm,
-        extractable,
-        usages,
-    )
 }
 
 /// <https://w3c.github.io/webcrypto/#rsassa-pkcs1-operations-import-key>

@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>p03 permissions frame</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 300px; height: 120px; background: #f5f5f5; font-family: sans-serif; font-size: 14px; padding: 10px; box-sizing: border-box; }
+</style>
+<div id="frame-status">permissions frame</div>
+<script>
+  const id = new URLSearchParams(location.search).get("id") || "unknown";
+  navigator.permissions.query({ name: "geolocation" }).then(
+    (status) => {
+      document.getElementById("frame-status").textContent = id + ": " + status.state;
+      parent.postMessage({ type: "qa-perm", id, state: status.state }, "*");
+    },
+    (error) => {
+      document.getElementById("frame-status").textContent = id + ": error " + error.name;
+      parent.postMessage({ type: "qa-perm", id, state: "error:" + error.name }, "*");
+    }
+  );
+</script>

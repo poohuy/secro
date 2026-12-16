@@ -1064,6 +1064,7 @@ impl WebView {
     /// method that triggered the change) is on the stack.
     pub(crate) fn note_accessibility_viewport_changed(&self) {
         self.inner().accessibility_viewport_changed.set(true);
+        self.inner().servo.note_accessibility_viewport_changed();
     }
 
     /// Take (and reset) the flag set by [`Self::note_accessibility_viewport_changed()`].

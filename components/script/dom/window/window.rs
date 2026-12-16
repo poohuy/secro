@@ -792,7 +792,7 @@ impl Window {
 
     pub(crate) fn image_cache_response_callback(&self) -> ImageCacheResponseCallback {
         let image_cache_sender = self.image_cache_sender.clone();
-        Box::new(move |message| {
+        ImageCacheResponseCallback::new(move |message| {
             let _ = image_cache_sender.send(message);
         })
     }
@@ -4102,7 +4102,7 @@ impl Window {
                     pipeline_id,
                     image.id,
                     image.size,
-                    Box::new(move |response| {
+                    ImageCacheResponseCallback::new(move |response| {
                         let _ = image_cache_sender.send(response);
                     }),
                 );

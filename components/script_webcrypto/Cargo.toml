@@ -34,6 +34,7 @@ subtlecrypto = [
     "dep:itertools",
     "dep:k12",
     "dep:keccak",
+    "dep:log",
     "dep:ml-dsa",
     "dep:ml-kem",
     "dep:ocb3",
@@ -87,6 +88,7 @@ js = { workspace = true }
 jstraceable_derive = { workspace = true }
 k12 = { workspace = true, optional = true }
 keccak = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
 malloc_size_of = { workspace = true }
 malloc_size_of_derive = { workspace = true }
 ml-dsa = { workspace = true, optional = true }

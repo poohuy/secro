@@ -1,0 +1,55 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>c01 layout and text</title>
+<script src="/__qa/qa.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 800px; height: 600px; background: #f4f4f4; font-family: sans-serif; }
+  #header {
+    width: 400px; height: 60px; padding: 10px; box-sizing: border-box;
+    background: rgb(32, 64, 96); color: #ffffff; border-bottom: 8px solid rgb(208, 144, 0);
+  }
+  #row { width: 600px; height: 80px; margin-top: 20px; }
+  #b1 { display: block; width: 300px; height: 40px; background: rgb(51, 153, 51); }
+  .inline { display: inline-block; width: 120px; height: 40px; vertical-align: top; background: rgb(153, 51, 51); }
+  #list { margin: 0; padding-left: 40px; }
+  #list li { height: 20px; }
+  #absolute {
+    position: absolute; left: 500px; top: 20px; width: 200px; height: 60px; margin: 0;
+    border: 2px solid #000000; border-radius: 12px; background: #ffffff;
+    box-sizing: content-box;
+  }
+</style>
+<div id="header">
+  <h1 style="font-size: 20px; line-height: 20px; margin: 0;">Secro functional</h1>
+  <p style="margin: 4px 0 0 0; font-size: 12px; line-height: 14px;">layout &amp; text</p>
+</div>
+<div id="row"><div id="b1"></div><div id="i1" class="inline"></div><div id="i2" class="inline"></div></div>
+<ul id="list"><li id="li1">one</li><li id="li2">two</li></ul>
+<p id="absolute">Abs</p>
+<script>
+  window.addEventListener("load", () => {
+    const qa = window.__qa;
+    const style = (id) => getComputedStyle(document.getElementById(id));
+
+    qa.eqRect("header-rect", "#header", [0, 0, 400, 60]);
+    qa.eqRect("block-rect", "#b1", [0, 80, 300, 40]);
+    qa.eqRect("inline-1-rect", "#i1", [0, 120, 120, 40]);
+    qa.eqRect("inline-2-rect", "#i2", [120, 120, 120, 40]);
+    qa.eqRect("list-item-1", "#li1", [40, 160, 760, 20]);
+    qa.eqRect("list-item-2", "#li2", [40, 180, 760, 20]);
+    qa.eqRect("absolute-rect", "#absolute", [500, 20, 204, 64]);
+
+    qa.eq("header-bg", style("header").backgroundColor, "rgb(32, 64, 96)");
+    qa.eq("header-border", style("header").borderBottomWidth, "8px");
+    qa.eq("body-bg", getComputedStyle(document.body).backgroundColor, "rgb(244, 244, 244)");
+    qa.eq("h1-size", getComputedStyle(document.querySelector("h1")).fontSize, "20px");
+    qa.eq("h1-text", document.querySelector("h1").textContent, "Secro functional");
+    qa.check("p-text", document.querySelector("#header p").textContent.includes("layout & text"),
+      document.querySelector("#header p").textContent, "layout & text");
+    qa.eq("list-length", document.querySelectorAll("#list li").length, 2);
+    qa.eq("absolute-radius", style("absolute").borderTopLeftRadius, "12px");
+
+    qa.finishPage();
+  });
+</script>

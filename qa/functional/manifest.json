@@ -1,0 +1,125 @@
+{
+  "viewport": [800, 600],
+  "pages": {
+    "c01-layout-text": {
+      "golden": true
+    },
+    "c02-flexbox": {
+      "golden": true
+    },
+    "c03-grid": {
+      "golden": true
+    },
+    "c04-positioning-scroll": {
+      "golden": true
+    },
+    "c05-images-svg": {
+      "golden": true
+    },
+    "c06-canvas2d": {
+      "golden": true
+    },
+    "c07-webgl": {
+      "golden": true
+    },
+    "c08-forms-input": {
+      "golden": true,
+      "steps": [
+        { "action": "click", "selector": "#name" },
+        { "action": "type", "text": "Servo" },
+        { "action": "click", "selector": "#agree" },
+        { "action": "click", "selector": "#btn" },
+        {
+          "action": "wait",
+          "expression": "window.__qa.afterInput && window.__qa.afterInput.done",
+          "checks": "afterInput",
+          "timeout_ms": 5000
+        }
+      ]
+    },
+    "c09-animation-transform": {
+      "golden": true
+    },
+    "c10-table": {
+      "golden": true
+    },
+    "c11-media-query-resize": {
+      "golden": true,
+      "steps": [
+        { "action": "resize", "width": 500, "height": 600 },
+        {
+          "action": "wait",
+          "expression": "window.__qa.afterResize && window.__qa.afterResize.done",
+          "checks": "afterResize",
+          "timeout_ms": 5000
+        }
+      ]
+    },
+    "c12-shadow-dom": {
+      "golden": true
+    },
+    "c13-js-events-fetch": {
+      "golden": true,
+      "steps": [
+        { "action": "click", "selector": "#inc" },
+        {
+          "action": "wait",
+          "expression": "window.__qa.afterClick && window.__qa.afterClick.done",
+          "checks": "afterClick",
+          "timeout_ms": 5000
+        }
+      ]
+    },
+    "c14-web-worker": {
+      "golden": true
+    },
+    "c15-wasm": {
+      "golden": true
+    },
+    "p01-cookies-partitioning": {
+      "golden": true,
+      "url": "https://alpha.test/p01-cookies-partitioning/index.html"
+    },
+    "p02-storage-private": {
+      "golden": true,
+      "url": "https://storage.test/p02-storage-private/index.html",
+      "prefs": {
+        "dom_indexeddb_enabled": true
+      },
+      "reload": true,
+      "private_isolation": true
+    },
+    "p03-permissions-policy": {
+      "golden": true,
+      "url": "https://parent.test/p03-permissions-policy/index.html",
+      "prefs": {
+        "dom_permissions_enabled": true
+      },
+      "response_headers": {
+        "/p03-permissions-policy/index.html": {
+          "Permissions-Policy": "geolocation=(self \"https://allowed.test\")"
+        }
+      }
+    },
+    "p04-webrtc-fail-closed": {
+      "golden": true,
+      "url": "https://webrtc.test/p04-webrtc-fail-closed/index.html",
+      "prefs": {
+        "dom_webrtc_enabled": true,
+        "dom_webrtc_network_enabled": false
+      }
+    },
+    "p05-lna-local-denied": {
+      "golden": true,
+      "url": "http://public.test/p05-lna-local-denied/index.html",
+      "lna_listener": true,
+      "expect_lna_prompt": true,
+      "allow_console_errors": true
+    },
+    "p06-online-timing": {
+      "golden": true,
+      "url": "https://timing.test/p06-online-timing/index.html",
+      "offline": true
+    }
+  }
+}

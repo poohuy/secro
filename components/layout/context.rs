@@ -206,8 +206,19 @@ impl ImageResolver {
     }
 
     pub(crate) fn handle_animated_image(&self, node: OpaqueNode, image: Arc<RasterImage>) {
+        let should_animate = image.should_animate();
+        {
+            // Read fast path: reflow visits the same replaced element many times
+            // with an unchanged image, for which the write path is a no-op.
+            let animating_images = self.animating_images.read();
+            match animating_images.node_to_state_map.get(&node) {
+                Some(existing) if should_animate && existing.image.id == image.id => return,
+                None if !should_animate => return,
+                _ => {},
+            }
+        }
         let mut animating_images = self.animating_images.write();
-        if !image.should_animate() {
+        if !should_animate {
             animating_images.remove(node);
         } else {
             animating_images.maybe_insert_or_update(node, image, self.animation_timeline_value);

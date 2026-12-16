@@ -2010,13 +2010,22 @@ async fn block_for_cache_ready<'a>(
     response: &mut Option<Response>,
 ) -> CachedResourcesOrGuard<'a> {
     let entry_key = CacheKey::new(http_request);
-    let guard_result = context.state.http_cache.get_or_guard(entry_key).await;
+    let guard_result = context
+        .state
+        .http_cache
+        .get_or_guard_shared(entry_key)
+        .await;
 
     match guard_result {
         CachedResourcesOrGuard::Guard(_) => {
             *done_chan = None;
         },
-        CachedResourcesOrGuard::Value(ref cached_resources) => {
+        CachedResourcesOrGuard::Value(_) | CachedResourcesOrGuard::Shared(_) => {
+            let cached_resources = match &guard_result {
+                CachedResourcesOrGuard::Value(value) => value.as_slice(),
+                CachedResourcesOrGuard::Shared(value) => value.as_slice(),
+                CachedResourcesOrGuard::Guard(_) => unreachable!(),
+            };
             // Step 8.25.1 Set storedResponse to the result of selecting a response from the httpCache,
             //              possibly needing validation, as per the "Constructing Responses from Caches"
             //              chapter of HTTP Caching, if any.

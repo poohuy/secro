@@ -19,6 +19,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+use log::error;
+use servo_base::panic_hook::PanicHookSuppressionGuard;
+
 /// The maximum number of outstanding jobs, including queued, running, and jobs
 /// waiting for their settlement task to run.
 const MAX_OUTSTANDING_JOBS: usize = 64;
@@ -100,29 +103,42 @@ fn pool() -> Option<Arc<WorkerPool>> {
     .clone()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SubmitError {
+    /// The single job's weight exceeds the entire byte budget.
+    JobTooLarge,
+    /// No worker thread could be started for the shared pool.
+    PoolUnavailable,
+    /// The maximum number of outstanding jobs is already reached.
+    QueueFull,
+    /// The outstanding byte budget cannot accommodate this job.
+    BudgetExhausted,
+}
+
 /// Submit a job to the WebCrypto worker pool.
 ///
 /// Returns `Ok(())` if the job was accepted and charged against the bounded
 /// outstanding-job budget. If the pool is not available, the job is already
-/// over budget, or the bounded queue is full, the job is dropped and `Err(())`
-/// is returned. Callers must reject the associated operation rather than
-/// running it inline on the script thread.
-pub(crate) fn submit(job: Job, weight: usize) -> Result<(), ()> {
+/// over budget, the bounded queue is full, or the byte budget is exhausted, the
+/// job is dropped and an error describing why is returned. Callers must reject
+/// the associated operation rather than running it inline on the script thread.
+pub(crate) fn submit(job: Job, weight: usize) -> Result<(), SubmitError> {
     if weight > MAX_JOB_BYTES {
-        return Err(());
+        return Err(SubmitError::JobTooLarge);
     }
     let Some(pool) = pool() else {
-        return Err(());
+        return Err(SubmitError::PoolUnavailable);
     };
 
     let mut state = pool
         .queue
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if state.outstanding_jobs >= MAX_OUTSTANDING_JOBS ||
-        state.outstanding_bytes.saturating_add(weight) > MAX_JOB_BYTES
-    {
-        return Err(());
+    if state.outstanding_jobs >= MAX_OUTSTANDING_JOBS {
+        return Err(SubmitError::QueueFull);
+    }
+    if state.outstanding_bytes.saturating_add(weight) > MAX_JOB_BYTES {
+        return Err(SubmitError::BudgetExhausted);
     }
     state.outstanding_jobs += 1;
     state.outstanding_bytes = state.outstanding_bytes.saturating_add(weight);
@@ -132,7 +148,26 @@ pub(crate) fn submit(job: Job, weight: usize) -> Result<(), ()> {
     Ok(())
 }
 
+/// Extract a printable message from a panic payload.
+pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(message) = payload.downcast_ref::<&'static str>() {
+        message
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.as_str()
+    } else {
+        "unknown panic payload"
+    }
+}
+
 fn worker_loop(pool: Arc<WorkerPool>) {
+    // A panic inside a crypto operation is caught by
+    // `SubtleCrypto::run_worker_operation` and turned into a rejected promise.
+    // This outer catch keeps the worker thread alive if a job panics outside
+    // that inner boundary (for example while queueing its settlement task); the
+    // panic is logged, the permit is released during unwinding, but the promise
+    // may remain unsettled. Suppress the embedder's hard-fail panic hook on this
+    // thread so the process is not aborted while unwinding.
+    let _panic_hook_guard = PanicHookSuppressionGuard::new();
     loop {
         let (job, weight) = {
             let mut state = pool
@@ -154,11 +189,14 @@ fn worker_loop(pool: Arc<WorkerPool>) {
             pool: pool.clone(),
             weight,
         };
-        // Keep the worker alive even if one operation panics. The task that
-        // submitted the job is responsible for settling its promise. If the
-        // job panics before moving the permit into its settlement task, the
-        // permit is dropped during unwinding and releases its reservation.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || job(permit)));
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || job(permit)))
+        {
+            error!(
+                "WebCrypto worker job panicked outside promise settlement: {}",
+                panic_payload_message(&*payload)
+            );
+        }
     }
 }
 
@@ -228,14 +266,33 @@ mod tests {
         let job: Job = Box::new(move |_permit| {
             ran_for_job.store(true, Ordering::SeqCst);
         });
-        assert!(submit(job, MAX_JOB_BYTES + 1).is_err());
+        assert_eq!(submit(job, MAX_JOB_BYTES + 1), Err(SubmitError::JobTooLarge));
         assert!(!ran.load(Ordering::SeqCst));
     }
 
     #[test]
     fn saturated_weight_is_rejected() {
         let _guard = lock_tests();
-        assert!(submit(Box::new(|_permit| {}), usize::MAX).is_err());
+        assert_eq!(
+            submit(Box::new(|_permit| {}), usize::MAX),
+            Err(SubmitError::JobTooLarge)
+        );
+    }
+
+    #[test]
+    fn jobs_run_with_panic_hook_suppression() {
+        let _guard = lock_tests();
+        let (sender, receiver) = mpsc::channel();
+        let job: Job = Box::new(move |_permit| {
+            let _ = sender.send(servo_base::panic_hook::should_panic_hook_suppress_termination());
+        });
+        if submit(job, 0).is_err() {
+            // Worker threads are unavailable on this platform.
+            return;
+        }
+        assert!(receiver.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(!servo_base::panic_hook::should_panic_hook_suppress_termination());
+        wait_for_pool_idle();
     }
 
     #[test]
@@ -253,7 +310,7 @@ mod tests {
             });
             match submit(job, 0) {
                 Ok(()) => submitted += 1,
-                Err(()) => break,
+                Err(_) => break,
             }
         }
         if submitted == 0 {
@@ -265,7 +322,7 @@ mod tests {
         let probe_job: Job = Box::new(move |_permit| {
             let _ = probe_sender.send(());
         });
-        assert!(submit(probe_job, 0).is_err());
+        assert_eq!(submit(probe_job, 0), Err(SubmitError::QueueFull));
         assert_eq!(submitted, MAX_OUTSTANDING_JOBS);
         assert!(probe_receiver.try_recv().is_err());
         drop(gate_sender);
@@ -291,7 +348,10 @@ mod tests {
 
         // The worker job has returned, but its settlement reservation is still
         // charged because the permit has not been dropped.
-        assert!(submit(Box::new(|_permit| {}), 1).is_err());
+        assert_eq!(
+            submit(Box::new(|_permit| {}), 1),
+            Err(SubmitError::BudgetExhausted)
+        );
 
         drop(held.lock().unwrap().take());
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -305,6 +365,16 @@ mod tests {
         }
         assert!(released, "dropping a permit must release its reservation");
         wait_for_pool_idle();
+    }
+
+    #[test]
+    fn panic_payload_message_extracts_text() {
+        let static_message: Box<dyn std::any::Any + Send> = Box::new("static panic");
+        let owned_message: Box<dyn std::any::Any + Send> = Box::new(String::from("owned panic"));
+        let other_message: Box<dyn std::any::Any + Send> = Box::new(42usize);
+        assert_eq!(panic_payload_message(&*static_message), "static panic");
+        assert_eq!(panic_payload_message(&*owned_message), "owned panic");
+        assert_eq!(panic_payload_message(&*other_message), "unknown panic payload");
     }
 
     #[test]

@@ -18,8 +18,8 @@ use js::jsapi::Heap;
 use js::jsval::JSVal;
 use js::rust::{HandleObject, MutableHandleValue};
 use net_traits::image_cache::{
-    ImageCache, ImageCacheResponseMessage, ImageCacheResult, ImageLoadListener,
-    ImageOrMetadataAvailable, ImageResponse, PendingImageId,
+    ImageCache, ImageCacheResponseCallback, ImageCacheResponseMessage, ImageCacheResult,
+    ImageLoadListener, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
 };
 use net_traits::request::{Destination, RequestBuilder, RequestId};
 use net_traits::{FetchMetadata, FetchResponseMsg, NetworkError, ResourceFetchTiming};
@@ -1036,7 +1036,7 @@ impl Notification {
         let trusted_this = Trusted::new(self);
         let task_source = global.task_manager().networking_task_source().to_sendable();
 
-        let callback = Box::new(move |response| {
+        let callback = ImageCacheResponseCallback::new(move |response| {
             let trusted_this = trusted_this.clone();
             let resource_type = resource_type.clone();
             task_source.queue(task!(handle_response: move || {

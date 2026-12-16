@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::cmp::min;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -348,6 +348,9 @@ struct PendingLoad {
     /// Image metadata, if available.
     metadata: Option<ImageMetadata>,
 
+    /// Minimum number of buffered bytes before the next metadata probe attempt.
+    next_metadata_probe: usize,
+
     /// Once loading is complete, the result of the operation.
     result: Option<Result<(), NetworkError>>,
 
@@ -386,6 +389,7 @@ impl PendingLoad {
         PendingLoad {
             bytes: ImageBytes::InProgress(vec![]),
             metadata: None,
+            next_metadata_probe: 0,
             result: None,
             response_end: None,
             listeners: vec![],
@@ -401,6 +405,21 @@ impl PendingLoad {
     fn add_listener(&mut self, listener: ImageLoadListener) {
         self.listeners.push(listener);
     }
+
+    /// Attempts to determine image metadata from the currently buffered bytes.
+    fn probe_metadata(&mut self) -> Option<ImageMetadata> {
+        if self.metadata.is_some() {
+            return None;
+        }
+        let mut reader = std::io::Cursor::new(self.bytes.as_slice());
+        let info = imsz_from_reader(&mut reader).ok()?;
+        let metadata = ImageMetadata {
+            width: info.width as u32,
+            height: info.height as u32,
+        };
+        self.metadata = Some(metadata);
+        Some(metadata)
+    }
 }
 
 #[derive(Default, MallocSizeOf)]
@@ -408,6 +427,67 @@ struct RasterizationTask {
     #[ignore_malloc_size_of = "Fn is difficult to measure"]
     listeners: Vec<(PipelineId, ImageCacheResponseCallback)>,
     result: Option<RasterImage>,
+}
+
+/// Work captured while holding the image cache lock that must be delivered
+/// only after the lock has been released.
+enum ImageCacheNotification {
+    Listener(ImageLoadListener, ImageResponse),
+    Callback(ImageCacheResponseCallback, ImageCacheResponseMessage),
+}
+
+impl ImageCacheNotification {
+    fn dispatch(self) {
+        match self {
+            Self::Listener(listener, response) => listener.respond(response),
+            Self::Callback(callback, message) => callback.call(message),
+        }
+    }
+}
+
+thread_local! {
+    static DISPATCHING_NOTIFICATIONS: Cell<bool> = const { Cell::new(false) };
+}
+
+struct NotificationDispatchGuard;
+
+impl NotificationDispatchGuard {
+    fn enter() -> Option<Self> {
+        DISPATCHING_NOTIFICATIONS.with(|dispatching| {
+            if dispatching.get() {
+                None
+            } else {
+                dispatching.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for NotificationDispatchGuard {
+    fn drop(&mut self) {
+        DISPATCHING_NOTIFICATIONS.with(|dispatching| dispatching.set(false));
+    }
+}
+
+/// Delivers queued notifications in FIFO order outside of the image cache lock.
+/// A callback that re-enters the image cache returns without dispatching; the
+/// outer dispatch loop picks up notifications it enqueues.
+fn dispatch_notifications(
+    store: &Arc<Mutex<ImageCacheStore>>,
+    dispatch_lock: &Arc<Mutex<()>>,
+) {
+    let Some(_guard) = NotificationDispatchGuard::enter() else {
+        return;
+    };
+    let _dispatch_guard = dispatch_lock.lock();
+    loop {
+        let notification = store.lock().notifications.pop_front();
+        let Some(notification) = notification else {
+            break;
+        };
+        notification.dispatch();
+    }
 }
 
 /// Used for storing images that do not have a `WebRenderImageKey` yet.
@@ -548,6 +628,11 @@ struct ImageCacheStore {
     /// Main struct to handle the cache of `WebRenderImageKey` and
     /// images that do not have a key yet.
     key_cache: KeyCache,
+
+    /// Notifications enqueued while holding the store lock and dispatched in
+    /// FIFO order after the lock is released.
+    #[ignore_malloc_size_of = "transient notifications"]
+    notifications: VecDeque<ImageCacheNotification>,
 }
 
 impl ImageCacheStore {
@@ -557,16 +642,20 @@ impl ImageCacheStore {
     }
 
     /// Finishes loading the image by setting the WebRenderImageKey and calling `compete_load` or `complete_load_svg`.
-    fn set_key_and_finish_load(&mut self, pending_image: PendingKey, image_key: WebRenderImageKey) {
+    fn set_key_and_finish_load(
+        &mut self,
+        pending_image: PendingKey,
+        image_key: WebRenderImageKey,
+    ) -> Vec<ImageCacheNotification> {
         match pending_image {
             PendingKey::RasterImage((pending_id, mut raster_image)) => {
                 // We can have concurrent sync and async loads for the same image, so if it's
                 // not pending anymore we early return since the async result will be ignored in that case.
                 if self.pending_loads.get_by_key_mut(&pending_id).is_none() {
-                    return;
+                    return Vec::new();
                 }
                 set_webrender_image_key(&self.paint_api, &mut raster_image, image_key);
-                self.complete_load(pending_id, LoadResult::LoadedRasterImage(raster_image));
+                self.complete_load(pending_id, LoadResult::LoadedRasterImage(raster_image))
             },
             PendingKey::Svg((pending_id, mut raster_image, requested_size)) => {
                 // We can have concurrent sync and async loads for the same image, so if it's
@@ -575,19 +664,19 @@ impl ImageCacheStore {
                     .rasterized_vector_images
                     .contains_key(&(pending_id, requested_size))
                 {
-                    return;
+                    return Vec::new();
                 }
                 set_webrender_image_key(&self.paint_api, &mut raster_image, image_key);
                 self.svg_rasterization_task_store
                     .remove_being_rasterized(pending_id, requested_size);
-                self.complete_load_svg(raster_image, pending_id, requested_size);
+                self.complete_load_svg(raster_image, pending_id, requested_size)
             },
         }
     }
 
     /// If a key is available the image will be immediately loaded, otherwise it will load then the next batch of
     /// keys is received. Only call this if the image does not have a `LoadKey` yet.
-    fn load_image_with_keycache(&mut self, pending_image: PendingKey) {
+    fn load_image_with_keycache(&mut self, pending_image: PendingKey) -> Vec<ImageCacheNotification> {
         if let PendingKey::Svg((pending_id, ref _raster_image, requested_size)) = pending_image &&
             self.key_cache
                 .evicted_images
@@ -595,7 +684,7 @@ impl ImageCacheStore {
         {
             self.svg_rasterization_task_store
                 .remove_being_rasterized(pending_id, requested_size);
-            return;
+            return Vec::new();
         }
         match self.key_cache.cache {
             KeyCacheState::PendingBatch | KeyCacheState::Processing => {
@@ -603,7 +692,7 @@ impl ImageCacheStore {
             },
             KeyCacheState::Ready(ref mut cache) => match cache.pop() {
                 Some(image_key) => {
-                    self.set_key_and_finish_load(pending_image, image_key);
+                    return self.set_key_and_finish_load(pending_image, image_key);
                 },
                 None => {
                     self.key_cache.images_pending_keys.push_back(pending_image);
@@ -612,6 +701,7 @@ impl ImageCacheStore {
             },
             KeyCacheState::PipelineClosed => {},
         }
+        Vec::new()
     }
 
     fn evict_image_from_keycache(
@@ -631,7 +721,11 @@ impl ImageCacheStore {
     }
 
     /// Insert received keys into the cache and complete the loading of images.
-    fn insert_keys_and_load_images(&mut self, image_keys: Vec<WebRenderImageKey>) {
+    fn insert_keys_and_load_images(
+        &mut self,
+        image_keys: Vec<WebRenderImageKey>,
+    ) -> Vec<ImageCacheNotification> {
+        let mut notifications = Vec::new();
         match &mut self.key_cache.cache {
             KeyCacheState::Processing => {
                 // We can set this now to ready as we have the exclusive write access.
@@ -646,7 +740,7 @@ impl ImageCacheStore {
                     .drain(0..len)
                     .collect::<Vec<PendingKey>>();
                 for key in images {
-                    self.load_image_with_keycache(key);
+                    notifications.extend(self.load_image_with_keycache(key));
                 }
                 // It is important to fetch new image keys as we might have missed previous returns.
                 if !self.key_cache.images_pending_keys.is_empty() {
@@ -660,6 +754,7 @@ impl ImageCacheStore {
             },
             PipelineClosed => {},
         }
+        notifications
     }
 
     /// Complete the loading the of the rasterized svg image. This needs the `RasterImage` to
@@ -669,7 +764,7 @@ impl ImageCacheStore {
         rasterized_image: RasterImage,
         pending_image_id: PendingImageId,
         requested_size: DeviceIntSize,
-    ) {
+    ) -> Vec<ImageCacheNotification> {
         let listeners = {
             self.rasterized_vector_images
                 .get_mut(&(pending_image_id, requested_size))
@@ -680,23 +775,29 @@ impl ImageCacheStore {
                 .unwrap_or_default()
         };
 
-        for (pipeline_id, callback) in listeners {
-            callback(ImageCacheResponseMessage::VectorImageRasterizationComplete(
-                RasterizationCompleteResponse {
-                    pipeline_id,
-                    image_id: pending_image_id,
-                    requested_size,
-                },
-            ));
-        }
+        listeners
+            .into_iter()
+            .map(|(pipeline_id, callback)| {
+                ImageCacheNotification::Callback(
+                    callback,
+                    ImageCacheResponseMessage::VectorImageRasterizationComplete(
+                        RasterizationCompleteResponse {
+                            pipeline_id,
+                            image_id: pending_image_id,
+                            requested_size,
+                        },
+                    ),
+                )
+            })
+            .collect()
     }
 
     /// The rest of complete load. This requires that images have a valid `WebRenderImageKey`.
-    fn complete_load(&mut self, key: LoadKey, load_result: LoadResult) {
+    fn complete_load(&mut self, key: LoadKey, load_result: LoadResult) -> Vec<ImageCacheNotification> {
         debug!("Completed decoding for {:?}", load_result);
         let pending_load = match self.pending_loads.remove(&key) {
             Some(load) => load,
-            None => return,
+            None => return Vec::new(),
         };
         let url = pending_load.final_url;
         let image_response = match load_result {
@@ -735,9 +836,13 @@ impl ImageCacheStore {
             completed_load,
         );
 
-        for listener in pending_load.listeners {
-            listener.respond(image_response.clone());
-        }
+        pending_load
+            .listeners
+            .into_iter()
+            .map(|listener| {
+                ImageCacheNotification::Listener(listener, image_response.clone())
+            })
+            .collect()
     }
 
     fn remove_loaded_image(
@@ -809,18 +914,18 @@ impl ImageCacheStore {
 
     /// Handle a message from one of the decoder worker threads or from a sync
     /// decoding operation.
-    fn handle_decoder(&mut self, msg: DecoderMsg) {
+    fn handle_decoder(&mut self, msg: DecoderMsg) -> Vec<ImageCacheNotification> {
         let image = match msg.image {
             None => LoadResult::FailedToLoadOrDecode,
             Some(DecodedImage::Raster(raster_image)) => {
-                self.load_image_with_keycache(PendingKey::RasterImage((msg.key, raster_image)));
-                return;
+                return self
+                    .load_image_with_keycache(PendingKey::RasterImage((msg.key, raster_image)));
             },
             Some(DecodedImage::Vector(vector_image_data)) => {
                 LoadResult::LoadedVectorImage(vector_image_data)
             },
         };
-        self.complete_load(msg.key, image);
+        self.complete_load(msg.key, image)
     }
 }
 
@@ -886,8 +991,10 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
                 webview_id,
                 key_cache: KeyCache::new(),
                 svg_rasterization_task_store: SvgRasterizationTaskStore::default(),
+                notifications: VecDeque::new(),
             })),
             svg_id_image_id_map: Arc::new(Mutex::new(FxHashMap::default())),
+            dispatch_lock: Arc::new(Mutex::new(())),
             broken_image_icon_data: self.broken_image_icon_data.clone(),
             thread_pool: self.thread_pool.clone(),
             usvg_options: Arc::new(opt),
@@ -901,6 +1008,11 @@ pub struct ImageCacheImpl {
     store: Arc<Mutex<ImageCacheStore>>,
     /// Maps an SVGElement uuid to a pending image id in the store
     svg_id_image_id_map: Arc<Mutex<FxHashMap<Uuid, PendingImageId>>>,
+    /// Serializes notification dispatch across threads so listeners observe FIFO
+    /// ordering. Dispatch runs without the store lock; callbacks run while this
+    /// lock is held and must not synchronously wait for work that itself
+    /// dispatches image notifications.
+    dispatch_lock: Arc<Mutex<()>>,
     /// The data to use for the broken image icon used when images cannot load.
     broken_image_icon_data: Arc<ResourceBytes>,
     /// Thread pool for image decoding. This is shared with other [`ImageCache`]s in the
@@ -1062,7 +1174,7 @@ impl ImageCache for ImageCacheImpl {
             }
         }
 
-        callback(ImageCacheResponseMessage::VectorImageRasterizationComplete(
+        callback.call(ImageCacheResponseMessage::VectorImageRasterizationComplete(
             RasterizationCompleteResponse {
                 pipeline_id,
                 image_id,
@@ -1148,6 +1260,7 @@ impl ImageCache for ImageCacheImpl {
         }
 
         let store = self.store.clone();
+        let dispatch_lock = self.dispatch_lock.clone();
         self.thread_pool.spawn(move || {
             let transform = tiny_skia::Transform::from_scale(
                 tinyskia_requested_size.width() as f32 / natural_size.width() as f32,
@@ -1215,12 +1328,16 @@ impl ImageCache for ImageCacheImpl {
 
             match resvg_result {
                 Ok(rasterized_image) => {
-                    let mut store = store.lock();
-                    store.load_image_with_keycache(PendingKey::Svg((
-                        image_id,
-                        rasterized_image,
-                        requested_size,
-                    )));
+                    {
+                        let mut store_guard = store.lock();
+                        let notifications = store_guard.load_image_with_keycache(PendingKey::Svg((
+                            image_id,
+                            rasterized_image,
+                            requested_size,
+                        )));
+                        store_guard.notifications.extend(notifications);
+                    }
+                    dispatch_notifications(&store, &dispatch_lock);
                 },
                 Err(_) => {
                     warn!("resvg panicked while rasterizing SVG image {image_id:?} at {requested_size:?}");
@@ -1248,8 +1365,12 @@ impl ImageCache for ImageCacheImpl {
     /// Add a new listener for the given pending image id. If the image is already present,
     /// the responder will still receive the expected response.
     fn add_listener(&self, listener: ImageLoadListener) {
-        let mut store = self.store.lock();
-        self.add_listener_with_store(&mut store, listener);
+        {
+            let mut store = self.store.lock();
+            let notifications = self.add_listener_with_store(&mut store, listener);
+            store.notifications.extend(notifications);
+        }
+        dispatch_notifications(&self.store, &self.dispatch_lock);
     }
 
     fn evict_completed_image(
@@ -1314,52 +1435,85 @@ impl ImageCache for ImageCacheImpl {
             },
             (FetchResponseMsg::ProcessResponseChunk(_, data), _) => {
                 debug!("Got some data for {:?}", id);
-                let mut store = self.store.lock();
-                if let Some(pending_load) = store.pending_loads.get_by_key_mut(&id) {
-                    pending_load.bytes.extend_from_slice(&data);
+                let mut notifications = Vec::new();
+                {
+                    let mut store = self.store.lock();
+                    if let Some(pending_load) = store.pending_loads.get_by_key_mut(&id) {
+                        pending_load.bytes.extend_from_slice(&data);
 
-                    // jmr0 TODO: possibly move to another task?
-                    if pending_load.metadata.is_none() {
-                        let mut reader = std::io::Cursor::new(pending_load.bytes.as_slice());
-                        if let Ok(info) = imsz_from_reader(&mut reader) {
-                            let img_metadata = ImageMetadata {
-                                width: info.width as u32,
-                                height: info.height as u32,
-                            };
-                            for listener in &pending_load.listeners {
-                                listener.respond(ImageResponse::MetadataLoaded(img_metadata));
+                        // jmr0 TODO: possibly move to another task?
+                        if pending_load.metadata.is_none() {
+                            let len = pending_load.bytes.as_slice().len();
+                            if len > 0 && len >= pending_load.next_metadata_probe {
+                                // Probe only on geometrically growing prefixes so an
+                                // unrecognized or truncated image does not trigger an
+                                // O(n^2) rescan under the image cache lock.
+                                pending_load.next_metadata_probe =
+                                    len.saturating_add((len / 4).max(64));
+                                if let Some(img_metadata) = pending_load.probe_metadata() {
+                                    // Enqueued under the store lock so MetadataLoaded
+                                    // stays ordered before a concurrent complete_load's
+                                    // Loaded notification, but dispatched after unlocking.
+                                    notifications.extend(pending_load.listeners.iter().map(
+                                        |listener| {
+                                            ImageCacheNotification::Listener(
+                                                listener.clone(),
+                                                ImageResponse::MetadataLoaded(img_metadata),
+                                            )
+                                        },
+                                    ));
+                                }
                             }
-                            pending_load.metadata = Some(img_metadata);
                         }
+                    } else {
+                        debug!("Pending load for id {:?} already evicted from cache", id);
                     }
-                } else {
-                    debug!("Pending load for id {:?} already evicted from cache", id);
+                    store.notifications.extend(notifications);
                 }
+                dispatch_notifications(&self.store, &self.dispatch_lock);
             },
             (FetchResponseMsg::ProcessResponseEOF(_, result, timing), key) => {
                 debug!("Received EOF for {:?}", key);
                 match result {
                     Ok(_) => {
                         let (bytes, cors_status, content_type) = {
+                            let mut notifications = Vec::new();
                             let mut store = self.store.lock();
                             if let Some(pending_load) = store.pending_loads.get_by_key_mut(&id) {
                                 pending_load.result = Some(Ok(()));
                                 pending_load.response_end = Some(
                                     timing.response_end.unwrap_or_else(CrossProcessInstant::now),
                                 );
+                                // Final metadata probe at EOF. Geometric chunk probes
+                                // can skip the prefix containing the header/SOF when a
+                                // small image arrives in multiple chunks.
+                                if let Some(img_metadata) = pending_load.probe_metadata() {
+                                    notifications.extend(pending_load.listeners.iter().map(
+                                        |listener| {
+                                            ImageCacheNotification::Listener(
+                                                listener.clone(),
+                                                ImageResponse::MetadataLoaded(img_metadata),
+                                            )
+                                        },
+                                    ));
+                                }
                                 debug!("Starting image decode for {key:?}");
-                                (
+                                let data = (
                                     pending_load.bytes.mark_complete(),
                                     pending_load.cors_status,
                                     pending_load.content_type.clone(),
-                                )
+                                );
+                                store.notifications.extend(notifications);
+                                data
                             } else {
                                 debug!("Pending load for id {:?} already evicted from cache", id);
                                 return;
                             }
                         };
+                        dispatch_notifications(&self.store, &self.dispatch_lock);
 
                         let local_store = self.store.clone();
+                        let local_dispatch_lock = self.dispatch_lock.clone();
                         let usvg_options = self.usvg_options.clone();
                         self.thread_pool.spawn(move || {
                             // Decoder and SVG parser panics must not crash the
@@ -1381,13 +1535,23 @@ impl ImageCache for ImageCacheImpl {
                                     DecoderMsg { key, image: None }
                                 })
                             };
-                            local_store.lock().handle_decoder(msg);
+                            {
+                                let mut store = local_store.lock();
+                                let notifications = store.handle_decoder(msg);
+                                store.notifications.extend(notifications);
+                            }
+                            dispatch_notifications(&local_store, &local_dispatch_lock);
                         });
                     },
                     Err(_) => {
                         debug!("Image request failed for {key:?}");
-                        let mut store = self.store.lock();
-                        store.complete_load(id, LoadResult::FailedToLoadOrDecode)
+                        {
+                            let mut store = self.store.lock();
+                            let notifications =
+                                store.complete_load(id, LoadResult::FailedToLoadOrDecode);
+                            store.notifications.extend(notifications);
+                        }
+                        dispatch_notifications(&self.store, &self.dispatch_lock);
                     },
                 }
             },
@@ -1410,8 +1574,14 @@ impl ImageCache for ImageCacheImpl {
         self.store.lock().key_cache.cache = KeyCacheState::Processing;
 
         let store = self.store.clone();
+        let dispatch_lock = self.dispatch_lock.clone();
         self.thread_pool.spawn(move || {
-            store.lock().insert_keys_and_load_images(image_keys);
+            {
+                let mut store_guard = store.lock();
+                let notifications = store_guard.insert_keys_and_load_images(image_keys);
+                store_guard.notifications.extend(notifications);
+            }
+            dispatch_notifications(&store, &dispatch_lock);
         });
     }
 
@@ -1493,19 +1663,34 @@ impl Drop for ImageCacheStore {
 
 impl ImageCacheImpl {
     /// Require self.store.lock() before calling.
-    fn add_listener_with_store(&self, store: &mut ImageCacheStore, listener: ImageLoadListener) {
+    /// Returns responses that must be delivered after the store lock is released.
+    fn add_listener_with_store(
+        &self,
+        store: &mut ImageCacheStore,
+        listener: ImageLoadListener,
+    ) -> Vec<ImageCacheNotification> {
         let id = listener.id;
         if let Some(load) = store.pending_loads.get_by_key_mut(&id) {
+            // Enqueued while holding the store lock so MetadataLoaded stays ordered
+            // before a concurrent complete_load's Loaded notification, but
+            // dispatched only after the lock is released.
+            let mut notifications = Vec::new();
             if let Some(ref metadata) = load.metadata {
-                listener.respond(ImageResponse::MetadataLoaded(*metadata));
+                notifications.push(ImageCacheNotification::Listener(
+                    listener.clone(),
+                    ImageResponse::MetadataLoaded(*metadata),
+                ));
             }
             load.add_listener(listener);
-            return;
+            return notifications;
         }
         if let Some(load) = store.completed_loads.values().find(|l| l.id == id) {
-            listener.respond(load.image_response.clone());
-            return;
+            return vec![ImageCacheNotification::Listener(
+                listener,
+                load.image_response.clone(),
+            )];
         }
         warn!("Couldn't find cached entry for listener {:?}", id);
+        Vec::new()
     }
 }

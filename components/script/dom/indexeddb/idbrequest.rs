@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::SendError;
 use storage_traits::indexeddb::{
     AsyncOperation, AsyncReadOnlyOperation, BackendError, BackendResult, IndexedDBKeyType,
-    IndexedDBRecord, IndexedDBThreadMsg, IndexedDBTxnMode, PutItemResult, SyncOperation,
+    IndexedDBRecord, IndexedDBThreadMsg, IndexedDBTxnMode, IterateResult, PutItemResult,
+    SyncOperation,
 };
 use stylo_atoms::Atom;
 
@@ -36,7 +37,7 @@ use crate::dom::domexception::DOMException;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::indexeddb::idbcursor::{IterationParam, iterate_cursor};
+use crate::dom::indexeddb::idbcursor::{IterationParam, iterate_cursor_step};
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
@@ -56,7 +57,7 @@ pub enum IdbResult {
     Value(Vec<u8>),
     Values(Vec<Vec<u8>>),
     Count(u64),
-    Iterate(Vec<IndexedDBRecord>),
+    Iterate(Option<IndexedDBRecord>),
     Error(Error),
     None,
 }
@@ -89,14 +90,16 @@ impl From<PutItemResult> for IdbResult {
     fn from(value: PutItemResult) -> Self {
         match value {
             PutItemResult::Key(key) => Self::Key(key),
-            PutItemResult::CannotOverwrite => Self::Error(Error::Constraint(None)),
+            PutItemResult::CannotOverwrite | PutItemResult::ConstraintError => {
+                Self::Error(Error::Constraint(None))
+            },
         }
     }
 }
 
-impl From<Vec<IndexedDBRecord>> for IdbResult {
-    fn from(value: Vec<IndexedDBRecord>) -> Self {
-        Self::Iterate(value)
+impl From<IterateResult> for IdbResult {
+    fn from(value: IterateResult) -> Self {
+        Self::Iterate(value.0)
     }
 }
 
@@ -218,7 +221,7 @@ impl RequestListener {
                     let param = self.iteration_param.as_ref().expect(
                         "iteration_param must be provided by IDBRequest::execute_async for Iterate",
                     );
-                    let cursor = match iterate_cursor(&global, cx, param, records) {
+                    let cursor = match iterate_cursor_step(&global, cx, param, records) {
                         Ok(cursor) => cursor,
                         Err(e) => {
                             warn!("Error reading structuredclone data");

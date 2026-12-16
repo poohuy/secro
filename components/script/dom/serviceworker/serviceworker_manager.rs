@@ -665,12 +665,43 @@ enum RegistrationChange {
     Remove,
     CacheMode(WorkerUpdateCache),
     Install(ServiceWorkerId),
+    /// An install write that timed out locally and was already settled as a
+    /// failure. A late committed result must be rolled back in storage so it
+    /// cannot diverge from the fail-closed in-memory state.
+    Expired { rollback: ExpiredInstallRollback },
+    /// Restores durable storage to the surviving in-memory worker record after a
+    /// timed-out install was committed late by storage.
+    Restore,
 }
 
 struct PendingRegistrationWrite {
+    write_id: u64,
     change: RegistrationChange,
     jobs: Vec<Job>,
     deadline: Option<Instant>,
+    /// Result of a completed install that was waiting for this write to settle.
+    deferred_install: Option<(ServiceWorkerId, bool)>,
+    /// Number of automatic rollback retries already attempted for this write.
+    rollback_attempts: u8,
+}
+
+/// How to reconcile durable storage after a timed-out install was committed late.
+enum ExpiredInstallRollback {
+    /// No surviving worker record existed before the timed-out install.
+    Remove,
+    /// Restore the surviving active/waiting worker record.
+    Restore(InstalledWorker),
+    /// A surviving worker exists but its record could not be serialized; keep
+    /// the durable state instead of deleting a live registration.
+    Preserve,
+}
+
+struct ExpiredPendingWrite {
+    write: PendingRegistrationWrite,
+    /// The expired write is retained to reconcile a late storage result, but is
+    /// dropped (after a best-effort rollback where possible) once this deadline
+    /// passes so it cannot permanently block its scope or the pending-write cap.
+    cleanup_deadline: Instant,
 }
 
 impl PendingRegistrationWrite {
@@ -684,10 +715,71 @@ impl PendingRegistrationWrite {
         }
     }
 
-    fn expire(&mut self, now: Instant) {
+    /// Rejects pending jobs once when the deadline expires.
+    fn expire(&mut self, now: Instant) -> bool {
         if self.deadline.is_some_and(|at| at <= now) {
             self.reject_jobs();
+            true
+        } else {
+            false
         }
+    }
+}
+
+/// Expires a pending write if its local deadline has passed, converting timed
+/// out installs into [`RegistrationChange::Expired`] and returning the install
+/// worker id that still needs to be settled as failed. Returns `None` when the
+/// write has not expired or has no install to settle.
+fn expire_pending_write(
+    write: &mut PendingRegistrationWrite,
+    registrations: &HashMap<ServoUrl, ServiceWorkerRegistration>,
+    scope: &ServoUrl,
+    now: Instant,
+) -> Vec<ServiceWorkerId> {
+    if !write.expire(now) {
+        return Vec::new();
+    }
+    let mut ids = Vec::new();
+    if let Some((id, _)) = write.deferred_install.take() {
+        ids.push(id);
+    }
+    if let RegistrationChange::Install(change_id) = &write.change {
+        let change_id = *change_id;
+        let rollback = rollback_for_expired_install(registrations, scope);
+        write.change = RegistrationChange::Expired { rollback };
+        if !ids.contains(&change_id) {
+            ids.push(change_id);
+        }
+    }
+    ids
+}
+
+/// Computes the rollback action for a timed-out install: restore the newest
+/// surviving worker record (waiting version if present, otherwise active
+/// script), remove when no worker survived, or preserve when serialization
+/// fails for a live worker.
+fn rollback_for_expired_install(
+    registrations: &HashMap<ServoUrl, ServiceWorkerRegistration>,
+    scope: &ServoUrl,
+) -> ExpiredInstallRollback {
+    let Some(registration) = registrations.get(scope) else {
+        return ExpiredInstallRollback::Remove;
+    };
+    if registration.active_worker.is_none() && registration.waiting_worker.is_none() {
+        return ExpiredInstallRollback::Remove;
+    }
+    let script = registration
+        .waiting_version
+        .as_ref()
+        .map_or(&registration.script, |version| &version.script);
+    match script.record(scope, registration.update_via_cache) {
+        Some(record) => ExpiredInstallRollback::Restore(record),
+        None => {
+            warn!(
+                "Cannot serialize surviving service worker registration for late install rollback"
+            );
+            ExpiredInstallRollback::Preserve
+        },
     }
 }
 
@@ -698,8 +790,10 @@ pub struct ServiceWorkerManager {
     registrations: HashMap<ServoUrl, ServiceWorkerRegistration>,
     pending_jobs: VecDeque<Job>,
     pending_writes: HashMap<ServoUrl, PendingRegistrationWrite>,
-    write_completed: Sender<(ServoUrl, bool)>,
-    write_results: crossbeam_channel::Receiver<(ServoUrl, bool)>,
+    expired_writes: HashMap<ServoUrl, ExpiredPendingWrite>,
+    next_write_id: u64,
+    write_completed: Sender<(ServoUrl, u64, bool)>,
+    write_results: crossbeam_channel::Receiver<(ServoUrl, u64, bool)>,
     retiring: Vec<RetiringRegistration>,
     // own sender to send messages here
     own_sender: GenericSender<ServiceWorkerMsg>,
@@ -725,6 +819,8 @@ impl ServiceWorkerManager {
             registrations: HashMap::new(),
             pending_jobs: VecDeque::new(),
             pending_writes: HashMap::new(),
+            expired_writes: HashMap::new(),
+            next_write_id: 0,
             write_completed,
             write_results,
             retiring: Vec::new(),
@@ -741,8 +837,10 @@ impl ServiceWorkerManager {
             .iter()
             .filter(|(scope, registration)| {
                 (registration.active_worker.is_some() || registration.loading_worker.is_none())
-                    && scope.origin() == origin
+                    // Check the cheap string prefix before computing origins,
+                    // which allocates for tuple origins.
                     && url.as_str().starts_with(scope.as_str())
+                    && scope.origin() == origin
             })
             .map(|(scope, _)| scope)
             .max_by_key(|scope| scope.as_str().len())
@@ -755,50 +853,46 @@ impl ServiceWorkerManager {
         let tick = crossbeam_channel::tick(idle);
         let never = crossbeam_channel::never();
         loop {
-            let timer = if self
-                .registrations
-                .values()
-                .chain(self.retiring.iter().map(|r| &r.registration))
-                .any(|r| r.thread.is_some() || r.candidate.is_some())
-            {
-                &tick
-            } else {
-                &never
-            };
-            let next = self
-                .registrations
-                .iter()
-                .flat_map(|(scope, registration)| {
-                    [
-                        (
-                            registration.candidate_deadline,
-                            ServiceWorkerLifecycleEvent::Install,
-                        ),
-                        (
-                            registration.activation_deadline,
-                            ServiceWorkerLifecycleEvent::Activate,
-                        ),
-                    ]
-                    .into_iter()
-                    .filter_map(move |(at, event)| at.map(|at| (at, scope, event)))
-                })
-                .min_by_key(|&(deadline, _, _)| deadline);
-            let retired_deadline = self
-                .retiring
-                .iter()
-                .flat_map(|retired| {
-                    [
-                        retired.registration.activation_deadline,
-                        retired
-                            .registration
-                            .clients
-                            .is_empty()
-                            .then_some(retired.deadline),
-                    ]
-                    .into_iter()
-                    .flatten()
-                })
-                .min();
+            let mut has_active_worker = false;
+            let mut next: Option<(Instant, &ServoUrl, ServiceWorkerLifecycleEvent)> = None;
+            for (scope, registration) in &self.registrations {
+                has_active_worker |= registration.thread.is_some() || registration.candidate.is_some();
+                for (deadline, event) in [
+                    (
+                        registration.candidate_deadline,
+                        ServiceWorkerLifecycleEvent::Install,
+                    ),
+                    (
+                        registration.activation_deadline,
+                        ServiceWorkerLifecycleEvent::Activate,
+                    ),
+                ] {
+                    if let Some(at) = deadline &&
+                        next.as_ref().is_none_or(|(current, _, _)| at < *current)
+                    {
+                        next = Some((at, scope, event));
+                    }
+                }
+            }
+            let mut retired_deadline: Option<Instant> = None;
+            for retired in &self.retiring {
+                has_active_worker |= retired.registration.thread.is_some()
+                    || retired.registration.candidate.is_some();
+                for at in [
+                    retired.registration.activation_deadline,
+                    retired
+                        .registration
+                        .clients
+                        .is_empty()
+                        .then_some(retired.deadline),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    retired_deadline = Some(retired_deadline.map_or(at, |current| current.min(at)));
+                }
+            }
+            let timer = if has_active_worker { &tick } else { &never };
             let next_deadline = next
                 .map(|(at, _, _)| at)
                 .into_iter()
@@ -808,15 +902,17 @@ impl ServiceWorkerManager {
                         .values()
                         .filter_map(|write| write.deadline),
                 )
+                .chain(
+                    self.expired_writes
+                        .values()
+                        .map(|expired| expired.cleanup_deadline),
+                )
                 .min();
             let lifecycle_timer = next_deadline.map(crossbeam_channel::at);
             crossbeam_channel::select_biased! {
                 recv(self.write_results) -> result => {
-                    if let Ok((scope, committed)) = result &&
-                        let Some(mut write) = self.pending_writes.remove(&scope)
-                    {
-                        write.expire(Instant::now());
-                        self.finish_registration_write(&scope, write, committed);
+                    if let Ok((scope, write_id, committed)) = result {
+                        self.finish_write_result(&scope, write_id, committed);
                     }
                 },
                 recv(lifecycle_timer.as_ref().unwrap_or(&never)) -> _ => {
@@ -844,9 +940,51 @@ impl ServiceWorkerManager {
                     if !self.handle_message_from_constellation(message) { break; }
                 }
             }
+            // A write result may have arrived while another select arm was being
+            // handled. Apply it before expiring writes on timeout so a committed
+            // result is never discarded as late.
+            while let Ok((scope, write_id, committed)) = self.write_results.try_recv() {
+                self.finish_write_result(&scope, write_id, committed);
+            }
             let now = Instant::now();
-            for write in self.pending_writes.values_mut() {
-                write.expire(now);
+            let mut expired_installs = Vec::new();
+            let mut expired_scopes = Vec::new();
+            let registrations = &self.registrations;
+            for (scope, write) in self.pending_writes.iter_mut() {
+                let was_live = write.deadline.is_some();
+                for id in expire_pending_write(write, registrations, scope, now) {
+                    expired_installs.push((scope.clone(), id));
+                }
+                if was_live && write.deadline.is_none() {
+                    expired_scopes.push(scope.clone());
+                }
+            }
+            for scope in expired_scopes {
+                if let Some(write) = self.pending_writes.remove(&scope) {
+                    self.expired_writes.insert(
+                        scope,
+                        ExpiredPendingWrite {
+                            write,
+                            cleanup_deadline: now + REGISTRATION_WRITE_TIMEOUT,
+                        },
+                    );
+                }
+            }
+            for (scope, id) in expired_installs {
+                self.finish_storing_install(&scope, id, false);
+            }
+            let stale_rollbacks: Vec<_> = self
+                .expired_writes
+                .iter()
+                .filter(|(_, expired)| expired.cleanup_deadline <= now)
+                .map(|(scope, _)| scope.clone())
+                .collect();
+            for scope in stale_rollbacks {
+                if let Some(expired) = self.expired_writes.remove(&scope) {
+                    if let RegistrationChange::Expired { rollback } = expired.write.change {
+                        self.rollback_expired_install(&scope, rollback);
+                    }
+                }
             }
             self.retiring.retain_mut(|retired| {
                 let registration = &mut retired.registration;
@@ -1012,6 +1150,15 @@ impl ServiceWorkerManager {
                         JobResult::RejectPromise(JobError::TypeError),
                     ));
                 }
+                continue;
+            }
+            if self.expired_writes.contains_key(&job.scope_url) {
+                // The previous write for this scope has already been settled as
+                // failed and is only waiting for late-result reconciliation.
+                let _ = job.client.send(ServiceWorkerAlgorithmResult::Job(
+                    job.request_id,
+                    JobResult::RejectPromise(JobError::TypeError),
+                ));
                 continue;
             }
             if self
@@ -1451,29 +1598,48 @@ impl ServiceWorkerManager {
         jobs: Vec<Job>,
         record: Option<InstalledWorker>,
     ) {
+        self.store_registration_with_rollback_attempts(scope, change, jobs, record, 0);
+    }
+
+    fn store_registration_with_rollback_attempts(
+        &mut self,
+        scope: &ServoUrl,
+        change: RegistrationChange,
+        jobs: Vec<Job>,
+        record: Option<InstalledWorker>,
+        rollback_attempts: u8,
+    ) {
         // Keep at most one unsettled write per scope and bound live candidates while storage stalls.
         const MAX_PENDING_WRITES: usize = 8;
+        let write_id = self.next_write_id;
+        self.next_write_id = self.next_write_id.wrapping_add(1);
         let write = PendingRegistrationWrite {
+            write_id,
             change,
             jobs,
             deadline: Some(Instant::now() + REGISTRATION_WRITE_TIMEOUT),
+            deferred_install: None,
+            rollback_attempts,
         };
         if self.pending_writes.len() >= MAX_PENDING_WRITES
             || self.pending_writes.contains_key(scope)
+            || self.expired_writes.contains_key(scope)
             || (record.is_none() && !matches!(write.change, RegistrationChange::Remove))
         {
             self.finish_registration_write(scope, write, false);
             return;
         }
-        self.pending_writes.insert(scope.clone(), write);
         let deadline = registration_write_deadline();
         let completed = self.write_completed.clone();
         let reply_scope = scope.clone();
         let Ok(reply) = GenericCallback::new_once(move |result| {
-            let _ = completed.send((reply_scope, result.unwrap_or(false)));
+            let _ = completed.send((reply_scope, write_id, result.unwrap_or(false)));
         }) else {
+            // No callback was created, so no write result can ever arrive.
+            self.finish_registration_write(scope, write, false);
             return;
         };
+        self.pending_writes.insert(scope.clone(), write);
         let _ = self
             .constellation_sender
             .send(ServiceWorkerManagerMsg::StoreRegistration(
@@ -1484,15 +1650,99 @@ impl ServiceWorkerManager {
             ));
     }
 
+    fn finish_write_result(&mut self, scope: &ServoUrl, write_id: u64, committed: bool) {
+        if self
+            .pending_writes
+            .get(scope)
+            .is_some_and(|write| write.write_id == write_id)
+        {
+            let Some(mut write) = self.pending_writes.remove(scope) else {
+                return;
+            };
+            // A result may arrive after the local deadline but before the periodic
+            // expiry sweep. Apply the same fail-closed expiry transition so jobs
+            // already rejected at the local deadline are not resolved later and an
+            // Install write cannot be committed after its timeout was already
+            // reported as failed. If storage still reports a late commit, the
+            // Expired + committed arm rolls the durable record back or restores
+            // the surviving worker record.
+            let expired_installs =
+                expire_pending_write(&mut write, &self.registrations, scope, Instant::now());
+            self.finish_registration_write(scope, write, committed);
+            for id in expired_installs {
+                self.finish_storing_install(scope, id, false);
+            }
+            return;
+        }
+
+        if self
+            .expired_writes
+            .get(scope)
+            .is_some_and(|expired| expired.write.write_id == write_id)
+        {
+            let Some(expired) = self.expired_writes.remove(scope) else {
+                return;
+            };
+            if committed {
+                self.apply_expired_committed_write(scope, expired.write);
+            }
+        }
+    }
+
+    fn apply_expired_committed_write(&mut self, scope: &ServoUrl, write: PendingRegistrationWrite) {
+        let PendingRegistrationWrite {
+            write_id,
+            change,
+            jobs,
+            deadline,
+            deferred_install,
+            rollback_attempts,
+        } = write;
+        match change {
+            RegistrationChange::Expired { rollback } => {
+                self.rollback_expired_install(scope, rollback);
+            },
+            change => {
+                self.finish_registration_write(
+                    scope,
+                    PendingRegistrationWrite {
+                        write_id,
+                        change,
+                        jobs,
+                        deadline,
+                        deferred_install,
+                        rollback_attempts,
+                    },
+                    true,
+                );
+            },
+        }
+    }
+
+    fn rollback_expired_install(&mut self, scope: &ServoUrl, rollback: ExpiredInstallRollback) {
+        match rollback {
+            ExpiredInstallRollback::Restore(record) => {
+                self.store_registration(scope, RegistrationChange::Restore, Vec::new(), Some(record));
+            },
+            ExpiredInstallRollback::Remove => {
+                self.store_registration(scope, RegistrationChange::Remove, Vec::new(), None);
+            },
+            ExpiredInstallRollback::Preserve => {},
+        }
+    }
+
     fn finish_registration_write(
         &mut self,
         scope: &ServoUrl,
         mut write: PendingRegistrationWrite,
         committed: bool,
     ) {
+        let rollback_attempts = write.rollback_attempts;
+        let rollback_remove = matches!(&write.change, RegistrationChange::Remove) && write.jobs.is_empty();
         if !committed {
             write.reject_jobs();
         }
+        let deferred_install = write.deferred_install.take();
         match write.change {
             RegistrationChange::Install(id) => self.finish_storing_install(scope, id, committed),
             RegistrationChange::Remove if committed => {
@@ -1502,6 +1752,19 @@ impl ServiceWorkerManager {
                         job.request_id,
                         JobResult::ResolvePromise(JobResultValue::Unregister(removed)),
                     ));
+                }
+            },
+            RegistrationChange::Remove if rollback_remove => {
+                if rollback_attempts == 0 {
+                    self.store_registration_with_rollback_attempts(
+                        scope,
+                        RegistrationChange::Remove,
+                        Vec::new(),
+                        None,
+                        1,
+                    );
+                } else {
+                    warn!("Failed to remove service worker registration after a late install commit");
                 }
             },
             RegistrationChange::CacheMode(mode) if committed => {
@@ -1523,7 +1786,51 @@ impl ServiceWorkerManager {
                         .send(ServiceWorkerAlgorithmResult::Job(job.request_id, result));
                 }
             },
+            RegistrationChange::Expired { rollback } if committed => {
+                // The install was already settled as failed when its local write
+                // deadline expired, but storage committed the record anyway (for
+                // example, before its own slightly later deadline). Restore the
+                // surviving worker record, or remove the durable record when
+                // there was no previous worker, so storage matches the
+                // fail-closed in-memory state.
+                self.rollback_expired_install(scope, rollback);
+            },
+            RegistrationChange::Restore if committed => {
+                // Durable storage was restored to the surviving in-memory record.
+            },
+            RegistrationChange::Restore => {
+                if rollback_attempts == 0 {
+                    match rollback_for_expired_install(&self.registrations, scope) {
+                        ExpiredInstallRollback::Restore(record) => {
+                            self.store_registration_with_rollback_attempts(
+                                scope,
+                                RegistrationChange::Restore,
+                                Vec::new(),
+                                Some(record),
+                                1,
+                            );
+                        },
+                        ExpiredInstallRollback::Remove => {
+                            self.store_registration_with_rollback_attempts(
+                                scope,
+                                RegistrationChange::Remove,
+                                Vec::new(),
+                                None,
+                                1,
+                            );
+                        },
+                        ExpiredInstallRollback::Preserve => {
+                            warn!("Failed to restore service worker registration after a late install commit");
+                        },
+                    }
+                } else {
+                    warn!("Failed to restore service worker registration after a late install commit");
+                }
+            },
             _ => {},
+        }
+        if let Some((id, success)) = deferred_install {
+            self.complete_install(scope, id, success);
         }
     }
 
@@ -1783,12 +2090,16 @@ impl ServiceWorkerManager {
             return;
         };
         if event == ServiceWorkerLifecycleEvent::Activate {
-            if let Some(worker) = &registration.active_worker
-                && worker.state == ServiceWorkerState::Activating
-            {
-                let id = worker.id;
+            let activating = registration
+                .active_worker
+                .as_ref()
+                .filter(|worker| worker.state == ServiceWorkerState::Activating)
+                .map(|worker| worker.id);
+            if let Some(id) = activating {
                 registration.thread.take();
                 self.lifecycle_finished(scope, id, event, false);
+            } else {
+                registration.activation_deadline = None;
             }
             return;
         }
@@ -1809,6 +2120,10 @@ impl ServiceWorkerManager {
         if let Some(worker) = &registration.installing_worker {
             let id = worker.id;
             self.lifecycle_finished(scope, id, ServiceWorkerLifecycleEvent::Install, false);
+        } else {
+            // Never leave an expired deadline armed when there is no worker
+            // lifecycle left to consume it.
+            registration.candidate_deadline = None;
         }
     }
 
@@ -1842,24 +2157,24 @@ impl ServiceWorkerManager {
                 {
                     return;
                 }
-                if self.pending_writes.contains_key(scope) {
-                    return;
-                }
                 registration.candidate_deadline = None;
-                if success && self.persistent {
-                    let record = registration.candidate.as_ref().and_then(|candidate| {
-                        candidate
-                            .script
-                            .record(scope, registration.update_via_cache)
-                    });
-                    self.store_registration(
-                        scope,
-                        RegistrationChange::Install(id),
-                        Vec::new(),
-                        record,
-                    );
+                let mut timed_out = false;
+                if let Some(write) = self.pending_writes.get_mut(scope) {
+                    if write.deadline.is_some() {
+                        // Finish the install once the pending write settles.
+                        if write.deferred_install.is_none() {
+                            write.deferred_install = Some((id, success));
+                        }
+                        return;
+                    }
+                    timed_out = true;
+                }
+                if timed_out {
+                    // The pending write already timed out and may never produce
+                    // another result; settle the install now.
+                    self.finish_storing_install(scope, id, false);
                 } else {
-                    self.finish_storing_install(scope, id, success);
+                    self.complete_install(scope, id, success);
                 }
             },
             ServiceWorkerLifecycleEvent::Activate => {
@@ -1882,6 +2197,29 @@ impl ServiceWorkerManager {
                     }
                 }
             },
+        }
+    }
+
+    fn complete_install(&mut self, scope: &ServoUrl, id: ServiceWorkerId, success: bool) {
+        let Some(registration) = self.registrations.get(scope) else {
+            return;
+        };
+        if registration
+            .installing_worker
+            .as_ref()
+            .is_none_or(|worker| worker.id != id)
+        {
+            return;
+        }
+        if success && self.persistent {
+            let record = registration.candidate.as_ref().and_then(|candidate| {
+                candidate
+                    .script
+                    .record(scope, registration.update_via_cache)
+            });
+            self.store_registration(scope, RegistrationChange::Install(id), Vec::new(), record);
+        } else {
+            self.finish_storing_install(scope, id, success);
         }
     }
 
@@ -2280,6 +2618,405 @@ mod tests {
     }
 
     #[test]
+    fn install_finished_during_pending_write_does_not_spin() {
+        use std::sync::mpsc;
+
+        use servo_base::generic_channel;
+
+        let scope = ServoUrl::parse("https://example.org/a/").unwrap();
+        let other_scope = scope.join("/b/").unwrap();
+        let (commands, incoming) = generic_channel::channel().unwrap();
+        let (browser, requests) = GenericCallback::new_blocking().unwrap();
+        let (client, results) = GenericCallback::new_blocking().unwrap();
+        let (font_service, _fonts) = generic_channel::channel().unwrap();
+        let (network, _network) = generic_channel::channel().unwrap();
+        let font_context = Arc::new(FontContext::new(
+            SystemFontServiceProxy::new(&fonts_traits::SystemFontServiceProxySender(font_service)),
+            paint_api::CrossProcessPaintApi::dummy(),
+            net_traits::ResourceThreads::new(network),
+        ));
+        let own = commands.clone();
+        let manager_scope = scope.clone();
+        let manager_other_scope = other_scope.clone();
+        let (setup, setup_rx) = mpsc::channel();
+        let (start, start_rx) = mpsc::channel();
+        let manager = thread::spawn(move || {
+            PipelineNamespace::install(PipelineNamespaceId(45));
+            let mut manager = ServiceWorkerManager::new(
+                own,
+                browser,
+                true,
+                incoming.route_preserving_errors(),
+                font_context,
+            );
+            let worker_id = ServiceWorkerId::new();
+            let (worker_sender, _worker_receiver) = unbounded();
+            let worker = ServiceWorker::new(manager_scope.clone(), worker_sender, worker_id);
+            let mut registration = ServiceWorkerRegistration::new();
+            registration.installing_worker = Some(worker);
+            let other = ServiceWorkerRegistration::new();
+            setup.send(worker_id).unwrap();
+            start_rx.recv().unwrap();
+            registration.candidate_deadline = Some(Instant::now() + Duration::from_millis(500));
+            manager.registrations.insert(manager_scope, registration);
+            manager.registrations.insert(manager_other_scope, other);
+            manager.handle_message();
+        });
+        let short = Duration::from_secs(2);
+        let unregister = |id, scope: &ServoUrl| {
+            let job = Job::create_job(
+                id,
+                JobType::Unregister,
+                scope.clone(),
+                client.clone(),
+                scope.clone(),
+                None,
+                scope.origin(),
+            );
+            commands
+                .send(ServiceWorkerMsg::HandleAlgorithm(
+                    ServiceWorkerAlgorithm::Unregister(job),
+                ))
+                .unwrap();
+        };
+
+        let worker_id = setup_rx.recv_timeout(short).unwrap();
+        // Queue both messages before the manager arms the candidate deadline
+        // and enters its event loop, so the deadline cannot race two round
+        // trips through the test thread.
+        unregister(1, &scope);
+        commands
+            .send(ServiceWorkerMsg::LifecycleFinished {
+                scope: scope.clone(),
+                worker_id,
+                event: ServiceWorkerLifecycleEvent::Install,
+                success: false,
+            })
+            .unwrap();
+        start.send(()).unwrap();
+        let Ok(ServiceWorkerManagerMsg::StoreRegistration(pending, None, _, reply)) =
+            requests.try_recv_timeout(short)
+        else {
+            panic!("expected pending write for the installing scope");
+        };
+        assert_eq!(pending, scope);
+        // Let the candidate deadline pass. Before the fix it stayed armed
+        // after the LifecycleFinished message returned early for the pending
+        // write, so it kept winning the biased select and starved the
+        // manager's own message port.
+        thread::sleep(Duration::from_millis(600));
+        unregister(2, &other_scope);
+        let Ok(ServiceWorkerManagerMsg::StoreRegistration(second, None, _, second_reply)) =
+            requests.try_recv_timeout(short)
+        else {
+            panic!("manager is spinning on an expired candidate deadline");
+        };
+        assert_eq!(second, other_scope);
+
+        // Settle both writes as failed. The deferred install must complete once.
+        reply.send(false).unwrap();
+        second_reply.send(false).unwrap();
+        let mut redundant = 0usize;
+        let mut other_worker_states = 0usize;
+        let mut rejected = [0usize; 2];
+        let deadline = Instant::now() + short;
+        while Instant::now() < deadline &&
+            (redundant == 0 || rejected[0] == 0 || rejected[1] == 0)
+        {
+            while let Ok(message) = requests.try_recv() {
+                if let ServiceWorkerManagerMsg::UpdateWorkerState { worker_id: id, state } = message
+                    && id == worker_id
+                {
+                    if state == ServiceWorkerState::Redundant {
+                        redundant += 1;
+                    } else {
+                        other_worker_states += 1;
+                    }
+                }
+            }
+            while let Ok(result) = results.try_recv() {
+                if let ServiceWorkerAlgorithmResult::Job(
+                    id,
+                    JobResult::RejectPromise(JobError::TypeError),
+                ) = result
+                {
+                    if id == 1 {
+                        rejected[0] += 1;
+                    } else if id == 2 {
+                        rejected[1] += 1;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            redundant, 1,
+            "deferred install must settle as redundant exactly once"
+        );
+        assert_eq!(other_worker_states, 0);
+        assert_eq!(rejected, [1, 1]);
+
+        commands.send(ServiceWorkerMsg::Exit).unwrap();
+        let deadline = Instant::now() + short;
+        while !manager.is_finished() {
+            // The constellation callback channel is bounded; keep draining it
+            // so shutdown cleanup cannot block while sending notifications.
+            while let Ok(message) = requests.try_recv() {
+                if let ServiceWorkerManagerMsg::UpdateWorkerState { worker_id: id, state } = message
+                    && id == worker_id
+                    && state == ServiceWorkerState::Redundant
+                {
+                    redundant += 1;
+                }
+            }
+            while results.try_recv().is_ok() {}
+            assert!(Instant::now() < deadline, "manager did not exit promptly");
+            thread::sleep(Duration::from_millis(10));
+        }
+        manager.join().unwrap();
+        assert_eq!(redundant, 1, "duplicate Redundant notification after settle");
+    }
+
+    #[test]
+    fn expired_install_write_is_removed_when_storage_commits_late() {
+        use std::sync::mpsc;
+
+        use servo_base::generic_channel;
+
+        let scope = ServoUrl::parse("https://example.org/late-install/").unwrap();
+        let (commands, incoming) = generic_channel::channel().unwrap();
+        let (browser, requests) = GenericCallback::new_blocking().unwrap();
+        let (font_service, _fonts) = generic_channel::channel().unwrap();
+        let (network, _network) = generic_channel::channel().unwrap();
+        let font_context = Arc::new(FontContext::new(
+            SystemFontServiceProxy::new(&fonts_traits::SystemFontServiceProxySender(font_service)),
+            paint_api::CrossProcessPaintApi::dummy(),
+            net_traits::ResourceThreads::new(network),
+        ));
+        let own = commands.clone();
+        let manager_scope = scope.clone();
+        let (setup, setup_rx) = mpsc::channel();
+        let manager = thread::spawn(move || {
+            PipelineNamespace::install(PipelineNamespaceId(46));
+            let mut manager = ServiceWorkerManager::new(
+                own,
+                browser,
+                true,
+                incoming.route_preserving_errors(),
+                font_context,
+            );
+            let worker_id = ServiceWorkerId::new();
+            let (worker_sender, _worker_receiver) = unbounded();
+            let worker = ServiceWorker::new(manager_scope.clone(), worker_sender, worker_id);
+            let mut registration = ServiceWorkerRegistration::new();
+            registration.installing_worker = Some(worker);
+            manager.registrations.insert(manager_scope.clone(), registration);
+            manager.pending_writes.insert(
+                manager_scope,
+                PendingRegistrationWrite {
+                    write_id: 1,
+                    change: RegistrationChange::Install(worker_id),
+                    jobs: Vec::new(),
+                    deadline: Some(Instant::now() + Duration::from_millis(100)),
+                    deferred_install: None,
+                    rollback_attempts: 0,
+                },
+            );
+            setup
+                .send((worker_id, manager.write_completed.clone()))
+                .unwrap();
+            manager.handle_message();
+        });
+        let short = Duration::from_secs(2);
+        let (worker_id, write_completed) = setup_rx.recv_timeout(short).unwrap();
+
+        // Wait for the write deadline sweep to settle the install as failed.
+        let mut saw_redundant = false;
+        let deadline = Instant::now() + short;
+        while Instant::now() < deadline && !saw_redundant {
+            if let Ok(ServiceWorkerManagerMsg::UpdateWorkerState { worker_id: id, state }) =
+                requests.try_recv_timeout(Duration::from_millis(50))
+                && id == worker_id
+                && state == ServiceWorkerState::Redundant
+            {
+                saw_redundant = true;
+            }
+        }
+        assert!(saw_redundant, "expired install must be settled as redundant");
+
+        // A result with a mismatched write id must not revoke the expired write.
+        write_completed.send((scope.clone(), 999, true)).unwrap();
+        let mismatch_deadline = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < mismatch_deadline {
+            match requests.try_recv_timeout(Duration::from_millis(20)) {
+                Ok(ServiceWorkerManagerMsg::StoreRegistration(..)) => {
+                    panic!("mismatched write id must be ignored");
+                },
+                Ok(_) => {},
+                Err(_) => {},
+            }
+        }
+
+        // Storage reports a late commit for the expired write. The manager must
+        // roll the durable record back so it matches the in-memory failure. If
+        // the first rollback write fails, one idempotent retry must be issued.
+        write_completed.send((scope.clone(), 1, true)).unwrap();
+        let mut removal_attempts = 0usize;
+        let deadline = Instant::now() + short;
+        while Instant::now() < deadline && removal_attempts < 2 {
+            match requests.try_recv_timeout(Duration::from_millis(50)) {
+                Ok(ServiceWorkerManagerMsg::StoreRegistration(removed, None, _, reply)) => {
+                    assert_eq!(removed, scope);
+                    removal_attempts += 1;
+                    reply.send(removal_attempts == 2).unwrap();
+                },
+                Ok(_) => {},
+                Err(_) => {},
+            }
+        }
+        assert_eq!(
+            removal_attempts, 2,
+            "late commit of an expired install must be rolled back and retried once on failure"
+        );
+
+        commands.send(ServiceWorkerMsg::Exit).unwrap();
+        let deadline = Instant::now() + short;
+        while !manager.is_finished() {
+            while requests.try_recv().is_ok() {}
+            assert!(Instant::now() < deadline, "manager did not exit promptly");
+            thread::sleep(Duration::from_millis(10));
+        }
+        manager.join().unwrap();
+    }
+
+    #[test]
+    fn expired_install_update_restores_surviving_worker_record() {
+        use std::sync::mpsc;
+
+        use servo_base::generic_channel;
+
+        let scope = ServoUrl::parse("https://example.org/update-install/").unwrap();
+        let (commands, incoming) = generic_channel::channel().unwrap();
+        let (browser, requests) = GenericCallback::new_blocking().unwrap();
+        let (font_service, _fonts) = generic_channel::channel().unwrap();
+        let (network, _network) = generic_channel::channel().unwrap();
+        let font_context = Arc::new(FontContext::new(
+            SystemFontServiceProxy::new(&fonts_traits::SystemFontServiceProxySender(font_service)),
+            paint_api::CrossProcessPaintApi::dummy(),
+            net_traits::ResourceThreads::new(network),
+        ));
+        let own = commands.clone();
+        let manager_scope = scope.clone();
+        let (setup, setup_rx) = mpsc::channel();
+        let manager = thread::spawn(move || {
+            PipelineNamespace::install(PipelineNamespaceId(47));
+            let mut manager = ServiceWorkerManager::new(
+                own,
+                browser,
+                true,
+                incoming.route_preserving_errors(),
+                font_context,
+            );
+            let old_resources = Arc::new(WorkerScriptResources::default());
+            let old_url = ServoUrl::parse("https://example.org/update-install/old.js").unwrap();
+            assert!(
+                old_resources
+                    .main
+                    .set((
+                        net_traits::Metadata::default(old_url.clone()),
+                        Arc::new(ClassicWorkerScript {
+                            final_url: old_url,
+                            bytes: b"old worker".to_vec(),
+                            muted_errors: true,
+                        }),
+                    ))
+                    .is_ok()
+            );
+            let (old_sender, _old_receiver) = unbounded();
+            let old_worker = ServiceWorker::new(
+                manager_scope.clone(),
+                old_sender,
+                ServiceWorkerId::new(),
+            );
+            let worker_id = ServiceWorkerId::new();
+            let (worker_sender, _worker_receiver) = unbounded();
+            let worker = ServiceWorker::new(manager_scope.clone(), worker_sender, worker_id);
+            let mut registration = ServiceWorkerRegistration::new();
+            registration.active_worker = Some(old_worker);
+            registration.script = old_resources;
+            registration.installing_worker = Some(worker);
+            manager.registrations.insert(manager_scope.clone(), registration);
+            manager.pending_writes.insert(
+                manager_scope,
+                PendingRegistrationWrite {
+                    write_id: 1,
+                    change: RegistrationChange::Install(worker_id),
+                    jobs: Vec::new(),
+                    deadline: Some(Instant::now() + Duration::from_millis(100)),
+                    deferred_install: None,
+                    rollback_attempts: 0,
+                },
+            );
+            setup
+                .send((worker_id, manager.write_completed.clone()))
+                .unwrap();
+            manager.handle_message();
+        });
+        let short = Duration::from_secs(2);
+        let (worker_id, write_completed) = setup_rx.recv_timeout(short).unwrap();
+
+        let mut saw_redundant = false;
+        let deadline = Instant::now() + short;
+        while Instant::now() < deadline && !saw_redundant {
+            if let Ok(ServiceWorkerManagerMsg::UpdateWorkerState { worker_id: id, state }) =
+                requests.try_recv_timeout(Duration::from_millis(50))
+                && id == worker_id
+                && state == ServiceWorkerState::Redundant
+            {
+                saw_redundant = true;
+            }
+        }
+        assert!(saw_redundant, "expired install must be settled as redundant");
+
+        // Storage committed the new install late. The pre-existing active
+        // worker record must be restored instead of deleting the registration.
+        // A failed restore write is retried once with the same record.
+        write_completed.send((scope.clone(), 1, true)).unwrap();
+        let mut restore_attempts = 0usize;
+        let deadline = Instant::now() + short;
+        while Instant::now() < deadline && restore_attempts < 2 {
+            match requests.try_recv_timeout(Duration::from_millis(50)) {
+                Ok(ServiceWorkerManagerMsg::StoreRegistration(
+                    restored_scope,
+                    Some(record),
+                    _,
+                    reply,
+                )) => {
+                    assert_eq!(restored_scope, scope);
+                    assert_eq!(record.bytes, b"old worker");
+                    restore_attempts += 1;
+                    reply.send(restore_attempts == 2).unwrap();
+                },
+                Ok(_) => {},
+                Err(_) => {},
+            }
+        }
+        assert_eq!(
+            restore_attempts, 2,
+            "late commit must restore the surviving record and retry once on failure"
+        );
+
+        commands.send(ServiceWorkerMsg::Exit).unwrap();
+        let deadline = Instant::now() + short;
+        while !manager.is_finished() {
+            while requests.try_recv().is_ok() {}
+            assert!(Instant::now() < deadline, "manager did not exit promptly");
+            thread::sleep(Duration::from_millis(10));
+        }
+        manager.join().unwrap();
+    }
+
+    #[test]
     fn installed_worker_reuses_validated_imports_without_fetching_new_scripts() {
         let scripts = WorkerScriptResources::default();
         let main = ServoUrl::parse("https://worker.test/service.js").unwrap();
@@ -2317,70 +3054,218 @@ mod tests {
 
     #[test]
     fn messages_follow_worker_identity_and_the_posting_clients_reply_channel() {
-        PipelineNamespace::install(PipelineNamespaceId(42));
-        let mut registration = ServiceWorkerRegistration::new();
-        let url = ServoUrl::parse("https://example.org/worker.js").unwrap();
-        let worker = || {
-            let (sender, receiver) = unbounded();
-            (
-                ServiceWorker::new(url.clone(), sender, ServiceWorkerId::new()),
-                receiver,
-            )
-        };
-        let (active, active_messages) = worker();
-        let (waiting, waiting_messages) = worker();
-        let waiting_id = waiting.id;
-        registration.active_worker = Some(active);
-        registration.waiting_worker = Some(waiting);
-        let pipeline_id = PipelineId::new();
-        let send = |target| {
-            let (reply, replies) =
-                GenericCallback::<StructuredSerializedData>::new_blocking().unwrap();
-            registration.forward_dom_message(DOMMessage {
-                target,
-                pipeline_id,
-                origin: url.origin(),
-                data: Default::default(),
-                source: Some(ServiceWorkerMessageSource::Window(
-                    ServiceWorkerMessageClient {
-                        id: uuid::Uuid::new_v4(),
-                        url: url.clone(),
-                        frame: ServiceWorkerClientFrame::Nested,
-                        reply,
+        // Install the namespace on a dedicated thread so the test also works
+        // with `--test-threads=1`, where libtest reuses one thread for all tests.
+        thread::spawn(|| {
+            PipelineNamespace::install(PipelineNamespaceId(42));
+            let mut registration = ServiceWorkerRegistration::new();
+            let url = ServoUrl::parse("https://example.org/worker.js").unwrap();
+            let worker = || {
+                let (sender, receiver) = unbounded();
+                (
+                    ServiceWorker::new(url.clone(), sender, ServiceWorkerId::new()),
+                    receiver,
+                )
+            };
+            let (active, active_messages) = worker();
+            let (waiting, waiting_messages) = worker();
+            let waiting_id = waiting.id;
+            registration.active_worker = Some(active);
+            registration.waiting_worker = Some(waiting);
+            let pipeline_id = PipelineId::new();
+            let send = |target| {
+                let (reply, replies) =
+                    GenericCallback::<StructuredSerializedData>::new_blocking().unwrap();
+                registration.forward_dom_message(DOMMessage {
+                    target,
+                    pipeline_id,
+                    origin: url.origin(),
+                    data: Default::default(),
+                    source: Some(ServiceWorkerMessageSource::Window(
+                        ServiceWorkerMessageClient {
+                            id: uuid::Uuid::new_v4(),
+                            url: url.clone(),
+                            frame: ServiceWorkerClientFrame::Nested,
+                            reply,
+                        },
+                    )),
+                });
+                replies
+            };
+            let first = send(waiting_id);
+            let second = send(waiting_id);
+            let _stale = send(ServiceWorkerId::new());
+            for value in [1, 2] {
+                let Ok(ServiceWorkerScriptMsg::ClientMessage(message)) = waiting_messages.try_recv()
+                else {
+                    panic!("waiting worker must receive each addressed message");
+                };
+                let Some(ServiceWorkerMessageSource::Window(client)) = message.source else {
+                    panic!("missing message source");
+                };
+                client
+                    .reply
+                    .send(StructuredSerializedData {
+                        serialized: vec![value].into(),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+            let timeout = std::time::Duration::from_secs(5);
+            let (Ok(first_reply), Ok(second_reply)) = (
+                first.try_recv_timeout(timeout),
+                second.try_recv_timeout(timeout),
+            ) else {
+                panic!("both senders must receive their replies");
+            };
+            assert_eq!(&*first_reply.serialized, &[1u8][..]);
+            assert_eq!(&*second_reply.serialized, &[2u8][..]);
+            assert!(waiting_messages.is_empty());
+            assert!(active_messages.is_empty());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn expired_cleanup_rolls_back_and_rejects_jobs_until_reconciled() {
+        use std::sync::mpsc;
+
+        use servo_base::generic_channel;
+
+        let scope = ServoUrl::parse("https://example.org/cleanup-install/").unwrap();
+        let (commands, incoming) = generic_channel::channel().unwrap();
+        let (browser, requests) = GenericCallback::new_blocking().unwrap();
+        let (client, results) = GenericCallback::new_blocking().unwrap();
+        let (font_service, _fonts) = generic_channel::channel().unwrap();
+        let (network, _network) = generic_channel::channel().unwrap();
+        let font_context = Arc::new(FontContext::new(
+            SystemFontServiceProxy::new(&fonts_traits::SystemFontServiceProxySender(font_service)),
+            paint_api::CrossProcessPaintApi::dummy(),
+            net_traits::ResourceThreads::new(network),
+        ));
+        let own = commands.clone();
+        let manager_scope = scope.clone();
+        let (setup, setup_rx) = mpsc::channel();
+        let manager = thread::spawn(move || {
+            PipelineNamespace::install(PipelineNamespaceId(48));
+            let mut manager = ServiceWorkerManager::new(
+                own,
+                browser,
+                true,
+                incoming.route_preserving_errors(),
+                font_context,
+            );
+            let old_resources = Arc::new(WorkerScriptResources::default());
+            let old_url = ServoUrl::parse("https://example.org/cleanup-install/old.js").unwrap();
+            assert!(
+                old_resources
+                    .main
+                    .set((
+                        net_traits::Metadata::default(old_url.clone()),
+                        Arc::new(ClassicWorkerScript {
+                            final_url: old_url,
+                            bytes: b"old worker".to_vec(),
+                            muted_errors: true,
+                        }),
+                    ))
+                    .is_ok()
+            );
+            let (old_sender, _old_receiver) = unbounded();
+            let old_worker = ServiceWorker::new(
+                manager_scope.clone(),
+                old_sender,
+                ServiceWorkerId::new(),
+            );
+            let mut registration = ServiceWorkerRegistration::new();
+            registration.active_worker = Some(old_worker);
+            registration.script = old_resources;
+            manager.registrations.insert(manager_scope.clone(), registration);
+            let rollback = match rollback_for_expired_install(&manager.registrations, &manager_scope)
+            {
+                ExpiredInstallRollback::Restore(record) => record,
+                _ => panic!("expected surviving worker rollback"),
+            };
+            manager.expired_writes.insert(
+                manager_scope,
+                ExpiredPendingWrite {
+                    write: PendingRegistrationWrite {
+                        write_id: 7,
+                        change: RegistrationChange::Expired {
+                            rollback: ExpiredInstallRollback::Restore(rollback),
+                        },
+                        jobs: Vec::new(),
+                        deadline: None,
+                        deferred_install: None,
+                        rollback_attempts: 0,
                     },
-                )),
-            });
-            replies
+                    cleanup_deadline: Instant::now() + Duration::from_millis(600),
+                },
+            );
+            setup.send(()).unwrap();
+            manager.handle_message();
+        });
+        let short = Duration::from_secs(2);
+        setup_rx.recv_timeout(short).unwrap();
+
+        // Jobs for a scope waiting for expired-write reconciliation must fail
+        // fast instead of starting workers or issuing competing storage writes.
+        let job = Job::create_job(
+            1,
+            JobType::Unregister,
+            scope.clone(),
+            client,
+            scope.clone(),
+            None,
+            scope.origin(),
+        );
+        commands
+            .send(ServiceWorkerMsg::HandleAlgorithm(
+                ServiceWorkerAlgorithm::Unregister(job),
+            ))
+            .unwrap();
+        let Ok(result) = results.try_recv_timeout(short) else {
+            panic!("job for a scope with an expired write must be rejected");
         };
-        let first = send(waiting_id);
-        let second = send(waiting_id);
-        let _stale = send(ServiceWorkerId::new());
-        for value in [1, 2] {
-            let Ok(ServiceWorkerScriptMsg::ClientMessage(message)) = waiting_messages.try_recv()
-            else {
-                panic!("waiting worker must receive each addressed message");
-            };
-            let Some(ServiceWorkerMessageSource::Window(client)) = message.source else {
-                panic!("missing message source");
-            };
-            client
-                .reply
-                .send(StructuredSerializedData {
-                    serialized: vec![value].into(),
-                    ..Default::default()
-                })
-                .unwrap();
+        assert!(matches!(
+            result,
+            ServiceWorkerAlgorithmResult::Job(
+                1,
+                JobResult::RejectPromise(JobError::TypeError)
+            )
+        ));
+
+        // Once the cleanup deadline passes, the manager issues a best-effort
+        // rollback restoring the surviving worker record.
+        let mut restored = None;
+        let deadline = Instant::now() + short;
+        while Instant::now() < deadline && restored.is_none() {
+            match requests.try_recv_timeout(Duration::from_millis(50)) {
+                Ok(ServiceWorkerManagerMsg::StoreRegistration(
+                    restored_scope,
+                    Some(record),
+                    _,
+                    reply,
+                )) => {
+                    assert_eq!(restored_scope, scope);
+                    reply.send(true).unwrap();
+                    restored = Some(record);
+                },
+                Ok(_) => {},
+                Err(_) => {},
+            }
         }
-        let timeout = std::time::Duration::from_secs(5);
-        let (Ok(first_reply), Ok(second_reply)) = (
-            first.try_recv_timeout(timeout),
-            second.try_recv_timeout(timeout),
-        ) else {
-            panic!("both senders must receive their replies");
-        };
-        assert_eq!(&*first_reply.serialized, &[1u8][..]);
-        assert_eq!(&*second_reply.serialized, &[2u8][..]);
-        assert!(waiting_messages.is_empty());
-        assert!(active_messages.is_empty());
+        let record = restored.expect("cleanup must roll back the surviving worker record");
+        assert_eq!(record.bytes, b"old worker");
+
+        commands.send(ServiceWorkerMsg::Exit).unwrap();
+        let deadline = Instant::now() + short;
+        while !manager.is_finished() {
+            while requests.try_recv().is_ok() {}
+            while results.try_recv().is_ok() {}
+            assert!(Instant::now() < deadline, "manager did not exit promptly");
+            thread::sleep(Duration::from_millis(10));
+        }
+        manager.join().unwrap();
     }
 }

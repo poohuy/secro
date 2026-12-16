@@ -52,7 +52,7 @@ pub(crate) struct VelloCPUDrawTarget {
     ctx: vello_cpu::RenderContext,
     resources: vello_cpu::Resources,
     pixmap: vello_cpu::Pixmap,
-    clips: Vec<(Path, kurbo::Affine)>,
+    clips: Vec<(Path, kurbo::Affine, Rect<f64>, FillRule)>,
     state: State,
 }
 
@@ -80,10 +80,12 @@ impl VelloCPUDrawTarget {
         }
         f(self);
         // push all clip layers back
-        for (path, affine) in &self.clips {
+        for (path, affine, _, fill_rule) in &self.clips {
             self.ctx.set_transform(*affine);
+            self.ctx.set_fill_rule(fill_rule.clone().convert());
             self.ctx.push_clip_layer(&path.0);
         }
+        self.ctx.set_fill_rule(peniko::Fill::NonZero);
     }
 
     fn ensure_drawing(&mut self) {
@@ -134,10 +136,8 @@ impl VelloCPUDrawTarget {
             return false;
         }
         let viewport: Rect<f64> = Rect::from_size(self.get_size().cast());
-        let Some(clip) = self.clips.iter().try_fold(viewport, |acc, (path, affine)| {
-            let mut bez = path.0.clone();
-            bez.apply_affine(*affine);
-            acc.intersection(&bez.bounding_box().into())
+        let Some(clip) = self.clips.iter().try_fold(viewport, |acc, (_, _, bbox, _)| {
+            acc.intersection(bbox)
         }) else {
             // clip makes no visible side effects
             return false;
@@ -175,7 +175,8 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
             resources: vello_cpu::Resources::new(),
             pixmap: vello_cpu::Pixmap::new(size.width, size.height),
             clips: Vec::new(),
-            state: State::Rendered,
+            // A fresh target has nothing to re-upload on its first draw.
+            state: State::Drawing,
         }
     }
 
@@ -205,7 +206,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
         clip_path.apply_affine(transform.cast().into());
         let blend_mode = peniko::Compose::Clear;
         self.ctx.push_layer(
-            Some(&clip_path.to_path(0.1)),
+            Some(&clip_path),
             Some(blend_mode.into()),
             None,
             None,
@@ -252,9 +253,16 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
         self.ensure_drawing();
         let scale_up = dest.size.width > source.size.width || dest.size.height > source.size.height;
         if composition_options.alpha != 1.0 {
-            Arc::get_mut(&mut surface)
-                .expect("surface should be owned")
-                .multiply_alpha((composition_options.alpha * 255.0) as u8);
+            let alpha = (composition_options.alpha * 255.0) as u8;
+            if let Some(pixmap) = Arc::get_mut(&mut surface) {
+                pixmap.multiply_alpha(alpha);
+            } else {
+                // A shared surface must not panic the paint thread; fall back to
+                // a private copy when alpha scaling is required.
+                let mut owned = (*surface).clone();
+                owned.multiply_alpha(alpha);
+                surface = Arc::new(owned);
+            }
         }
         self.with_composition(composition_options.composition_operation, move |self_| {
             self_.ctx.set_transform(transform.cast().into());
@@ -386,10 +394,16 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
 
     fn push_clip(&mut self, path: &Path, fill_rule: FillRule, transform: Transform2D<f64>) {
         let affine = transform.cast().into();
+        let stored_fill_rule = fill_rule.clone();
         self.ctx.set_transform(affine);
         self.ctx.set_fill_rule(fill_rule.convert());
         self.ctx.push_clip_layer(&path.0);
-        self.clips.push((path.clone(), affine));
+        // Precompute the transformed clip bounding box once so clearing a large
+        // rectangle does not clone every clip path.
+        let mut transformed = path.0.clone();
+        transformed.apply_affine(affine);
+        let bbox: Rect<f64> = transformed.bounding_box().into();
+        self.clips.push((path.clone(), affine, bbox, stored_fill_rule));
         self.ctx.set_fill_rule(peniko::Fill::NonZero);
     }
 
@@ -523,6 +537,8 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
 
     fn surface(&mut self) -> Self::SourceSurface {
         self.pixmap(); // sync pixmap
+        // Clone the rendered buffer so subsequent surfaces/snapshots retain the
+        // same content instead of observing a newly cleared target.
         Arc::new(vello_cpu::Pixmap::from_parts(
             self.pixmap.clone().take(),
             self.pixmap.width(),

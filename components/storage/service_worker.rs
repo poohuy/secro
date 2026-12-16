@@ -2,9 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 
+use log::warn;
 use net_traits::pub_domains::{Site, registered_domain_name};
 use net_traits::request::NetworkClientContext;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
@@ -40,9 +41,22 @@ impl RegistrationStore {
             connection
                 .busy_timeout(std::time::Duration::from_millis(500))
                 .map_err(db_error)?;
+            // Keep WAL strict for this privacy-sensitive store: SQLite reports
+            // the effective journal mode in a row instead of failing when the
+            // switch is rejected, so verify it explicitly.
+            let journal_mode: String = connection
+                .query_row("PRAGMA journal_mode=WAL;", [], |row| row.get(0))
+                .map_err(db_error)?;
+            if !journal_mode.eq_ignore_ascii_case("wal") {
+                return Err(format!(
+                    "Service worker registration store failed to enable WAL (mode: {journal_mode})"
+                ));
+            }
             connection
                 .execute_batch(
-                    "PRAGMA trusted_schema=OFF;
+                    "PRAGMA synchronous=FULL;
+                PRAGMA journal_size_limit=0;
+                PRAGMA trusted_schema=OFF;
                 PRAGMA secure_delete=ON;
                 CREATE TABLE IF NOT EXISTS registrations (
                     origin TEXT NOT NULL, top_site TEXT NOT NULL, cross_site INTEGER NOT NULL,
@@ -117,8 +131,8 @@ impl RegistrationStore {
                     FROM registrations GROUP BY origin, top_site, cross_site;
                 INSERT OR REPLACE INTO profile_totals (id, bytes)
                     SELECT 1, COALESCE((SELECT SUM(length(record)) FROM registrations), 0);
-                COMMIT;
-                PRAGMA user_version = {SCHEMA_VERSION};"
+                PRAGMA user_version = {SCHEMA_VERSION};
+                COMMIT;"
                 );
                 if let Err(error) = connection.execute_batch(&migration) {
                     let _ = connection.execute_batch("ROLLBACK;");
@@ -133,6 +147,19 @@ impl RegistrationStore {
 
 fn db_error(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+/// Truncates the WAL after sensitive registration bytes are deleted or replaced.
+/// A busy or failed checkpoint is logged because otherwise those bytes could
+/// remain in the sidecar WAL file.
+fn checkpoint_wal(db: &Connection) {
+    match db.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+        row.get::<_, i64>(0)
+    }) {
+        Ok(0) => {},
+        Ok(busy) => warn!("Service worker registration WAL checkpoint was busy ({busy})"),
+        Err(error) => warn!("Service worker registration WAL checkpoint failed: {error}"),
+    }
 }
 
 fn owner(partition: &NetworkClientContext) -> Result<(String, String), String> {
@@ -221,7 +248,7 @@ impl WorkerRegistrationStore for RegistrationStore {
         }
         let db = self.database(true)?.expect("open database");
         let tx = db
-            .transaction_with_behavior(TransactionBehavior::Exclusive)
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
         check_write_deadline(deadline)?;
         tx.execute(
@@ -238,25 +265,24 @@ impl WorkerRegistrationStore for RegistrationStore {
             ],
         )
         .map_err(db_error)?;
-        let (count, size): (i64, i64) = tx
+        let (count, size, total): (i64, i64, i64) = tx
             .query_row(
-                "SELECT count,bytes FROM partition_totals WHERE origin=?1 AND top_site=?2 AND cross_site=?3",
+                "SELECT
+                    COALESCE((SELECT count FROM partition_totals WHERE origin=?1 AND top_site=?2 AND cross_site=?3), 0),
+                    COALESCE((SELECT bytes FROM partition_totals WHERE origin=?1 AND top_site=?2 AND cross_site=?3), 0),
+                    COALESCE((SELECT bytes FROM profile_totals WHERE id = 1), 0)",
                 params![origin, site, partition.cross_site],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(db_error)?;
-        let total: i64 = tx
-            .query_row(
-                "SELECT COALESCE((SELECT bytes FROM profile_totals WHERE id = 1), 0)",
-                [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(db_error)?;
         if count > 256 || size > MAX_PARTITION_BYTES || total > MAX_PROFILE_BYTES {
             return Err("Registration exceeds quota".into());
         }
         check_write_deadline(deadline)?;
-        tx.commit().map_err(db_error)
+        tx.commit().map_err(db_error)?;
+        // Deleted or replaced script bytes must not linger in the WAL file.
+        checkpoint_wal(db);
+        Ok(())
     }
 
     fn remove(
@@ -272,13 +298,14 @@ impl WorkerRegistrationStore for RegistrationStore {
         }
         if let Some(db) = self.database(false)? {
             let tx = db
-                .transaction_with_behavior(TransactionBehavior::Exclusive)
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(db_error)?;
             check_write_deadline(deadline)?;
             tx.execute("DELETE FROM registrations WHERE origin=?1 AND top_site=?2 AND cross_site=?3 AND scope=?4",
                 params![origin,site,partition.cross_site,scope.as_str()]).map_err(db_error)?;
             check_write_deadline(deadline)?;
             tx.commit().map_err(db_error)?;
+            checkpoint_wal(db);
         }
         Ok(())
     }
@@ -320,8 +347,9 @@ impl WorkerRegistrationStore for RegistrationStore {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_error)?
         };
+        let sites: HashSet<&str> = sites.iter().map(String::as_str).collect();
         for key in keys {
-            if site_name(&key).is_some_and(|name| sites.contains(&name)) {
+            if site_name(&key).is_some_and(|name| sites.contains(name.as_str())) {
                 // Delete by each indexed column separately. `OR` over two
                 // columns prevents SQLite from using the primary key/index.
                 tx.execute("DELETE FROM registrations WHERE origin=?1", [&key])
@@ -330,7 +358,9 @@ impl WorkerRegistrationStore for RegistrationStore {
                     .map_err(db_error)?;
             }
         }
-        tx.commit().map_err(db_error)
+        tx.commit().map_err(db_error)?;
+        checkpoint_wal(db);
+        Ok(())
     }
 }
 

@@ -1,0 +1,56 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>c12 shadow dom and custom elements</title>
+<script src="/__qa/qa.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 800px; height: 600px; background: #ffffff; font-family: sans-serif; }
+</style>
+<my-card id="card" style="position: absolute; left: 20px; top: 20px;"></my-card>
+<template id="card-template">
+  <style>
+    .box { display: block; width: 200px; height: 80px; border-radius: 8px; background: rgb(40, 90, 160); color: rgb(255, 255, 255); font-size: 18px; }
+  </style>
+  <div class="box" part="box"><slot></slot></div>
+</template>
+<script>
+  class MyCard extends HTMLElement {
+    connectedCallback() {
+      const root = this.attachShadow({ mode: "open" });
+      root.appendChild(document.getElementById("card-template").content.cloneNode(true));
+    }
+  }
+  customElements.define("my-card", MyCard);
+  const card = document.getElementById("card");
+  card.textContent = "Shadow";
+
+  window.addEventListener("load", () => {
+    const qa = window.__qa;
+    const root = card.shadowRoot;
+    if (!root) {
+      qa.check("shadow-root-open", false, String(root), "open shadow root");
+      qa.finishPage();
+      return;
+    }
+    qa.check("shadow-root-open", root.mode === "open" && root.host === card,
+      root.mode + ":" + (root.host === card ? "card" : String(root.host)), "open:card");
+    qa.eq("shadow-content-hidden-from-document", document.querySelector(".box"), null);
+    qa.eq("shadow-box-count", root.querySelectorAll(".box").length, 1);
+    const box = root.querySelector(".box");
+    qa.check("shadow-box-in-root", box.getRootNode() === root,
+      box.getRootNode() === root ? "shadow root" : "outside", "shadow root");
+    const assigned = root.querySelector("slot").assignedNodes().map((node) => node.textContent).join("");
+    qa.eq("slot-content", assigned, "Shadow");
+    const boxBounds = box.getBoundingClientRect();
+    const boxRect = [Math.round(boxBounds.left), Math.round(boxBounds.top), Math.round(boxBounds.width), Math.round(boxBounds.height)];
+    qa.check("shadow-box-rect", JSON.stringify(boxRect) === JSON.stringify([20, 20, 200, 80]),
+      JSON.stringify(boxRect), JSON.stringify([20, 20, 200, 80]));
+    const computed = getComputedStyle(box);
+    qa.eq("shadow-box-bg", computed.backgroundColor, "rgb(40, 90, 160)");
+    qa.eq("shadow-box-color", computed.color, "rgb(255, 255, 255)");
+    qa.eq("shadow-box-radius", computed.borderTopLeftRadius, "8px");
+    qa.eq("custom-element-registered", customElements.get("my-card"), MyCard);
+
+    qa.finishPage();
+  });
+</script>

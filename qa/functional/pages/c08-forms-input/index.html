@@ -1,0 +1,79 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>c08 forms and input</title>
+<script src="/__qa/qa.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 800px; height: 600px; background: #ffffff; font-family: sans-serif; }
+  input, select, textarea, button {
+    box-sizing: border-box; border: 1px solid #333333; padding: 2px; margin: 0;
+    font: 16px sans-serif; background: #ffffff;
+  }
+  #name { position: absolute; left: 20px; top: 20px; width: 200px; height: 30px; }
+  #agree { position: absolute; left: 20px; top: 70px; width: 24px; height: 24px; padding: 0; }
+  #off { position: absolute; left: 60px; top: 70px; width: 100px; height: 24px; }
+  #sel { position: absolute; left: 20px; top: 110px; width: 120px; height: 30px; }
+  #ta { position: absolute; left: 20px; top: 160px; width: 200px; height: 60px; }
+  #btn { position: absolute; left: 20px; top: 240px; width: 120px; height: 36px; background: #dddddd; }
+  #out { position: absolute; left: 20px; top: 290px; width: 400px; height: 30px; font-size: 18px; }
+</style>
+<input id="name" type="text">
+<input id="agree" type="checkbox">
+<input id="off" type="text" value="locked" disabled>
+<select id="sel"><option>One</option><option>Two</option></select>
+<textarea id="ta">hello</textarea>
+<button id="btn" type="button">Apply</button>
+<div id="out">idle</div>
+<script>
+  window.addEventListener("load", () => {
+    const qa = window.__qa;
+    const name = document.getElementById("name");
+    const agree = document.getElementById("agree");
+    const off = document.getElementById("off");
+    const select = document.getElementById("sel");
+    const textarea = document.getElementById("ta");
+    const button = document.getElementById("btn");
+    const out = document.getElementById("out");
+
+    qa.eqRect("name-rect", "#name", [20, 20, 200, 30]);
+    // Native checkbox rendering size differs between platforms.
+    qa.eqRect("checkbox-rect", "#agree", [20, 70, 24, 24], 12);
+    qa.eqRect("disabled-rect", "#off", [60, 70, 100, 24]);
+    qa.eqRect("select-rect", "#sel", [20, 110, 120, 30]);
+    qa.eqRect("textarea-rect", "#ta", [20, 160, 200, 60]);
+    qa.eqRect("button-rect", "#btn", [20, 240, 120, 36]);
+    qa.eqRect("output-rect", "#out", [20, 290, 400, 30]);
+
+    qa.eq("disabled-property", off.disabled, true);
+    qa.eq("select-options", select.options.length, 2);
+    qa.eq("textarea-value", textarea.value, "hello");
+    qa.eq("button-label", button.textContent, "Apply");
+    qa.eq("output-initial", out.textContent, "idle");
+    qa.check("input-not-focused-initially", document.activeElement !== name, String(document.activeElement && document.activeElement.id), "not #name");
+
+    let sawInput = "";
+    name.addEventListener("input", () => {
+      sawInput = name.value;
+    });
+    agree.addEventListener("change", () => {
+      out.dataset.agree = String(agree.checked);
+    });
+    button.addEventListener("click", () => {
+      out.textContent = name.value + ":" + (agree.checked ? "on" : "off");
+      out.dataset.count = "1";
+      const section = qa.section();
+      window.__qa.afterInput = section;
+      section.eq("input-value", name.value, "Servo");
+      section.eq("input-event-value", sawInput, "Servo");
+      section.eq("checkbox-checked", agree.checked, true);
+      section.eq("change-event-seen", out.dataset.agree, "true");
+      section.eq("output-updated", out.textContent, "Servo:on");
+      section.eq("output-dataset-count", out.dataset.count, "1");
+      section.eq("textarea-unchanged", textarea.value, "hello");
+      name.blur();
+      section.finish();
+    });
+
+    qa.finishPage();
+  });
+</script>

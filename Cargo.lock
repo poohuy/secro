@@ -8540,6 +8540,7 @@ dependencies = [
  "itertools 0.15.0",
  "k12",
  "keccak",
+ "log",
  "malloc_size_of_derive",
  "ml-dsa",
  "ml-kem",

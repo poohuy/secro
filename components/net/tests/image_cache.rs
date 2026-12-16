@@ -10,9 +10,9 @@ use embedder_traits::resources::ResourceBytes;
 use malloc_size_of_derive::MallocSizeOf;
 use net::image_cache::ImageCacheFactoryImpl;
 use net_traits::image_cache::{
-    FontResolver, ImageCache, ImageCacheFactory, ImageCacheResponseMessage, ImageCacheResult,
-    ImageLoadListener, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
-    PendingImageResponse, RasterizationResult,
+    FontResolver, ImageCache, ImageCacheFactory, ImageCacheResponseCallback,
+    ImageCacheResponseMessage, ImageCacheResult, ImageLoadListener, ImageOrMetadataAvailable,
+    ImageResponse, PendingImageId, PendingImageResponse, RasterizationResult,
 };
 use net_traits::request::RequestId;
 use net_traits::{
@@ -76,7 +76,7 @@ fn handle_pending_key_requests(cache: &Arc<dyn ImageCache>, receiver: &Receiver<
 }
 
 fn create_test_listener(id: PendingImageId, sender: Sender<ImageResponse>) -> ImageLoadListener {
-    let callback = Box::new(move |msg: ImageCacheResponseMessage| {
+    let callback = ImageCacheResponseCallback::new(move |msg: ImageCacheResponseMessage| {
         if let ImageCacheResponseMessage::NotifyPendingImageLoadStatus(PendingImageResponse {
             response,
             ..
@@ -720,7 +720,7 @@ fn test_rasterization_listener() {
     let notified = Arc::new(AtomicBool::new(false));
     let notified_clone = notified.clone();
 
-    let callback = Box::new(move |msg: ImageCacheResponseMessage| {
+    let callback = ImageCacheResponseCallback::new(move |msg: ImageCacheResponseMessage| {
         if let ImageCacheResponseMessage::VectorImageRasterizationComplete(_) = msg {
             notified_clone.store(true, Ordering::SeqCst);
         }
@@ -864,4 +864,57 @@ fn test_svg_rasterize_zero_size_fallback() {
         cache.rasterize_vector_image(net_traits::image_cache::PendingImageId(99999), size, None),
         RasterizationResult::InvalidSvgParameters
     ));
+}
+
+#[test]
+fn test_eof_probe_delivers_metadata_after_failed_geometric_chunks() {
+    let (cache, _key_receiver) = create_test_image_cache();
+    let url = ServoUrl::parse("http://example.com/padded.jpeg").unwrap();
+    let origin = mock_origin();
+    let id = match cache.get_cached_image_status(url, &origin, None) {
+        ImageCacheResult::ReadyForRequest(id) => id,
+        _ => panic!("Expected ReadyForRequest"),
+    };
+
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponse(create_request_id(), Ok(create_test_metadata(None))),
+    );
+    let (sender, receiver) = unbounded();
+    cache.add_listener(create_test_listener(id, sender));
+
+    // Build a JPEG-like stream whose SOF marker is placed after 104 bytes of
+    // APP1 padding. The first 64-byte chunk fails the geometric probe and raises
+    // the next probe threshold to 128, which the total 125-byte payload never
+    // reaches before EOF.
+    let mut image = vec![0xFF, 0xD8];
+    image.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x64]);
+    image.extend(std::iter::repeat_n(0u8, 98));
+    image.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x02, 0x00, 0x03, 0x03, 0x01, 0x11, 0x00, 0x02,
+        0x11, 0x00, 0x03, 0x11, 0x00,
+    ]);
+    image.extend_from_slice(&[0xFF, 0xD9]);
+    assert_eq!(image.len(), 125);
+
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponseChunk(create_request_id(), image[..64].to_vec().into()),
+    );
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponseChunk(create_request_id(), image[64..].to_vec().into()),
+    );
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponseEOF(create_request_id(), Ok(()), create_timing()),
+    );
+
+    let response = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    match response {
+        ImageResponse::MetadataLoaded(metadata) => {
+            assert_eq!((metadata.width, metadata.height), (3, 2));
+        },
+        other => panic!("Expected MetadataLoaded before decode completion, got {other:?}"),
+    }
 }

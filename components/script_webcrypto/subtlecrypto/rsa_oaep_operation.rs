@@ -5,13 +5,10 @@
 use js::context::JSContext;
 use rsa::oaep::{DecryptingKey, EncryptingKey};
 use rsa::traits::{Decryptor, RandomizedEncryptor};
-use script_bindings::codegen::GenericBindings::CryptoKeyBinding::{
-    CryptoKeyPair, KeyType, KeyUsage,
-};
+use script_bindings::codegen::GenericBindings::CryptoKeyBinding::{KeyType, KeyUsage};
 use script_bindings::codegen::GenericBindings::SubtleCryptoBinding::KeyFormat;
 use script_bindings::error::Error;
 use script_bindings::root::DomRoot;
-use script_bindings::trace::RootedTraceableBox;
 use sha1::Sha1;
 use sha2::{Sha256, Sha384, Sha512};
 
@@ -19,7 +16,7 @@ use crate::cryptokey::{CryptoKeyData, CryptoKey, Handle};
 use crate::subtlecrypto::rsa_common::{self, RsaAlgorithm};
 use crate::subtlecrypto::{
     CryptoAlgorithm, ExportedKey, KeyAlgorithmAndDerivatives, NormalizedAlgorithm,
-    RsaHashedImportParams, RsaHashedKeyGenParams, RsaOaepParams,
+    RsaHashedImportParams, RsaOaepParams,
 };
 use crate::traits::Equivalence;
 
@@ -147,24 +144,6 @@ pub(crate) fn decrypt(
 
     // Step 6. Return plaintext.
     Ok(plaintext)
-}
-
-/// <https://w3c.github.io/webcrypto/#rsa-oaep-operations-generate-key>
-pub(crate) fn generate_key<D: Equivalence>(
-    cx: &mut JSContext,
-    global: &D::GlobalScope,
-    normalized_algorithm: &RsaHashedKeyGenParams,
-    extractable: bool,
-    usages: Vec<KeyUsage>,
-) -> Result<RootedTraceableBox<CryptoKeyPair<D>>, Error> {
-    rsa_common::generate_key(
-        cx,
-        global,
-        RsaAlgorithm::RsaOaep,
-        normalized_algorithm,
-        extractable,
-        usages,
-    )
 }
 
 /// <https://w3c.github.io/webcrypto/#rsa-oaep-operations-import-key>

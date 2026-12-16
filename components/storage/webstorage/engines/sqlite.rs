@@ -92,7 +92,8 @@ impl WebStorageEngine for SqliteEngine {
 
     fn delete(&mut self, key: &str) -> Result<(), Self::Error> {
         self.connection
-            .execute("DELETE FROM data WHERE key = ?;", [key])?;
+            .prepare_cached("DELETE FROM data WHERE key = ?;")?
+            .execute([key])?;
         Ok(())
     }
 
@@ -102,9 +103,12 @@ impl WebStorageEngine for SqliteEngine {
         // TODO: Replace this with an UPSERT once the schema guarantees a
         // UNIQUE/PRIMARY KEY constraint on `key`.
         let tx = self.connection.transaction()?;
-        let rows = tx.execute("UPDATE data SET value = ? WHERE key = ?", [value, key])?;
+        let rows = tx
+            .prepare_cached("UPDATE data SET value = ? WHERE key = ?")?
+            .execute([value, key])?;
         if rows == 0 {
-            tx.execute("INSERT INTO data (key, value) VALUES (?, ?)", [key, value])?;
+            tx.prepare_cached("INSERT INTO data (key, value) VALUES (?, ?)")?
+                .execute([key, value])?;
         }
         tx.commit()?;
         Ok(())

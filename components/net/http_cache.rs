@@ -37,7 +37,7 @@ use servo_base::id::PipelineId;
 use servo_config::pref;
 use servo_url::ServoUrl;
 use tokio::sync::mpsc::{UnboundedSender as TokioSender, unbounded_channel as unbounded};
-use tokio::sync::{OwnedRwLockWriteGuard, RwLock as TokioRwLock};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock as TokioRwLock};
 
 use crate::disk_cache::{DISK_KEY_PREFIX, DiskCache};
 use crate::fetch::methods::{Data, DoneChannel};
@@ -1153,24 +1153,25 @@ pub(crate) fn refresh(
     if let Some(constructed_response) = constructed_response.as_mut() {
         let cached_resource = &mut cached_resources[cached_resource_index];
 
-        // Bracket is to minimize lock duration.
-        {
+        // Keep the header lock scope minimal and compute the derived fields after
+        // releasing it.
+        let mut outgoing = {
             let mut stored_headers = cached_resource.metadata.headers.write();
             stored_headers.remove(header::AGE);
             stored_headers.extend(response.headers);
-            let mut outgoing = stored_headers.clone().into_inner();
-            if range_request {
-                for name in [header::CONTENT_LENGTH, header::CONTENT_RANGE] {
-                    if let Some(value) = constructed_response.headers.get(&name) {
-                        outgoing.insert(name, value.clone());
-                    }
+            stored_headers.clone().into_inner()
+        };
+        if range_request {
+            for name in [header::CONTENT_LENGTH, header::CONTENT_RANGE] {
+                if let Some(value) = constructed_response.headers.get(&name) {
+                    outgoing.insert(name, value.clone());
                 }
-                outgoing.remove(header::TRANSFER_ENCODING);
-                outgoing.remove(header::TRAILER);
-                outgoing.remove("content-digest");
             }
-            constructed_response.headers = outgoing;
+            outgoing.remove(header::TRANSFER_ENCODING);
+            outgoing.remove(header::TRAILER);
+            outgoing.remove("content-digest");
         }
+        constructed_response.headers = outgoing;
         cached_resource.expires = get_response_expiry(constructed_response);
         cached_resource.stale_while_revalidate =
             get_stale_while_revalidate(&constructed_response.headers);
@@ -1366,36 +1367,78 @@ impl HttpCache {
             CachedResourcesOrGuard::Guard(guard)
         }
     }
+
+    /// Like [`Self::get_or_guard`], but cache hits return a shared read guard so
+    /// concurrent hits for the same entry can be served in parallel. A miss still
+    /// returns a placeholder guard that blocks other accesses until it is dropped.
+    pub async fn get_or_guard_shared(&self, entry_key: CacheKey) -> CachedResourcesOrGuard<'_> {
+        let guard_or_value = self.entries.get_value_or_guard_async(&entry_key).await;
+        if let Ok(value) = guard_or_value {
+            return CachedResourcesOrGuard::Shared(value.read_owned().await);
+        }
+        let guard = guard_or_value.unwrap_err();
+
+        if let Some(disk_cache) = &self.disk_cache {
+            let mut guard = Some(guard);
+            let restored = disk_cache
+                .get(&entry_key, |response| {
+                    guard
+                        .take()
+                        .expect("cache placeholder")
+                        .insert(response.clone())
+                        .ok()
+                        .map(|()| response)
+                })
+                .await
+                .flatten();
+            if let Some(response) = restored {
+                CachedResourcesOrGuard::Shared(response.read_owned().await)
+            } else if let Some(guard) = guard {
+                CachedResourcesOrGuard::Guard(guard)
+            } else {
+                // A clear invalidated the placeholder while this lookup waited.
+                match self.entries.get_value_or_guard_async(&entry_key).await {
+                    Ok(value) => CachedResourcesOrGuard::Shared(value.read_owned().await),
+                    Err(guard) => CachedResourcesOrGuard::Guard(guard),
+                }
+            }
+        } else {
+            CachedResourcesOrGuard::Guard(guard)
+        }
+    }
 }
 
 /// Returns an writeable entry into the cache or a guard for insertint an entry
 /// The guard will block other queries to the cache entry in both cases.
 pub enum CachedResourcesOrGuard<'a> {
-    /// The value of the resource in the cache.
+    /// The value of the resource in the cache, with write access.
     Value(OwnedRwLockWriteGuard<Vec<CachedResource>>),
+    /// The value of the resource in the cache, read-only.
+    Shared(OwnedRwLockReadGuard<Vec<CachedResource>>),
     /// A guard that blocks requests to the cache entry this guard is for.
     Guard(QuickCachePlaceholderGuard<'a>),
 }
 
 impl<'a> CachedResourcesOrGuard<'a> {
-    /// Insert into the cache according to http spec
-    pub fn insert(self, request: &Request, response: &Response) {
+    /// Insert into the cache according to http spec. Returns whether the
+    /// response was written into the cache entry.
+    pub fn insert(self, request: &Request, response: &Response) -> bool {
         if !pref!(network_http_cache_enabled)
             || request_forbids_storage(request)
             || has_origin_authentication(request)
         {
-            return;
+            return false;
         }
 
         if request.method != Method::GET {
             // Only Get requests are cached.
-            return;
+            return false;
         }
         let Ok(metadata): Result<Metadata, _> = response.metadata().map(Into::into) else {
-            return;
+            return false;
         };
         if !response_is_cacheable(&metadata) {
-            return;
+            return false;
         }
         let expiry = get_response_expiry(response);
         let stale_while_revalidate = get_stale_while_revalidate(&response.headers);
@@ -1435,6 +1478,7 @@ impl<'a> CachedResourcesOrGuard<'a> {
                 }
 
                 cached_resources.push(entry_resource);
+                true
             },
             CachedResourcesOrGuard::Guard(placeholder_guard) => {
                 if placeholder_guard
@@ -1442,18 +1486,26 @@ impl<'a> CachedResourcesOrGuard<'a> {
                     .is_err()
                 {
                     error!("Could not insert into cache");
+                    false
+                } else {
+                    true
                 }
+            },
+            CachedResourcesOrGuard::Shared(_) => {
+                error!("Attempted to insert into the cache through a read-only guard");
+                false
             },
         }
     }
 
-    /// If the guard is a value, return it as a mut reference. If the guard is a guard, return None
+    /// If the guard is a writable value, return it as a mut reference. Read-only
+    /// (`Shared`) and placeholder (`Guard`) guards return `None`.
     pub fn try_as_mut(&mut self) -> Option<&mut Vec<CachedResource>> {
         match self {
             CachedResourcesOrGuard::Value(owned_rw_lock_write_guard) => {
                 Some(owned_rw_lock_write_guard.as_mut())
             },
-            CachedResourcesOrGuard::Guard(_) => None,
+            CachedResourcesOrGuard::Guard(_) | CachedResourcesOrGuard::Shared(_) => None,
         }
     }
 }

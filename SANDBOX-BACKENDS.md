@@ -30,6 +30,14 @@ full content-process policy described by `SandboxProfile`:
   truncation outside the profile;
 - no network access unless `allows_network()` is set (content processes
   normally have none: network requests go through the trusted network process);
+  enabling it permits only `AF_INET`/`AF_INET6` in addition to the always-allowed
+  `AF_UNIX`, while `AF_PACKET`/`AF_NETLINK`/`AF_VSOCK`/`AF_ALG` stay denied;
+  on x86 and powerpc64 `socketcall(2)` is restricted to `socketpair(2)`
+  because the socket family is hidden behind a userspace pointer; on 32-bit
+  x86 `allow_network(true)` additionally fails closed conservatively at filter
+  construction because i386 libc may route `socket(2)` through `socketcall(2)`,
+  while on powerpc64 the direct socket syscalls are filtered by family and
+  network profiles remain supported;
 - no process creation or exec, no ptrace/debugging, no signals to other
   processes;
 - no access to user files, the profile, cookies/cache/storage, or other
@@ -211,7 +219,11 @@ namespace-based fallback are unsupported and fail closed.
   descriptors opened before enforcement and does not mediate
   chmod/utimensat/setxattr at all. Seccomp also rejects
   `prctl(PR_SET_DUMPABLE)` and `prctl(PR_SET_PTRACER)` so the non-dumpable state
-  cannot be reverted after activation.
+  cannot be reverted after activation. The `socket(2)` family allowlist is always
+  applied (`AF_UNIX`, plus `AF_INET`/`AF_INET6` only when `allows_network()` is
+  set); on x86 and powerpc64 `socketcall(2)` is always restricted to
+  `socketpair(2)`; 32-bit x86 network profiles fail closed at filter
+  construction.
 - Runtime sandbox policy tests are executed in a Linux 6.8 container (ABI v4):
   allowed reads, denied secret reads/writes, denied `O_TRUNC`, denied
   `ftruncate` on a pre-opened descriptor, denied metadata changes, random

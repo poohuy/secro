@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>p06 online state and timing</title>
+<script src="/__qa/qa.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 800px; height: 600px; background: #ffffff; font-family: sans-serif; }
+  #status { position: absolute; left: 20px; top: 20px; width: 600px; height: 40px; font-size: 18px; }
+</style>
+<div id="status">pending</div>
+<script>
+  window.addEventListener("load", () => {
+    const qa = window.__qa;
+    (async () => {
+      qa.eq("online-state-hidden", navigator.onLine, true);
+      const samples = [];
+      for (let i = 0; i < 5; i++) {
+        samples.push(performance.now());
+        await qa.sleep(10);
+      }
+      const quantized = samples.every((value) => Math.abs(value * 10 - Math.round(value * 10)) < 1e-6);
+      qa.check("performance-now-quantized", quantized, JSON.stringify(samples), "multiples of 0.1 ms");
+      qa.check("performance-now-monotonic", samples.every((value, index) => index === 0 || value >= samples[index - 1]),
+        JSON.stringify(samples), "non-decreasing");
+      qa.check("time-origin-quantized",
+        Math.abs(performance.timeOrigin * 10 - Math.round(performance.timeOrigin * 10)) < 1e-3,
+        performance.timeOrigin, "multiple of 0.1 ms");
+      document.getElementById("status").textContent = "onLine=" + navigator.onLine + " samples=" + samples.length;
+    })().catch((error) => {
+      qa.check("exception", false, (error && error.message) || String(error), "none");
+    }).finally(() => {
+      qa.finishPage();
+    });
+  });
+</script>

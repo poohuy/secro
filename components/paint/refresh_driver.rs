@@ -256,7 +256,7 @@ impl TimerRefreshDriver {
 
 impl RefreshDriver for TimerRefreshDriver {
     fn observe_next_frame(&self, new_start_frame_callback: Box<dyn Fn() + Send + 'static>) {
-        const FRAME_DURATION: Duration = Duration::from_millis(1000 / 120);
+        const FRAME_DURATION: Duration = Duration::from_micros(8_333);
         self.queue_timer(FRAME_DURATION, new_start_frame_callback);
     }
 }

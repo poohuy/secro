@@ -764,6 +764,13 @@ impl Paint {
 
     #[servo_tracing::instrument(skip_all)]
     pub fn handle_messages(&self, mut messages: Vec<PaintMessage>) {
+        self.handle_messages_drain(&mut messages);
+    }
+
+    /// Like [`Self::handle_messages`], but drains and clears the provided buffer so
+    /// embedders can reuse its allocation across event-loop spins.
+    #[servo_tracing::instrument(skip_all)]
+    pub fn handle_messages_drain(&self, messages: &mut Vec<PaintMessage>) {
         // Pull out the `NewWebRenderFrameReady` messages from the list of messages and handle them
         // at the end of this function. This prevents overdraw when more than a single message of
         // this type of received. In addition, if any of these frames need a repaint, that reflected
@@ -783,7 +790,7 @@ impl Paint {
             _ => true,
         });
 
-        for message in messages {
+        for message in messages.drain(..) {
             self.handle_browser_message(message);
             if self.shutdown_state() == ShutdownState::FinishedShuttingDown {
                 return;

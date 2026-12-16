@@ -35,7 +35,8 @@ pub(crate) enum RsaAlgorithm {
     RsaOaep,
 }
 
-/// Validate RSA key generation usages and key parameters off the script thread.
+/// Validate RSA key generation usages and key parameters inside the WebCrypto
+/// worker job (off the script thread).
 pub(crate) fn validate_generate_key(
     rsa_algorithm: RsaAlgorithm,
     normalized_algorithm: &RsaHashedKeyGenParams,
@@ -180,30 +181,6 @@ pub(crate) fn finish_generate_key<D: Equivalence>(
 
     // Step 23. Return result.
     Ok(result)
-}
-
-/// <https://w3c.github.io/webcrypto/#rsassa-pkcs1-operations-generate-key>
-/// <https://w3c.github.io/webcrypto/#rsa-pss-operations-generate-key>
-/// <https://w3c.github.io/webcrypto/#rsa-oaep-operations-generate-key>
-pub(crate) fn generate_key<D: Equivalence>(
-    cx: &mut JSContext,
-    global: &D::GlobalScope,
-    rsa_algorithm: RsaAlgorithm,
-    normalized_algorithm: &RsaHashedKeyGenParams,
-    extractable: bool,
-    usages: Vec<KeyUsage>,
-) -> Result<RootedTraceableBox<CryptoKeyPair<D>>, Error> {
-    validate_generate_key(rsa_algorithm, normalized_algorithm, &usages)?;
-    let material = generate_key_material(normalized_algorithm)?;
-    finish_generate_key(
-        cx,
-        global,
-        rsa_algorithm,
-        normalized_algorithm,
-        extractable,
-        usages,
-        material.private_key,
-    )
 }
 
 /// <https://w3c.github.io/webcrypto/#rsassa-pkcs1-operations-import-key>

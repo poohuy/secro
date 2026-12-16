@@ -72,53 +72,57 @@ pub(crate) fn run_worker_event_loop<T, WorkerMsg, Event>(
         .unwrap_or(&animation_frame_tick_never);
 
     let task_receiver = task_queue.select();
-    let timer_receiver = scope.timer_scheduler().wait_channel();
     let mut select = Select::new();
     let control_index = select.recv(worker_scope.control_receiver());
     let task_index = select.recv(task_receiver);
     #[cfg(feature = "devtools")]
     let devtools_index = select.recv(devtools_receiver);
     let animation_frame_tick_index = select.recv(animation_frame_tick_receiver);
-    let timer_index = select.recv(&timer_receiver);
     let lifetime_receiver = scope.lifetime_wake_receiver();
     let lifetime_index = select.recv(&lifetime_receiver);
 
-    let operation = select.select();
-    let event = match operation.index() {
-        index if index == control_index => operation
-            .recv(worker_scope.control_receiver())
-            .ok()
-            .map(T::from_control_msg),
-        index if index == task_index => match operation.recv(task_receiver) {
-            Ok(msg) => {
-                task_queue.take_tasks(msg, &FxHashSet::default());
-                task_queue.recv().ok().map(T::from_worker_msg)
+    // Wait on the nearest timer deadline directly instead of allocating a
+    // crossbeam timer channel on every worker event-loop iteration.
+    let operation = if let Some(deadline) = scope.timer_scheduler().next_deadline() {
+        select.select_deadline(deadline).ok()
+    } else {
+        Some(select.select())
+    };
+    let event = match operation {
+        Some(operation) => match operation.index() {
+            index if index == control_index => operation
+                .recv(worker_scope.control_receiver())
+                .ok()
+                .map(T::from_control_msg),
+            index if index == task_index => match operation.recv(task_receiver) {
+                Ok(msg) => {
+                    task_queue.take_tasks(msg, &FxHashSet::default());
+                    task_queue.recv().ok().map(T::from_worker_msg)
+                },
+                Err(_) => None,
             },
-            Err(_) => None,
+            #[cfg(feature = "devtools")]
+            index if index == devtools_index => operation
+                .recv(devtools_receiver)
+                .ok()
+                .and_then(|msg| msg.ok().map(T::from_devtools_msg)),
+            index if index == animation_frame_tick_index => {
+                match operation.recv(animation_frame_tick_receiver) {
+                    Ok(Ok(msg)) => T::from_animation_frame_tick_msg(msg),
+                    Ok(Err(_)) | Err(_) => None,
+                }
+            },
+            index if index == lifetime_index => {
+                if operation.recv(&lifetime_receiver).is_err() {
+                    warn!("Worker lifetime notification channel closed");
+                    scope.close();
+                }
+                return;
+            },
+            _ => unreachable!("selected an unregistered worker event-loop receiver"),
         },
-        #[cfg(feature = "devtools")]
-        index if index == devtools_index => operation
-            .recv(devtools_receiver)
-            .ok()
-            .and_then(|msg| msg.ok().map(T::from_devtools_msg)),
-        index if index == animation_frame_tick_index => {
-            match operation.recv(animation_frame_tick_receiver) {
-                Ok(Ok(msg)) => T::from_animation_frame_tick_msg(msg),
-                Ok(Err(_)) | Err(_) => None,
-            }
-        },
-        index if index == timer_index => operation
-            .recv(&timer_receiver)
-            .ok()
-            .map(|_| T::from_timer_msg()),
-        index if index == lifetime_index => {
-            if operation.recv(&lifetime_receiver).is_err() {
-                warn!("Worker lifetime notification channel closed");
-                scope.close();
-            }
-            return;
-        },
-        _ => unreachable!("selected an unregistered worker event-loop receiver"),
+        // The timer deadline elapsed without another message becoming ready.
+        None => Some(T::from_timer_msg()),
     };
 
     // Worker channels can be closed during teardown (for example, after an

@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>c09 animation and transform</title>
+<script src="/__qa/qa.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 800px; height: 600px; background: #ffffff; font-family: sans-serif; }
+  #a {
+    position: absolute; left: 20px; top: 20px; width: 100px; height: 100px; background: rgb(204, 0, 0);
+    animation-name: slide; animation-duration: 2s; animation-delay: -1s;
+    animation-timing-function: linear; animation-iteration-count: 1;
+    animation-fill-mode: both; animation-play-state: paused;
+  }
+  @keyframes slide {
+    from { transform: translateX(0px); }
+    to { transform: translateX(200px); }
+  }
+  #b {
+    position: absolute; left: 20px; top: 140px; width: 100px; height: 100px;
+    background: rgb(0, 204, 0); transform-origin: 0 0;
+    transform: translate(50px, 20px) scale(1.5);
+  }
+  #c { position: absolute; left: 20px; top: 320px; width: 80px; height: 80px; background: rgb(0, 0, 204); opacity: 0.5; border-radius: 20px; }
+  #d { position: absolute; left: 120px; top: 320px; width: 80px; height: 80px; background: rgb(204, 204, 0); transition: opacity 1s linear; opacity: 0.25; }
+</style>
+<div id="a"></div>
+<div id="b"></div>
+<div id="c"></div>
+<div id="d"></div>
+<script>
+  window.addEventListener("load", () => {
+    const qa = window.__qa;
+    const style = (id) => getComputedStyle(document.getElementById(id));
+
+    qa.eq("animation-play-state", style("a").animationPlayState, "paused");
+    qa.eq("animation-delay", style("a").animationDelay, "-1s");
+    qa.eqRect("animated-halfway", "#a", [120, 20, 100, 100], 1);
+
+    qa.eqRect("static-transform", "#b", [70, 160, 150, 150], 1);
+    qa.eq("opacity", style("c").opacity, "0.5");
+    qa.eq("border-radius", style("c").borderTopLeftRadius, "20px");
+    qa.eq("transition", style("d").transitionProperty, "opacity");
+    qa.eq("transition-duration", style("d").transitionDuration, "1s");
+    qa.eq("transition-opacity", style("d").opacity, "0.25");
+
+    qa.finishPage();
+  });
+</script>

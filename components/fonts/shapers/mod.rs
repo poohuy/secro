@@ -10,7 +10,7 @@ use fonts_traits::tag::{
     NALT, ONUM, ORDN, ORNM, PNUM, PWID, RUBY, SALT, SMPL, SUBS, SUPS, SWSH, TNUM, TRAD, VKRN, ZERO,
 };
 use read_fonts::types::Tag;
-use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use style::computed_values::font_variant_position::T as FontVariantPosition;
 use style::values::computed::{FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric};
 
@@ -78,11 +78,17 @@ pub(crate) trait GlyphShapingResult {
 pub(crate) fn compute_used_font_features(
     options: &ShapingOptions,
     font_face_rule: Option<&FontFaceRuleInfo>,
-) -> impl Iterator<Item = (Tag, u32)> {
-    let mut features = FxHashMap::default();
+) -> Box<[(Tag, u32)]> {
+    // Feature lists are small, so a linear de-duplicating scan over an inline
+    // buffer avoids allocating a hash map on every shaped string.
+    let mut features: SmallVec<[(Tag, u32); 8]> = SmallVec::new();
 
-    let mut add_feature = |tag, value| {
-        features.entry(tag).insert_entry(value);
+    let mut add_feature = |tag: Tag, value: u32| {
+        if let Some(entry) = features.iter_mut().find(|(existing, _)| *existing == tag) {
+            entry.1 = value;
+        } else {
+            features.push((tag, value));
+        }
     };
 
     // Step 1. Font features enabled by default are applied, including features required
@@ -306,5 +312,5 @@ pub(crate) fn compute_used_font_features(
         )
     }
 
-    features.into_iter()
+    features.into_vec().into_boxed_slice()
 }

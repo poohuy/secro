@@ -1100,3 +1100,48 @@ async fn disk_cache_keeps_session_and_authentication_headers_in_memory() {
         );
     }
 }
+
+#[tokio::test]
+async fn shared_guards_allow_parallel_reads_and_restore_from_disk() {
+    let directory = tempfile::tempdir().unwrap();
+    let disk = DiskCache::new(directory.path().to_owned()).unwrap();
+    let shared_key = key("https://example.test/shared-resource");
+    disk.queue_write(shared_key.clone(), disk.generation())
+        .unwrap()
+        .store(entry())
+        .await;
+
+    let mut cache = HttpCache::new(HttpCacheAssignment::Private);
+    cache.disk_cache = Some(disk);
+
+    let mut first = cache.get_or_guard_shared(shared_key.clone()).await;
+    assert!(matches!(&first, CachedResourcesOrGuard::Shared(_)));
+    assert!(first.try_as_mut().is_none());
+
+    // A second shared lookup must not block behind the first reader.
+    let second = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        cache.get_or_guard_shared(shared_key.clone()),
+    )
+    .await
+    .expect("second shared lookup blocked behind the first reader");
+    assert!(matches!(&second, CachedResourcesOrGuard::Shared(_)));
+    drop(second);
+
+    let request = request("https://example.test/shared-resource", "https://example.test");
+    let mut response = Response::new(
+        request.current_url(),
+        ResourceFetchTiming::new(ResourceTimingType::Navigation),
+    );
+    response.headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("max-age=60"),
+    );
+    *response.body.lock() = ResponseBody::Done(b"body".to_vec());
+    // Inserting through a read-only guard must be a no-op, not a panic.
+    assert!(!first.insert(&request, &response));
+
+    let missing = key("https://example.test/missing");
+    let guard = cache.get_or_guard_shared(missing).await;
+    assert!(matches!(&guard, CachedResourcesOrGuard::Guard(_)));
+}

@@ -882,21 +882,37 @@ pub struct ImageAnimationState {
     /// [`RasterImage`], then the animation has ended. If it is `None`, then the image
     /// will loop infinitely.
     pub completed_loops: Option<u32>,
+    /// Sum of all frame delays in seconds, cached at construction time.
+    cycle_duration: f64,
+    /// Whether any frame has a non-zero delay.
+    has_nonzero_delay: bool,
 }
 
 impl ImageAnimationState {
     pub fn new(image: Arc<RasterImage>, last_update_time: f64) -> Self {
         let completd_loops = match &image.loop_count {
-            None => unreachable!("Loop count of an animated Image should never be None"),
+            // A missing loop count is treated as a non-repeating image rather
+            // than an infinite animation.
+            None => Some(0),
             Some(repeat) if Repeat::Infinite == *repeat => None,
             _ => Some(0),
         };
+
+        let mut cycle_duration = 0.0_f64;
+        let mut has_nonzero_delay = false;
+        for frame in &image.frames {
+            let delay = frame.delay().unwrap_or_default().as_secs_f64();
+            cycle_duration += delay;
+            has_nonzero_delay |= delay > 0.0;
+        }
 
         Self {
             image,
             active_frame: 0,
             frame_start_time: last_update_time,
             completed_loops: completd_loops,
+            cycle_duration,
+            has_nonzero_delay,
         }
     }
 
@@ -911,13 +927,19 @@ impl ImageAnimationState {
         let frame_delay = self
             .image
             .frames
-            .get(self.active_frame)
-            .expect("Image frame should always be valid")
-            .delay
+            .get(self.active_frame)?
+            .delay()
             .unwrap_or_default();
+        if frame_delay.is_zero() && !self.has_nonzero_delay {
+            // A zero-duration cycle cannot make progress; do not schedule a
+            // zero-delay timer that would spin the event loop.
+            return None;
+        }
 
-        let time_since_frame_start = (now - self.frame_start_time).max(0.0) * 1000.0;
-        let time_since_frame_start = Duration::from_secs_f64(time_since_frame_start);
+        // Non-finite, negative, or huge timeline values fall back to an elapsed
+        // time of zero so a bad timestamp cannot panic or drop the animation timer.
+        let elapsed = (now - self.frame_start_time).max(0.0);
+        let time_since_frame_start = Duration::try_from_secs_f64(elapsed).unwrap_or_default();
         Some(frame_delay - time_since_frame_start.min(frame_delay))
     }
 
@@ -925,23 +947,66 @@ impl ImageAnimationState {
     /// return true if there are image that need to be updated.
     /// false otherwise.
     pub fn update_frame_for_animation_timeline_value(&mut self, now: f64) -> bool {
-        if self.image.frames.len() <= 1 || self.is_finished() {
+        let frame_count = self.image.frames.len();
+        if frame_count <= 1 || self.is_finished() {
             return false;
         }
-        let time_interval_since_last_update = now - self.frame_start_time;
-        let mut remain_time_interval = time_interval_since_last_update
-            - self
-                .image
-                .frames
-                .get(self.active_frame)
-                .unwrap()
-                .delay()
-                .unwrap()
-                .as_secs_f64();
-        let mut next_active_frame_id = self.active_frame;
 
-        let frame_count = self.image.frames.len();
-        while remain_time_interval > 0.0 {
+        let elapsed = now - self.frame_start_time;
+        if !elapsed.is_finite() || elapsed <= 0.0 {
+            return false;
+        }
+
+        let Some(current_delay) = self
+            .image
+            .frames
+            .get(self.active_frame)
+            .map(|frame| frame.delay().unwrap_or_default().as_secs_f64())
+        else {
+            return false;
+        };
+        if elapsed <= current_delay {
+            return false;
+        }
+
+        let cycle_duration = self.cycle_duration;
+        if !cycle_duration.is_finite() || cycle_duration <= 0.0 {
+            // All frame delays are zero or invalid, so time cannot advance the
+            // animation; avoid spinning forever on a zero-duration loop.
+            return false;
+        }
+
+        let mut remaining = elapsed - current_delay;
+        let full_laps = (remaining / cycle_duration).floor();
+        remaining %= cycle_duration;
+
+        let last_frame = frame_count - 1;
+        let loop_limit = match self.image.loop_count.as_ref() {
+            Some(Repeat::Finite(max_loops)) => Some(max_loops.get()),
+            _ => None,
+        };
+        if let Some(max_loops) = loop_limit {
+            let completed = self.completed_loops.unwrap_or(0);
+            let wraps_left = max_loops.saturating_sub(completed);
+            if full_laps >= wraps_left as f64 {
+                self.completed_loops = Some(completed.saturating_add(wraps_left));
+                if self.active_frame == last_frame {
+                    return false;
+                }
+                self.active_frame = last_frame;
+                self.frame_start_time = now;
+                return true;
+            }
+            self.completed_loops = Some(completed + full_laps as u32);
+        }
+
+        let mut next_active_frame_id = self.active_frame;
+        // `remaining` is now less than one full cycle, so at most `frame_count`
+        // frame transitions are needed regardless of how large `elapsed` is.
+        for _ in 0..frame_count {
+            if remaining <= 0.0 {
+                break;
+            }
             next_active_frame_id = (next_active_frame_id + 1) % frame_count;
 
             // If the next active frame is 0, this means the animation is about to loop.
@@ -951,29 +1016,38 @@ impl ImageAnimationState {
                 // If we have just finished the animation, advance to the final frame if
                 // necessary and stop walking through frames.
                 if self.is_finished() {
-                    if self.active_frame == frame_count - 1 {
+                    if self.active_frame == last_frame {
                         return false;
                     }
-                    self.active_frame = frame_count - 1;
+                    self.active_frame = last_frame;
                     self.frame_start_time = now;
                     return true;
                 }
             }
 
-            remain_time_interval -= self
-                .image
-                .frames
-                .get(next_active_frame_id)
-                .unwrap()
+            remaining -= self.image.frames[next_active_frame_id]
                 .delay()
-                .unwrap()
+                .unwrap_or_default()
                 .as_secs_f64();
         }
+        // `remaining` is the time elapsed since the end of `next_active_frame_id`,
+        // so this recovers the exact start time of the frame that is active at `now`.
+        // Anchoring to the timeline position inside the frame instead of `now`
+        // prevents late timer callbacks from accumulating drift.
+        let next_frame_delay = self.image.frames[next_active_frame_id]
+            .delay()
+            .unwrap_or_default()
+            .as_secs_f64();
+        let frame_start_time = now - (remaining + next_frame_delay).max(0.0);
         if self.active_frame == next_active_frame_id {
+            // The animation returned to the same frame after one or more full
+            // cycles. Refresh the frame clock so `duration_to_next_frame` does not
+            // schedule zero-duration timers until the next frame transition.
+            self.frame_start_time = frame_start_time;
             return false;
         }
         self.active_frame = next_active_frame_id;
-        self.frame_start_time = now;
+        self.frame_start_time = frame_start_time;
         true
     }
 
@@ -1034,16 +1108,18 @@ impl AnimatingImages {
         image: Arc<RasterImage>,
         current_timeline_value: f64,
     ) {
-        let entry = self.node_to_state_map.entry(node).or_insert_with(|| {
+        let image_id = image.id;
+        if let Some(entry) = self.node_to_state_map.get_mut(&node) {
+            // If the entry exists, but it is for a different image id, replace it as the image
+            // has changed during this layout.
+            if entry.image.id != image_id {
+                self.dirty = true;
+                *entry = ImageAnimationState::new(image, current_timeline_value);
+            }
+        } else {
             self.dirty = true;
-            ImageAnimationState::new(image.clone(), current_timeline_value)
-        });
-
-        // If the entry exists, but it is for a different image id, replace it as the image
-        // has changed during this layout.
-        if entry.image.id != image.id {
-            self.dirty = true;
-            *entry = ImageAnimationState::new(image.clone(), current_timeline_value);
+            self.node_to_state_map
+                .insert(node, ImageAnimationState::new(image, current_timeline_value));
         }
     }
 
@@ -1156,13 +1232,230 @@ mod test {
             true
         );
         assert_eq!(image_animation_state.active_frame, 1);
-        assert_eq!(image_animation_state.frame_start_time, 0.101);
+        assert!((image_animation_state.frame_start_time - 0.1).abs() < 1e-9);
         assert_eq!(
             image_animation_state.update_frame_for_animation_timeline_value(0.116),
             false
         );
         assert_eq!(image_animation_state.active_frame, 1);
-        assert_eq!(image_animation_state.frame_start_time, 0.101);
+        assert!((image_animation_state.frame_start_time - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_infinite_repeat_zero_delay_frames_do_not_hang() {
+        let image_frames: Vec<ImageFrame> = std::iter::repeat_with(|| ImageFrame {
+            delay: None,
+            byte_range: 0..1,
+            width: 100,
+            height: 100,
+        })
+        .take(2)
+        .collect();
+        let image = RasterImage {
+            metadata: ImageMetadata {
+                width: 100,
+                height: 100,
+            },
+            format: PixelFormat::BGRA8,
+            id: None,
+            bytes: Arc::new(vec![1]),
+            frames: image_frames,
+            cors_status: CorsStatus::Unsafe,
+            load_time: None,
+            loop_count: Some(Repeat::Infinite),
+            is_opaque: false,
+        };
+        let mut image_animation_state = ImageAnimationState::new(Arc::new(image), 0.0);
+
+        // Frames without a delay must neither panic nor loop forever.
+        assert!(!image_animation_state.update_frame_for_animation_timeline_value(0.15));
+        assert_eq!(image_animation_state.active_frame, 0);
+        assert_eq!(image_animation_state.frame_start_time, 0.0);
+        assert!(image_animation_state.duration_to_next_frame(0.15).is_none());
+    }
+
+    #[test]
+    fn test_large_elapsed_infinite_animation_is_bounded() {
+        let image_frames: Vec<ImageFrame> = std::iter::repeat_with(|| ImageFrame {
+            delay: Some(Duration::from_millis(100)),
+            byte_range: 0..1,
+            width: 100,
+            height: 100,
+        })
+        .take(3)
+        .collect();
+        let image = RasterImage {
+            metadata: ImageMetadata {
+                width: 100,
+                height: 100,
+            },
+            format: PixelFormat::BGRA8,
+            id: None,
+            bytes: Arc::new(vec![1]),
+            frames: image_frames,
+            cors_status: CorsStatus::Unsafe,
+            load_time: None,
+            loop_count: Some(Repeat::Infinite),
+            is_opaque: false,
+        };
+        let mut state = ImageAnimationState::new(Arc::new(image), 0.0);
+        assert!(state.update_frame_for_animation_timeline_value(10.15));
+        assert_eq!(state.active_frame, 2);
+        assert!((state.frame_start_time - 10.1).abs() < 1e-9);
+        let remaining = state
+            .duration_to_next_frame(10.15)
+            .expect("animation is still running");
+        assert!(remaining > Duration::from_millis(49) && remaining < Duration::from_millis(51));
+    }
+
+    #[test]
+    fn test_wrapped_frame_refreshes_frame_start_time() {
+        let image_frames: Vec<ImageFrame> = std::iter::repeat_with(|| ImageFrame {
+            delay: Some(Duration::from_millis(100)),
+            byte_range: 0..1,
+            width: 100,
+            height: 100,
+        })
+        .take(2)
+        .collect();
+        let image = RasterImage {
+            metadata: ImageMetadata {
+                width: 100,
+                height: 100,
+            },
+            format: PixelFormat::BGRA8,
+            id: None,
+            bytes: Arc::new(vec![1]),
+            frames: image_frames,
+            cors_status: CorsStatus::Unsafe,
+            load_time: None,
+            loop_count: Some(Repeat::Infinite),
+            is_opaque: false,
+        };
+        let mut state = ImageAnimationState::new(Arc::new(image), 0.0);
+        assert!(!state.update_frame_for_animation_timeline_value(0.25));
+        assert_eq!(state.active_frame, 0);
+        assert!((state.frame_start_time - 0.2).abs() < 1e-9);
+        let remaining = state
+            .duration_to_next_frame(0.25)
+            .expect("animation is still running");
+        assert!(remaining > Duration::from_millis(49) && remaining < Duration::from_millis(51));
+    }
+
+    #[test]
+    fn test_late_timer_callbacks_do_not_accumulate_drift() {
+        let image_frames: Vec<ImageFrame> = std::iter::repeat_with(|| ImageFrame {
+            delay: Some(Duration::from_millis(100)),
+            byte_range: 0..1,
+            width: 100,
+            height: 100,
+        })
+        .take(2)
+        .collect();
+        let image = RasterImage {
+            metadata: ImageMetadata {
+                width: 100,
+                height: 100,
+            },
+            format: PixelFormat::BGRA8,
+            id: None,
+            bytes: Arc::new(vec![1]),
+            frames: image_frames,
+            cors_status: CorsStatus::Unsafe,
+            load_time: None,
+            loop_count: Some(Repeat::Infinite),
+            is_opaque: false,
+        };
+        let mut state = ImageAnimationState::new(Arc::new(image), 0.0);
+
+        // Each timer fires 5ms late. Frame clocks must stay anchored to the
+        // timeline (0.1, 0.2, 0.3...) rather than drifting to the callback time.
+        for (now, expected_frame, expected_start) in
+            [(0.105, 1, 0.1), (0.205, 0, 0.2), (0.305, 1, 0.3)]
+        {
+            assert!(state.update_frame_for_animation_timeline_value(now));
+            assert_eq!(state.active_frame, expected_frame);
+            assert!((state.frame_start_time - expected_start).abs() < 1e-9);
+            let remaining = state
+                .duration_to_next_frame(now)
+                .expect("animation is still running");
+            assert!(remaining > Duration::from_millis(94) && remaining < Duration::from_millis(96));
+        }
+    }
+
+    #[test]
+    fn test_large_elapsed_finite_animation_completes_at_last_frame() {
+        let image_frames: Vec<ImageFrame> = std::iter::repeat_with(|| ImageFrame {
+            delay: Some(Duration::from_millis(100)),
+            byte_range: 0..1,
+            width: 100,
+            height: 100,
+        })
+        .take(2)
+        .collect();
+        let image = RasterImage {
+            metadata: ImageMetadata {
+                width: 100,
+                height: 100,
+            },
+            format: PixelFormat::BGRA8,
+            id: None,
+            bytes: Arc::new(vec![1]),
+            frames: image_frames,
+            cors_status: CorsStatus::Unsafe,
+            load_time: None,
+            loop_count: Some(Repeat::Finite(NonZeroU32::new(2).unwrap())),
+            is_opaque: false,
+        };
+        let mut state = ImageAnimationState::new(Arc::new(image), 0.0);
+        assert!(state.update_frame_for_animation_timeline_value(10.0));
+        assert_eq!(state.active_frame, 1);
+        assert_eq!(state.completed_loops, Some(2));
+        assert!(state.duration_to_next_frame(10.0).is_none());
+    }
+
+    #[test]
+    fn test_duration_to_next_frame_uses_seconds_and_handles_non_finite_time() {
+        let image_frames: Vec<ImageFrame> = std::iter::repeat_with(|| ImageFrame {
+            delay: Some(Duration::from_millis(100)),
+            byte_range: 0..1,
+            width: 100,
+            height: 100,
+        })
+        .take(2)
+        .collect();
+        let image = RasterImage {
+            metadata: ImageMetadata {
+                width: 100,
+                height: 100,
+            },
+            format: PixelFormat::BGRA8,
+            id: None,
+            bytes: Arc::new(vec![1]),
+            frames: image_frames,
+            cors_status: CorsStatus::Unsafe,
+            load_time: None,
+            loop_count: Some(Repeat::Infinite),
+            is_opaque: false,
+        };
+        let state = ImageAnimationState::new(Arc::new(image), 0.0);
+        assert_eq!(
+            state.duration_to_next_frame(0.02),
+            Some(Duration::from_millis(80))
+        );
+        assert_eq!(state.duration_to_next_frame(0.15), Some(Duration::ZERO));
+        assert_eq!(
+            state.duration_to_next_frame(f64::INFINITY),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(
+            state.duration_to_next_frame(f64::NAN),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(
+            state.duration_to_next_frame(f64::MAX),
+            Some(Duration::from_millis(100))
+        );
     }
 
     #[test]
@@ -1198,7 +1491,7 @@ mod test {
             true
         );
         assert_eq!(image_animation_state.active_frame, 1);
-        assert_eq!(image_animation_state.frame_start_time, 0.101);
+        assert!((image_animation_state.frame_start_time - 0.1).abs() < 1e-9);
         assert_eq!(
             image_animation_state.update_frame_for_animation_timeline_value(0.202),
             false

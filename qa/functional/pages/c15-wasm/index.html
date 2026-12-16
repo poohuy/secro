@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>c15 webassembly</title>
+<script src="/__qa/qa.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 800px; height: 600px; background: #ffffff; font-family: sans-serif; }
+  #out { position: absolute; left: 20px; top: 20px; width: 300px; height: 40px; font-size: 20px; }
+</style>
+<div id="out">pending</div>
+<script>
+  window.addEventListener("load", () => {
+    const qa = window.__qa;
+    qa.eq("wasm-global", typeof WebAssembly, "object");
+    const bytes = Uint8Array.from(
+      atob("AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags="),
+      (char) => char.charCodeAt(0)
+    );
+    WebAssembly.instantiate(bytes, {})
+      .then(({ instance }) => {
+        const value = instance.exports.add(2, 3);
+        document.getElementById("out").textContent = "wasm=" + value;
+        qa.eq("wasm-add", value, 5);
+        qa.eq("wasm-export-type", typeof instance.exports.add, "function");
+        qa.eq("wasm-rendered", document.getElementById("out").textContent, "wasm=5");
+        qa.finishPage();
+      })
+      .catch((error) => {
+        qa.check("wasm-instantiate", false, String(error), "instance");
+        qa.finishPage();
+      });
+  });
+</script>

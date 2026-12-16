@@ -29,11 +29,10 @@ use servo_base::generic_channel::GenericSender;
 use servo_url::ImmutableOrigin;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::mpsc::UnboundedSender as TokioSender;
-use tokio::task::yield_now;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
-use crate::async_runtime::spawn_task;
+use crate::async_runtime::{runtime_handle, spawn_task};
 use crate::embedder::NetToEmbedderMsg;
 use crate::fetch::methods::{CancellationListener, Data};
 use crate::protocols::file_byte_range;
@@ -488,7 +487,9 @@ impl FileManager {
     ) {
         use net_traits::NetworkError;
         let sender = done_sender.clone();
-        spawn_task(async move {
+        // File reads are blocking syscalls; keep them off the async runtime
+        // worker threads so other fetches are not starved by large files.
+        let _ = runtime_handle().spawn_blocking(move || {
             while remaining != Some(0) {
                 if cancellation_listener.cancelled() {
                     *res_body.lock() = ResponseBody::Done(vec![]);
@@ -524,7 +525,6 @@ impl FileManager {
                 if let Some(left) = &mut remaining {
                     *left -= count as u64;
                 }
-                yield_now().await;
             }
             let mut body = res_body.lock();
             if let ResponseBody::Receiving(bytes) = &mut *body {

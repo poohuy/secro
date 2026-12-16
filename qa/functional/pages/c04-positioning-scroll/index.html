@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>c04 positioning and scroll</title>
+<script src="/__qa/qa.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 800px; background: #ffffff; font-family: sans-serif; }
+  #fixed {
+    position: fixed; left: 0; top: 0; width: 800px; height: 40px;
+    background: rgb(18, 52, 86); z-index: 3;
+  }
+  #low { position: absolute; left: 620px; top: 60px; width: 80px; height: 80px; background: rgb(0, 170, 0); z-index: 1; }
+  #high { position: absolute; left: 640px; top: 80px; width: 80px; height: 80px; background: rgb(170, 0, 0); z-index: 2; }
+  #static { position: absolute; left: 10px; top: 60px; width: 100px; height: 40px; background: rgb(0, 0, 170); }
+  #scrollbox {
+    position: absolute; left: 10px; top: 120px; width: 200px; height: 80px;
+    overflow: auto; border: 1px solid #000000; background: #eeeeee; box-sizing: content-box;
+  }
+  #inner { width: 180px; height: 300px; background: rgb(204, 204, 204); }
+  #tall { position: absolute; left: 10px; top: 220px; width: 100px; height: 900px; background: rgb(221, 221, 221); }
+</style>
+<div id="fixed"></div>
+<div id="low"></div>
+<div id="high"></div>
+<div id="static"></div>
+<div id="scrollbox"><div id="inner"></div></div>
+<div id="tall"></div>
+<script>
+  window.addEventListener("load", async () => {
+    const qa = window.__qa;
+
+    qa.eqRect("fixed-initial", "#fixed", [0, 0, 800, 40]);
+    qa.eqRect("low-rect", "#low", [620, 60, 80, 80]);
+    qa.eqRect("high-rect", "#high", [640, 80, 80, 80]);
+    qa.eqRect("static-initial", "#static", [10, 60, 100, 40]);
+    qa.eqRect("scrollbox-rect", "#scrollbox", [10, 120, 202, 82]);
+
+    const hit = document.elementFromPoint(650, 90);
+    qa.eq("z-index-hit", hit && hit.id, "high");
+
+    const scrollbox = document.getElementById("scrollbox");
+    scrollbox.scrollTop = 40;
+    await qa.raf();
+    qa.eq("scrollbox-scrolltop", scrollbox.scrollTop, 40);
+    qa.eqRect("inner-after-scroll", "#inner", [11, 81, 180, 300]);
+
+    window.scrollTo(0, 150);
+    await qa.raf();
+    qa.eq("window-scroll-y", Math.round(window.scrollY), 150);
+    qa.eqRect("fixed-after-scroll", "#fixed", [0, 0, 800, 40]);
+    qa.eqRect("static-after-scroll", "#static", [10, -90, 100, 40], 2);
+    qa.check("scroll-height", document.documentElement.scrollHeight >= 1000,
+      document.documentElement.scrollHeight, ">= 1000");
+
+    qa.finishPage();
+  });
+</script>

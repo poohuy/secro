@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>p01 cookies partitioning</title>
+<script src="/__qa/qa.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 800px; height: 600px; background: #ffffff; font-family: sans-serif; }
+  #status { position: absolute; left: 20px; top: 20px; width: 760px; height: 24px; font-size: 14px; }
+  iframe#third { position: absolute; left: 20px; top: 60px; width: 400px; height: 200px; border: 1px solid #000000; }
+</style>
+<div id="status">running</div>
+<script>
+  window.addEventListener("load", () => {
+    const qa = window.__qa;
+    document.cookie = "top=alpha; SameSite=Lax; Secure; Path=/";
+    qa.check("top-cookie-set", document.cookie.includes("top=alpha"), document.cookie, "top=alpha");
+
+    const frame = document.createElement("iframe");
+    frame.id = "third";
+    frame.src = "https://beta.test/p01-cookies-partitioning/frame.html";
+    window.addEventListener("message", (event) => {
+      if (event.source !== frame.contentWindow || event.origin !== "https://beta.test") {
+        return;
+      }
+      const data = event.data;
+      if (!data || data.type !== "qa-cookie-report") {
+        return;
+      }
+      for (const check of data.checks) {
+        qa.check("frame-" + check.name, check.ok, check.got, check.expected);
+      }
+      qa.eq("frame-origin", data.origin, "https://beta.test");
+      qa.eq("frame-parent-dom-blocked", data.parentAccess, "SecurityError");
+      let domAccess = "accessible";
+      try {
+        void frame.contentWindow.document;
+      } catch (error) {
+        domAccess = error.name;
+      }
+      qa.eq("cross-origin-dom-access-blocked", domAccess, "SecurityError");
+      qa.check("cross-origin-content-document-null", frame.contentDocument === null,
+        String(frame.contentDocument), "null");
+      qa.eqRect("iframe-rect", "#third", [20, 60, 402, 202]);
+      document.getElementById("status").textContent =
+        "top: " + document.cookie + " | frame: " + data.checks.map((c) => c.name + "=" + c.ok).join(", ");
+      qa.finishPage();
+    });
+    document.body.appendChild(frame);
+  });
+</script>

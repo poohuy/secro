@@ -1,0 +1,54 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>c13 events and fetch</title>
+<script src="/__qa/qa.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 800px; height: 600px; background: #ffffff; font-family: sans-serif; }
+  #inc { position: absolute; left: 20px; top: 20px; width: 120px; height: 40px; font-size: 16px; }
+  #out { position: absolute; left: 20px; top: 80px; font-size: 20px; }
+</style>
+<button id="inc" type="button">Count 0</button>
+<div id="out">loading</div>
+<script>
+  const button = document.getElementById("inc");
+  const out = document.getElementById("out");
+  const state = { count: 0, sum: null };
+
+  button.addEventListener("click", () => {
+    state.count++;
+    button.textContent = "Count " + state.count;
+    out.dataset.count = String(state.count);
+    const section = window.__qa.section();
+    window.__qa.afterClick = section;
+    section.eq("button-label", button.textContent, "Count 1");
+    section.eq("rendered-count", out.dataset.count, "1");
+    section.eq("sum-preserved", out.textContent, "sum=10");
+    section.finish();
+  });
+
+  window.addEventListener("load", () => {
+    const qa = window.__qa;
+    fetch("/c13-js-events-fetch/api.json", { cache: "no-store" })
+      .then((response) => {
+        qa.eq("fetch-status", response.status, 200);
+        return response.json();
+      })
+      .then((data) => {
+        state.sum = data.values.reduce((total, value) => total + value, 0);
+        out.textContent = "sum=" + state.sum;
+        out.dataset.count = "0";
+        qa.eq("fetch-sum", state.sum, 10);
+        qa.eq("rendered-sum", out.textContent, "sum=10");
+        qa.eqRect("button-rect", "#inc", [20, 20, 120, 40]);
+        const outRect = qa.rect("#out");
+        qa.check("output-rect", outRect[0] === 20 && outRect[1] === 80 && outRect[2] > 20 && outRect[3] > 0,
+          JSON.stringify(outRect), "at [20, 80], non-empty");
+        qa.finishPage();
+      })
+      .catch((error) => {
+        qa.check("fetch-error", false, String(error), "successful fetch");
+        qa.finishPage();
+      });
+  });
+</script>

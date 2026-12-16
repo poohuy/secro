@@ -147,6 +147,15 @@ impl SqliteEngine {
             db_path,
             OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
+        // The registry is latency-sensitive: every storage access resolves a bottle.
+        // WAL avoids reader/writer blocking; FULL sync preserves the previous
+        // durability guarantees, and journal_size_limit truncates the WAL file
+        // after checkpoints. Enabling WAL is best-effort so an existing DB or
+        // filesystem that rejects WAL can still open with the default journal.
+        let _ = connection.execute_batch("PRAGMA journal_mode = WAL;");
+        connection.execute_batch(
+            "PRAGMA synchronous = FULL;\nPRAGMA journal_size_limit = 0;",
+        )?;
         Self::init(&connection)?;
         Self::migrate_directories(&connection)?;
         Ok(Self {
@@ -359,6 +368,60 @@ fn ensure_storage_shed(shed: &Shed, tx: &Transaction) -> rusqlite::Result<i64> {
     }
 }
 
+/// Resolve an existing bottle without writing to the registry.
+fn find_bottle_id(
+    connection: &Connection,
+    shed: &Shed,
+    storage_identifier: &StorageIdentifier,
+    origin: &str,
+) -> rusqlite::Result<Option<i64>> {
+    let (storage_type, browsing_context) = match shed {
+        Shed::Local => (StorageType::Local.as_str(), None),
+        Shed::Session(browsing_context) => {
+            (StorageType::Session.as_str(), Some(browsing_context.as_str()))
+        },
+    };
+    connection
+        .query_row(
+            "SELECT bottles.id
+             FROM sheds
+             JOIN shelves ON shelves.shed_id = sheds.id
+             JOIN buckets ON buckets.shelf_id = shelves.id
+             JOIN bottles ON bottles.bucket_id = buckets.id
+             WHERE sheds.storage_type = ?1
+               AND sheds.browsing_context IS ?2
+               AND shelves.origin = ?3
+               AND bottles.identifier = ?4
+             LIMIT 1;",
+            rusqlite::params![
+                storage_type,
+                browsing_context,
+                origin,
+                storage_identifier.as_str()
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+}
+
+/// Resolve the default bucket of an existing local storage shelf without writing.
+fn local_default_bucket_id(connection: &Connection, origin: &str) -> rusqlite::Result<Option<i64>> {
+    connection
+        .query_row(
+            "SELECT buckets.id
+             FROM sheds
+             JOIN shelves ON shelves.shed_id = sheds.id
+             JOIN buckets ON buckets.shelf_id = shelves.id
+             WHERE sheds.storage_type = ?1
+               AND sheds.browsing_context IS NULL
+               AND shelves.origin = ?2
+             LIMIT 1;",
+            rusqlite::params![StorageType::Local.as_str(), origin],
+            |row| row.get(0),
+        )
+        .optional()
+}
+
 /// <https://storage.spec.whatwg.org/#create-a-storage-bucket>
 fn create_a_storage_bucket(
     shelf_id: i64,
@@ -372,7 +435,7 @@ fn create_a_storage_bucket(
             "INSERT INTO buckets (mode, shelf_id) VALUES (?1, ?2)
              ON CONFLICT(shelf_id) DO UPDATE SET shelf_id = excluded.shelf_id
              RETURNING id;",
-            [BucketMode::default().as_str(), &shelf_id.to_string()],
+            rusqlite::params![BucketMode::default().as_str(), shelf_id],
             |row| row.get(0),
         )?
     } else {
@@ -383,7 +446,7 @@ fn create_a_storage_bucket(
             "INSERT INTO buckets (shelf_id) VALUES (?1)
              ON CONFLICT(shelf_id) DO UPDATE SET shelf_id = excluded.shelf_id
              RETURNING id;",
-            [&shelf_id.to_string()],
+            [shelf_id],
             |row| row.get(0),
         )?
     };
@@ -429,7 +492,7 @@ fn create_a_storage_shelf(
         "INSERT INTO shelves (shed_id, origin) VALUES (?1, ?2)
          ON CONFLICT(shed_id, origin) DO UPDATE SET origin = excluded.origin
          RETURNING id;",
-        [&shed.to_string(), origin],
+        rusqlite::params![shed, origin],
         |row| row.get(0),
     )?;
 
@@ -463,6 +526,11 @@ struct StorageShelf {
 /// result of running obtain a storage shelf with the user agent’s storage shed, environment, and
 /// "local".
 fn obtain_a_local_storage_shelf(origin: &str, tx: &Transaction) -> Result<StorageShelf, String> {
+    if let Some(default_bucket_id) =
+        local_default_bucket_id(tx, origin).map_err(|error| error.to_string())?
+    {
+        return Ok(StorageShelf { default_bucket_id });
+    }
     let shed = ensure_storage_shed(&Shed::Local, tx).map_err(|error| error.to_string())?;
     obtain_a_storage_shelf(shed, origin, StorageType::Local, tx).map_err(|error| error.to_string())
 }
@@ -811,6 +879,13 @@ impl RegistryEngine for SqliteEngine {
         storage_identifier: StorageIdentifier,
         origin: &str,
     ) -> Result<i64, ClientStorageError<Self::Error>> {
+        // Read-only fast path: the common case is that the shed, shelf, bucket and
+        // bottle already exist, so avoid a write transaction and its commit.
+        if let Some(bottle_id) =
+            find_bottle_id(&self.connection, &shed, &storage_identifier, origin)?
+        {
+            return Ok(bottle_id);
+        }
         let tx = self.connection.transaction()?;
 
         // Steps 1-3 (selecting the shed) are done by the caller.

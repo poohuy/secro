@@ -37,6 +37,7 @@ impl PaintedRegion {
 
     /// Returns `true` if `rect` is already entirely covered by this region, i.e.
     /// merging it in would add no new area.
+    #[cfg(test)]
     pub(crate) fn contains(&self, rect: Box2D<f32, LayoutPixel>) -> bool {
         if rect.is_empty() {
             return true;
@@ -59,10 +60,22 @@ impl PaintedRegion {
     /// `gfx::ToEnclosingRect` before touching `cc::Region`).
     pub(crate) fn union(&mut self, rect: Box2D<f32, LayoutPixel>) {
         let rect = rect.round_out();
-        if rect.is_empty() || self.contains(rect) {
+        if rect.is_empty() {
             return;
         }
-        self.rects.extend(subtract_all(rect, &self.rects));
+        // Fast path for the common repeated-fragment case.
+        if self
+            .rects
+            .iter()
+            .any(|existing| existing.contains_box(&rect))
+        {
+            return;
+        }
+        let pieces = subtract_all(rect, &self.rects);
+        if pieces.is_empty() {
+            return;
+        }
+        self.rects.extend(pieces);
     }
 
     pub(crate) fn merge(&mut self, other: &PaintedRegion) {
@@ -79,32 +92,36 @@ fn subtract_all(
     others: &[Box2D<f32, LayoutPixel>],
 ) -> Vec<Box2D<f32, LayoutPixel>> {
     let mut pieces = vec![rect];
+    let mut next = Vec::new();
     for other in others {
         if pieces.is_empty() {
             break;
         }
-        pieces = pieces
-            .into_iter()
-            .flat_map(|piece| subtract_one(piece, *other))
-            .collect();
+        next.clear();
+        for piece in pieces.drain(..) {
+            subtract_one_into(piece, *other, &mut next);
+        }
+        std::mem::swap(&mut pieces, &mut next);
     }
     pieces
 }
 
-/// Splits `a` into the (up to four) disjoint rects that remain once `b` is removed
-/// from it.
-fn subtract_one(
+/// Appends the (up to four) disjoint rects that remain of `a` once `b` is
+/// removed from it.
+fn subtract_one_into(
     a: Box2D<f32, LayoutPixel>,
     b: Box2D<f32, LayoutPixel>,
-) -> Vec<Box2D<f32, LayoutPixel>> {
+    out: &mut Vec<Box2D<f32, LayoutPixel>>,
+) {
     let Some(i) = a.intersection(&b) else {
-        return vec![a];
+        out.push(a);
+        return;
     };
     if i.is_empty() {
-        return vec![a];
+        out.push(a);
+        return;
     }
 
-    let mut out = Vec::with_capacity(4);
     if i.min.y > a.min.y {
         out.push(Box2D::new(
             Point2D::new(a.min.x, a.min.y),
@@ -129,7 +146,6 @@ fn subtract_one(
             Point2D::new(a.max.x, i.max.y),
         ));
     }
-    out
 }
 
 #[cfg(test)]

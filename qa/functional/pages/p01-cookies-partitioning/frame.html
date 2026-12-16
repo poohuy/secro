@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>p01 third-party frame</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 400px; height: 200px; background: #eef4ff; font-family: sans-serif; font-size: 14px; padding: 12px; box-sizing: border-box; }
+</style>
+<div id="frame-status">third-party frame</div>
+<script>
+  try {
+    const checks = [];
+    const check = (name, ok, got, expected) => checks.push({ name, ok: !!ok, got: String(got), expected: String(expected) });
+
+    check("no-top-cookie", !document.cookie.includes("top=alpha"), document.cookie, "no alpha cookie");
+    document.cookie = "third=blocked; SameSite=None; Secure; Path=/";
+    check("unpartitioned-third-party-blocked", !document.cookie.includes("third=blocked"), document.cookie, "third absent");
+    document.cookie = "part=ok; SameSite=None; Secure; Partitioned; Path=/";
+    check("partitioned-cookie-works", document.cookie.includes("part=ok"), document.cookie, "part=ok");
+    check("unpartitioned-still-absent", !document.cookie.includes("third=blocked"), document.cookie, "third absent");
+
+    let parentAccess = "accessible";
+    try {
+      void parent.document;
+    } catch (error) {
+      parentAccess = error.name;
+    }
+    document.getElementById("frame-status").textContent = document.cookie || "(no cookies)";
+    parent.postMessage({ type: "qa-cookie-report", checks, origin: location.origin, parentAccess }, "*");
+  } catch (error) {
+    parent.postMessage({
+      type: "qa-cookie-report",
+      checks: [{ name: "exception", ok: false, got: String(error), expected: "none" }],
+      origin: location.origin,
+      parentAccess: "unknown",
+    }, "*");
+  }
+</script>

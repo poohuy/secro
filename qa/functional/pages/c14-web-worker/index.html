@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>c14 web worker</title>
+<script src="/__qa/qa.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 800px; height: 600px; background: #ffffff; font-family: sans-serif; }
+  #out { position: absolute; left: 20px; top: 20px; width: 300px; height: 40px; font-size: 20px; }
+</style>
+<div id="out">pending</div>
+<script>
+  window.addEventListener("load", () => {
+    const qa = window.__qa;
+    qa.eq("worker-constructor", typeof Worker, "function");
+    let worker;
+    try {
+      worker = new Worker("/c14-web-worker/worker.js");
+    } catch (error) {
+      qa.check("worker-create", false, String(error), "worker created");
+      qa.finishPage();
+      return;
+    }
+    const timeout = setTimeout(() => {
+      qa.check("worker-timeout", false, "timeout", "worker reply");
+      qa.finishPage();
+    }, 5000);
+    worker.onmessage = (event) => {
+      clearTimeout(timeout);
+      qa.eq("worker-result", event.data, "worker:18");
+      document.getElementById("out").textContent = String(event.data);
+      qa.eq("worker-rendered", document.getElementById("out").textContent, "worker:18");
+      qa.finishPage();
+    };
+    worker.onerror = (event) => {
+      clearTimeout(timeout);
+      qa.check("worker-error", false, String(event.message || event), "no worker error");
+      qa.finishPage();
+    };
+    worker.postMessage([5, 6, 7]);
+  });
+</script>

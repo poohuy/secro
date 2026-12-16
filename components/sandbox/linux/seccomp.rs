@@ -7,13 +7,47 @@
 //! The filter defaults to allowing syscalls and denies operations that can
 //! escape the process/network boundary. Filesystem access is enforced
 //! separately by Landlock; the filter here provides defense in depth by
-//! blocking process creation, ptrace, mount, bpf and IP socket creation, and
-//! by denying truncation and metadata-mutating syscalls that Landlock does not
-//! control for already-open descriptors or metadata operations.
+//! blocking process creation, ptrace, mount, bpf and socket creation for
+//! families other than AF_UNIX (plus AF_INET/AF_INET6 when the profile allows
+//! network access), and by denying truncation and metadata-mutating syscalls
+//! that Landlock does not control for already-open descriptors or metadata
+//! operations.
 
 use std::io;
 
 use crate::SandboxProfile;
+
+macro_rules! supported_architectures {
+    ($($item:item)*) => {
+        $(
+            #[cfg(any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "powerpc64"
+            ))]
+            $item
+        )*
+    };
+}
+
+macro_rules! unsupported_architectures {
+    ($($item:item)*) => {
+        $(
+            #[cfg(not(any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "powerpc64"
+            )))]
+            $item
+        )*
+    };
+}
 
 // Linux UAPI constants from <linux/filter.h> and <linux/seccomp.h>.
 const BPF_LD_W_ABS: u16 = 0x20;
@@ -40,6 +74,10 @@ const PR_SET_SECCOMP: libc::c_int = 22;
 // supported Linux syscall tables (x86/x86_64, arm, aarch64, riscv64 and
 // powerpc64).
 const SYS_FCHMODAT2: libc::c_long = 452;
+// socketcall(2) multiplexor number, shared by the x86 and powerpc syscall
+// tables; the subcall number is passed in arg0.
+#[cfg(any(target_arch = "x86", target_arch = "powerpc64"))]
+const SYS_SOCKETCALL: libc::c_long = 102;
 const PR_SET_DUMPABLE: u32 = 4;
 const PR_SET_PTRACER: u32 = 0x5961_6d61;
 
@@ -106,18 +144,12 @@ const ARCH_NR: u32 = 0xc000_0015;
 const ARCH_NR: u32 = 0x8000_0015;
 // Keep the crate buildable on unsupported architectures; `supported_architecture`
 // rejects them before the filter can be installed.
-#[cfg(not(any(
-    target_arch = "x86",
-    target_arch = "x86_64",
-    target_arch = "arm",
-    target_arch = "aarch64",
-    target_arch = "riscv64",
-    target_arch = "powerpc64"
-)))]
-const ARCH_NR: u32 = 0;
+unsupported_architectures! {
+    const ARCH_NR: u32 = 0;
+}
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct SockFilter {
     code: u16,
     jt: u8,
@@ -173,19 +205,28 @@ const fn ret_errno(errno: i32) -> SockFilter {
 
 /// Whether this architecture has a seccomp filter program below.
 pub(crate) const fn supported_architecture() -> bool {
-    cfg!(any(
-        target_arch = "x86",
-        target_arch = "x86_64",
-        target_arch = "arm",
-        target_arch = "aarch64",
-        target_arch = "riscv64",
-        target_arch = "powerpc64"
-    ))
+    ARCH_NR != 0
 }
 
 /// Applies a seccomp filter that blocks process creation, ptrace, mount,
-/// kernel module loading, bpf, io_uring, creation of IP sockets, truncation
-/// and filesystem metadata mutation.
+/// kernel module loading, bpf, io_uring, socket creation outside the allowed
+/// address families, truncation and filesystem metadata mutation.
+///
+/// `AF_UNIX` is always allowed for local IPC; when the profile allows network
+/// access, `AF_INET` and `AF_INET6` are additionally permitted. All other
+/// socket families (including `AF_PACKET`, `AF_NETLINK`, `AF_VSOCK` and
+/// `AF_ALG`) remain denied. On architectures with `socketcall(2)` (32-bit x86
+/// and powerpc64) the filter restricts the multiplexor to `socketpair(2)` and
+/// denies other subcalls with `EPERM`, because the socket domain is behind a
+/// userspace pointer that seccomp cannot inspect. On 32-bit x86,
+/// `allow_network(true)` additionally fails closed at filter construction as a
+/// conservative measure: i386 libc may route `socket(2)` through
+/// `socketcall(2)`, so the backend refuses the profile instead of relying on
+/// the libc using the direct `SYS_socket` syscall. On powerpc64 current
+/// glibc/musl use the direct socket syscalls (filtered by family above), so
+/// network profiles remain supported. The direct `socketpair(2)` syscall is
+/// intentionally allowed: ipc-channel uses it for local IPC and it cannot
+/// create IP, packet or netlink sockets.
 ///
 /// Truncation syscalls are denied on every Landlock ABI version. Landlock
 /// only governs paths opened after enforcement, so a descriptor opened before
@@ -229,6 +270,30 @@ pub(crate) fn apply(profile: &SandboxProfile) -> io::Result<()> {
     Ok(())
 }
 
+fn push_socket_family_filter(
+    program: &mut Vec<SockFilter>,
+    allowed_families: &[u32],
+) -> io::Result<()> {
+    program.push(load_absolute(SECCOMP_DATA_NR_OFFSET));
+    let skip_socket = program.len();
+    program.push(jump_eq(libc::SYS_socket as u32, 0, 0));
+    program.push(load_absolute(SECCOMP_DATA_ARG0_OFFSET));
+    let first_family = program.len();
+    for family in allowed_families {
+        program.push(jump_eq(*family, 0, 0));
+    }
+    program.push(ret_errno(libc::EPERM));
+    let socket_block_end = program.len();
+
+    // Each family check jumps over the EPERM return to the end of the block.
+    for index in 0..allowed_families.len() {
+        let filter_index = first_family + index;
+        program[filter_index].jt = jump_distance(filter_index, socket_block_end)?;
+    }
+    program[skip_socket].jf = jump_distance(skip_socket, socket_block_end)?;
+    Ok(())
+}
+
 /// Builds the BPF program without installing it so it can be inspected in tests.
 fn build_program(profile: &SandboxProfile) -> io::Result<Vec<SockFilter>> {
     if !supported_architecture() {
@@ -236,6 +301,16 @@ fn build_program(profile: &SandboxProfile) -> io::Result<Vec<SockFilter>> {
             io::ErrorKind::Unsupported,
             "seccomp sandboxing is unavailable on this architecture",
         ));
+    }
+
+    #[cfg(target_arch = "x86")]
+    {
+        if profile.allows_network() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "allowing network access is unsupported on 32-bit x86: i386 libc may route socket(2) through socketcall(2), whose address family seccomp cannot inspect",
+            ));
+        }
     }
 
     let mut program = Vec::new();
@@ -256,6 +331,8 @@ fn build_program(profile: &SandboxProfile) -> io::Result<Vec<SockFilter>> {
     }
 
     program.push(load_absolute(SECCOMP_DATA_NR_OFFSET));
+    // The accumulator holds the syscall number through the linear checks
+    // below. Blocks that load `args[0]` reload the number explicitly.
     for (syscall, errno) in denied_syscalls() {
         program.push(jump_eq(syscall, 0, 1));
         program.push(ret_errno(errno));
@@ -263,13 +340,11 @@ fn build_program(profile: &SandboxProfile) -> io::Result<Vec<SockFilter>> {
 
     // clone3 is used by newer glibc as a fast path for thread creation.
     // Returning ENOSYS forces the fallback to clone, which is checked below.
-    program.push(load_absolute(SECCOMP_DATA_NR_OFFSET));
     program.push(jump_eq(libc::SYS_clone3 as u32, 0, 1));
     program.push(ret_errno(libc::ENOSYS));
 
     // Allow clone only when it creates a thread (CLONE_THREAD) and no new
     // namespace flags are requested.
-    program.push(load_absolute(SECCOMP_DATA_NR_OFFSET));
     let skip_clone = program.len();
     program.push(jump_eq(libc::SYS_clone as u32, 0, 0));
     program.push(load_absolute(SECCOMP_DATA_ARG0_OFFSET));
@@ -306,49 +381,56 @@ fn build_program(profile: &SandboxProfile) -> io::Result<Vec<SockFilter>> {
     let prctl_block_end = program.len();
     program[skip_prctl].jf = jump_distance(skip_prctl, prctl_block_end)?;
 
-    // Do not allow creation of non-UNIX sockets. Unix domain sockets are still
-    // allowed because ipc-channel uses them for local IPC; this covers IP,
-    // packet, netlink, vsock and any other network-capable family.
-    if !profile.allows_network() {
-        program.push(load_absolute(SECCOMP_DATA_NR_OFFSET));
-        let skip_socket = program.len();
-        program.push(jump_eq(libc::SYS_socket as u32, 0, 0));
-        program.push(load_absolute(SECCOMP_DATA_ARG0_OFFSET));
-        program.push(jump_eq(libc::AF_UNIX as u32, 1, 0));
-        program.push(ret_errno(libc::EPERM));
-        let socket_block_end = program.len();
-        program[skip_socket].jf = jump_distance(skip_socket, socket_block_end)?;
+    // Always filter the socket address family. AF_UNIX is required by
+    // ipc-channel for local IPC; networking profiles additionally allow IP
+    // sockets, while packet, netlink, vsock, alg and other families remain
+    // denied regardless of the network permission.
+    let allowed_families: &[u32] = if profile.allows_network() {
+        &[
+            libc::AF_UNIX as u32,
+            libc::AF_INET as u32,
+            libc::AF_INET6 as u32,
+        ]
+    } else {
+        &[libc::AF_UNIX as u32]
+    };
+    push_socket_family_filter(&mut program, allowed_families)?;
 
-        #[cfg(target_arch = "x86")]
-        {
-            // 32-bit x86 multiplexes socket(2) through socketcall(2). Seccomp
-            // cannot read the socket domain from the userspace argument pointer,
-            // so deny every socketcall subcall except socketpair, which Linux
-            // only implements for AF_UNIX. This keeps ipc-channel's local
-            // socketpair IPC working while blocking AF_INET/AF_INET6 socket
-            // creation through the multiplexor.
-            const SOCKETCALL_SOCKETPAIR: u32 = 8;
-            program.push(load_absolute(SECCOMP_DATA_NR_OFFSET));
-            let skip_socketcall = program.len();
-            program.push(jump_eq(libc::SYS_socketcall as u32, 0, 0));
-            program.push(load_absolute(SECCOMP_DATA_ARG0_OFFSET));
-            program.push(jump_eq(SOCKETCALL_SOCKETPAIR, 1, 0));
-            program.push(ret_errno(libc::EPERM));
-            let socketcall_block_end = program.len();
-            program[skip_socketcall].jf =
-                jump_distance(skip_socketcall, socketcall_block_end)?;
-        }
+    #[cfg(any(target_arch = "x86", target_arch = "powerpc64"))]
+    {
+        // 32-bit x86 and powerpc (32/64) multiplex socket operations through
+        // socketcall(2): the subcall number is in arg0 and the remaining
+        // arguments (including the socket domain) are behind a userspace
+        // pointer seccomp cannot dereference. Deny every subcall except
+        // SOCKETPAIR (8), which only creates local, non-network socket pairs
+        // (AF_UNIX, plus AF_TIPC since Linux 4.12). Current ppc64 glibc/musl
+        // use the direct socket syscalls filtered above, while 32-bit x86
+        // network profiles fail closed before reaching this point.
+        const SOCKETCALL_SOCKETPAIR: u32 = 8;
+        program.push(load_absolute(SECCOMP_DATA_NR_OFFSET));
+        let skip_socketcall = program.len();
+        program.push(jump_eq(SYS_SOCKETCALL as u32, 0, 0));
+        program.push(load_absolute(SECCOMP_DATA_ARG0_OFFSET));
+        program.push(jump_eq(SOCKETCALL_SOCKETPAIR, 1, 0));
+        program.push(ret_errno(libc::EPERM));
+        let socketcall_block_end = program.len();
+        program[skip_socketcall].jf = jump_distance(skip_socketcall, socketcall_block_end)?;
     }
 
     program.push(ret(SECCOMP_RET_ALLOW));
 
-    if program.len() > BPF_MAXINSNS {
+    validate_program_length(program.len())?;
+    Ok(program)
+}
+
+fn validate_program_length(len: usize) -> io::Result<()> {
+    if len > BPF_MAXINSNS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "seccomp filter exceeds BPF_MAXINSNS",
         ));
     }
-    Ok(program)
+    Ok(())
 }
 
 fn jump_distance(from: usize, to: usize) -> io::Result<u8> {
@@ -366,14 +448,7 @@ fn jump_distance(from: usize, to: usize) -> io::Result<u8> {
     })
 }
 
-#[cfg(any(
-    target_arch = "x86",
-    target_arch = "x86_64",
-    target_arch = "arm",
-    target_arch = "aarch64",
-    target_arch = "riscv64",
-    target_arch = "powerpc64"
-))]
+supported_architectures! {
 fn denied_syscalls() -> Vec<(u32, i32)> {
     let mut syscalls = vec![
         libc::SYS_execve,
@@ -463,15 +538,7 @@ fn denied_syscalls() -> Vec<(u32, i32)> {
         const SYS_KEXEC_FILE_LOAD: libc::c_long = libc::SYS_kexec_file_load;
         syscalls.push((SYS_KEXEC_FILE_LOAD as u32, libc::EPERM));
     }
-    // `socketpair(AF_UNIX, SOCK_SEQPACKET, ...)` is used by ipc-channel for
-    // local IPC and does not grant access to IP or packet networks, so it is
-    // intentionally not denied here. AF_UNIX sockets (including abstract
-    // namespace sockets used by local services) remain reachable unless the
-    // embedder adds another boundary. On 32-bit x86, when network access is
-    // disabled, `build_program` restricts `socketcall` to socketpair: seccomp
-    // cannot validate the domain behind its userspace argument pointer, so
-    // other socketcall operations (including AF_UNIX socket creation through
-    // glibc's socketcall path) are denied fail-closed there.
+    // Adjusting the clock is not controlled by Landlock.
     syscalls.push((libc::SYS_clock_adjtime as u32, libc::EPERM));
 
     // Truncation and allocation changes are denied independently of the
@@ -528,39 +595,92 @@ fn denied_syscalls() -> Vec<(u32, i32)> {
 
     syscalls
 }
+}
 
-#[cfg(not(any(
-    target_arch = "x86",
-    target_arch = "x86_64",
-    target_arch = "arm",
-    target_arch = "aarch64",
-    target_arch = "riscv64",
-    target_arch = "powerpc64"
-)))]
+unsupported_architectures! {
 fn denied_syscalls() -> Vec<(u32, i32)> {
     Vec::new()
 }
+}
 
-#[cfg(all(
-    test,
-    any(
-        target_arch = "x86",
-        target_arch = "x86_64",
-        target_arch = "arm",
-        target_arch = "aarch64",
-        target_arch = "riscv64",
-        target_arch = "powerpc64"
-    )
-))]
+supported_architectures! {
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    const ALLOW: u32 = SECCOMP_RET_ALLOW;
+
+    fn errno(errno: i32) -> u32 {
+        SECCOMP_RET_ERRNO | (errno as u32 & 0xffff)
+    }
+
+    fn eval_filter(program: &[SockFilter], nr: u32, arch: u32, args: [u64; 6]) -> u32 {
+        let mut data = [0u8; 64];
+        data[0..4].copy_from_slice(&nr.to_ne_bytes());
+        data[4..8].copy_from_slice(&arch.to_ne_bytes());
+        for (index, arg) in args.iter().enumerate() {
+            let offset = 16 + index * 8;
+            data[offset..offset + 8].copy_from_slice(&arg.to_ne_bytes());
+        }
+        let mut pc = 0usize;
+        let mut accumulator = 0u32;
+        loop {
+            let instruction = program.get(pc).expect("BPF program must terminate");
+            match instruction.code {
+                BPF_LD_W_ABS => {
+                    let offset = instruction.k as usize;
+                    accumulator = u32::from_ne_bytes(
+                        data[offset..offset + 4]
+                            .try_into()
+                            .expect("seccomp data load must be in range"),
+                    );
+                    pc += 1;
+                },
+                BPF_JMP_JEQ_K => {
+                    pc += 1 + if accumulator == instruction.k {
+                        instruction.jt as usize
+                    } else {
+                        instruction.jf as usize
+                    };
+                },
+                BPF_JMP_JSET_K => {
+                    pc += 1 + if accumulator & instruction.k != 0 {
+                        instruction.jt as usize
+                    } else {
+                        instruction.jf as usize
+                    };
+                },
+                BPF_RET_K => return instruction.k,
+                other => panic!("unsupported BPF opcode {other:#x}"),
+            }
+        }
+    }
+
+    fn eval_syscall(program: &[SockFilter], nr: u32, args: [u64; 6]) -> u32 {
+        eval_filter(program, nr, ARCH_NR, args)
+    }
+
     #[test]
-    fn filter_is_bounded_and_allows_by_default() {
+    fn filter_ends_with_allow() {
         let program = build_program(&SandboxProfile::new()).unwrap();
-        assert!(program.len() <= BPF_MAXINSNS);
         assert_eq!(program.last().unwrap().code, BPF_RET_K);
         assert_eq!(program.last().unwrap().k, SECCOMP_RET_ALLOW);
+    }
+
+    #[test]
+    fn filter_size_limit_is_enforced() {
+        assert!(validate_program_length(BPF_MAXINSNS).is_ok());
+        let error = validate_program_length(BPF_MAXINSNS + 1)
+            .expect_err("oversized programs must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn seccomp_data_arg0_offset_uses_native_endianness() {
+        assert_eq!(
+            SECCOMP_DATA_ARG0_OFFSET,
+            if cfg!(target_endian = "little") { 16 } else { 20 }
+        );
     }
 
     #[test]
@@ -601,7 +721,6 @@ mod tests {
             .all(|syscall| denied.iter().any(|(denied, _)| denied == syscall)));
 
         let program = build_program(&SandboxProfile::new()).unwrap();
-        assert!(program.len() <= BPF_MAXINSNS);
         assert!(protected_syscalls.iter().all(|syscall| {
             program
                 .iter()
@@ -616,26 +735,241 @@ mod tests {
         assert!(jump_distance(0, 300).is_err());
     }
 
-    #[cfg(target_arch = "x86")]
     #[test]
-    fn socketcall_is_filtered_only_without_network_permission() {
+    fn filter_enforces_dynamic_blocks() {
+        let program = build_program(&SandboxProfile::new()).unwrap();
+        assert_eq!(
+            eval_filter(
+                &program,
+                libc::SYS_getpid as u32,
+                ARCH_NR.wrapping_add(1),
+                [0; 6]
+            ),
+            SECCOMP_RET_KILL_PROCESS
+        );
+        assert_eq!(eval_syscall(&program, libc::SYS_getpid as u32, [0; 6]), ALLOW);
+        assert_eq!(
+            eval_syscall(&program, libc::SYS_execve as u32, [0; 6]),
+            errno(libc::EPERM)
+        );
+        assert_eq!(
+            eval_syscall(&program, libc::SYS_clone3 as u32, [0; 6]),
+            errno(libc::ENOSYS)
+        );
+
+        assert_eq!(
+            eval_syscall(
+                &program,
+                libc::SYS_clone as u32,
+                [CLONE_THREAD as u64, 0, 0, 0, 0, 0]
+            ),
+            ALLOW
+        );
+        assert_eq!(
+            eval_syscall(
+                &program,
+                libc::SYS_clone as u32,
+                [(CLONE_THREAD | CLONE_NEWUSER) as u64, 0, 0, 0, 0, 0]
+            ),
+            errno(libc::EPERM)
+        );
+        assert_eq!(
+            eval_syscall(&program, libc::SYS_clone as u32, [0; 6]),
+            errno(libc::EPERM)
+        );
+
+        let self_pid = u64::from(std::process::id());
+        assert_eq!(
+            eval_syscall(&program, libc::SYS_tgkill as u32, [self_pid, 0, 0, 0, 0, 0]),
+            ALLOW
+        );
+        assert_eq!(
+            eval_syscall(
+                &program,
+                libc::SYS_tgkill as u32,
+                [self_pid + 1, 0, 0, 0, 0, 0]
+            ),
+            errno(libc::EPERM)
+        );
+
+        assert_eq!(
+            eval_syscall(
+                &program,
+                libc::SYS_prctl as u32,
+                [PR_SET_DUMPABLE as u64, 0, 0, 0, 0, 0]
+            ),
+            errno(libc::EPERM)
+        );
+        assert_eq!(
+            eval_syscall(
+                &program,
+                libc::SYS_prctl as u32,
+                [PR_SET_PTRACER as u64, 0, 0, 0, 0, 0]
+            ),
+            errno(libc::EPERM)
+        );
+        assert_eq!(
+            eval_syscall(&program, libc::SYS_prctl as u32, [1, 0, 0, 0, 0, 0]),
+            ALLOW
+        );
+
+        assert_eq!(
+            eval_syscall(
+                &program,
+                libc::SYS_socket as u32,
+                [libc::AF_UNIX as u64, 0, 0, 0, 0, 0]
+            ),
+            ALLOW
+        );
+        assert_eq!(
+            eval_syscall(
+                &program,
+                libc::SYS_socket as u32,
+                [libc::AF_PACKET as u64, 0, 0, 0, 0, 0]
+            ),
+            errno(libc::EPERM)
+        );
+        assert_eq!(
+            eval_syscall(
+                &program,
+                libc::SYS_socket as u32,
+                [libc::AF_NETLINK as u64, 0, 0, 0, 0, 0]
+            ),
+            errno(libc::EPERM)
+        );
+
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            eval_syscall(&program, libc::SYS_getpid as u32 | 0x4000_0000, [0; 6]),
+            errno(libc::EPERM)
+        );
+
+        #[cfg(not(target_arch = "x86"))]
+        {
+            let mut network_profile = SandboxProfile::new();
+            network_profile.allow_network(true);
+            let network_program = build_program(&network_profile).unwrap();
+            for family in [libc::AF_UNIX, libc::AF_INET, libc::AF_INET6] {
+                assert_eq!(
+                    eval_syscall(
+                        &network_program,
+                        libc::SYS_socket as u32,
+                        [family as u64, 0, 0, 0, 0, 0]
+                    ),
+                    ALLOW
+                );
+            }
+            assert_eq!(
+                eval_syscall(
+                    &network_program,
+                    libc::SYS_socket as u32,
+                    [libc::AF_PACKET as u64, 0, 0, 0, 0, 0]
+                ),
+                errno(libc::EPERM)
+            );
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "powerpc64"))]
+    #[test]
+    fn socketcall_is_restricted_to_socketpair() {
         assert!(
             !denied_syscalls()
                 .iter()
-                .any(|(syscall, _)| *syscall == libc::SYS_socketcall as u32)
+                .any(|(syscall, _)| *syscall == SYS_SOCKETCALL as u32)
         );
         let restricted = build_program(&SandboxProfile::new()).unwrap();
-        assert!(
-            restricted.iter().any(|filter| {
-                filter.code == BPF_JMP_JEQ_K && filter.k == libc::SYS_socketcall as u32
-            })
+        assert_eq!(
+            eval_syscall(&restricted, SYS_SOCKETCALL as u32, [1, 0, 0, 0, 0, 0]),
+            errno(libc::EPERM)
+        );
+        assert_eq!(
+            eval_syscall(&restricted, SYS_SOCKETCALL as u32, [8, 0, 0, 0, 0, 0]),
+            ALLOW
         );
 
         let mut network_profile = SandboxProfile::new();
         network_profile.allow_network(true);
-        let unrestricted = build_program(&network_profile).unwrap();
-        assert!(unrestricted.iter().all(|filter| {
-            !(filter.code == BPF_JMP_JEQ_K && filter.k == libc::SYS_socketcall as u32)
-        }));
+        #[cfg(target_arch = "x86")]
+        {
+            let error = build_program(&network_profile)
+                .expect_err("network access must fail closed on 32-bit x86");
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        }
+        #[cfg(not(target_arch = "x86"))]
+        {
+            let program = build_program(&network_profile).unwrap();
+            assert_eq!(
+                eval_syscall(
+                    &program,
+                    libc::SYS_socket as u32,
+                    [libc::AF_INET as u64, 0, 0, 0, 0, 0]
+                ),
+                ALLOW
+            );
+            assert_eq!(
+                eval_syscall(&program, SYS_SOCKETCALL as u32, [1, 0, 0, 0, 0, 0]),
+                errno(libc::EPERM)
+            );
+            assert_eq!(
+                eval_syscall(
+                    &program,
+                    libc::SYS_socket as u32,
+                    [libc::AF_PACKET as u64, 0, 0, 0, 0, 0]
+                ),
+                errno(libc::EPERM)
+            );
+        }
     }
+
+    #[test]
+    fn socket_family_filter_uses_the_expected_allowlist() {
+        let program = build_program(&SandboxProfile::new()).unwrap();
+        let socket_index = program
+            .iter()
+            .position(|filter| {
+                filter.code == BPF_JMP_JEQ_K && filter.k == libc::SYS_socket as u32
+            })
+            .expect("socket filter must be present");
+        assert_eq!(program[socket_index].jf, 3);
+        assert_eq!(program[socket_index + 2].code, BPF_JMP_JEQ_K);
+        assert_eq!(program[socket_index + 2].k, libc::AF_UNIX as u32);
+        assert_eq!(program[socket_index + 2].jt, 1);
+        assert_eq!(program[socket_index + 3].code, BPF_RET_K);
+        assert_eq!(program[socket_index + 3].k, ret_errno(libc::EPERM).k);
+
+        #[cfg(not(target_arch = "x86"))]
+        {
+            let mut network_profile = SandboxProfile::new();
+            network_profile.allow_network(true);
+            let program = build_program(&network_profile).unwrap();
+            let socket_index = program
+                .iter()
+                .position(|filter| {
+                    filter.code == BPF_JMP_JEQ_K && filter.k == libc::SYS_socket as u32
+                })
+                .expect("socket filter must be present");
+            assert_eq!(program[socket_index].jf, 5);
+            for (offset, (family, jump)) in [
+                (libc::AF_UNIX as u32, 3u8),
+                (libc::AF_INET as u32, 2u8),
+                (libc::AF_INET6 as u32, 1u8),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let filter = program[socket_index + 2 + offset];
+                assert_eq!(filter.code, BPF_JMP_JEQ_K);
+                assert_eq!(filter.k, family);
+                assert_eq!(filter.jt, jump);
+                assert_eq!(filter.jf, 0);
+            }
+            assert_eq!(program[socket_index + 5].code, BPF_RET_K);
+            assert_eq!(
+                program[socket_index + 5].k,
+                ret_errno(libc::EPERM).k
+            );
+        }
+    }
+}
 }

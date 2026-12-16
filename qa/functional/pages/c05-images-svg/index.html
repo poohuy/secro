@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>c05 images and svg</title>
+<script src="/__qa/qa.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 800px; height: 600px; background: #ffffff; font-family: sans-serif; }
+</style>
+<img id="png" src="quadrants.png" width="64" height="64" style="position: absolute; left: 10px; top: 10px;">
+<img id="svgimg" src="shape.svg" width="64" height="64" style="position: absolute; left: 84px; top: 10px;">
+<svg id="inline" width="64" height="64" style="position: absolute; left: 158px; top: 10px;">
+  <rect x="0" y="0" width="64" height="64" fill="#00aa00"></rect>
+  <circle cx="32" cy="32" r="16" fill="#ffffff"></circle>
+</svg>
+<div id="bg" style="position: absolute; left: 232px; top: 10px; width: 64px; height: 64px; background-image: url(quadrants.png); background-size: 64px 64px;"></div>
+<img id="contain" src="quadrants.png" style="position: absolute; left: 10px; top: 90px; width: 128px; height: 64px; object-fit: contain; background: #000000;">
+<img id="broken" src="missing.png" alt="BROKEN" width="80" height="24" style="position: absolute; left: 10px; top: 170px;">
+<canvas id="probe" width="64" height="64" hidden></canvas>
+<script>
+  window.addEventListener("load", () => {
+    const qa = window.__qa;
+    const png = document.getElementById("png");
+    const svgimg = document.getElementById("svgimg");
+    const broken = document.getElementById("broken");
+
+    qa.check("png-loaded", png.complete && png.naturalWidth === 64 && png.naturalHeight === 64,
+      png.complete + ":" + png.naturalWidth + "x" + png.naturalHeight, "true:64x64");
+    qa.eqRect("png-rect", "#png", [10, 10, 64, 64]);
+
+    qa.check("svg-img-loaded", svgimg.complete && svgimg.naturalWidth === 64 && svgimg.naturalHeight === 64,
+      svgimg.complete + ":" + svgimg.naturalWidth + "x" + svgimg.naturalHeight, "true:64x64");
+    qa.eqRect("svg-img-rect", "#svgimg", [84, 10, 64, 64]);
+
+    qa.eqRect("inline-svg-rect", "#inline", [158, 10, 64, 64]);
+    qa.eqRect("background-rect", "#bg", [232, 10, 64, 64]);
+    qa.check("background-image", getComputedStyle(document.getElementById("bg")).backgroundImage.includes("quadrants.png"),
+      getComputedStyle(document.getElementById("bg")).backgroundImage, "quadrants.png");
+
+    qa.eqRect("contain-rect", "#contain", [10, 90, 128, 64]);
+    qa.eq("object-fit", getComputedStyle(document.getElementById("contain")).objectFit, "contain");
+
+    qa.check("broken-natural-width", broken.complete && broken.naturalWidth === 0,
+      broken.complete + ":" + broken.naturalWidth, "true:0");
+    qa.eq("broken-alt", broken.alt, "BROKEN");
+
+    const context = document.getElementById("probe").getContext("2d");
+    context.clearRect(0, 0, 64, 64);
+    context.drawImage(png, 0, 0);
+    const pixel = (x, y) => Array.from(context.getImageData(x, y, 1, 1).data);
+    qa.eq("png-red-quadrant", JSON.stringify(pixel(8, 8)), JSON.stringify([255, 0, 0, 255]));
+    qa.eq("png-green-quadrant", JSON.stringify(pixel(56, 8)), JSON.stringify([0, 255, 0, 255]));
+    qa.eq("png-blue-quadrant", JSON.stringify(pixel(8, 56)), JSON.stringify([0, 0, 255, 255]));
+    qa.check("png-transparent-quadrant", pixel(56, 56)[3] === 0, JSON.stringify(pixel(56, 56)), "alpha 0");
+
+    qa.finishPage();
+  });
+</script>

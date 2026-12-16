@@ -45,7 +45,7 @@ use crate::dom::indexeddb::idbrequest::IDBRequest;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
 use crate::dom::indexeddb::key::{
     ExtractionResult, can_inject_key_into_value, convert_value_to_key, convert_value_to_key_range,
-    extract_key, inject_key_into_value, is_valid_key_path,
+    extract_index_keys, extract_key, inject_key_into_value, is_valid_key_path,
 };
 
 #[derive(Clone, JSTraceable, MallocSizeOf)]
@@ -467,6 +467,13 @@ impl IDBObjectStore {
             },
             None => structuredclone::write(cx, cloned_js_value.handle(), None)?,
         };
+        let index_keys = match self.index_keys_for_value(cx, cloned_js_value.handle()) {
+            Ok(index_keys) => index_keys,
+            Err(error) => {
+                self.abort_transaction_after_index_key_error(cx);
+                return Err(error);
+            },
+        };
         let Ok(serialized_value) = postcard::to_stdvec(&cloned_value) else {
             return Err(Error::InvalidState(None));
         };
@@ -482,6 +489,7 @@ impl IDBObjectStore {
                     value: serialized_value,
                     should_overwrite: !no_overwrite,
                     key_generator_current_number: key_generator_current_number_for_put,
+                    index_keys,
                 })
             },
             None,
@@ -495,6 +503,46 @@ impl IDBObjectStore {
         // Step 13. Return the result (an IDBRequest) of running asynchronously execute a request
         // with handle and operation.
         Ok(request)
+    }
+
+    /// Aborts the transaction when index key extraction fails so the failed
+    /// request cannot leave the transaction active and later committed.
+    pub(crate) fn abort_transaction_after_index_key_error(&self, cx: &mut JSContext) {
+        self.transaction.initiate_abort(
+            cx,
+            Error::Data(Some("Failed to extract index keys".to_owned())),
+        );
+        self.transaction.request_backend_abort();
+    }
+
+    /// Extracts the keys of every index on this store from a cloned value.
+    pub(crate) fn index_keys_for_value(
+        &self,
+        cx: &mut JSContext,
+        value: HandleValue,
+    ) -> Fallible<Vec<storage_traits::indexeddb::IndexKeys>> {
+        let mut entries = Vec::new();
+        // Snapshot index metadata before running script calls so no `DomRefCell`
+        // borrow of `index_set` is held across SpiderMonkey calls.
+        let indexes: Vec<_> = self
+            .index_set
+            .borrow()
+            .values()
+            .map(|index| {
+                (
+                    index.name_string().to_string(),
+                    index.key_path().clone(),
+                    index.is_multi_entry(),
+                )
+            })
+            .collect();
+        for (index_name, key_path, multi_entry) in indexes {
+            let keys = extract_index_keys(cx, value, &key_path, multi_entry)?;
+            if !keys.is_empty() {
+                entries.push(storage_traits::indexeddb::IndexKeys { index_name, keys });
+            }
+        }
+        Ok(entries)
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-opencursor>
@@ -558,10 +606,8 @@ impl IDBObjectStore {
         // cursor.
         let iteration_param = IterationParam {
             cursor: Trusted::new(&cursor),
-            key: None,
-            primary_key: None,
-            count: None,
         };
+        let storage_direction = crate::dom::indexeddb::idbcursor::cursor_storage_direction(direction);
 
         IDBRequest::execute_async(
             cx,
@@ -569,7 +615,14 @@ impl IDBObjectStore {
             |callback| {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
+                    source: storage_traits::indexeddb::IterateSource::ObjectStore,
                     key_range: range,
+                    direction: storage_direction,
+                    position: None,
+                    key: None,
+                    primary_key: None,
+                    count: 1,
+                    key_only,
                 })
             },
             None,
@@ -1051,7 +1104,12 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         // Set index’s name to name and key path to keyPath. If unique is set, set index’s unique flag.
         // If multiEntry is set, set index’s multiEntry flag.
         let operation = AsyncSchemaOperation::CreateIndex {
-            callback: self.transaction.create_abort_callback(),
+            callback: self.transaction.create_index_callback(
+                self.get_name(),
+                name.clone(),
+                key_path.clone(),
+                options.multiEntry,
+            ),
             index_name: name.to_string(),
             key_path: key_path.clone().into(),
             unique: options.unique,

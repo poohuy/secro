@@ -101,9 +101,11 @@ const NAMED_CURVE_P256: &str = "P-256";
 const NAMED_CURVE_P384: &str = "P-384";
 const NAMED_CURVE_P521: &str = "P-521";
 
-/// Upper bound on RSA key-generation modulus size to keep key generation
-/// bounded on the script thread.
-const MAX_RSA_MODULUS_LENGTH_BITS: u32 = 16_384;
+/// Maximum RSA modulus size accepted for key generation. The limit is checked
+/// before queueing a worker job so its cost weight fits the bounded WebCrypto
+/// worker budget, and is repeated by parameter validation for Supports and
+/// defense in depth.
+const MAX_RSA_MODULUS_LENGTH_BITS: u32 = 4096;
 
 fn saturating_weight(parts: &[usize]) -> usize {
     parts
@@ -129,12 +131,40 @@ fn rsa_keygen_weight(modulus_length: u32) -> usize {
     saturating_weight(&[modulus_length.saturating_mul(modulus_length), 4096])
 }
 
-fn pbkdf2_cost_weight(iterations: u32, salt_bytes: usize, output_bytes: usize) -> usize {
+fn submit_error_message(error: worker::SubmitError) -> &'static str {
+    match error {
+        worker::SubmitError::JobTooLarge => "WebCrypto operation exceeds the resource limit",
+        worker::SubmitError::PoolUnavailable => "WebCrypto worker pool is unavailable",
+        worker::SubmitError::QueueFull => "WebCrypto worker queue is full",
+        worker::SubmitError::BudgetExhausted => "WebCrypto worker budget is exhausted",
+    }
+}
+
+fn pbkdf2_cost_weight(
+    iterations: u32,
+    hash: CryptoAlgorithm,
+    salt_bytes: usize,
+    output_bytes: usize,
+) -> usize {
+    // Charge a minimum of one PRF output block per iteration so tiny or absent
+    // deriveBits/deriveKey output lengths cannot bypass the iteration weight.
+    let (hash_len_bytes, per_prf_bytes) = match hash {
+        CryptoAlgorithm::Sha1 => (20, 32),
+        CryptoAlgorithm::Sha256 => (32, 32),
+        CryptoAlgorithm::Sha384 => (48, 64),
+        CryptoAlgorithm::Sha512 => (64, 64),
+        _ => (32, 64),
+    };
+    let output_blocks = output_bytes.div_ceil(hash_len_bytes).max(1);
     (iterations as usize)
-        .saturating_mul(output_bytes.max(1))
+        .saturating_mul(output_blocks)
+        .saturating_mul(per_prf_bytes)
         .saturating_add(salt_bytes)
+        .saturating_add(output_bytes)
         .saturating_add(1)
 }
+
+const ARGON2_PASS_WORK_DIVISOR: usize = 8;
 
 fn argon2_cost_weight(
     memory_kib: u32,
@@ -142,9 +172,12 @@ fn argon2_cost_weight(
     extra_bytes: usize,
     output_bytes: usize,
 ) -> usize {
-    (memory_kib as usize)
-        .saturating_mul(1024)
-        .saturating_mul(passes as usize)
+    // Argon2 allocates its memory once and reuses it for each pass; charge the
+    // memory once plus a fraction of memory-bandwidth work per pass.
+    let memory_bytes = (memory_kib as usize).saturating_mul(1024);
+    let pass_work = memory_bytes / ARGON2_PASS_WORK_DIVISOR;
+    memory_bytes
+        .saturating_add(pass_work.saturating_mul(passes as usize))
         .saturating_add(extra_bytes)
         .saturating_add(output_bytes)
         .saturating_add(1)
@@ -525,7 +558,11 @@ where
         let reject_task_source = task_source.clone();
         let job: worker::Job = Box::new(move |permit| {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation))
-                .unwrap_or_else(|_| {
+                .unwrap_or_else(|payload| {
+                    log::error!(
+                        "WebCrypto worker operation panicked: {}",
+                        worker::panic_payload_message(&*payload)
+                    );
                     Err(Error::Operation(Some(
                         "WebCrypto operation failed".to_string(),
                     )))
@@ -538,14 +575,12 @@ where
             }));
         });
 
-        if worker::submit(job, weight).is_err() {
+        if let Err(error) = worker::submit(job, weight) {
+            let message = submit_error_message(error);
             reject_task_source.queue(task!(reject_crypto_operation: move |cx| {
                 let subtle = reject_subtle.root();
                 let promise = reject_promise.root(cx);
-                subtle.reject_promise_with_error(
-                    &promise,
-                    Error::Operation(Some("WebCrypto worker queue is full".into())),
-                );
+                subtle.reject_promise_with_error(&promise, Error::Operation(Some(message.into())));
             }));
         }
     }
@@ -1031,9 +1066,16 @@ where
         // Step 5. Let promise be a new Promise.
         // NOTE: We did that in preparation of Step 3.
 
-        // RSA key generation is CPU-bound; validate and generate its key material on
-        // the bounded worker pool instead of blocking the script thread.
+        // RSA key generation is CPU-bound; only enforce the modulus upper bound
+        // synchronously so the job weight fits the bounded worker budget. All
+        // remaining parameter/usages validation and key generation run in the
+        // worker job, and validation errors are rejected on the crypto task
+        // source like every other generateKey algorithm.
         if let Some((rsa_algorithm, params)) = normalized_algorithm.rsa_keygen_operation() {
+            if let Err(error) = params.validate_modulus_length_limit() {
+                self.reject_promise_with_error(&promise, error);
+                return promise;
+            }
             let weight = rsa_keygen_weight(params.modulus_length);
             let params_for_job = params.clone();
             let usages_for_job = key_usages.clone();
@@ -3102,8 +3144,21 @@ impl<'a> TryFromWithCxAndName<HandleObject<'a>> for RsaHashedKeyGenParams {
 }
 
 impl RsaHashedKeyGenParams {
+    /// Checks the resource limit enforced before queueing an RSA key generation
+    /// job so the job's cost weight always fits the worker budget.
+    fn validate_modulus_length_limit(&self) -> Result<(), Error> {
+        if self.modulus_length > MAX_RSA_MODULUS_LENGTH_BITS {
+            return Err(Error::Operation(Some(format!(
+                "RSA modulusLength {} exceeds the maximum supported size of {} bits",
+                self.modulus_length, MAX_RSA_MODULUS_LENGTH_BITS
+            ))));
+        }
+        Ok(())
+    }
+
     /// <https://w3c.github.io/webcrypto/#dfn-validate-rsa-key-generation-parameters>
     fn validate_parameters(&self) -> Result<(), Error> {
+        self.validate_modulus_length_limit()?;
         // Step 1. Let modulusLength be the modulusLength member of normalizedAlgorithm.
         let modulus_length = self.modulus_length;
 
@@ -3137,7 +3192,6 @@ impl RsaHashedKeyGenParams {
                 byte_iterator.count() + 1 == upper_bound_length_in_bytes
         };
         if modulus_length < 4 ||
-            modulus_length > MAX_RSA_MODULUS_LENGTH_BITS ||
             is_less_than_3(public_exponent) ||
             is_even(public_exponent) ||
             is_greater_than_upper_bound(public_exponent) ||
@@ -5928,6 +5982,7 @@ impl<D: Equivalence> DeriveBitsAlgorithm<D> {
                 base,
                 pbkdf2_cost_weight(
                     algorithm.iterations,
+                    algorithm.hash.name(),
                     algorithm.salt.len(),
                     output_bytes,
                 ),
@@ -6306,24 +6361,11 @@ impl GenerateKeyAlgorithm {
         usages: Vec<KeyUsage>,
     ) -> Result<CryptoKeyOrCryptoKeyPair<D>, Error> {
         match self {
-            GenerateKeyAlgorithm::RsassaPkcs1V1_5(algorithm) => {
-                rsassa_pkcs1_v1_5_operation::generate_key(
-                    cx,
-                    global,
-                    algorithm,
-                    extractable,
-                    usages,
-                )
-                .map(CryptoKeyOrCryptoKeyPair::CryptoKeyPair)
-            },
-            GenerateKeyAlgorithm::RsaPss(algorithm) => {
-                rsa_pss_operation::generate_key(cx, global, algorithm, extractable, usages)
-                    .map(CryptoKeyOrCryptoKeyPair::CryptoKeyPair)
-            },
-            GenerateKeyAlgorithm::RsaOaep(algorithm) => {
-                rsa_oaep_operation::generate_key(cx, global, algorithm, extractable, usages)
-                    .map(CryptoKeyOrCryptoKeyPair::CryptoKeyPair)
-            },
+            GenerateKeyAlgorithm::RsassaPkcs1V1_5(_) |
+            GenerateKeyAlgorithm::RsaPss(_) |
+            GenerateKeyAlgorithm::RsaOaep(_) => Err(Error::Operation(Some(
+                "RSA key generation must run on the WebCrypto worker pool".into(),
+            ))),
             GenerateKeyAlgorithm::Ecdsa(algorithm) => {
                 ecdsa_operation::generate_key(cx, global, algorithm, extractable, usages)
                     .map(CryptoKeyOrCryptoKeyPair::CryptoKeyPair)
@@ -7444,10 +7486,31 @@ mod cost_weight_tests {
 
     #[test]
     fn pbkdf2_cost_weight_counts_iterations_and_output() {
-        let low = pbkdf2_cost_weight(1_000, 16, 32);
-        let high = pbkdf2_cost_weight(2_000_000, 16, 32);
+        let low = pbkdf2_cost_weight(1_000, CryptoAlgorithm::Sha256, 16, 32);
+        let high = pbkdf2_cost_weight(2_000_000, CryptoAlgorithm::Sha256, 16, 32);
         assert!(high > low);
         assert!(high > worker::MAX_JOB_BYTES);
+        // Tiny or absent output lengths must not bypass the iteration weight.
+        assert!(
+            pbkdf2_cost_weight(2_000_000, CryptoAlgorithm::Sha256, 16, 1) >
+                worker::MAX_JOB_BYTES
+        );
+        assert!(
+            pbkdf2_cost_weight(2_000_000, CryptoAlgorithm::Sha256, 16, 0) >
+                worker::MAX_JOB_BYTES
+        );
+        assert!(
+            pbkdf2_cost_weight(600_000, CryptoAlgorithm::Sha256, 16, 32) <=
+                worker::MAX_JOB_BYTES
+        );
+        assert!(
+            pbkdf2_cost_weight(1_000, CryptoAlgorithm::Sha512, 0, 64) >
+                pbkdf2_cost_weight(1_000, CryptoAlgorithm::Sha256, 0, 32)
+        );
+        assert!(
+            pbkdf2_cost_weight(1_000, CryptoAlgorithm::Sha256, 0, 64) >
+                pbkdf2_cost_weight(1_000, CryptoAlgorithm::Sha256, 0, 32)
+        );
     }
 
     #[test]
@@ -7456,6 +7519,8 @@ mod cost_weight_tests {
         let high = argon2_cost_weight(65_536, 3, 32, 32);
         assert!(high > low);
         assert!(high > worker::MAX_JOB_BYTES);
+        assert!(argon2_cost_weight(19_456, 2, 32, 32) <= worker::MAX_JOB_BYTES);
+        assert!(argon2_cost_weight(19_456, 6, 32, 32) > worker::MAX_JOB_BYTES);
     }
 
     #[test]
@@ -7466,10 +7531,104 @@ mod cost_weight_tests {
 
     #[test]
     fn rsa_keygen_weight_bounds_practical_modulus_sizes() {
+        assert_eq!(MAX_RSA_MODULUS_LENGTH_BITS, 4096);
         let standard = rsa_keygen_weight(2048);
         assert!(standard > 0);
         assert!(standard <= worker::MAX_JOB_BYTES);
-        let oversized = rsa_keygen_weight(16_384);
+        let maximum = rsa_keygen_weight(MAX_RSA_MODULUS_LENGTH_BITS);
+        assert!(maximum <= worker::MAX_JOB_BYTES);
+        let oversized = rsa_keygen_weight(8192);
         assert!(oversized > worker::MAX_JOB_BYTES);
+    }
+
+    fn rsa_test_params(
+        modulus_length: u32,
+        public_exponent: Vec<u8>,
+    ) -> RsaHashedKeyGenParams {
+        RsaHashedKeyGenParams {
+            name: CryptoAlgorithm::RsaPss,
+            modulus_length,
+            public_exponent,
+            hash: DigestAlgorithm::Sha(Algorithm {
+                name: CryptoAlgorithm::Sha256,
+            }),
+        }
+    }
+
+    #[test]
+    fn rsa_validation_uses_a_dedicated_modulus_limit_error() {
+        let maximum = rsa_test_params(MAX_RSA_MODULUS_LENGTH_BITS, vec![1, 0, 1]);
+        assert!(maximum.validate_modulus_length_limit().is_ok());
+        assert!(maximum.validate_parameters().is_ok());
+
+        let oversized = rsa_test_params(MAX_RSA_MODULUS_LENGTH_BITS + 1, vec![1, 0, 1]);
+        let limit_message = match oversized.validate_modulus_length_limit() {
+            Err(Error::Operation(Some(message))) => message,
+            _ => panic!("exceeding the modulus limit must be an OperationError"),
+        };
+        assert!(
+            limit_message.contains("4096"),
+            "unexpected message: {limit_message}"
+        );
+        let validation_message = match oversized.validate_parameters() {
+            Err(Error::Operation(Some(message))) => message,
+            _ => panic!("oversized modulus must fail validation"),
+        };
+        assert_eq!(validation_message, limit_message);
+
+        for (modulus_length, public_exponent) in [(3, vec![1, 0, 1]), (2048, vec![1, 0, 2])] {
+            match rsa_test_params(modulus_length, public_exponent).validate_parameters() {
+                Err(Error::Operation(Some(message))) => {
+                    assert_eq!(message, "Invalid RsaHashedKeyGenParams")
+                },
+                _ => panic!("invalid RSA parameters must be rejected"),
+            }
+        }
+    }
+
+    #[test]
+    fn rsa_job_validation_checks_usages_and_parameters() {
+        let params = rsa_test_params(2048, vec![1, 0, 1]);
+        assert!(
+            rsa_common::validate_generate_key(
+                rsa_common::RsaAlgorithm::RsaPss,
+                &params,
+                &[KeyUsage::Sign],
+            )
+            .is_ok()
+        );
+        match rsa_common::validate_generate_key(
+            rsa_common::RsaAlgorithm::RsaPss,
+            &params,
+            &[KeyUsage::Encrypt],
+        ) {
+            Err(Error::Syntax(_)) => {},
+            _ => panic!("RSA-PSS must reject encryption-only usages"),
+        }
+        let even_exponent = rsa_test_params(2048, vec![1, 0, 2]);
+        match rsa_common::validate_generate_key(
+            rsa_common::RsaAlgorithm::RsaPss,
+            &even_exponent,
+            &[KeyUsage::Sign],
+        ) {
+            Err(Error::Operation(Some(message))) => {
+                assert_eq!(message, "Invalid RsaHashedKeyGenParams")
+            },
+            _ => panic!("even public exponent must be rejected in the worker job"),
+        }
+    }
+
+    #[test]
+    fn submit_errors_have_distinct_messages() {
+        let messages = [
+            submit_error_message(worker::SubmitError::JobTooLarge),
+            submit_error_message(worker::SubmitError::PoolUnavailable),
+            submit_error_message(worker::SubmitError::QueueFull),
+            submit_error_message(worker::SubmitError::BudgetExhausted),
+        ];
+        for (index, message) in messages.iter().enumerate() {
+            assert!(!message.is_empty());
+            assert!(messages[index + 1..].iter().all(|other| other != message));
+        }
     }
 }

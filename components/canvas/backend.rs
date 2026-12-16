@@ -105,6 +105,8 @@ pub(crate) trait GenericDrawTarget {
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     );
+    /// Returns a source surface with the current target contents. Implementations may
+    /// move the buffer into the returned surface, leaving the target blank and reusable.
     fn surface(&mut self) -> Self::SourceSurface;
     fn image_descriptor_and_serializable_data(
         &mut self,

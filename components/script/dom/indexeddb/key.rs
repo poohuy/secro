@@ -35,6 +35,11 @@ use crate::dom::file::File;
 use crate::dom::idbkeyrange::IDBKeyRange;
 use crate::dom::idbobjectstore::KeyPath;
 
+/// Upper bound for arrays converted to a multiEntry key. This keeps hostile
+/// sparse arrays with huge `length` values from hanging the script thread while
+/// iterating every index.
+const MAX_MULTIENTRY_KEY_LENGTH: u32 = 100_000;
+
 // https://www.w3.org/TR/IndexedDB-3/#convert-key-to-value
 #[expect(unsafe_code)]
 pub fn key_type_to_jsval(
@@ -379,6 +384,93 @@ pub fn convert_value_to_key(
     Ok(ConversionResult::Invalid)
 }
 
+/// <https://www.w3.org/TR/IndexedDB-3/#convert-a-value-to-a-multientry-key>
+#[expect(unsafe_code)]
+fn convert_value_to_multientry_key(
+    cx: &mut JSContext,
+    input: HandleValue,
+) -> Result<ConversionResult, Error> {
+    // Step 1. If input is an Array exotic object, then:
+    if input.is_object() {
+        rooted!(&in(cx) let object = input.to_object());
+        let mut is_array = false;
+        if unsafe { !IsArrayObject(cx, input, &mut is_array) } {
+            return Err(Error::JSFailed);
+        }
+        if is_array {
+            // Step 1.1. Let len be ? ToLength(? Get(input, "length")).
+            let mut len = 0;
+            if unsafe { !GetArrayLength(cx, object.handle(), &mut len) } {
+                return Err(Error::JSFailed);
+            }
+            if len > MAX_MULTIENTRY_KEY_LENGTH {
+                return Err(Error::Data(Some(format!(
+                    "MultiEntry key array length {len} exceeds the maximum supported length of {MAX_MULTIENTRY_KEY_LENGTH}"
+                ))));
+            }
+            // Step 1.2. Let seen be a new set containing only input.
+            let seen = vec![input];
+            // Step 1.3. Let keys be a new empty list.
+            let mut keys: Vec<IndexedDBKeyType> = Vec::new();
+            // Step 1.4. Let index be 0.
+            let mut index: u32 = 0;
+            // Step 1.5. While index is less than len:
+            while index < len {
+                rooted!(&in(cx) let mut id: PropertyKey);
+                if unsafe { !JS_IndexToId(cx, index, id.handle_mut()) } {
+                    return Err(Error::JSFailed);
+                }
+                // Step 1.5.1. Let entry be Get(input, index).
+                rooted!(&in(cx) let mut entry = UndefinedValue());
+                if !JS_GetPropertyById(cx, object.handle(), id.handle(), entry.handle_mut()) {
+                    return Err(Error::JSFailed);
+                }
+                // Step 1.5.2. Convert entry to a key; ignore invalid values/types,
+                // but propagate exceptions raised while converting.
+                match convert_value_to_key(cx, entry.handle(), Some(seen.clone()))? {
+                    ConversionResult::Valid(key) => keys.push(key),
+                    ConversionResult::Invalid => {},
+                }
+                // Step 1.5.4. Increase index by 1.
+                index += 1;
+            }
+            // Step 1.5.3. Remove duplicates in O(n log n) time instead of a
+            // quadratic scan over attacker-controlled array lengths.
+            keys.sort_by(|a, b| {
+                a.partial_cmp(b)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            keys.dedup();
+            // Step 1.6. Return a new array key with value set to keys.
+            return Ok(ConversionResult::Valid(IndexedDBKeyType::Array(keys)));
+        }
+    }
+
+    // Step 2. Otherwise, return the result of converting a value to a key
+    // with argument input.
+    convert_value_to_key(cx, input, None)
+}
+
+/// Extract the list of index keys for a record value in script.
+///
+/// For a multiEntry index an array key is expanded into its deduplicated subkeys;
+/// every other valid key produces a single index entry.
+pub(crate) fn extract_index_keys(
+    cx: &mut JSContext,
+    value: HandleValue,
+    key_path: &KeyPath,
+    multi_entry: bool,
+) -> Result<Vec<IndexedDBKeyType>, Error> {
+    let key = match extract_key(cx, value, key_path, multi_entry.then_some(true))? {
+        ExtractionResult::Key(key) => key,
+        ExtractionResult::Failure | ExtractionResult::Invalid => return Ok(Vec::new()),
+    };
+    if multi_entry && let IndexedDBKeyType::Array(keys) = key {
+        return Ok(keys);
+    }
+    Ok(vec![key])
+}
+
 /// <https://www.w3.org/TR/IndexedDB-3/#convert-a-value-to-a-key-range>
 pub fn convert_value_to_key_range(
     cx: &mut JSContext,
@@ -423,6 +515,7 @@ pub(crate) fn map_backend_error_to_dom_error(error: BackendError) -> Error {
             quota: None,
             requested: None,
         },
+        BackendError::ConstraintError => Error::Constraint(None),
         BackendError::DbErr(details) => {
             Error::Operation(Some(format!("IndexedDB open failed: {details}")))
         },
@@ -843,9 +936,10 @@ pub(crate) fn extract_key(
     // multiEntry flag is unset, and the result of running the steps to convert a value to a
     // multiEntry key with r otherwise. Rethrow any exceptions.
     let key = match multi_entry {
-        Some(true) => {
-            // TODO: implement convert_value_to_multientry_key
-            unimplemented!("multiEntry keys are not yet supported");
+        Some(true) => match convert_value_to_multientry_key(cx, r.handle())? {
+            ConversionResult::Valid(key) => key,
+            // Step 4. If key is invalid, return invalid.
+            ConversionResult::Invalid => return Ok(ExtractionResult::Invalid),
         },
         _ => match convert_value_to_key(cx, r.handle(), None)? {
             ConversionResult::Valid(key) => key,

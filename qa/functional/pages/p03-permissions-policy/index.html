@@ -1,0 +1,90 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>p03 permissions policy</title>
+<script src="/__qa/qa.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 800px; height: 600px; background: #ffffff; font-family: sans-serif; }
+  #status { position: absolute; left: 20px; top: 20px; width: 700px; height: 40px; font-size: 18px; }
+  iframe { position: absolute; top: 80px; width: 300px; height: 120px; border: 1px solid #000000; }
+  #denied { left: 20px; }
+  #allowed { left: 340px; }
+</style>
+<div id="status">running</div>
+<script>
+  window.addEventListener("load", () => {
+    const qa = window.__qa;
+    const results = {};
+    let deniedFrame = null;
+    let allowedFrame = null;
+    let blockedFrame = null;
+
+    function checkDone() {
+      if (!("parent" in results && "denied" in results && "allowed" in results && "blocked" in results)) {
+        return;
+      }
+      qa.eq("top-geolocation", results.parent, "prompt");
+      qa.eq("denied-frame-geolocation", results.denied, "denied");
+      qa.eq("allowed-frame-geolocation", results.allowed, "prompt");
+      qa.eq("blocked-frame-geolocation", results.blocked, "denied");
+      qa.eq("allowed-frame-allow-attribute", allowedFrame.getAttribute("allow"), "geolocation");
+      qa.eq("denied-frame-allow-attribute", deniedFrame.getAttribute("allow"), null);
+      qa.eq("blocked-frame-allow-attribute", blockedFrame.getAttribute("allow"), "geolocation");
+      qa.eq("permissions-policy-iframes", document.querySelectorAll("iframe").length, 3);
+      document.getElementById("status").textContent =
+        "top=" + results.parent + " denied=" + results.denied + " allowed=" + results.allowed;
+      qa.finishPage();
+    }
+
+    function record(key, value) {
+      if (key in results) {
+        return;
+      }
+      results[key] = value;
+      checkDone();
+    }
+
+    navigator.permissions.query({ name: "geolocation" }).then(
+      (status) => record("parent", status.state),
+      (error) => record("parent", "error:" + error.name)
+    );
+
+    window.addEventListener("message", (event) => {
+      const data = event.data;
+      if (!data || data.type !== "qa-perm") {
+        return;
+      }
+      const frames = { denied: deniedFrame, allowed: allowedFrame, blocked: blockedFrame };
+      const frame = frames[data.id];
+      if (!frame) {
+        return;
+      }
+      const expectedOrigin = "https://" + data.id + ".test";
+      if (event.source !== frame.contentWindow || event.origin !== expectedOrigin) {
+        return;
+      }
+      record(data.id, data.state);
+    });
+
+    deniedFrame = document.createElement("iframe");
+    deniedFrame.id = "denied";
+    deniedFrame.src = "https://denied.test/p03-permissions-policy/frame.html?id=denied";
+    document.body.appendChild(deniedFrame);
+
+    allowedFrame = document.createElement("iframe");
+    allowedFrame.id = "allowed";
+    allowedFrame.setAttribute("allow", "geolocation");
+    allowedFrame.src = "https://allowed.test/p03-permissions-policy/frame.html?id=allowed";
+    document.body.appendChild(allowedFrame);
+
+    // Hidden frame outside the Permissions-Policy allowlist: even with the
+    // iframe `allow` attribute it must stay denied, which proves the header
+    // was applied (the default policy would allow delegation).
+    blockedFrame = document.createElement("iframe");
+    blockedFrame.id = "blocked";
+    blockedFrame.setAttribute("allow", "geolocation");
+    blockedFrame.style.display = "none";
+    blockedFrame.src = "https://blocked.test/p03-permissions-policy/frame.html?id=blocked";
+    document.body.appendChild(blockedFrame);
+  });
+</script>

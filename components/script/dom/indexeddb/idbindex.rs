@@ -15,7 +15,7 @@ use script_bindings::domstring::TracedDOMString;
 use script_bindings::error::{Error, ErrorResult, Fallible};
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::str::DOMString;
-use storage_traits::indexeddb::{AsyncOperation, AsyncReadOnlyOperation};
+use storage_traits::indexeddb::{AsyncOperation, AsyncReadOnlyOperation, IterateSource};
 
 use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::IDBCursorDirection;
 use crate::dom::bindings::refcounted::Trusted;
@@ -23,7 +23,9 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::idbobjectstore::KeyPath;
-use crate::dom::indexeddb::idbcursor::{IDBCursor, IterationParam, ObjectStoreOrIndex};
+use crate::dom::indexeddb::idbcursor::{
+    IDBCursor, IterationParam, ObjectStoreOrIndex, cursor_storage_direction,
+};
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
 use crate::dom::indexeddb::idbrequest::IDBRequest;
@@ -86,6 +88,18 @@ impl IDBIndex {
         DomRoot::from_ref(&self.object_store)
     }
 
+    pub(crate) fn name_string(&self) -> DOMString {
+        self.name.borrow().clone().root()
+    }
+
+    pub(crate) fn key_path(&self) -> &KeyPath {
+        &self.key_path
+    }
+
+    pub(crate) fn is_multi_entry(&self) -> bool {
+        self.multi_entry
+    }
+
     pub(crate) fn verify_not_deleted(&self) -> ErrorResult {
         let stored_name = self.name.borrow().clone().root();
         let transaction = self.object_store.transaction();
@@ -126,6 +140,9 @@ impl IDBIndex {
         // Step 4. Let range be the result of running the steps to convert a value to a key range with query.
         let range = convert_value_to_key_range(cx, query, Some(false))?;
 
+        let storage_direction = cursor_storage_direction(direction);
+        let index_name = self.name_string().to_string();
+
         // Step 5. Let cursor be a new cursor with transaction, direction, source: Index, range.
         let cursor = if key_only {
             IDBCursor::new(
@@ -154,9 +171,6 @@ impl IDBIndex {
         // Step 6. Asynchronously execute a request with iteration_param.
         let iteration_param = IterationParam {
             cursor: Trusted::new(&cursor),
-            key: None,
-            primary_key: None,
-            count: None,
         };
 
         IDBRequest::execute_async(
@@ -165,7 +179,16 @@ impl IDBIndex {
             |callback| {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
+                    source: IterateSource::Index {
+                        name: index_name,
+                    },
                     key_range: range,
+                    direction: storage_direction,
+                    position: None,
+                    key: None,
+                    primary_key: None,
+                    count: 1,
+                    key_only,
                 })
             },
             None,

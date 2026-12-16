@@ -1,0 +1,56 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>c10 tables</title>
+<script src="/__qa/qa.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 800px; height: 600px; background: #ffffff; font-family: sans-serif; }
+  #t { position: absolute; left: 10px; top: 10px; width: 400px; table-layout: fixed; border-collapse: collapse; }
+  #t th, #t td { border: 1px solid #000000; padding: 0; height: 40px; font-size: 14px; }
+  #span { position: absolute; left: 10px; top: 160px; border-collapse: separate; border-spacing: 2px; }
+  #span td { border: 1px solid #333333; padding: 4px; font-size: 14px; }
+</style>
+<table id="t">
+  <colgroup><col style="width: 100px"><col style="width: 300px"></colgroup>
+  <tr><th id="h1">A</th><th id="h2">B</th></tr>
+  <tr><td id="d1">1</td><td id="d2">2</td></tr>
+</table>
+<table id="span">
+  <tr><td id="s1" colspan="2">wide</td><td id="r1" rowspan="2">tall</td></tr>
+  <tr><td id="s2">x</td><td id="s3">y</td></tr>
+</table>
+<script>
+  window.addEventListener("load", () => {
+    const qa = window.__qa;
+    const table = document.getElementById("t");
+    const r = (selector) => qa.rect(selector);
+
+    qa.eq("table-rows", table.rows.length, 2);
+    qa.eq("header-a", document.getElementById("h1").textContent, "A");
+    qa.eq("cell-2", document.getElementById("d2").textContent, "2");
+
+    const h1 = r("#h1"), h2 = r("#h2"), d1 = r("#d1"), d2 = r("#d2");
+    qa.check("table-origin", h1[0] >= 9 && h1[0] <= 12 && h1[1] >= 9 && h1[1] <= 12,
+      JSON.stringify(h1), "[10, 10, ...]");
+    qa.check("table-column-alignment", h1[0] === d1[0] && h2[0] === d2[0] && h2[0] > h1[0],
+      JSON.stringify([h1, h2, d1, d2]), "aligned columns");
+    qa.check("table-row-alignment", d1[1] > h1[1] && d2[1] > h2[1],
+      JSON.stringify([h1, d1, h2, d2]), "second row below first");
+    qa.check("table-column-widths", h2[2] > h1[2] && Math.abs((h1[2] + h2[2]) - 400) <= 4,
+      h1[2] + "+" + h2[2], "100 + 300");
+    qa.check("table-row-heights", h1[3] >= 38 && h1[3] <= 42 && d1[3] >= 38 && d1[3] <= 42,
+      h1[3] + "," + d1[3], "~40");
+
+    const s1 = document.getElementById("s1");
+    const r1 = document.getElementById("r1");
+    qa.eq("colspan", s1.colSpan, 2);
+    qa.eq("rowspan", r1.rowSpan, 2);
+    const sr1 = r("#s1"), sr2 = r("#s2"), sr3 = r("#s3"), rr1 = r("#r1");
+    qa.check("colspan-wide", sr1[2] > sr2[2], sr1[2] + " vs " + sr2[2], "wide cell wider");
+    qa.check("rowspan-tall", rr1[3] > sr2[3], rr1[3] + " vs " + sr2[3], "tall cell taller");
+    qa.check("second-row-aligned", sr2[1] === sr3[1] && sr3[0] > sr2[0],
+      JSON.stringify([sr2, sr3]), "same row, left to right");
+
+    qa.finishPage();
+  });
+</script>

@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>c02 flexbox</title>
+<script src="/__qa/qa.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 800px; height: 600px; background: #ffffff; font-family: sans-serif; }
+  #flex {
+    position: absolute; left: 20px; top: 20px; width: 600px; height: 200px;
+    display: flex; flex-direction: row; align-items: center; gap: 20px;
+    background: #eeeeee; box-sizing: border-box;
+  }
+  #a { width: 100px; height: 50px; flex: none; background: rgb(255, 0, 0); }
+  #b { width: 100px; height: 100px; flex: none; background: rgb(0, 255, 0); }
+  #c { flex: 1; height: 40px; background: rgb(0, 0, 255); }
+  #wrap {
+    position: absolute; left: 20px; top: 260px; width: 250px; height: 100px;
+    display: flex; flex-wrap: wrap; align-content: flex-start; gap: 10px;
+    background: #dddddd; box-sizing: border-box;
+  }
+  .wi { width: 100px; height: 30px; flex: none; }
+  #w1 { background: rgb(200, 100, 100); }
+  #w2 { background: rgb(100, 200, 100); }
+  #w3 { background: rgb(100, 100, 200); }
+  #w4 { background: rgb(200, 200, 100); }
+</style>
+<div id="flex"><div id="a"></div><div id="b"></div><div id="c"></div></div>
+<div id="wrap"><div id="w1" class="wi"></div><div id="w2" class="wi"></div><div id="w3" class="wi"></div><div id="w4" class="wi"></div></div>
+<script>
+  window.addEventListener("load", () => {
+    const qa = window.__qa;
+    const style = (id) => getComputedStyle(document.getElementById(id));
+
+    qa.eq("flex-display", style("flex").display, "flex");
+    qa.eq("flex-direction", style("flex").flexDirection, "row");
+    qa.eq("wrap-display", style("wrap").display, "flex");
+    qa.eq("wrap-wrap", style("wrap").flexWrap, "wrap");
+
+    qa.eqRect("a-rect", "#a", [20, 95, 100, 50]);
+    qa.eqRect("b-rect", "#b", [140, 70, 100, 100]);
+    qa.eqRect("c-rect", "#c", [260, 100, 360, 40]);
+
+    qa.eqRect("w1-rect", "#w1", [20, 260, 100, 30]);
+    qa.eqRect("w2-rect", "#w2", [130, 260, 100, 30]);
+    qa.eqRect("w3-rect", "#w3", [20, 300, 100, 30]);
+    qa.eqRect("w4-rect", "#w4", [130, 300, 100, 30]);
+
+    qa.finishPage();
+  });
+</script>

@@ -32,6 +32,8 @@ pub enum BackendError {
     StoreNotFound,
     /// The storage quota was exceeded
     QuotaExceeded,
+    /// A unique index constraint was violated
+    ConstraintError,
     /// The transaction was aborted
     Abort,
 
@@ -50,6 +52,7 @@ impl Display for BackendError {
             BackendError::DbNotFound => write!(f, "DbNotFound"),
             BackendError::StoreNotFound => write!(f, "StoreNotFound"),
             BackendError::QuotaExceeded => write!(f, "QuotaExceeded"),
+            BackendError::ConstraintError => write!(f, "ConstraintError"),
             BackendError::Abort => write!(f, "Abort"),
             BackendError::DbErr(err) => write!(f, "{err}"),
         }
@@ -259,6 +262,53 @@ pub struct IndexedDBRecord {
     pub value: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub enum CursorDirection {
+    Next,
+    NextUnique,
+    Prev,
+    PrevUnique,
+}
+
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub enum IterateSource {
+    ObjectStore,
+    Index { name: String },
+}
+
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct CursorPosition {
+    pub key: IndexedDBKeyType,
+    pub primary_key: Option<IndexedDBKeyType>,
+}
+
+/// Index keys extracted in script for a stored object-store record.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct IndexKeys {
+    pub index_name: String,
+    pub keys: Vec<IndexedDBKeyType>,
+}
+
+/// Index keys extracted in script for an existing record during index creation.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct IndexEntry {
+    pub primary_key: IndexedDBKeyType,
+    pub keys: Vec<IndexedDBKeyType>,
+}
+
+/// Chunk of existing object-store records returned while backfilling an index.
+/// `next_after` is the primary key of the last record in the chunk when more
+/// records remain in the object store.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct IndexBackfillChunk {
+    pub records: Vec<IndexedDBRecord>,
+    pub next_after: Option<IndexedDBKeyType>,
+}
+
+/// Result of an `Iterate` operation; `None` means the cursor is exhausted.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct IterateResult(pub Option<IndexedDBRecord>);
+
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct IndexedDBIndex {
     pub name: String,
@@ -280,6 +330,7 @@ pub struct IndexedDBObjectStore {
 pub enum PutItemResult {
     Key(IndexedDBKeyType),
     CannotOverwrite,
+    ConstraintError,
 }
 
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -310,8 +361,15 @@ pub enum AsyncReadOnlyOperation {
         key_range: IndexedDBKeyRange,
     },
     Iterate {
-        callback: GenericCallback<BackendResult<Vec<IndexedDBRecord>>>,
+        callback: GenericCallback<BackendResult<IterateResult>>,
+        source: IterateSource,
         key_range: IndexedDBKeyRange,
+        direction: CursorDirection,
+        position: Option<CursorPosition>,
+        key: Option<IndexedDBKeyType>,
+        primary_key: Option<IndexedDBKeyType>,
+        count: u32,
+        key_only: bool,
     },
 }
 
@@ -338,6 +396,8 @@ pub enum AsyncReadWriteOperation {
         should_overwrite: bool,
         /// New object store key generator current number to persist if the put succeeds.
         key_generator_current_number: Option<i64>,
+        /// Index keys extracted from the value in script.
+        index_keys: Vec<IndexKeys>,
     },
 
     /// Removes the key/value pair for the given key in the associated idb data
@@ -361,13 +421,26 @@ impl AsyncReadWriteOperation {
 
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
 pub enum AsyncSchemaOperation {
-    /// Creates a new index for the database
+    /// Creates a new index and returns the first chunk of existing records so
+    /// script can extract the index keys and send `PopulateIndex` operations.
     CreateIndex {
-        callback: GenericCallback<BackendError>,
+        callback: GenericCallback<BackendResult<Option<IndexBackfillChunk>>>,
         index_name: String,
         key_path: KeyPath,
         unique: bool,
         multi_entry: bool,
+    },
+    /// Populates a newly created index with keys extracted in script. When
+    /// `after_primary_key` is set, the callback receives the next chunk of
+    /// existing records (`Ok(Some(chunk))`) or `Ok(None)` when no further
+    /// records remain; script must answer any response with a final
+    /// `PopulateIndex` whose `after_primary_key` is `None` to release the
+    /// backfill barrier.
+    PopulateIndex {
+        callback: GenericCallback<BackendResult<Option<IndexBackfillChunk>>>,
+        index_name: String,
+        entries: Vec<IndexEntry>,
+        after_primary_key: Option<IndexedDBKeyType>,
     },
     /// Rename an index
     RenameIndex {
@@ -400,9 +473,12 @@ pub enum AsyncSchemaOperation {
 impl AsyncSchemaOperation {
     pub fn notify_error(&self, error: BackendError) {
         match self {
-            AsyncSchemaOperation::CreateIndex { .. } |
-            AsyncSchemaOperation::RenameIndex { .. } |
-            AsyncSchemaOperation::DeleteIndex { .. } => {},
+            AsyncSchemaOperation::CreateIndex { callback, .. } |
+            AsyncSchemaOperation::PopulateIndex { callback, .. } => {
+                let _ = callback.send(Err(error));
+            },
+            AsyncSchemaOperation::RenameIndex { callback, .. } |
+            AsyncSchemaOperation::DeleteIndex { callback, .. } |
             AsyncSchemaOperation::CreateObjectStore { callback, .. } |
             AsyncSchemaOperation::RenameObjectStore { callback, .. } |
             AsyncSchemaOperation::DeleteObjectStore { callback, .. } => {

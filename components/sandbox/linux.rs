@@ -13,7 +13,10 @@
 //!   available since Linux 6.7 for Linux and in Landlock-enabled Android
 //!   kernels) and
 //! * a seccomp-bpf filter that denies process creation, ptrace, mount and
-//!   other dangerous syscalls, and prevents creation of non-UNIX sockets.
+//!   other dangerous syscalls, and allows only socket families in the policy
+//!   (`AF_UNIX`, plus `AF_INET`/`AF_INET6` when network access is enabled);
+//!   on 32-bit x86 and powerpc64 `socketcall(2)` is restricted to
+//!   `socketpair(2)`.
 //!
 //! On Android the allowlist includes the platform fonts, APEX/system
 //! libraries, linker configuration and timezone data required by an app

@@ -244,6 +244,9 @@ struct ServoInner {
     /// Tracks whether we are in the process of shutting down, or have shut down.
     /// This is shared with `WebView`s and the `ServoRenderer`.
     shutdown_state: Rc<Cell<ShutdownState>>,
+    /// Number of webviews whose accessibility viewport geometry changed since the
+    /// last root-node re-send. Used to skip the per-spin scan when nothing changed.
+    accessibility_viewport_changes_pending: Rc<Cell<usize>>,
     /// A map  [`WebView`]s that are managed by this [`Servo`] instance. These are stored
     /// as `Weak` references so that the embedding application can control their lifetime.
     /// When accessed, `Servo` will be reponsible for cleaning up the invalid `Weak`
@@ -257,6 +260,8 @@ struct ServoInner {
     /// [`InputEventId`]s that have been handled, but for which the embedder has
     /// not been notified yet.
     pending_handled_input_events: RefCell<Vec<PendingHandledInputEvent>>,
+    /// Scratch buffer reused across event-loop spins for paint messages.
+    paint_messages: RefCell<Vec<PaintMessage>>,
     /// An [`EventLoopWaker`] used to wake up the main embedder event loop.
     event_loop_waker: Box<dyn EventLoopWaker>,
     /// Geolocation watches that have been handed to a GeolocationDelegate grouped by the pipeline
@@ -324,7 +329,10 @@ impl ServoInner {
 
         {
             let paint = self.paint.borrow();
-            let mut messages = Vec::new();
+            // Take the scratch buffer out of the RefCell so that re-entrant spins
+            // from delegate callbacks cannot hit an active borrow.
+            let mut messages = self.paint_messages.take();
+            messages.clear();
             while let Ok(message) = paint.receiver().try_recv() {
                 match message {
                     Ok(message) => messages.push(message),
@@ -333,7 +341,8 @@ impl ServoInner {
                     },
                 }
             }
-            paint.handle_messages(messages);
+            paint.handle_messages_drain(&mut messages);
+            *self.paint_messages.borrow_mut() = messages;
         }
 
         let mut selector = EmbedderMessageSelector::new(
@@ -394,12 +403,25 @@ impl ServoInner {
         true
     }
 
+    /// Record that a webview's accessibility viewport geometry changed so the next
+    /// spin re-sends its root accessibility node.
+    pub(crate) fn note_accessibility_viewport_changed(&self) {
+        let pending = &self.accessibility_viewport_changes_pending;
+        pending.set(pending.get().saturating_add(1));
+    }
+
     /// Resend the root accessibility node for any [`WebView`] whose viewport geometry changed
     /// post-last-spin (see [`WebView::note_accessibility_viewport_changed()`]). This runs
     /// after `perform_updates` so the paint `RefCell` is no longer borrowed, and our
     /// embedder-facing methods calling into the [`WebViewDelegate`] avoid re-entrant
     /// borrows within the embedder!
     fn resend_accessibility_root_nodes_for_viewport_changes(&self) {
+        if self.accessibility_viewport_changes_pending.get() == 0 {
+            return;
+        }
+        // Clear before collecting: a change noted re-entrantly from a delegate
+        // callback below re-arms the next spin.
+        self.accessibility_viewport_changes_pending.set(0);
         // Collect handles first so the `webviews` borrow is released before we call into the
         // WebViewDelegate, which the embedder may re-enter.
         let webviews: Vec<WebView> = self
@@ -1349,13 +1371,19 @@ impl Servo {
             net_embedder_receiver,
             constellation_embedder_receiver,
             shutdown_state,
+            accessibility_viewport_changes_pending: Rc::new(Cell::new(0)),
             webviews: Default::default(),
             servo_errors: ServoErrorChannel::default(),
             _js_engine_setup: js_engine_setup,
             pending_handled_input_events: Default::default(),
+            paint_messages: Default::default(),
             event_loop_waker,
             geolocation_watches: Default::default(),
         })))
+    }
+
+    pub(crate) fn note_accessibility_viewport_changed(&self) {
+        self.0.note_accessibility_viewport_changed();
     }
 
     pub fn delegate(&self) -> Rc<dyn ServoDelegate> {

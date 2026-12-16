@@ -121,29 +121,26 @@ impl From<[f64; 4]> for PrefValue {
     }
 }
 
-impl From<PrefValue> for [f64; 4] {
-    fn from(other: PrefValue) -> [f64; 4] {
+impl TryFrom<PrefValue> for [f64; 4] {
+    type Error = String;
+
+    fn try_from(other: PrefValue) -> Result<[f64; 4], String> {
         match other {
             PrefValue::Array(values) if values.len() == 4 => {
                 let values: Vec<f64> = values
                     .into_iter()
                     .map(TryFrom::try_from)
-                    .filter_map(Result::ok)
-                    .collect();
-                if values.len() == 4 {
-                    [values[0], values[1], values[2], values[3]]
-                } else {
-                    panic!(
-                        "Cannot convert PrefValue to {:?}",
-                        std::any::type_name::<[f64; 4]>()
-                    )
-                }
+                    .collect::<Result<Vec<f64>, String>>()?;
+                let values: [f64; 4] = values
+                    .try_into()
+                    .map_err(|_| "Expected four float values".to_owned())?;
+                Ok(values)
             },
-            _ => panic!(
+            _ => Err(format!(
                 "Cannot convert {:?} to {:?}",
                 other,
                 std::any::type_name::<[f64; 4]>()
-            ),
+            )),
         }
     }
 }

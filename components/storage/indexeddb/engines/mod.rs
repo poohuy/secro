@@ -22,6 +22,8 @@ pub struct KvsOperation {
 
 #[derive(MallocSizeOf)]
 pub struct KvsTransaction {
+    /// Unique id of the IndexedDB transaction this batch belongs to.
+    pub txn_id: u64,
     // Mode could be used by a more optimal implementation of transactions
     // that has different allocated threadpools for reading and writing
     pub mode: IndexedDBTxnMode,
@@ -50,6 +52,14 @@ pub trait KvsEngine: MallocSizeOf {
         transaction: KvsTransaction,
         on_complete: Box<dyn FnOnce() + Send + 'static>,
     );
+
+    /// Atomically commit the SQLite transaction associated with an IndexedDB
+    /// transaction. No-op for transactions without a pending batch connection.
+    fn commit_transaction(&self, txn_id: u64) -> Result<(), Self::Error>;
+
+    /// Roll back the SQLite transaction associated with an IndexedDB transaction.
+    /// Idempotent when no transaction connection is present.
+    fn abort_transaction(&self, txn_id: u64) -> Result<(), Self::Error>;
 
     fn key_generator_current_number(&self, store_name: &str) -> Option<i64>;
     fn set_key_generator_current_number(

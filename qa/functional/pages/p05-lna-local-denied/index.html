@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>p05 local network denied</title>
+<script src="/__qa/qa.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 800px; height: 600px; background: #ffffff; font-family: sans-serif; }
+  #status { position: absolute; left: 20px; top: 20px; width: 500px; height: 40px; font-size: 20px; }
+</style>
+<div id="status">pending</div>
+<script>
+  window.addEventListener("load", () => {
+    const qa = window.__qa;
+    fetch("/__qa/config.json")
+      .then((response) => response.json())
+      .then((config) => {
+        const url = "http://127.0.0.1:" + config.lna_port + "/secret";
+        const controller = new AbortController();
+        let timedOut = false;
+        const timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, 3000);
+        return fetch(url, { mode: "no-cors", signal: controller.signal }).then(
+          () => {
+            clearTimeout(timer);
+            qa.check("lna-fetch-blocked", false, "connected", "blocked");
+            document.getElementById("status").textContent = "connected";
+            qa.finishPage();
+          },
+          (error) => {
+            clearTimeout(timer);
+            const isAbort = timedOut || (error && error.name === "AbortError");
+            qa.check("lna-fetch-completed-before-timeout", !isAbort,
+              isAbort ? "timeout/AbortError after 3000ms" : "rejected before timeout",
+              "rejected before timeout");
+            qa.check("lna-fetch-blocked", !isAbort,
+              isAbort ? "timeout/AbortError is inconclusive" : "blocked: " + String(error),
+              "blocked");
+            document.getElementById("status").textContent = isAbort ? "timeout" : "blocked";
+            qa.finishPage();
+          }
+        );
+      })
+      .catch((error) => {
+        qa.check("config-fetch", false, String(error), "config loaded");
+        qa.finishPage();
+      });
+  });
+</script>

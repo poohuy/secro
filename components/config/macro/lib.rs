@@ -11,7 +11,8 @@ decl_derive!([ServoPreferences] => servo_preferences_derive);
 
 /// A derive macro that adds string-based getter and setter for each field of this struct
 /// (enums and other types are not supported). Each field must be able to be convertable
-/// (with `into()`) into a `PrefValue`.
+/// (with `into()`) into a `PrefValue`. Also adds a fallible `try_set_value` setter that
+/// rejects values of the wrong type instead of panicking.
 fn servo_preferences_derive(input: synstructure::Structure) -> TokenStream {
     let ast = input.ast();
 
@@ -38,6 +39,19 @@ fn servo_preferences_derive(input: synstructure::Structure) -> TokenStream {
     for field in named_fields.named.iter() {
         let name = field.ident.as_ref().unwrap();
         set_match_cases.extend(quote!(stringify!(#name) => self.#name = value.try_into().unwrap(),))
+    }
+
+    let mut try_set_match_cases = quote!();
+    for field in named_fields.named.iter() {
+        let name = field.ident.as_ref().unwrap();
+        try_set_match_cases.extend(quote!(
+            stringify!(#name) => {
+                self.#name = value.try_into().map_err(|error| {
+                    format!("cannot set preference `{}`: {:?}", stringify!(#name), error)
+                })?;
+                Ok(())
+            },
+        ))
     }
 
     let mut type_of_match_cases = quote!();
@@ -80,6 +94,13 @@ fn servo_preferences_derive(input: synstructure::Structure) -> TokenStream {
                 match name {
                     #set_match_cases
                     _ => { panic!("Unknown preference: {:?}", name); }
+                }
+            }
+
+            pub fn try_set_value(&mut self, name: &str, value: PrefValue) -> Result<(), String> {
+                match name {
+                    #try_set_match_cases
+                    _ => Err(format!("Unknown preference: {:?}", name)),
                 }
             }
 

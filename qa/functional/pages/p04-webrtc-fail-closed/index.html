@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>p04 webrtc fail closed</title>
+<script src="/__qa/qa.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { width: 800px; height: 600px; background: #ffffff; font-family: sans-serif; }
+  #status { position: absolute; left: 20px; top: 20px; width: 500px; height: 40px; font-size: 20px; }
+</style>
+<div id="status">pending</div>
+<script>
+  window.addEventListener("load", () => {
+    const qa = window.__qa;
+    qa.eq("rtc-interface", typeof RTCPeerConnection, "function");
+    let result = "created";
+    try {
+      const connection = new RTCPeerConnection();
+      connection.close();
+    } catch (error) {
+      result = error.name;
+    }
+    qa.eq("rtc-rejected-by-default", result, "NotSupportedError");
+    document.getElementById("status").textContent = "RTCPeerConnection: " + result;
+    qa.finishPage();
+  });
+</script>

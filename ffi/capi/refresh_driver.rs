@@ -102,9 +102,14 @@ pub unsafe extern "C" fn servo_refresh_driver_start_frame(refresh_driver: *mut S
     // for `refresh_driver` documented above.
     let refresh_driver = unsafe { &*refresh_driver };
 
-    let start_frame_callbacks = refresh_driver.inner.start_frame_callbacks.take();
-    for start_frame_callback in start_frame_callbacks {
+    let mut start_frame_callbacks = refresh_driver.inner.start_frame_callbacks.take();
+    for start_frame_callback in start_frame_callbacks.drain(..) {
         start_frame_callback();
+    }
+    // Reuse the allocation when no new callbacks were queued during the frame start.
+    let mut callbacks = refresh_driver.inner.start_frame_callbacks.borrow_mut();
+    if callbacks.is_empty() {
+        *callbacks = start_frame_callbacks;
     }
 }
 

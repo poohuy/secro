@@ -104,6 +104,14 @@ cargo test --locked -p servo-system-resolver -p servo-storage -p vedro
 cargo test -p servo-sandbox
 ```
 
+Functional page tests (one self-contained page per web feature, with page
+assertions and per-platform screenshot goldens) live in `qa/functional`;
+see `qa/functional/README.md` for the page contract and golden workflow:
+
+```sh
+cargo test -p servo --test functional_pages
+```
+
 The network test suite uses local sockets. Run it with
 
 ```sh

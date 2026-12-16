@@ -93,7 +93,17 @@ impl SandboxProfile {
         self
     }
 
-    /// Allows outbound network access. Content processes do not need this by
+    /// Allows outbound IP network access. When enabled on Linux/Android, the
+    /// seccomp filter still permits only `AF_UNIX`, `AF_INET` and `AF_INET6`
+    /// sockets; `AF_PACKET`, `AF_NETLINK`, `AF_VSOCK`, `AF_ALG` and other
+    /// families remain denied. On x86 and powerpc64, `socketcall(2)` is
+    /// restricted to `socketpair(2)` because the address family of `socket(2)`
+    /// is hidden behind a userspace pointer. On 32-bit x86, enabling this option
+    /// fails closed conservatively at activation because i386 libc may route
+    /// `socket(2)` through `socketcall(2)`; libcs that use the direct
+    /// `SYS_socket` syscall would still be covered by the family allowlist. On
+    /// powerpc64 the direct socket syscalls are filtered by family and network
+    /// profiles remain supported. Content processes do not need this by
     /// default: all network requests go through the trusted network process.
     pub fn allow_network(&mut self, allow: bool) {
         self.allow_network = allow;

@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use log::debug;
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
@@ -111,13 +111,37 @@ pub enum RasterizationResult {
     InvalidSvgParameters,
 }
 
-pub type ImageCacheResponseCallback = Box<dyn Fn(ImageCacheResponseMessage) + Send + 'static>;
+/// A cloneable callback used to deliver image cache messages. The closure is
+/// guarded by a mutex so it only needs to be `Send`, while the wrapper itself
+/// can be cloned and shared across threads.
+#[derive(Clone)]
+pub struct ImageCacheResponseCallback {
+    callback: Arc<Mutex<Box<dyn Fn(ImageCacheResponseMessage) + Send + 'static>>>,
+}
+
+impl ImageCacheResponseCallback {
+    pub fn new(callback: impl Fn(ImageCacheResponseMessage) + Send + 'static) -> Self {
+        Self {
+            callback: Arc::new(Mutex::new(Box::new(callback))),
+        }
+    }
+
+    pub fn call(&self, message: ImageCacheResponseMessage) {
+        // Recover from a panicking callback instead of permanently dropping
+        // every later notification for this listener.
+        let callback = self
+            .callback
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        callback(message);
+    }
+}
 
 /// This is optionally passed to the image cache when requesting
 /// and image, and returned to the specified event loop when the
 /// image load completes. It is typically used to trigger a reflow
 /// and/or repaint.
-#[derive(MallocSizeOf)]
+#[derive(Clone, MallocSizeOf)]
 pub struct ImageLoadListener {
     pipeline_id: PipelineId,
     pub id: PendingImageId,
@@ -140,13 +164,14 @@ impl ImageLoadListener {
 
     pub fn respond(&self, response: ImageResponse) {
         debug!("Notifying listener");
-        (self.callback)(ImageCacheResponseMessage::NotifyPendingImageLoadStatus(
-            PendingImageResponse {
-                pipeline_id: self.pipeline_id,
-                response,
-                id: self.id,
-            },
-        ));
+        self.callback
+            .call(ImageCacheResponseMessage::NotifyPendingImageLoadStatus(
+                PendingImageResponse {
+                    pipeline_id: self.pipeline_id,
+                    response,
+                    id: self.id,
+                },
+            ));
     }
 }
 
