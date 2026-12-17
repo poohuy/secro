@@ -665,17 +665,31 @@ impl ResourceChannelManager {
                                 log::error!("memory reporter should only send CollectMemoryReport");
                             }
                         } else if id == public_worker_id || id == private_worker_id {
-                            let CoreResourceMsg::DedicatedWorkerNetworkMessage(
-                                worker_token,
-                                mut inner,
-                            ) = msg
-                            else {
-                                log::error!(
-                                    "Dedicated worker network channel received unexpected message"
-                                );
-                                continue;
-                            };
                             let is_private = id == private_worker_id;
+                            let (worker_token, mut inner) = match msg {
+                                CoreResourceMsg::DedicatedWorkerProcessClosed(worker_token) => {
+                                    let group = if is_private {
+                                        &private_http_state
+                                    } else {
+                                        &public_http_state
+                                    };
+                                    group
+                                        .preloaded_resources
+                                        .lock()
+                                        .unwrap()
+                                        .revoke_dedicated_worker_process(worker_token);
+                                    continue;
+                                },
+                                CoreResourceMsg::DedicatedWorkerNetworkMessage(worker_token, inner) => {
+                                    (worker_token, *inner)
+                                },
+                                _ => {
+                                    log::error!(
+                                        "Dedicated worker network channel received unexpected message"
+                                    );
+                                    continue;
+                                },
+                            };
                             let (group, controls, manager) = if is_private {
                                 (
                                     &private_http_state,
@@ -698,7 +712,7 @@ impl ResourceChannelManager {
                                 if let CoreResourceMsg::Fetch(
                                     request,
                                     FetchChannels::ResponseMsg(sender, None),
-                                ) = *inner
+                                ) = inner
                                 {
                                     spawn_task(async move {
                                         use net_traits::{
@@ -719,7 +733,7 @@ impl ResourceChannelManager {
                                 continue;
                             }
                             if !manager.process_msg(
-                                *inner,
+                                inner,
                                 group,
                                 controls,
                                 Arc::clone(&protocols),
@@ -1258,9 +1272,11 @@ impl CoreResourceManager {
                                 ))
                                 .is_err()
                             {
-                                break;
+                                return;
                             }
                         }
+                        let _ = sender
+                            .send(CoreResourceMsg::DedicatedWorkerProcessClosed(worker_token));
                     });
                 if spawned.is_err() {
                     http_state
@@ -1273,7 +1289,15 @@ impl CoreResourceManager {
                     let _ = ready.send(true);
                 }
             },
-            CoreResourceMsg::DedicatedWorkerNetworkMessage(..) => {
+            CoreResourceMsg::RevokeDedicatedWorkerProcess(worker_token) => {
+                http_state
+                    .preloaded_resources
+                    .lock()
+                    .unwrap()
+                    .revoke_dedicated_worker_process(worker_token);
+            },
+            CoreResourceMsg::DedicatedWorkerNetworkMessage(..)
+            | CoreResourceMsg::DedicatedWorkerProcessClosed(..) => {
                 log::error!("Dedicated worker network message received outside its worker channel");
             },
             CoreResourceMsg::ListCookies(sender) => {
@@ -1921,6 +1945,14 @@ mod profile_control_tests {
             Box::new(CoreResourceMsg::Cancel(vec![])),
         );
         assert!(!prepare_content_message(&mut internal));
+        let mut revoke = CoreResourceMsg::RevokeDedicatedWorkerProcess(
+            net_traits::request::NetworkWorkerToken::issue(),
+        );
+        assert!(!prepare_content_message(&mut revoke));
+        let mut closed = CoreResourceMsg::DedicatedWorkerProcessClosed(
+            net_traits::request::NetworkWorkerToken::issue(),
+        );
+        assert!(!prepare_content_message(&mut closed));
     }
 
     #[test]

@@ -2045,7 +2045,7 @@ fn dedicated_worker_process_channel_binds_token_and_rejects_foreign_tokens() {
         make_request(
             make_client(Some(worker_token), None),
             Destination::Worker,
-            other_url,
+            other_url.clone(),
         ),
     ));
     assert!(!fetch_result(
@@ -2083,9 +2083,90 @@ fn dedicated_worker_process_channel_binds_token_and_rejects_foreign_tokens() {
         make_request(
             make_client(Some(worker_token), None),
             Destination::Worker,
-            worker_url,
+            worker_url.clone(),
         ),
     ));
+
+    // The other worker's own token works only on its own channel, and explicit
+    // browser-side revocation invalidates it.
+    assert!(fetch_result(
+        &other_sender,
+        make_request(
+            make_client(Some(other_token), None),
+            Destination::Worker,
+            other_url.clone(),
+        ),
+    ));
+    assert!(fetch_result(
+        &other_sender,
+        make_request(
+            make_client(Some(other_token), None),
+            Destination::None,
+            base.join("/other-after.js").unwrap(),
+        ),
+    ));
+    net.browser
+        .core_thread
+        .send(CoreResourceMsg::RevokeDedicatedWorkerProcess(other_token))
+        .unwrap();
+    let _ = net.browser.cache_entries();
+    assert!(!fetch_result(
+        &other_sender,
+        make_request(
+            make_client(Some(other_token), None),
+            Destination::None,
+            base.join("/other-revoked.js").unwrap(),
+        ),
+    ));
+
+    // Closing the worker's dedicated network channel revokes its registration:
+    // the same worker token can be registered again only after the network
+    // process processes the port-thread closure notification.
+    let closed_token = NetworkWorkerToken::issue();
+    let (closed_sender, closed_receiver) =
+        generic_channel::channel::<CoreResourceMsg>().unwrap();
+    let (closed_ready_sender, closed_ready_receiver) = generic_channel::channel::<bool>().unwrap();
+    net.browser
+        .core_thread
+        .send(CoreResourceMsg::RegisterDedicatedWorkerProcess {
+            worker_token: closed_token,
+            creator: DedicatedWorkerCreator::Document(document_token),
+            script_url: worker_url.clone(),
+            receiver: closed_receiver,
+            ready: closed_ready_sender,
+        })
+        .unwrap();
+    assert_eq!(
+        closed_ready_receiver
+            .try_recv_timeout(Duration::from_secs(5))
+            .ok(),
+        Some(true)
+    );
+    drop(closed_sender);
+    let mut re_registered_sender = None;
+    for _ in 0..200 {
+        let (sender, receiver) = generic_channel::channel::<CoreResourceMsg>().unwrap();
+        let (ready_sender, ready_receiver) = generic_channel::channel::<bool>().unwrap();
+        net.browser
+            .core_thread
+            .send(CoreResourceMsg::RegisterDedicatedWorkerProcess {
+                worker_token: closed_token,
+                creator: DedicatedWorkerCreator::Document(document_token),
+                script_url: worker_url.clone(),
+                receiver,
+                ready: ready_sender,
+            })
+            .unwrap();
+        if ready_receiver.try_recv_timeout(Duration::from_secs(1)).ok() == Some(true) {
+            re_registered_sender = Some(sender);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        re_registered_sender.is_some(),
+        "closed dedicated worker channel must revoke its registration"
+    );
 
     // Revoking the creator document invalidates the worker process token.
     net.browser

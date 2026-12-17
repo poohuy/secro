@@ -1649,6 +1649,14 @@ pub enum CoreResourceMsg {
     /// the network process itself from a registered worker channel and is
     /// rejected on every other port.
     DedicatedWorkerNetworkMessage(request::NetworkWorkerToken, Box<CoreResourceMsg>),
+    /// Browser-only revocation of a process-isolated dedicated worker
+    /// registration, clearing its process-bound token and policy contexts.
+    RevokeDedicatedWorkerProcess(request::NetworkWorkerToken),
+    /// Network-process internal notification that the dedicated network channel
+    /// of a process-isolated dedicated worker closed. It is produced only by
+    /// the network process's worker port thread and is rejected on every other
+    /// port.
+    DedicatedWorkerProcessClosed(request::NetworkWorkerToken),
     ListCookies(GenericSender<Result<Vec<SiteDescriptor>, SiteDataError>>),
     /// Gets a list of origin descriptors derived from entries in the cache
     GetCacheEntries(GenericSender<Vec<CacheEntryDescriptor>>),

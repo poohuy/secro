@@ -1602,9 +1602,6 @@ impl DocumentPreloads {
                 (owner.clone(), None, None)
             },
         };
-        if script_url.is_local_scheme() && !matches!(creator, DedicatedWorkerCreator::Document(_)) {
-            return false;
-        }
         if !script_url.is_local_scheme() && script_url.origin() != client.origin {
             return false;
         }
@@ -1662,6 +1659,12 @@ impl DocumentPreloads {
                     let requested_url = request.url.url();
                     if request.destination != Destination::Worker
                         || !urls_match_ignoring_fragment(&requested_url, &expected.script_url)
+                        || expected
+                            .webview
+                            .is_some_and(|webview| request.target_webview_id != Some(webview))
+                        || expected
+                            .pipeline
+                            .is_some_and(|pipeline| request.pipeline_id != Some(pipeline))
                     {
                         return false;
                     }
@@ -1669,14 +1672,11 @@ impl DocumentPreloads {
                     .dedicated_workers
                     .get(&channel_token)
                     .is_some_and(|worker| worker.process_bound)
+                    || request.destination == Destination::Worker
                 {
                     return false;
                 }
-                matches!(
-                    channels,
-                    net_traits::FetchChannels::ResponseMsg(_, None)
-                        | net_traits::FetchChannels::Prefetch
-                )
+                matches!(channels, net_traits::FetchChannels::ResponseMsg(_, None))
             },
             net_traits::CoreResourceMsg::Cancel(_)
             | net_traits::CoreResourceMsg::SetResponseBackpressure(..) => true,
@@ -3463,7 +3463,7 @@ mod keepalive_tests {
 #[cfg(test)]
 mod dedicated_worker_process_tests {
     use net_traits::request::{InsecureRequestsPolicy, Referrer, RequestBuilder};
-    use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
+    use servo_base::id::{PipelineNamespaceId, TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
     use servo_url::ServoUrl;
 
     use super::*;
@@ -3587,6 +3587,30 @@ mod dedicated_worker_process_tests {
             )
         };
 
+        let mut wrong_page = make_request(
+            worker_client.clone(),
+            Destination::Worker,
+            worker_url.clone(),
+        );
+        wrong_page.pipeline_id = Some(PipelineId {
+            namespace_id: PipelineNamespaceId(123),
+            ..TEST_PIPELINE_ID
+        });
+        assert!(!store.authorize_network_request(&mut wrong_page));
+        let prefetch_builder = RequestBuilder::new(
+            Some(TEST_WEBVIEW_ID),
+            UrlWithBlobClaim::from_url_without_having_claimed_blob(worker_url.clone()),
+            Referrer::ReferrerUrl(document.clone()),
+        )
+        .origin(origin.clone())
+        .client(worker_client.clone())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .mode(RequestMode::SameOrigin)
+        .destination(Destination::Worker);
+        let mut prefetch =
+            CoreResourceMsg::Fetch(Box::new(prefetch_builder), FetchChannels::Prefetch);
+        assert!(!store.authorize_worker_process_message(worker_token, &mut prefetch));
+
         let mut wrong_url = make_request(
             worker_client.clone(),
             Destination::Worker,
@@ -3658,6 +3682,10 @@ mod dedicated_worker_process_tests {
             None,
         );
         assert!(!store.authorize_worker_process_message(worker_token, &mut register));
+        let mut explicit_revoke = CoreResourceMsg::RevokeDedicatedWorkerProcess(worker_token);
+        assert!(!store.authorize_worker_process_message(worker_token, &mut explicit_revoke));
+        let mut closed = CoreResourceMsg::DedicatedWorkerProcessClosed(worker_token);
+        assert!(!store.authorize_worker_process_message(worker_token, &mut closed));
 
         let mut both_client = worker_client.clone();
         both_client.network_document_token = Some(document_token);
@@ -3689,6 +3717,18 @@ mod dedicated_worker_process_tests {
             HeaderValue::from_static("connect-src *"),
         );
         store.record_worker_script_response(&script_request, &permissive);
+        let mut recorded_worker = make_message(
+            worker_client.clone(),
+            Destination::Worker,
+            worker_url.clone(),
+        );
+        assert!(!store.authorize_worker_process_message(worker_token, &mut recorded_worker));
+        let mut recorded_script = make_message(
+            worker_client.clone(),
+            Destination::Script,
+            ServoUrl::parse("https://docs.example/imported.js").unwrap(),
+        );
+        assert!(store.authorize_worker_process_message(worker_token, &mut recorded_script));
 
         let mut probe = make_request(
             worker_client.clone(),
@@ -3705,7 +3745,16 @@ mod dedicated_worker_process_tests {
         assert!(csp.contains("connect-src 'none'"), "{csp}");
         assert!(!csp.contains("connect-src *"), "{csp}");
         assert!(!trusted.permissions_policy.allows("geolocation", &origin));
-        assert_eq!(probe.referrer, Referrer::ReferrerUrl(worker_url));
+        assert_eq!(probe.referrer, Referrer::ReferrerUrl(worker_url.clone()));
+
+        let explicit_token = NetworkWorkerToken::issue();
+        assert!(store.register_dedicated_worker_process(
+            explicit_token,
+            DedicatedWorkerCreator::Document(document_token),
+            &worker_url,
+        ));
+        store.revoke_dedicated_worker_process(explicit_token);
+        assert!(!store.is_dedicated_worker_process_token(explicit_token));
 
         store.revoke(document_token);
         assert!(!store.is_dedicated_worker_process_token(worker_token));
@@ -3822,6 +3871,15 @@ mod dedicated_worker_process_tests {
             HeaderValue::from_static("connect-src 'self'"),
         );
         store.record_worker_script_response(&parent_script, &parent_response);
+        let local_token = NetworkWorkerToken::issue();
+        assert!(store.register_dedicated_worker_process(
+            local_token,
+            DedicatedWorkerCreator::Manager {
+                manager: manager_token,
+                context: parent_context,
+            },
+            &ServoUrl::parse("data:text/javascript,postMessage(1)").unwrap(),
+        ));
 
         let child_url = ServoUrl::parse("https://docs.example/child.js").unwrap();
         let child_token = NetworkWorkerToken::issue();

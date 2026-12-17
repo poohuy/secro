@@ -36,7 +36,9 @@ mod sharedworker;
 pub use crate::constellation::{Constellation, InitialConstellationState};
 #[cfg(feature = "multiprocess")]
 pub use crate::dedicatedworker::{
-    DedicatedWorkerBootstrapStatus, DedicatedWorkerUnprivilegedContent,
+    DedicatedWorkerBootstrapContext, DedicatedWorkerBootstrapStatus, DedicatedWorkerProcess,
+    DedicatedWorkerProcessControlMsg, DedicatedWorkerSpawnError,
+    DedicatedWorkerUnprivilegedContent,
 };
 pub use crate::embedder::ConstellationToEmbedderMsg;
 pub use crate::event_loop::EventLoop;
