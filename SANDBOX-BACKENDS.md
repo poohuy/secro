@@ -14,7 +14,7 @@ and fail closed.
 | Platform | Mechanism | Status |
 | --- | --- | --- |
 | macOS | Seatbelt | **Supported** (`components/sandbox/macos.rs`) |
-| Linux 6.7+ | Landlock ABI v4+ and seccomp | **Supported** (`components/sandbox/linux.rs`, `linux/seccomp.rs`); legacy ABI v1–v3 rejected; seccomp denies truncation/fallocate and VFS metadata mutation on every supported ABI |
+| Linux 6.7+ | Landlock ABI v4+ and seccomp | **Supported** (`components/sandbox/linux.rs`, `linux/seccomp.rs`); legacy ABI v1–v3 rejected; seccomp denies truncation/fallocate and VFS metadata mutation on every supported ABI, restricts AF_UNIX sockets to STREAM/SEQPACKET (DGRAM/RAW denied), and fails closed on 32-bit x86 |
 | GrapheneOS (Android 16+) | Landlock ABI v4+ and seccomp | **Supported only with a Landlock ABI v4+ kernel and permitted Landlock syscalls**; checked-in 6.12/6.18 kernel defconfigs enable Landlock and Android 17 API 37 emulator runtime verified; device validation pending; kernels without Landlock ABI v4 fail closed |
 | Android (other / legacy / without Landlock) | No supported backend | **Unsupported, fail closed**; Android <16, GrapheneOS 6.1/6.6 kernels, and kernels with Landlock ABI <4 fail closed; only GrapheneOS is the supported Android target |
 | Windows | AppContainer (not implemented) | **Unsupported, fail closed** placeholder (`components/sandbox/windows.rs`); blockers below retained for reference |
@@ -32,12 +32,13 @@ full content-process policy described by `SandboxProfile`:
   normally have none: network requests go through the trusted network process);
   enabling it permits only `AF_INET`/`AF_INET6` in addition to the always-allowed
   `AF_UNIX`, while `AF_PACKET`/`AF_NETLINK`/`AF_VSOCK`/`AF_ALG` stay denied;
-  on x86 and powerpc64 `socketcall(2)` is restricted to `socketpair(2)`
-  because the socket family is hidden behind a userspace pointer; on 32-bit
-  x86 `allow_network(true)` additionally fails closed conservatively at filter
-  construction because i386 libc may route `socket(2)` through `socketcall(2)`,
-  while on powerpc64 the direct socket syscalls are filtered by family and
-  network profiles remain supported;
+  AF_UNIX sockets are restricted to `SOCK_STREAM` and `SOCK_SEQPACKET` at
+  both `socket(2)` and `socketpair(2)`, so no new unconnected or connected
+  `SOCK_DGRAM`/`SOCK_RAW` socket can be created for `sendmsg(2)` with an
+  explicit destination; on powerpc64 `socketcall(2)` is denied entirely, and
+  32-bit x86 fails closed as unsupported because its libc may route socket calls
+  through `socketcall(2)`, whose socket type is hidden behind a userspace
+  pointer;
 - no process creation or exec, no ptrace/debugging, no signals to other
   processes;
 - no access to user files, the profile, cookies/cache/storage, or other
@@ -221,13 +222,23 @@ namespace-based fallback are unsupported and fail closed.
   `prctl(PR_SET_DUMPABLE)` and `prctl(PR_SET_PTRACER)` so the non-dumpable state
   cannot be reverted after activation. The `socket(2)` family allowlist is always
   applied (`AF_UNIX`, plus `AF_INET`/`AF_INET6` only when `allows_network()` is
-  set); on x86 and powerpc64 `socketcall(2)` is always restricted to
-  `socketpair(2)`; 32-bit x86 network profiles fail closed at filter
-  construction.
+  set); `socket(2)` and `socketpair(2)` additionally restrict AF_UNIX sockets to
+  `SOCK_STREAM`/`SOCK_SEQPACKET`, denying `SOCK_DGRAM`/`SOCK_RAW` so unconnected
+  or connected datagram sockets cannot be used with `sendmsg(2)` to target
+  user services; on powerpc64 `socketcall(2)` is denied entirely; 32-bit x86
+  fails closed as unsupported because `socketcall(2)` hides socket type behind
+  a userspace pointer. In addition, without network access seccomp denies
+  `connect`, `sendmmsg` and `sendto` with an explicit destination as defense in
+  depth.
 - Runtime sandbox policy tests are executed in a Linux 6.8 container (ABI v4):
   allowed reads, denied secret reads/writes, denied `O_TRUNC`, denied
   `ftruncate` on a pre-opened descriptor, denied metadata changes, random
-  device, threads, network, fork/process creation and signals.
+  device, threads, network, fork/process creation and signals; the runtime
+  probe also verifies that AF_UNIX `SOCK_DGRAM` creation and `socketpair` are
+  denied, while `SOCK_STREAM`/`SOCK_SEQPACKET` pairs and connected
+  `sendto`/`sendmsg` IPC continue to work. Landlock ABI v6/v9 abstract/pathname
+  scoping remains defense in depth and was unit/cross-compile tested but not
+  runtime-verified on an ABI v6/v9 kernel.
   Cross-compilation checks pass for `x86_64-unknown-linux-gnu`,
   `aarch64-unknown-linux-gnu` and `aarch64-linux-android`.
 
@@ -276,8 +287,9 @@ seccomp + application-sandbox fallback.
   app-writable directory; emulator runs used the adb root/shell context, so
   final on-device validation on a GrapheneOS 6.12/6.18 device in an app
   process is still required. The same Linux residual limits apply: inherited
-  writable file descriptors require the embedder not to pass them, and AF_UNIX
-  abstract sockets remain reachable.
+  writable file descriptors require the embedder not to pass them; AF_UNIX
+  socket egress is blocked by the seccomp socket-type restriction on ABI v4+
+  (Landlock ABI v6/v9 abstract/pathname scoping remains defense in depth).
 
 A security review against the security-blue checklist is still recommended
 before a release; the new seccomp denials were verified by tests and container

@@ -181,16 +181,14 @@ mod policy {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             // Seccomp blocks creation of non-UNIX sockets, while ipc-channel's
-            // AF_UNIX socketpairs must remain usable.
+            // AF_UNIX SEQPACKET socketpairs must remain usable.
             let error = std::net::UdpSocket::bind("127.0.0.1:0")
                 .expect_err("AF_INET socket creation must be denied");
             assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
             assert!(std::os::unix::net::UnixStream::pair().is_ok());
 
-            // Outbound AF_UNIX connections and datagrams with an explicit
-            // destination must be denied so a compromised content process
-            // cannot reach user services (D-Bus, Wayland, X11, systemd).
-            use std::os::fd::AsRawFd;
+            // Outbound AF_UNIX connect must be denied so a compromised content
+            // process cannot reach user services (D-Bus, Wayland, X11, systemd).
             let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
             address.sun_family = libc::AF_UNIX as libc::sa_family_t;
             let name = b"\0secro-sandbox-probe";
@@ -217,35 +215,64 @@ mod policy {
             );
             unsafe { libc::close(stream_fd) };
 
-            let datagram_fd =
-                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-            assert!(
-                datagram_fd >= 0,
-                "AF_UNIX datagram socket creation must work"
-            );
-            let message = b"probe";
-            let send_result = unsafe {
-                libc::sendto(
-                    datagram_fd,
-                    message.as_ptr() as *const libc::c_void,
-                    message.len(),
-                    0,
-                    &address as *const _ as *const libc::sockaddr,
-                    length,
-                )
+            // Both socket(2) and socketpair(2) must refuse AF_UNIX datagram
+            // sockets: a connected or unconnected SOCK_DGRAM socket can use
+            // sendmsg(2) with an explicit destination, which seccomp cannot
+            // inspect.
+            let datagram_fd = unsafe {
+                libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0)
             };
-            assert_eq!(send_result, -1, "AF_UNIX sendto must be denied");
+            assert_eq!(datagram_fd, -1, "AF_UNIX datagram socket creation must be denied");
             assert_eq!(
                 std::io::Error::last_os_error().raw_os_error(),
                 Some(libc::EPERM)
             );
-            unsafe { libc::close(datagram_fd) };
+            let datagram_pair_error = std::os::unix::net::UnixDatagram::pair()
+                .expect_err("AF_UNIX datagram socketpair must be denied");
+            assert_eq!(datagram_pair_error.raw_os_error(), Some(libc::EPERM));
+            let mut datagram_pair = [-1; 2];
+            let datagram_pair_result = unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                    0,
+                    datagram_pair.as_mut_ptr(),
+                )
+            };
+            if datagram_pair_result == 0 {
+                unsafe {
+                    libc::close(datagram_pair[0]);
+                    libc::close(datagram_pair[1]);
+                }
+            }
+            assert_eq!(
+                datagram_pair_result, -1,
+                "raw AF_UNIX datagram socketpair must be denied"
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM)
+            );
 
-            let datagram_pair =
-                std::os::unix::net::UnixDatagram::pair().expect("create unix datagram pair");
+            // ipc-channel uses AF_UNIX SOCK_SEQPACKET socketpairs; connected
+            // sendto(2)/sendmsg(2) with a NULL destination must remain usable.
+            let mut seqpacket_pair = [-1; 2];
+            let seqpacket_result = unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                    0,
+                    seqpacket_pair.as_mut_ptr(),
+                )
+            };
+            assert_eq!(
+                seqpacket_result, 0,
+                "AF_UNIX seqpacket socketpair must work"
+            );
+            let message = b"probe";
             let connected_send = unsafe {
                 libc::sendto(
-                    datagram_pair.0.as_raw_fd(),
+                    seqpacket_pair[0],
                     message.as_ptr() as *const libc::c_void,
                     message.len(),
                     0,
@@ -258,6 +285,23 @@ mod policy {
                 message.len() as isize,
                 "connected AF_UNIX sendto must remain usable"
             );
+            let mut iov = libc::iovec {
+                iov_base: message.as_ptr() as *mut libc::c_void,
+                iov_len: message.len(),
+            };
+            let mut msghdr: libc::msghdr = unsafe { std::mem::zeroed() };
+            msghdr.msg_iov = &mut iov;
+            msghdr.msg_iovlen = 1;
+            let connected_sendmsg = unsafe { libc::sendmsg(seqpacket_pair[0], &msghdr, 0) };
+            assert_eq!(
+                connected_sendmsg,
+                message.len() as isize,
+                "connected AF_UNIX sendmsg must remain usable"
+            );
+            unsafe {
+                libc::close(seqpacket_pair[0]);
+                libc::close(seqpacket_pair[1]);
+            }
 
             // Process creation/exec must be denied.
             let true_binary = if cfg!(target_os = "android") {

@@ -18,10 +18,15 @@
 //! * a seccomp-bpf filter that denies process creation, ptrace, mount and
 //!   other dangerous syscalls, and allows only socket families in the policy
 //!   (`AF_UNIX`, plus `AF_INET`/`AF_INET6` when network access is enabled).
-//!   Without network access, outbound AF_UNIX `connect`, `sendmmsg`, and
-//!   `sendto` with an explicit destination address are denied so the content
-//!   process cannot reach user services (D-Bus, Wayland, X11, systemd); on
-//!   32-bit x86 and powerpc64 `socketcall(2)` is restricted to `socketpair(2)`.
+//!   AF_UNIX sockets are restricted to `SOCK_STREAM` and `SOCK_SEQPACKET` at
+//!   both `socket(2)` and `socketpair(2)`, so no new unconnected or connected
+//!   datagram socket can be created for `sendmsg(2)` with an explicit
+//!   destination. Without network access, outbound AF_UNIX `connect`,
+//!   `sendmmsg`, and `sendto` with an explicit destination address are denied
+//!   as defense in depth so the content process cannot reach user services
+//!   (D-Bus, Wayland, X11, systemd). On powerpc64 `socketcall(2)` is denied
+//!   entirely; 32-bit x86 is unsupported and fails closed because its libc may
+//!   route `socketpair(2)` through `socketcall(2)`.
 //!
 //! On Android the allowlist includes the platform fonts, APEX/system
 //! libraries, linker configuration and timezone data required by an app
