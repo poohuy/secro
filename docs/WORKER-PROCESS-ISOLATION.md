@@ -1,10 +1,12 @@
 # Worker process isolation design
 
-Status: proposed; not yet implemented. This document tracks the architectural
-work required to close the remaining A2 (compromised content process) residuals
-in T-04 and T-35. The per-worker token, managed-context, and browser-attested
-response-policy work (T-35 and RT-06) is implemented and remains necessary for
-this design; it is not a substitute for process isolation.
+Status: Stage 1 (worker process bootstrap and network capability split) is
+implemented in `faeff55223`; Stages 2-3 are pending. Production dedicated
+workers still run in the creator content process, so the A2 (compromised
+content process) residuals in T-04 and T-35 remain open until Stage 3 lands.
+The per-worker token, managed-context, and browser-attested response-policy
+work (T-35 and RT-06) is implemented and remains necessary for this design; it
+is not a substitute for process isolation.
 
 ## Why same-process tokens cannot close the A2 residual
 
@@ -90,22 +92,51 @@ separate trust domain with a distinct token set.
   expectations.
 - Inherited fd hygiene and Linux sandbox runtime verification.
 
-### Stage 1 — worker process bootstrap and network capability split
+### Stage 1 — implemented in `faeff55223` (worker process bootstrap and network capability split)
 
-- Add `DedicatedWorker` to `UnprivilegedContent` and a worker startup message
-  that contains only serializable context: URL, origin, partition key,
-  initial policy container, worker options, and a worker network token issued
-  by the browser/network registration.
-- Implement the worker process event loop/runtime bootstrap and script fetch
-  using only the worker token; verify the parent document/manager token is
-  absent from the worker process (`RequestClient` cannot carry a document
-  token or parent context token).
-- Add network-process checks binding the worker token to the worker process
-  channel and rejecting requests that omit the token or present another
-  process's token.
-- Acceptance: unit tests for token isolation; a worker process cannot fetch
-  under a document or parent manager token even when a test deliberately tries
-  to construct such a request.
+- `UnprivilegedContent::DedicatedWorker` and the serializable
+  `DedicatedWorkerUnprivilegedContent` startup context carry only the worker
+  URL, origin, partition key, initial policy container, worker options, and
+  the browser-issued `NetworkWorkerToken`; creator document and manager/context
+  tokens are never placed in the worker process.
+- `DedicatedWorkerUnprivilegedContent::start()` fetches the worker script
+  through the worker's dedicated network channel with a `RequestClient` that
+  carries only `network_worker_token` (document, manager, context, and creator
+  tokens are `None`).
+- The browser-only `CoreResourceMsg::RegisterDedicatedWorkerProcess` command
+  binds the worker token to a `DedicatedWorkerCreator` (document token, or
+  manager token + context token), the expected script URL, and the creator's
+  page webview/pipeline; it is rejected on the shared content port. The
+  network process spawns a per-registration port thread that feeds a
+  profile-scoped demultiplexer, tagging each message with the channel's worker
+  token as `DedicatedWorkerNetworkMessage`.
+- Worker-channel messages are authorized against the channel token:
+  `Fetch` must carry exactly that worker token with no document, manager,
+  context, or creator token, match the expected initial `Destination::Worker`
+  script URL (or a recorded process-bound worker context), and use
+  `ResponseMsg` without an observer or `Prefetch`; only `Cancel` and
+  `SetResponseBackpressure` are otherwise allowed. Missing, document-token,
+  manager-context, and foreign worker tokens are rejected, as are
+  registration/privileged messages. The ordinary content port rejects any
+  `Fetch` carrying a registered process-bound worker token, with or without a
+  document token.
+- The initial worker script response is recorded once with the creator policy
+  ceiling (creator document policy, or the managed parent's recorded response
+  policy) and final-URL origin validation; subsequent worker fetches use the
+  recorded process-bound policy. Revoking the creator document or rebinding
+  the parent manager worker clears linked process-bound worker tokens and
+  contexts.
+- Acceptance tests: token-isolation and managed-parent-ceiling unit tests in
+  `components/net/fetch/fetch_params.rs` (`dedicated_worker_process_tests`),
+  registration/internal-message/content-port rejection in
+  `components/net/resource_thread.rs`, end-to-end channel binding and
+  foreign-token rejection in `components/net/tests/resource_thread.rs`, and
+  the bootstrap fetch with only the worker token in
+  `components/constellation/dedicatedworker.rs`.
+- Stage 1 is a bootstrap slice: `start()` performs the initial script fetch
+  once and reports `DedicatedWorkerBootstrapStatus`; there is no persistent
+  worker event loop, SpiderMonkey runtime, or parent-child IPC yet, and
+  production worker dispatch still uses the in-process path until Stage 2.
 
 ### Stage 2 — worker messaging and transferables
 
@@ -130,13 +161,13 @@ separate trust domain with a distinct token set.
   process. Update `THREAT-MODEL.json` and this document with the verifying
   commit and tests.
 
-## Why this is not implemented in the current change
+## Why the residual is still open
 
-The change would replace the worker threading model, SpiderMonkey runtime
-parenting, DOM worker proxy messaging, transferable/MessagePort IPC, worker
-lifecycle ownership, and process management in one coordinated change. A
+Stage 1 landed the worker process bootstrap and network capability split in
+`faeff55223`, but production dedicated workers still run in the creator
+content process until Stage 2 adds the serialized worker runtime/messaging
+bridge and Stage 3 switches the default and removes the in-process path. A
 partial implementation that keeps the in-process worker path active would not
-close the A2 residual and would add a second, less-tested execution path.
-Stages 1–3 should therefore land as an isolated architecture project with the
-full worker integration suite; the residual remains documented in
-`THREAT-MODEL.json` until Stage 3 passes.
+close the A2 residual and would add a second, less-tested execution path. The
+residual therefore remains documented in `THREAT-MODEL.json` (T-04, T-35)
+until Stage 3 passes the full worker integration suite.
