@@ -350,6 +350,7 @@ impl WindowProxy {
         sandboxing_flag_set: SandboxingFlagSet,
     ) -> Option<DomRoot<WindowProxy>> {
         let window = document.window();
+        let source_policy = document.policy_container().clone();
         let (response_sender, response_receiver) = generic_channel::channel().unwrap();
 
         let blank_url = ServoUrl::parse("about:blank").ok().unwrap();
@@ -369,6 +370,10 @@ impl WindowProxy {
             sandboxing_flag_set,
         );
         load_data.is_initial_about_blank = true;
+        // An auxiliary browsing context inherits its creator's policy container.
+        // This is deliberately fail-closed for popup navigation as well as for
+        // the initial about:blank document.
+        load_data.policy_container = Some(source_policy.clone());
         let load_info = AuxiliaryWebViewCreationRequest {
             load_data,
             has_opener: !noopener,
@@ -414,6 +419,10 @@ impl WindowProxy {
         } else {
             create_a_new_auxiliary_browsing_context_and_document(cx, document, details)
         };
+        // `create_a_new_top_level_browsing_context_and_document` has no creator
+        // when `noopener` is set, but a popup still must not widen the policy of
+        // the document that opened it.
+        document.set_policy_container(source_policy);
 
         // Step 4. Let documentState be a new document state, with...
         // Step 5. Let traversable be a new traversable navigable.
@@ -629,6 +638,7 @@ impl WindowProxy {
                 // FIXME: exceptionsEnabled not used.
                 let mut load_data =
                     target_window.load_data_for_document(url_record, source_document.pipeline_id());
+                load_data.policy_container = Some(source_document.policy_container().clone());
                 load_data.referrer = referrer;
                 load_data.referrer_policy = referrer_policy;
                 load_data.has_trustworthy_ancestor_origin = has_trustworthy_ancestor_origin;
@@ -667,10 +677,10 @@ impl WindowProxy {
         }
         // Step 18. If noopener is true and target is not an ASCII case-insensitive match
         // for "_self", "_parent", or "_top", then return null.
-        if noopener &&
-            !(non_empty_target.eq_ignore_ascii_case("_self") ||
-                non_empty_target.eq_ignore_ascii_case("_parent") ||
-                non_empty_target.eq_ignore_ascii_case("_top"))
+        if noopener
+            && !(non_empty_target.eq_ignore_ascii_case("_self")
+                || non_empty_target.eq_ignore_ascii_case("_parent")
+                || non_empty_target.eq_ignore_ascii_case("_top"))
         {
             return Ok(None);
         }
@@ -756,6 +766,14 @@ impl WindowProxy {
             .get()
             .and_then(ScriptThread::find_document)
             .unwrap();
+
+        // Nested browsing contexts must have transient activation to open
+        // auxiliary windows. This prevents a restricted iframe from creating
+        // top-level windows without a user gesture while keeping embedder and
+        // top-level window.open behavior unchanged.
+        if self.parent().is_some() && !current_document.window().has_transient_activation() {
+            return (None, WindowOpenType::ExistingOrNone);
+        }
 
         // Substep 1. Consume user activation of currentNavigable's active window.
         current_document.window().consume_user_activation();
@@ -1101,9 +1119,9 @@ impl WindowProxy {
 
     pub(crate) fn set_currently_active(&self, cx: &mut JSContext, window: &Window) {
         let new_origin = window.origin().immutable().clone();
-        if let Some(pipeline_id) = self.currently_active() &&
-            pipeline_id == window.pipeline_id() &&
-            self.global().is::<Window>()
+        if let Some(pipeline_id) = self.currently_active()
+            && pipeline_id == window.pipeline_id()
+            && self.global().is::<Window>()
         {
             *self.active_origin.borrow_mut() = Some(new_origin);
             return debug!(
@@ -1252,8 +1270,8 @@ fn tokenize_open_features(features: DOMString) -> IndexMap<String, String> {
         });
         // Step 3.6. While position is not past the end of features
         // and the code point at position in features is not U+003D (=):
-        while let Some(cur_char) = cur &&
-            cur_char != '='
+        while let Some(cur_char) = cur
+            && cur_char != '='
         {
             // Step 3.6.1. If the code point at position in features is U+002C (,),
             // or if it is not a feature separator, then break.
@@ -1267,8 +1285,8 @@ fn tokenize_open_features(features: DOMString) -> IndexMap<String, String> {
         if cur.is_some() && is_feature_sep(cur.unwrap()) {
             // Step 3.7.1. While position is not past the end of features and
             // the code point at position in features is a feature separator:
-            while let Some(cur_char) = cur &&
-                is_feature_sep(cur_char)
+            while let Some(cur_char) = cur
+                && is_feature_sep(cur_char)
             {
                 // Step 3.7.1.1. If the code point at position in features is U+002C (,), then break.
                 if cur_char == ',' {
@@ -1528,8 +1546,8 @@ unsafe fn has_or_has_own(
     let window = WindowOrDissimilarOriginWindow::new(cx, target.handle());
 
     let (success, found) = if is_platform_object_same_origin(cx, proxy) {
-        if let Some(array_index) = get_array_index_from_id(id) &&
-            window
+        if let Some(array_index) = get_array_index_from_id(id)
+            && window
                 .window_proxy_for_child_navigable_at_index(array_index)
                 .is_some()
         {
@@ -1600,8 +1618,8 @@ unsafe extern "C" fn get(
 
     // Step 3. If IsPlatformObjectSameOrigin(W) is true, then return ? OrdinaryGet(this, P, Receiver).
     if is_platform_object_same_origin(cx, proxy) {
-        if let Some(index) = get_array_index_from_id(id) &&
-            let Some(window_proxy) = window.window_proxy_for_child_navigable_at_index(index)
+        if let Some(index) = get_array_index_from_id(id)
+            && let Some(window_proxy) = window.window_proxy_for_child_navigable_at_index(index)
         {
             window_proxy.to_jsval(cx, return_value);
             return true;

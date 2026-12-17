@@ -478,16 +478,15 @@ fn prepare_content_message(message: &mut CoreResourceMsg) -> bool {
         request.file_navigation = None;
         request.blob_navigation = None;
         request.navigation_controller = None;
-        // These fields only describe a document navigation, including a replacement crash page.
-        if request.mode != RequestMode::Navigate
-            || !is_navigation_destination(request.destination)
-            || !matches!(channels, FetchChannels::ResponseMsg(_, None))
-        {
-            request.crash = None;
-            request.user_activation = false;
-            request.reload_navigation = false;
-            request.history_navigation = false;
+        // Content fetches never carry document navigation state or navigation
+        // destinations; navigations are issued only by the browser port.
+        if request.mode == RequestMode::Navigate || is_navigation_destination(request.destination) {
+            return false;
         }
+        request.crash = None;
+        request.user_activation = false;
+        request.reload_navigation = false;
+        request.history_navigation = false;
         if !request.url.has_consistent_claim() {
             return false;
         }
@@ -515,12 +514,6 @@ fn prepare_content_message(message: &mut CoreResourceMsg) -> bool {
             || (request.cache_mode == CacheMode::OnlyIfCached
                 && request.mode != RequestMode::SameOrigin)
             || keepalive_without_fetch_group
-            // Document navigations are started by the browser, not by content.
-            // Content may only keep the inert about:blank replacement used for
-            // crash pages; custom schemes must never reach the unfiltered
-            // Navigate path in `main_fetch`.
-            || (request.mode == RequestMode::Navigate
-                && !matches!(request.url.scheme(), "about"))
         {
             return false;
         }
@@ -1457,61 +1450,50 @@ mod profile_control_tests {
     use super::*;
 
     #[test]
-    fn only_a_document_load_carries_navigation_diagnostics() {
+    fn content_fetch_rejects_navigation_destinations_and_modes() {
         use net_traits::request::{Destination, Referrer, RequestMode};
         use servo_base::generic_channel::GenericCallback;
 
-        let mut request = RequestBuilder::new(
-            None,
-            net_traits::blob_url_store::UrlWithBlobClaim::for_url(
-                servo_url::ServoUrl::parse("about:blank").unwrap(),
+        let base = || {
+            RequestBuilder::new(
+                None,
+                net_traits::blob_url_store::UrlWithBlobClaim::for_url(
+                    servo_url::ServoUrl::parse("https://example.test/").unwrap(),
+                )
+                .unwrap(),
+                Referrer::NoReferrer,
             )
-            .unwrap(),
-            Referrer::NoReferrer,
-        )
-        .mode(RequestMode::Navigate);
-        request.crash = Some("navigation diagnostic".into());
-        request.user_activation = true;
-        request.reload_navigation = true;
+        };
         let (reply, _responses) = GenericCallback::new_blocking().unwrap();
-        let (asset_reply, _asset_responses) = GenericCallback::new_blocking().unwrap();
-        let event_sender = ProfileGenericCallback::new(|_| {}).unwrap();
-        let (_actions, action_receiver) = generic_channel::lazy_callback();
-        for (channels, destination, navigation) in [
-            (
-                FetchChannels::ResponseMsg(reply, None),
-                Destination::Document,
-                true,
-            ),
-            (
-                FetchChannels::ResponseMsg(asset_reply, None),
-                Destination::Image,
-                false,
-            ),
-            (FetchChannels::Prefetch, Destination::Document, false),
-            (
-                FetchChannels::WebSocket {
-                    event_sender,
-                    action_receiver,
-                },
-                Destination::Document,
-                false,
-            ),
+        for (mode, destination, accepted) in [
+            (RequestMode::Navigate, Destination::Document, false),
+            (RequestMode::Navigate, Destination::IFrame, false),
+            (RequestMode::CorsMode, Destination::Document, false),
+            (RequestMode::NoCors, Destination::IFrame, false),
+            (RequestMode::SameOrigin, Destination::Embed, false),
+            (RequestMode::CorsMode, Destination::Object, false),
+            (RequestMode::CorsMode, Destination::Image, true),
+            (RequestMode::CorsMode, Destination::None, true),
         ] {
+            let mut request = base().mode(mode).destination(destination);
+            request.crash = Some("navigation diagnostic".into());
+            request.user_activation = true;
+            request.reload_navigation = true;
+            request.history_navigation = true;
             let mut message = CoreResourceMsg::Fetch(
-                Box::new(request.clone().destination(destination)),
-                channels,
+                Box::new(request),
+                FetchChannels::ResponseMsg(reply.clone(), None),
             );
-            assert!(prepare_content_message(&mut message));
-            let CoreResourceMsg::Fetch(prepared, _) = message else {
-                unreachable!()
-            };
-            assert_eq!(
-                prepared.crash.as_deref(),
-                navigation.then_some("navigation diagnostic")
-            );
-            assert_eq!(prepared.user_activation, navigation);
-            assert_eq!(prepared.reload_navigation, navigation);
+            assert_eq!(prepare_content_message(&mut message), accepted);
+            if accepted {
+                let CoreResourceMsg::Fetch(prepared, _) = message else {
+                    unreachable!()
+                };
+                assert!(prepared.crash.is_none());
+                assert!(!prepared.user_activation);
+                assert!(!prepared.reload_navigation);
+                assert!(!prepared.history_navigation);
+            }
         }
     }
 

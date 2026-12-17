@@ -50,7 +50,7 @@ pub enum LocalNavigationSource {
 }
 
 /// Browser-confirmed owner of a document's network resources within this profile.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NetworkDocumentContext {
     /// Exact internal document approved by the browser after observing its navigation.
     pub internal_document_url: Option<ServoUrl>,
@@ -59,7 +59,50 @@ pub struct NetworkDocumentContext {
     pub webview: WebViewId,
     pub pipeline: PipelineId,
     pub client: NetworkClientContext,
+    /// Browser-attested policy container (CSP, referrer policy, and
+    /// Permissions-Policy) for the committed document. Content requests
+    /// authorized with this document token use these values instead of any
+    /// renderer-supplied policy.
+    pub policy_container: PolicyContainer,
+    /// Browser-computed insecure-requests policy for the committed document.
+    pub insecure_requests_policy: InsecureRequestsPolicy,
+    /// Whether an active ancestor browsing context has a trustworthy origin.
+    pub has_trustworthy_ancestor_origin: bool,
+    /// Whether this document belongs to a nested browsing context.
+    pub is_nested_browsing_context: bool,
+    /// Browser-attested referrer source for this document (the document URL,
+    /// or its creator's URL for local-scheme documents).
+    pub referrer_source: Option<ServoUrl>,
 }
+
+impl PartialEq for NetworkDocumentContext {
+    fn eq(&self, other: &Self) -> bool {
+        let csp_eq = match (
+            &self.policy_container.csp_list,
+            &other.policy_container.csp_list,
+        ) {
+            (None, None) => true,
+            (Some(left), Some(right)) => left.to_string() == right.to_string(),
+            _ => false,
+        };
+        self.internal_document_url == other.internal_document_url
+            && self.file_navigation == other.file_navigation
+            && self.allows_browser_internals == other.allows_browser_internals
+            && self.webview == other.webview
+            && self.pipeline == other.pipeline
+            && self.client == other.client
+            && csp_eq
+            && self.policy_container.embedder_policy == other.policy_container.embedder_policy
+            && self.policy_container.referrer_policy == other.policy_container.referrer_policy
+            && self.policy_container.permissions_policy == other.policy_container.permissions_policy
+            && self.insecure_requests_policy == other.insecure_requests_policy
+            && self.has_trustworthy_ancestor_origin == other.has_trustworthy_ancestor_origin
+            && self.is_nested_browsing_context == other.is_nested_browsing_context
+            && self.referrer_source == other.referrer_source
+    }
+}
+
+impl Eq for NetworkDocumentContext {}
 
 /// Document privileges returned only after the receiving network profile has registered the token.
 #[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]

@@ -436,6 +436,84 @@ impl DocumentPreloads {
         }
     }
 
+    /// Browser-attested document context for a content request, if it carries
+    /// a live document token.
+    fn document_context(&self, request: &Request) -> Option<&NetworkDocumentContext> {
+        let client = request.client.as_ref()?;
+        if client.network_worker_token.is_some() {
+            return None;
+        }
+        self.document_owner(request, client)
+            .map(|(_, context)| context)
+    }
+
+    /// Replace renderer-supplied security state with browser-attested state
+    /// for the document that owns the request, if the request carries a live
+    /// document token.
+    pub(crate) fn apply_trusted_document_state(&self, request: &mut Request) -> bool {
+        let Some(context) = self.document_context(request) else {
+            return false;
+        };
+        Self::apply_trusted_security_state(request, context);
+        true
+    }
+
+    /// Replace renderer-supplied security state with browser-attested state
+    /// for the document that owns the request. Only the origin/partition match
+    /// is checked by the caller; everything security-relevant is overwritten.
+    fn apply_trusted_security_state(request: &mut Request, context: &NetworkDocumentContext) {
+        let trusted_policy = Arc::new(context.policy_container.clone());
+        request.policy_container =
+            net_traits::policy_container::RequestPolicyContainer::PolicyContainer(
+                trusted_policy.clone(),
+            );
+        if let Some(client) = request.client.as_mut() {
+            client.policy_container = trusted_policy;
+            client.has_trustworthy_ancestor_origin = context.has_trustworthy_ancestor_origin;
+            client.insecure_requests_policy = context.insecure_requests_policy;
+            client.is_nested_browsing_context = context.is_nested_browsing_context;
+        }
+        let Some(trusted_source) = context.referrer_source.clone() else {
+            request.referrer = net_traits::request::Referrer::NoReferrer;
+            return;
+        };
+        if !matches!(request.referrer, net_traits::request::Referrer::NoReferrer) {
+            request.referrer = net_traits::request::Referrer::ReferrerUrl(trusted_source.clone());
+        }
+        let document_policy = context.policy_container.get_referrer_policy();
+        let requested_policy = if request.referrer_policy == net_traits::ReferrerPolicy::EmptyString
+        {
+            document_policy
+        } else {
+            request.referrer_policy
+        };
+        let target = request.current_url().clone();
+        let document_referrer = crate::http_loader::determine_requests_referrer(
+            document_policy,
+            trusted_source.clone(),
+            target.clone(),
+        );
+        let requested_referrer = crate::http_loader::determine_requests_referrer(
+            requested_policy,
+            trusted_source,
+            target,
+        );
+        // A renderer may narrow the document referrer policy (for example via
+        // an element's referrerpolicy attribute) but not widen it. An origin is
+        // a prefix of the full URL it came from, so a shorter/equal serialization
+        // is at least as private as the document policy result.
+        let allowed = match (&requested_referrer, &document_referrer) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(requested), Some(document)) => document.as_str().starts_with(requested.as_str()),
+        };
+        request.referrer_policy = if allowed {
+            requested_policy
+        } else {
+            document_policy
+        };
+    }
+
     pub(crate) fn network_client(&self, request: &Request) -> Option<&NetworkClientContext> {
         let client = request.client.as_ref()?;
         let owner = self.owner(request)?;
@@ -459,7 +537,22 @@ impl DocumentPreloads {
 
     pub(crate) fn authorize_network_request(&self, request: &mut Request) -> bool {
         if !request.origin.is_opaque() {
-            return self.network_client(request).is_some();
+            let Some(owner) = self.owner(request) else {
+                return false;
+            };
+            let Some(client) = request.client.as_ref() else {
+                return false;
+            };
+            if !(owner.origin.is_tuple()
+                && request.origin == client.origin
+                && Self::matches_client(client, owner))
+            {
+                return false;
+            }
+            if let Some(context) = self.document_context(request) {
+                Self::apply_trusted_security_state(request, context);
+            }
+            return true;
         }
         // Sandboxed documents and data URL workers can use CORS from an opaque origin.
         // The token identifies the owner, never a tuple origin for this request.
@@ -498,6 +591,9 @@ impl DocumentPreloads {
             request
                 .headers
                 .insert(header::ORIGIN, http::HeaderValue::from_static("null"));
+        }
+        if let Some(context) = self.document_context(request) {
+            Self::apply_trusted_security_state(request, context);
         }
         true
     }
@@ -632,6 +728,11 @@ mod preload_tests {
                     top_level_site: site,
                     cross_site: false,
                 },
+                policy_container: Default::default(),
+                insecure_requests_policy: net_traits::request::InsecureRequestsPolicy::DoNotUpgrade,
+                has_trustworthy_ancestor_origin: false,
+                is_nested_browsing_context: false,
+                referrer_source: None,
             }),
         );
         assert_eq!(store.internal_document_url(&request), Some(&page));
@@ -821,6 +922,11 @@ mod preload_tests {
                     top_level_site: site,
                     cross_site: false,
                 },
+                policy_container: Default::default(),
+                insecure_requests_policy: net_traits::request::InsecureRequestsPolicy::DoNotUpgrade,
+                has_trustworthy_ancestor_origin: false,
+                is_nested_browsing_context: false,
+                referrer_source: None,
             }),
         );
         let mut foreign_view = producer.clone();
@@ -873,6 +979,98 @@ mod preload_tests {
         store.revoke(owner);
         assert!(reused.is_closed());
         assert!(store.take(&consumer, &client).is_none());
+    }
+
+    #[test]
+    fn content_request_uses_browser_attested_document_security_state() {
+        use http::header::{HeaderMap, HeaderValue};
+        use net_traits::ReferrerPolicy;
+        use net_traits::policy_container::{PolicyContainer, parse_csp_list_from_metadata};
+        use net_traits::request::{Destination, Origin as RequestOrigin, RequestMode};
+
+        let document = ServoUrl::parse("https://docs.example/page").unwrap();
+        let origin = document.origin();
+        let site = net_traits::pub_domains::Site::from_origin(&origin);
+        let token = NetworkDocumentToken::issue();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-security-policy",
+            HeaderValue::from_static("default-src 'none'"),
+        );
+        let mut policy_container = PolicyContainer::default();
+        policy_container.csp_list = parse_csp_list_from_metadata(Some(&headers));
+        policy_container.referrer_policy = ReferrerPolicy::Origin;
+        let mut store = DocumentPreloads::default();
+        store.set_document(
+            token,
+            Some(NetworkDocumentContext {
+                file_navigation: None,
+                internal_document_url: None,
+                allows_browser_internals: false,
+                webview: TEST_WEBVIEW_ID,
+                pipeline: TEST_PIPELINE_ID,
+                client: NetworkClientContext {
+                    origin: origin.clone(),
+                    top_level_site: site.clone(),
+                    cross_site: false,
+                },
+                policy_container,
+                insecure_requests_policy: InsecureRequestsPolicy::Upgrade,
+                has_trustworthy_ancestor_origin: true,
+                is_nested_browsing_context: true,
+                referrer_source: Some(document.clone()),
+            }),
+        );
+        let forged_client = RequestClient {
+            network_worker_token: None,
+            network_document_token: Some(token),
+            preloaded_resources: Default::default(),
+            policy_container: Default::default(),
+            origin: RequestOrigin::Origin(origin.clone()),
+            is_nested_browsing_context: false,
+            insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+            upgrade_insecure_navigations_set: Default::default(),
+            has_trustworthy_ancestor_origin: false,
+            network_partition_key: Some(site),
+        };
+        let target = ServoUrl::parse("https://evil.example/collect").unwrap();
+        let forged_referrer = ServoUrl::parse("https://victim.example/secret?token=value").unwrap();
+        let mut request = RequestBuilder::new(
+            Some(TEST_WEBVIEW_ID),
+            net_traits::blob_url_store::UrlWithBlobClaim::from_url_without_having_claimed_blob(
+                target,
+            ),
+            Referrer::ReferrerUrl(forged_referrer),
+        )
+        .origin(origin.clone())
+        .client(forged_client)
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .mode(RequestMode::CorsMode)
+        .destination(Destination::None)
+        .referrer_policy(ReferrerPolicy::UnsafeUrl)
+        .build();
+        request.require_network_client = true;
+
+        assert!(store.authorize_network_request(&mut request));
+        let trusted_policy = request
+            .policy_container
+            .policy_container()
+            .expect("authorized request has a concrete policy container");
+        assert!(trusted_policy.csp_list.is_some());
+        assert_eq!(trusted_policy.get_referrer_policy(), ReferrerPolicy::Origin);
+        let client = request.client.as_ref().unwrap();
+        assert!(client.policy_container.csp_list.is_some());
+        assert!(client.has_trustworthy_ancestor_origin);
+        assert_eq!(
+            client.insecure_requests_policy,
+            InsecureRequestsPolicy::Upgrade
+        );
+        assert!(client.is_nested_browsing_context);
+        assert_eq!(
+            request.referrer,
+            net_traits::request::Referrer::ReferrerUrl(document)
+        );
+        assert_eq!(request.referrer_policy, ReferrerPolicy::Origin);
     }
 }
 

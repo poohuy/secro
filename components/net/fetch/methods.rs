@@ -188,6 +188,20 @@ async fn bind_navigation(
 
 /// Only the receiving profile can attest to the origin and storage partition of a content client.
 fn authorize_network_request(request: &mut Request, context: &FetchContext) -> bool {
+    // Install browser-attested CSP, referrer and trust state before any scheme
+    // specific checks so blob/data/file requests cannot bypass it either.
+    let has_trusted_document = context
+        .preloaded_resources
+        .lock()
+        .unwrap()
+        .apply_trusted_document_state(request);
+    if request.client.as_ref().is_some_and(|client| {
+        client.network_document_token.is_some() && client.network_worker_token.is_none()
+    }) && !has_trusted_document
+        && !request.has_valid_keepalive_authorization()
+    {
+        return false;
+    }
     if context
         .protocols
         .get(request.current_url().scheme())
@@ -1255,8 +1269,17 @@ pub fn should_request_be_blocked_as_mixed_content(
 
     // 1.4. request’s destination is "document", and request’s target browsing context has
     // no parent browsing context.
-    if request.destination == Destination::Document {
-        // TODO: request's target browsing context has no parent browsing context
+    //
+    // Only top-level document navigations are exempt. A nested browsing
+    // context's navigation uses the `Document` destination as well, and must
+    // still be blocked/upgraded as mixed content based on the browser-attested
+    // nesting flag in the request client.
+    if request.destination == Destination::Document
+        && !request
+            .client
+            .as_ref()
+            .is_some_and(|client| client.is_nested_browsing_context)
+    {
         return false;
     }
 
@@ -1291,8 +1314,12 @@ pub fn should_response_be_blocked_as_mixed_content(
 
     // 1.4. request’s destination is "document", and request’s target browsing context
     // has no parent browsing context.
-    if request.destination == Destination::Document {
-        // TODO: if requests target browsing context has no parent browsing context
+    if request.destination == Destination::Document
+        && !request
+            .client
+            .as_ref()
+            .is_some_and(|client| client.is_nested_browsing_context)
+    {
         return false;
     }
 
@@ -1519,5 +1546,121 @@ mod policy_request_tests {
             .build();
             assert_eq!(convert_request_to_csp_request(&request).is_none(), exempt);
         }
+    }
+
+    #[test]
+    fn mixed_content_blocks_nested_document_navigation_but_not_top_level() {
+        use net_traits::request::{
+            InsecureRequestsPolicy, Origin as RequestOrigin, Referrer, RequestClient, RequestMode,
+        };
+        use net_traits::{ResourceFetchTiming, ResourceTimingType};
+
+        fn mixed_request(
+            initiator: &str,
+            target: &str,
+            destination: Destination,
+            nested: bool,
+            trustworthy_ancestor: bool,
+        ) -> Request {
+            let initiator = ServoUrl::parse(initiator).unwrap();
+            let target = ServoUrl::parse(target).unwrap();
+            let site = net_traits::pub_domains::Site::from_origin(&initiator.origin());
+            let client = RequestClient {
+                network_worker_token: None,
+                network_document_token: None,
+                preloaded_resources: Default::default(),
+                policy_container: Default::default(),
+                origin: RequestOrigin::Origin(initiator.origin()),
+                is_nested_browsing_context: nested,
+                insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+                upgrade_insecure_navigations_set: Default::default(),
+                has_trustworthy_ancestor_origin: trustworthy_ancestor,
+                network_partition_key: Some(site),
+            };
+            RequestBuilder::new(
+                None,
+                UrlWithBlobClaim::from_url_without_having_claimed_blob(target),
+                Referrer::NoReferrer,
+            )
+            .mode(RequestMode::Navigate)
+            .destination(destination)
+            .client(client)
+            .build()
+        }
+
+        let protocols = ProtocolRegistry::default();
+        let top_level = mixed_request(
+            "https://secure.test/",
+            "http://mixed.test/frame",
+            Destination::Document,
+            false,
+            false,
+        );
+        assert!(
+            !should_request_be_blocked_as_mixed_content(&top_level, &protocols),
+            "top-level document navigation to HTTP is exempt from mixed content blocking"
+        );
+        let nested = mixed_request(
+            "https://secure.test/",
+            "http://mixed.test/frame",
+            Destination::Document,
+            true,
+            false,
+        );
+        assert!(
+            should_request_be_blocked_as_mixed_content(&nested, &protocols),
+            "nested document navigation to HTTP is active mixed content"
+        );
+        let ancestor_secure = mixed_request(
+            "http://frame.test/",
+            "http://mixed.test/frame",
+            Destination::Document,
+            true,
+            true,
+        );
+        assert!(
+            should_request_be_blocked_as_mixed_content(&ancestor_secure, &protocols),
+            "an HTTP subframe inside a trustworthy ancestor must block mixed content"
+        );
+        let secure_nested = mixed_request(
+            "https://secure.test/",
+            "https://mixed.test/frame",
+            Destination::Document,
+            true,
+            false,
+        );
+        assert!(!should_request_be_blocked_as_mixed_content(
+            &secure_nested,
+            &protocols
+        ));
+
+        let http_response = Response::new(
+            ServoUrl::parse("http://mixed.test/frame").unwrap(),
+            ResourceFetchTiming::new(ResourceTimingType::Navigation),
+        );
+        assert!(!should_response_be_blocked_as_mixed_content(
+            &top_level,
+            &http_response,
+            &protocols
+        ));
+        assert!(should_response_be_blocked_as_mixed_content(
+            &nested,
+            &http_response,
+            &protocols
+        ));
+        assert!(should_response_be_blocked_as_mixed_content(
+            &ancestor_secure,
+            &http_response,
+            &protocols
+        ));
+        let https_response = Response::new(
+            ServoUrl::parse("https://mixed.test/frame").unwrap(),
+            ResourceFetchTiming::new(ResourceTimingType::Navigation),
+        );
+        assert!(!should_response_be_blocked_as_mixed_content(
+            &secure_nested,
+            &https_response,
+            &protocols
+        ));
     }
 }

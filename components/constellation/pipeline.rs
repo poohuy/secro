@@ -4,6 +4,7 @@
 
 use std::rc::Rc;
 
+use content_security_policy::PolicyDisposition;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use embedder_traits::{AnimationState, FocusSequenceNumber};
 use layout_api::ScriptThreadFactory;
@@ -99,6 +100,14 @@ pub(crate) struct ServiceWorkerDocument {
     /// inherited iframe policy for the document currently owned by this
     /// pipeline.
     pub(crate) permissions_policy: net_traits::policy_container::PermissionsPolicy,
+    /// Browser-parsed response policy container (CSP, referrer policy, and
+    /// response Permissions-Policy) for the committed network document.
+    pub(crate) response_policy_container: Option<net_traits::policy_container::PolicyContainer>,
+    /// Browser-approved insecure-requests policy inherited by this document
+    /// from its parent or creator.
+    pub(crate) inherited_insecure_requests_policy: net_traits::request::InsecureRequestsPolicy,
+    /// Effective browser-approved insecure-requests policy for this document.
+    pub(crate) insecure_requests_policy: net_traits::request::InsecureRequestsPolicy,
     closed: bool,
     ancestors: Option<ServiceWorkerAncestors>,
     pub(crate) partition: Option<DocumentStorageKey>,
@@ -134,6 +143,13 @@ impl ServiceWorkerDocument {
             committed_origin: None,
             capture_policy: Default::default(),
             permissions_policy: Default::default(),
+            response_policy_container: None,
+            inherited_insecure_requests_policy: load
+                .inherited_insecure_requests_policy
+                .unwrap_or(net_traits::request::InsecureRequestsPolicy::DoNotUpgrade),
+            insecure_requests_policy: load
+                .inherited_insecure_requests_policy
+                .unwrap_or(net_traits::request::InsecureRequestsPolicy::DoNotUpgrade),
             closed: false,
             ancestors,
             partition: None,
@@ -176,6 +192,23 @@ impl ServiceWorkerDocument {
             self.capture_policy = response.capture_policy;
         }
         self.permissions_policy = response.permissions_policy.clone();
+        self.response_policy_container = Some(net_traits::policy_container::PolicyContainer {
+            csp_list: response.csp_list.clone(),
+            embedder_policy: Default::default(),
+            referrer_policy: response.referrer_policy,
+            permissions_policy: response.permissions_policy.clone(),
+        });
+        let response_upgrades_insecure_requests = response.csp_list.as_ref().is_some_and(|list| {
+            list.0.iter().any(|policy| {
+                policy.disposition == PolicyDisposition::Enforce
+                    && policy.contains_a_directive_whose_name_is("upgrade-insecure-requests")
+            })
+        });
+        self.insecure_requests_policy = if response_upgrades_insecure_requests {
+            net_traits::request::InsecureRequestsPolicy::Upgrade
+        } else {
+            self.inherited_insecure_requests_policy
+        };
     }
 
     fn begin_commit(&mut self, reported: &ImmutableOrigin) -> bool {
@@ -185,6 +218,8 @@ impl ServiceWorkerDocument {
         self.partition = None;
         self.capture_policy = Default::default();
         self.permissions_policy = Default::default();
+        self.response_policy_container = None;
+        self.insecure_requests_policy = self.inherited_insecure_requests_policy;
         self.committed_origin =
             matches!(reported, ImmutableOrigin::Opaque(_)).then(ImmutableOrigin::new_opaque);
         true
@@ -194,6 +229,8 @@ impl ServiceWorkerDocument {
         self.closed = true;
         self.capture_policy = Default::default();
         self.permissions_policy = Default::default();
+        self.response_policy_container = None;
+        self.insecure_requests_policy = self.inherited_insecure_requests_policy;
         self.committed_origin = None;
         self.partition = None;
     }
@@ -463,6 +500,12 @@ pub struct Pipeline {
 
     pub opener: Option<BrowsingContextId>,
 
+    /// Effective opener policy inherited by an auxiliary (popup) browsing
+    /// context. This is preserved across popup navigations so a popup cannot
+    /// widen the policy of its creator.
+    pub(crate) inherited_permissions_policy:
+        Option<net_traits::policy_container::PermissionsPolicy>,
+
     /// The event loop handling this pipeline.
     pub event_loop: Rc<EventLoop>,
 
@@ -522,6 +565,32 @@ pub struct Pipeline {
 impl Pipeline {
     pub(crate) fn is_closing(&self) -> bool {
         self.service_worker_document.closed
+    }
+
+    /// Browser-effective policy container for network requests made by this
+    /// document. A missing inherited container on a nested pipeline fails
+    /// closed; a fresh top-level navigation keeps the default container.
+    pub(crate) fn effective_policy_container(
+        &self,
+    ) -> net_traits::policy_container::PolicyContainer {
+        let nested = self.browsing_context_id != self.webview_id;
+        let mut container = match self.load_data.policy_container.as_ref() {
+            Some(container) => (**container).clone(),
+            None if nested => net_traits::policy_container::PolicyContainer::deny_all_permissions(),
+            None => net_traits::policy_container::PolicyContainer::default(),
+        };
+        if let Some(response) = &self.service_worker_document.response_policy_container {
+            container.csp_list = response.csp_list.clone();
+            container.embedder_policy = response.embedder_policy.clone();
+            container.referrer_policy = response.referrer_policy;
+            container.permissions_policy = container
+                .permissions_policy
+                .intersect(&response.permissions_policy);
+        }
+        if container.referrer_policy == net_traits::ReferrerPolicy::EmptyString {
+            container.referrer_policy = net_traits::ReferrerPolicy::default();
+        }
+        container
     }
 
     pub(crate) fn cookie_url(&self) -> Option<&ServoUrl> {
@@ -699,6 +768,7 @@ impl Pipeline {
             browsing_context_id,
             webview_id,
             opener,
+            inherited_permissions_policy: None,
             event_loop,
             paint_proxy,
             url: load_data.url.clone(),
@@ -1034,6 +1104,8 @@ mod service_worker_partition_tests {
             origin_sandboxed: false,
             capture_policy: Default::default(),
             permissions_policy: Default::default(),
+            csp_list: None,
+            referrer_policy: Default::default(),
         };
         let origin = final_url.origin();
         doc.commit_network(&origin, Some(&final_url), Some(&response), true);
@@ -1064,6 +1136,8 @@ mod service_worker_partition_tests {
                 origin_sandboxed: false,
                 capture_policy: Default::default(),
                 permissions_policy: Default::default(),
+                csp_list: None,
+                referrer_policy: Default::default(),
             };
             doc.commit_network(&url.origin(), Some(&url), Some(&response), true);
             assert!(doc.partition.is_none());
@@ -1083,6 +1157,8 @@ mod service_worker_partition_tests {
             origin_sandboxed: false,
             capture_policy: Default::default(),
             permissions_policy: net_traits::policy_container::PermissionsPolicy::deny_all(),
+            csp_list: None,
+            referrer_policy: Default::default(),
         };
         doc.commit_network(&origin, Some(&url), Some(&response), true);
         assert!(!doc.permissions_policy.allows("geolocation", &origin));
@@ -1194,6 +1270,8 @@ mod service_worker_partition_tests {
                         origin_sandboxed: sandboxed,
                         capture_policy: Default::default(),
                         permissions_policy: Default::default(),
+                        csp_list: None,
+                        referrer_policy: Default::default(),
                     })
                     .expect("deliver navigation response");
             }
@@ -1253,6 +1331,8 @@ mod service_worker_partition_tests {
                 origin_sandboxed: false,
                 capture_policy: Default::default(),
                 permissions_policy: Default::default(),
+                csp_list: None,
+                referrer_policy: Default::default(),
             })
             .expect("deliver navigation response");
         assert_eq!(

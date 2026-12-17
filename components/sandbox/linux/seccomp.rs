@@ -68,6 +68,17 @@ const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
 const SECCOMP_DATA_ARG0_OFFSET: u32 = 16;
 #[cfg(target_endian = "big")]
 const SECCOMP_DATA_ARG0_OFFSET: u32 = 20;
+// `seccomp_data.args[4]` holds the `sendto(2)` destination pointer. Both
+// 32-bit halves are checked to distinguish NULL (a connected socket) from an
+// explicit destination address.
+#[cfg(target_endian = "little")]
+const SECCOMP_DATA_ARG4_LOW_OFFSET: u32 = 16 + 4 * 8;
+#[cfg(target_endian = "little")]
+const SECCOMP_DATA_ARG4_HIGH_OFFSET: u32 = 16 + 4 * 8 + 4;
+#[cfg(target_endian = "big")]
+const SECCOMP_DATA_ARG4_LOW_OFFSET: u32 = 16 + 4 * 8 + 4;
+#[cfg(target_endian = "big")]
+const SECCOMP_DATA_ARG4_HIGH_OFFSET: u32 = 16 + 4 * 8;
 
 const PR_SET_SECCOMP: libc::c_int = 22;
 // Linux 6.6+ fchmodat2. The syscall number 452 is shared across all
@@ -226,7 +237,11 @@ pub(crate) const fn supported_architecture() -> bool {
 /// glibc/musl use the direct socket syscalls (filtered by family above), so
 /// network profiles remain supported. The direct `socketpair(2)` syscall is
 /// intentionally allowed: ipc-channel uses it for local IPC and it cannot
-/// create IP, packet or netlink sockets.
+/// create IP, packet or netlink sockets. When the profile does not allow
+/// network access, outbound `connect(2)`, `sendmmsg(2)` and `sendto(2)` with a
+/// non-NULL destination address are denied so an AF_UNIX socket cannot reach
+/// user services (D-Bus, Wayland, X11, systemd) despite the seccomp family
+/// allowlist; connected IPC socketpairs continue to work.
 ///
 /// Truncation syscalls are denied on every Landlock ABI version. Landlock
 /// only governs paths opened after enforcement, so a descriptor opened before
@@ -395,6 +410,35 @@ fn build_program(profile: &SandboxProfile) -> io::Result<Vec<SockFilter>> {
         &[libc::AF_UNIX as u32]
     };
     push_socket_family_filter(&mut program, allowed_families)?;
+
+    if !profile.allows_network() {
+        // Content processes communicate over inherited connected IPC channels
+        // (ipc-channel socketpairs). Outbound UNIX socket connections and
+        // datagrams with explicit destinations must not reach user services.
+        program.push(load_absolute(SECCOMP_DATA_NR_OFFSET));
+        let skip_connect = program.len();
+        program.push(jump_eq(libc::SYS_connect as u32, 0, 0));
+        program.push(ret_errno(libc::EPERM));
+        let connect_block_end = program.len();
+        program[skip_connect].jf = jump_distance(skip_connect, connect_block_end)?;
+
+        let skip_sendmmsg = program.len();
+        program.push(jump_eq(libc::SYS_sendmmsg as u32, 0, 0));
+        program.push(ret_errno(libc::EPERM));
+        let sendmmsg_block_end = program.len();
+        program[skip_sendmmsg].jf = jump_distance(skip_sendmmsg, sendmmsg_block_end)?;
+
+        let skip_sendto = program.len();
+        program.push(jump_eq(libc::SYS_sendto as u32, 0, 0));
+        program.push(load_absolute(SECCOMP_DATA_ARG4_LOW_OFFSET));
+        program.push(jump_eq(0, 1, 0));
+        program.push(ret_errno(libc::EPERM));
+        program.push(load_absolute(SECCOMP_DATA_ARG4_HIGH_OFFSET));
+        program.push(jump_eq(0, 1, 0));
+        program.push(ret_errno(libc::EPERM));
+        let sendto_block_end = program.len();
+        program[skip_sendto].jf = jump_distance(skip_sendto, sendto_block_end)?;
+    }
 
     #[cfg(any(target_arch = "x86", target_arch = "powerpc64"))]
     {
@@ -837,6 +881,35 @@ mod tests {
             ),
             errno(libc::EPERM)
         );
+        assert_eq!(
+            eval_syscall(&program, libc::SYS_connect as u32, [0; 6]),
+            errno(libc::EPERM)
+        );
+        assert_eq!(
+            eval_syscall(&program, libc::SYS_sendmmsg as u32, [0; 6]),
+            errno(libc::EPERM)
+        );
+        // sendto is allowed only for connected sockets (NULL destination).
+        assert_eq!(
+            eval_syscall(&program, libc::SYS_sendto as u32, [0, 0, 0, 0, 0, 0]),
+            ALLOW
+        );
+        assert_eq!(
+            eval_syscall(
+                &program,
+                libc::SYS_sendto as u32,
+                [0, 0, 0, 0, 0x1000, 0]
+            ),
+            errno(libc::EPERM)
+        );
+        assert_eq!(
+            eval_syscall(
+                &program,
+                libc::SYS_sendto as u32,
+                [0, 0, 0, 0, 1u64 << 32, 0]
+            ),
+            errno(libc::EPERM)
+        );
 
         #[cfg(target_arch = "x86_64")]
         assert_eq!(
@@ -867,7 +940,46 @@ mod tests {
                 ),
                 errno(libc::EPERM)
             );
+            assert_eq!(
+                eval_syscall(&network_program, libc::SYS_connect as u32, [0; 6]),
+                ALLOW
+            );
         }
+    }
+
+    #[test]
+    fn unix_socket_egress_is_denied_without_network_access() {
+        let program = build_program(&SandboxProfile::new()).unwrap();
+        assert_eq!(
+            eval_syscall(&program, libc::SYS_connect as u32, [0; 6]),
+            errno(libc::EPERM)
+        );
+        assert_eq!(
+            eval_syscall(&program, libc::SYS_sendmmsg as u32, [0; 6]),
+            errno(libc::EPERM)
+        );
+        // sendto with a NULL destination (a connected IPC socket) is allowed,
+        // while any explicit destination address is denied.
+        assert_eq!(
+            eval_syscall(&program, libc::SYS_sendto as u32, [0, 0, 0, 0, 0, 0]),
+            ALLOW
+        );
+        assert_eq!(
+            eval_syscall(
+                &program,
+                libc::SYS_sendto as u32,
+                [0, 0, 0, 0, 0x1000, 0]
+            ),
+            errno(libc::EPERM)
+        );
+        assert_eq!(
+            eval_syscall(
+                &program,
+                libc::SYS_sendto as u32,
+                [0, 0, 0, 0, 1u64 << 32, 0]
+            ),
+            errno(libc::EPERM)
+        );
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "powerpc64"))]

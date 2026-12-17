@@ -15,7 +15,7 @@ use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::JSContext;
 use js::rust::HandleObject;
 use net_traits::ReferrerPolicy;
-use net_traits::policy_container::PolicyContainer;
+use net_traits::policy_container::{PolicyContainer, create_child_policy_container};
 use net_traits::request::Destination;
 use profile_traits::generic_channel::channel;
 use script_bindings::cell::DomRefCell;
@@ -185,7 +185,7 @@ impl HTMLIFrameElement {
     pub(crate) fn navigate_or_reload_child_browsing_context(
         &self,
         cx: &mut JSContext,
-        load_data: LoadData,
+        mut load_data: LoadData,
         history_handling: NavigationHistoryBehavior,
         mode: ProcessingMode,
         target_snapshot_params: TargetSnapshotParams,
@@ -202,6 +202,18 @@ impl HTMLIFrameElement {
                 );
             self.lazy_load_resumption_steps
                 .set(LazyLoadResumptionSteps::None);
+        }
+
+        // Every navigation of an iframe inherits its owner document's policy
+        // container, narrowed by this element's current `allow` attributes for
+        // the destination origin. This also covers child-initiated navigations
+        // and navigations targeting the iframe from another document, not only
+        // the initial `src` load. `javascript:` URLs are evaluated against the
+        // target document first and keep the container set by that evaluation.
+        if load_data.url.scheme() != "javascript" {
+            let document = self.owner_document();
+            load_data.policy_container =
+                Some(self.child_policy_container(&document, &load_data.url));
         }
 
         self.start_new_pipeline(
@@ -394,48 +406,29 @@ impl HTMLIFrameElement {
 
     /// Inherit the parent document's Permissions-Policy and intersect it with
     /// this iframe's `allow` attribute for the child document's origin.
-    fn child_policy_container(
-        &self,
-        document: &Document,
-        url: &ServoUrl,
-    ) -> Arc<PolicyContainer> {
+    fn child_policy_container(&self, document: &Document, url: &ServoUrl) -> Arc<PolicyContainer> {
         let parent = self.owner_window().as_global_scope().policy_container();
-        let mut policy = (*parent).clone();
         let container_origin = document.origin().snapshot();
         let child_origin = if url.matches_about_blank() || url.matches_about_srcdoc() {
             container_origin.immutable().clone()
         } else {
             url.origin()
         };
-        let mut allow = self
+        let allow = self
             .upcast::<Element>()
             .get_string_attribute(&local_name!("allow"))
             .str()
             .to_string();
-        if self
+        let allowfullscreen = self
             .upcast::<Element>()
-            .has_attribute(&local_name!("allowfullscreen"))
-        {
-            allow.push_str("; fullscreen");
-        }
-        let declares_fullscreen = allow.split(';').any(|declaration| {
-            declaration
-                .split_whitespace()
-                .next()
-                .is_some_and(|feature| feature.eq_ignore_ascii_case("fullscreen"))
-        });
-        let mut permissions_policy = policy.permissions_policy.apply_iframe_allow(
+            .has_attribute(&local_name!("allowfullscreen"));
+        Arc::new(create_child_policy_container(
+            &parent,
             Some(allow.as_str()),
+            allowfullscreen,
             container_origin.immutable(),
             &child_origin,
-        );
-        // Legacy `allowfullscreen` and explicit `allow="fullscreen"` are the
-        // only delegation paths for subframes.
-        if !declares_fullscreen {
-            permissions_policy.deny_feature("fullscreen");
-        }
-        policy.permissions_policy = permissions_policy;
-        Arc::new(policy)
+        ))
     }
 
     /// Step 1.3. of <https://html.spec.whatwg.org/multipage/#process-the-iframe-attributes>

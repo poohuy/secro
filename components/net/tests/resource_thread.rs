@@ -1294,6 +1294,11 @@ fn check_websocket_cookies(cross_site: bool, worker: bool) {
                 webview: servo_base::id::TEST_WEBVIEW_ID,
                 pipeline: TEST_PIPELINE_ID,
                 client: context.clone(),
+                policy_container: Default::default(),
+                insecure_requests_policy: net_traits::request::InsecureRequestsPolicy::DoNotUpgrade,
+                has_trustworthy_ancestor_origin: false,
+                is_nested_browsing_context: false,
+                referrer_source: None,
             }),
             None,
         ))
@@ -1502,7 +1507,11 @@ fn keepalive_content_fetch_with_cookies_survives_revocation_but_ordinary_fetch_i
             .unwrap();
         registered.recv().unwrap();
 
-        let path = if keep_alive { "/keepalive" } else { "/ordinary" };
+        let path = if keep_alive {
+            "/keepalive"
+        } else {
+            "/ordinary"
+        };
         let url = base.join(path).unwrap();
         let mut builder = RequestBuilder::new(
             Some(servo_base::id::TEST_WEBVIEW_ID),
@@ -1552,8 +1561,8 @@ fn keepalive_content_fetch_with_cookies_survives_revocation_but_ordinary_fetch_i
                 .unwrap()
             {
                 FetchResponseMsg::ProcessResponseEOF(_, result, _) => eof = Some(result),
-                FetchResponseMsg::ProcessResponseChunk(..) => {}
-                _ => {}
+                FetchResponseMsg::ProcessResponseChunk(..) => {},
+                _ => {},
             }
         }
         assert_eq!(eof.unwrap().is_ok(), expected_success, "{path}");
@@ -1563,9 +1572,7 @@ fn keepalive_content_fetch_with_cookies_survives_revocation_but_ordinary_fetch_i
             assert_eq!(cookie.as_deref(), Some("session=fixture"));
         } else {
             assert!(
-                requests
-                    .recv_timeout(Duration::from_millis(200))
-                    .is_err(),
+                requests.recv_timeout(Duration::from_millis(200)).is_err(),
                 "a revoked non-keepalive request must not reach the server"
             );
         }
@@ -1610,8 +1617,20 @@ fn clear_private_session_discards_only_private_network_state() {
         cookie::Cookie::new("private", "secret"),
         source,
     );
-    assert_eq!(public.browser.cookies_for_url(public_url.clone(), source).len(), 1);
-    assert_eq!(private.browser.cookies_for_url(private_url.clone(), source).len(), 1);
+    assert_eq!(
+        public
+            .browser
+            .cookies_for_url(public_url.clone(), source)
+            .len(),
+        1
+    );
+    assert_eq!(
+        private
+            .browser
+            .cookies_for_url(private_url.clone(), source)
+            .len(),
+        1
+    );
 
     let (sender, receiver) = generic_channel::channel::<()>().unwrap();
     private
@@ -1620,8 +1639,19 @@ fn clear_private_session_discards_only_private_network_state() {
         .send(CoreResourceMsg::ClearPrivateSession(Some(sender)))
         .unwrap();
     receiver.recv().unwrap();
-    assert!(private.browser.cookies_for_url(private_url.clone(), source).is_empty());
-    assert_eq!(public.browser.cookies_for_url(public_url.clone(), source).len(), 1);
+    assert!(
+        private
+            .browser
+            .cookies_for_url(private_url.clone(), source)
+            .is_empty()
+    );
+    assert_eq!(
+        public
+            .browser
+            .cookies_for_url(public_url.clone(), source)
+            .len(),
+        1
+    );
 
     // The public port must not be able to reset the private profile.
     private.browser.set_cookie_for_url_sync(
@@ -1640,7 +1670,10 @@ fn clear_private_session_discards_only_private_network_state() {
             .try_recv_timeout(Duration::from_millis(200))
             .is_err()
     );
-    assert_eq!(private.browser.cookies_for_url(private_url, source).len(), 1);
+    assert_eq!(
+        private.browser.cookies_for_url(private_url, source).len(),
+        1
+    );
 
     let (finished, done) = generic_channel::oneshot().unwrap();
     private

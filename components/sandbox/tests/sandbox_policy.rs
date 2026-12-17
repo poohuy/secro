@@ -187,6 +187,78 @@ mod policy {
             assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
             assert!(std::os::unix::net::UnixStream::pair().is_ok());
 
+            // Outbound AF_UNIX connections and datagrams with an explicit
+            // destination must be denied so a compromised content process
+            // cannot reach user services (D-Bus, Wayland, X11, systemd).
+            use std::os::fd::AsRawFd;
+            let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            let name = b"\0secro-sandbox-probe";
+            for (index, byte) in name.iter().enumerate() {
+                address.sun_path[index] = *byte as libc::c_char;
+            }
+            let length =
+                (std::mem::offset_of!(libc::sockaddr_un, sun_path) + name.len()) as libc::socklen_t;
+
+            let stream_fd =
+                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            assert!(stream_fd >= 0, "AF_UNIX stream socket creation must work");
+            let connect_result = unsafe {
+                libc::connect(
+                    stream_fd,
+                    &address as *const _ as *const libc::sockaddr,
+                    length,
+                )
+            };
+            assert_eq!(connect_result, -1, "AF_UNIX connect must be denied");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM)
+            );
+            unsafe { libc::close(stream_fd) };
+
+            let datagram_fd =
+                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+            assert!(
+                datagram_fd >= 0,
+                "AF_UNIX datagram socket creation must work"
+            );
+            let message = b"probe";
+            let send_result = unsafe {
+                libc::sendto(
+                    datagram_fd,
+                    message.as_ptr() as *const libc::c_void,
+                    message.len(),
+                    0,
+                    &address as *const _ as *const libc::sockaddr,
+                    length,
+                )
+            };
+            assert_eq!(send_result, -1, "AF_UNIX sendto must be denied");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM)
+            );
+            unsafe { libc::close(datagram_fd) };
+
+            let datagram_pair =
+                std::os::unix::net::UnixDatagram::pair().expect("create unix datagram pair");
+            let connected_send = unsafe {
+                libc::sendto(
+                    datagram_pair.0.as_raw_fd(),
+                    message.as_ptr() as *const libc::c_void,
+                    message.len(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            assert_eq!(
+                connected_send,
+                message.len() as isize,
+                "connected AF_UNIX sendto must remain usable"
+            );
+
             // Process creation/exec must be denied.
             let true_binary = if cfg!(target_os = "android") {
                 "/system/bin/true"

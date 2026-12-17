@@ -55,6 +55,16 @@ pub struct PolicyContainer {
 }
 
 impl PolicyContainer {
+    /// A policy container that denies every policy-controlled feature while
+    /// keeping the remaining policy state empty. Used when inherited policy
+    /// state is missing in a nested or auxiliary browsing context.
+    pub fn deny_all_permissions() -> Self {
+        Self {
+            permissions_policy: PermissionsPolicy::deny_all(),
+            ..Default::default()
+        }
+    }
+
     pub fn set_csp_list(&mut self, csp_list: Option<CspList>) {
         self.csp_list = csp_list;
     }
@@ -94,7 +104,7 @@ pub const PERMISSION_POLICY_FEATURES: &[&str] = &[
 ];
 
 /// The origins allowed to use one policy-controlled feature.
-#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
 pub enum PolicyAllowlist {
     /// `*` — every origin may use the feature.
     All,
@@ -168,7 +178,7 @@ impl PolicyAllowlist {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
 pub struct FeatureAllowlist {
     pub feature: String,
     pub allowlist: PolicyAllowlist,
@@ -180,7 +190,7 @@ pub struct FeatureAllowlist {
 /// (`self` when a Permissions-Policy header is present, or `*` when the header is
 /// absent so iframe `allow` delegation still works). Unknown feature names are
 /// denied. Malformed headers are fail-closed.
-#[derive(Clone, Debug, Default, Deserialize, MallocSizeOf, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
 pub struct PermissionsPolicy {
     deny_all: bool,
     features: Vec<FeatureAllowlist>,
@@ -398,6 +408,45 @@ impl PermissionsPolicy {
     }
 }
 
+/// Build a child browsing context's policy container from its parent document.
+///
+/// The parent's policy is narrowed by the iframe `allow` attribute and legacy
+/// `allowfullscreen` attribute for the child document's destination origin.
+/// Both renderer and browser-side validation use this helper so they cannot
+/// diverge on delegation semantics.
+pub fn create_child_policy_container(
+    parent: &PolicyContainer,
+    allow: Option<&str>,
+    allowfullscreen: bool,
+    container_origin: &ImmutableOrigin,
+    child_origin: &ImmutableOrigin,
+) -> PolicyContainer {
+    let mut allow = allow.unwrap_or_default().to_owned();
+    if allowfullscreen {
+        allow.push_str("; fullscreen");
+    }
+    let declares_fullscreen = allow.split(';').any(|declaration| {
+        declaration
+            .split_whitespace()
+            .next()
+            .is_some_and(|feature| feature.eq_ignore_ascii_case("fullscreen"))
+    });
+
+    let mut policy = parent.clone();
+    let mut permissions_policy = parent.permissions_policy.apply_iframe_allow(
+        Some(allow.as_str()),
+        container_origin,
+        child_origin,
+    );
+    // Legacy `allowfullscreen` and explicit `allow="fullscreen"` are the
+    // only delegation paths for subframes.
+    if !declares_fullscreen {
+        permissions_policy.deny_feature("fullscreen");
+    }
+    policy.permissions_policy = permissions_policy;
+    policy
+}
+
 /// Split a structured-field dictionary into top-level members while respecting
 /// quoted strings and inner-list parentheses. Malformed syntax fails closed.
 fn split_dictionary_members(field: &[u8]) -> Option<Vec<&[u8]>> {
@@ -533,14 +582,14 @@ fn pattern_covers(broad: &str, narrow: &str) -> bool {
 }
 
 /// <https://html.spec.whatwg.org/multipage/#embedder-policy>
-#[derive(Clone, Debug, Default, Deserialize, MallocSizeOf, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
 pub struct EmbedderPolicy {
     /// <https://html.spec.whatwg.org/multipage/#embedder-policy-value-2>
     pub value: EmbedderPolicyValue,
 }
 
 /// <https://html.spec.whatwg.org/multipage/#embedder-policy-value>
-#[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
 pub enum EmbedderPolicyValue {
     /// "unsafe-none"
     #[default]

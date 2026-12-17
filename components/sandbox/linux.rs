@@ -11,12 +11,17 @@
 //! The backend combines:
 //! * Landlock ABI v4+ for filesystem and TCP allow-listing (unprivileged,
 //!   available since Linux 6.7 for Linux and in Landlock-enabled Android
-//!   kernels) and
+//!   kernels). When the running kernel supports Landlock ABI v6+, the ruleset
+//!   additionally scopes abstract UNIX domain sockets; ABI v9+ also handles
+//!   `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` so content processes cannot connect to
+//!   pathname UNIX sockets outside their own domain, and
 //! * a seccomp-bpf filter that denies process creation, ptrace, mount and
 //!   other dangerous syscalls, and allows only socket families in the policy
-//!   (`AF_UNIX`, plus `AF_INET`/`AF_INET6` when network access is enabled);
-//!   on 32-bit x86 and powerpc64 `socketcall(2)` is restricted to
-//!   `socketpair(2)`.
+//!   (`AF_UNIX`, plus `AF_INET`/`AF_INET6` when network access is enabled).
+//!   Without network access, outbound AF_UNIX `connect`, `sendmmsg`, and
+//!   `sendto` with an explicit destination address are denied so the content
+//!   process cannot reach user services (D-Bus, Wayland, X11, systemd); on
+//!   32-bit x86 and powerpc64 `socketcall(2)` is restricted to `socketpair(2)`.
 //!
 //! On Android the allowlist includes the platform fonts, APEX/system
 //! libraries, linker configuration and timezone data required by an app
@@ -141,6 +146,13 @@ const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
 const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
 const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
 const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+// ABI v9 (Linux 7.1+): connect/sendmsg to pathname UNIX sockets outside the
+// Landlock domain are denied when this right is handled without a grant.
+const LANDLOCK_ACCESS_FS_RESOLVE_UNIX: u64 = 1 << 16;
+const LANDLOCK_ABI_SCOPED_ABSTRACT_UNIX: u32 = 6;
+const LANDLOCK_ABI_RESOLVE_UNIX: u32 = 9;
+// `scoped` bit from ABI v6 restricting connections to abstract UNIX sockets.
+const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
 
 const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
 const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
@@ -154,6 +166,13 @@ const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = libc::SYS_landlock_restrict_sel
 struct RulesetAttrV4 {
     handled_access_fs: u64,
     handled_access_net: u64,
+}
+
+#[repr(C)]
+struct RulesetAttrV6 {
+    handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
 }
 
 #[repr(C, packed)]
@@ -246,26 +265,54 @@ fn handled_filesystem_access() -> u64 {
 }
 
 fn apply_landlock(profile: &SandboxProfile) -> io::Result<()> {
-    let handled_access_fs = handled_filesystem_access();
+    let abi = landlock_abi()
+        .filter(|abi| *abi >= MIN_LANDLOCK_ABI)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, landlock_unavailable_reason()))?;
+    let mut handled_access_fs = handled_filesystem_access();
+    if abi >= LANDLOCK_ABI_RESOLVE_UNIX {
+        handled_access_fs |= LANDLOCK_ACCESS_FS_RESOLVE_UNIX;
+    }
     let handled_access_net = if !profile.allows_network() {
         LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP
     } else {
         0
     };
 
-    // SAFETY: The attribute structure is initialized and its size matches
-    // the ABI v4+ passed to `landlock_create_ruleset`.
-    let attr = RulesetAttrV4 {
-        handled_access_fs,
-        handled_access_net,
-    };
-    let ruleset_fd = unsafe {
-        libc::syscall(
-            SYS_LANDLOCK_CREATE_RULESET,
-            &attr as *const _ as *const libc::c_void,
-            std::mem::size_of::<RulesetAttrV4>(),
-            0u32,
-        )
+    // Kernels with Landlock ABI v6+ accept the extended ruleset attribute and
+    // restrict connections to abstract UNIX sockets created outside this
+    // domain. Older ABI v4/v5 kernels use the smaller attribute and rely on
+    // the seccomp syscall filters for outbound Unix socket restrictions.
+    let ruleset_fd = if abi >= LANDLOCK_ABI_SCOPED_ABSTRACT_UNIX {
+        let attr = RulesetAttrV6 {
+            handled_access_fs,
+            handled_access_net,
+            scoped: LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET,
+        };
+        // SAFETY: The attribute structure is initialized and its size matches
+        // the ABI v6+ ruleset attribute passed to `landlock_create_ruleset`.
+        unsafe {
+            libc::syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                &attr as *const _ as *const libc::c_void,
+                std::mem::size_of::<RulesetAttrV6>(),
+                0u32,
+            )
+        }
+    } else {
+        let attr = RulesetAttrV4 {
+            handled_access_fs,
+            handled_access_net,
+        };
+        // SAFETY: The attribute structure is initialized and its size matches
+        // the ABI v4+ passed to `landlock_create_ruleset`.
+        unsafe {
+            libc::syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                &attr as *const _ as *const libc::c_void,
+                std::mem::size_of::<RulesetAttrV4>(),
+                0u32,
+            )
+        }
     };
     if ruleset_fd < 0 {
         return Err(io::Error::last_os_error());

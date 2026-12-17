@@ -751,6 +751,12 @@ pub struct NavigationResponse {
     pub capture_policy: CapturePolicy,
     #[serde(default = "policy_container::PermissionsPolicy::deny_all")]
     pub permissions_policy: policy_container::PermissionsPolicy,
+    /// Browser-parsed response CSP list for the committed document.
+    #[serde(default)]
+    pub csp_list: Option<content_security_policy::CspList>,
+    /// Browser-parsed response Referrer-Policy for the committed document.
+    #[serde(default)]
+    pub referrer_policy: ReferrerPolicy,
 }
 
 impl NavigationResponse {
@@ -784,6 +790,8 @@ impl NavigationResponse {
                 meta.headers.as_deref(),
                 &meta.final_url,
             ),
+            csp_list: policy_container::parse_csp_list_from_metadata(meta.headers.as_deref()),
+            referrer_policy: ReferrerPolicy::parse_header_for_response(&meta.headers),
             origin_sandboxed: flags.contains(csp::sandboxing_directive::SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG),
         })
     }

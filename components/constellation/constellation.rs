@@ -1515,6 +1515,73 @@ where
         };
 
         load_data.creation_sandboxing_flag_set |= target_snapshot_params.sandboxing_flags;
+
+        // Browser-side policy inheritance: nested documents inherit the effective
+        // policy of their active parent pipeline, and auxiliary popup documents
+        // inherit the effective policy of their opener. Renderer-supplied state
+        // can only narrow that policy, never widen it; unrelated top-level
+        // navigations drop any renderer-supplied policy container.
+        if let Some(parent_id) = parent_pipeline_id {
+            let parent_container = self
+                .effective_policy_container_for_pipeline(parent_id)
+                .unwrap_or_else(
+                    net_traits::policy_container::PolicyContainer::deny_all_permissions,
+                );
+            let mut container = load_data
+                .policy_container
+                .as_ref()
+                .map(|container| (**container).clone())
+                .unwrap_or_else(
+                    net_traits::policy_container::PolicyContainer::deny_all_permissions,
+                );
+            container.csp_list = parent_container.csp_list;
+            container.referrer_policy = parent_container.referrer_policy;
+            container.permissions_policy = container
+                .permissions_policy
+                .intersect(&parent_container.permissions_policy);
+            load_data.policy_container = Some(std::sync::Arc::new(container));
+        } else if let Some(inherited_container) =
+            self.auxiliary_policy_container(browsing_context_id, opener)
+        {
+            let mut container = load_data
+                .policy_container
+                .as_ref()
+                .map(|container| (**container).clone())
+                .unwrap_or_default();
+            container.csp_list = inherited_container.csp_list;
+            container.referrer_policy = inherited_container.referrer_policy;
+            container.permissions_policy = container
+                .permissions_policy
+                .intersect(&inherited_container.permissions_policy);
+            load_data.policy_container = Some(std::sync::Arc::new(container));
+        } else {
+            load_data.policy_container = None;
+        }
+
+        // Browser-attested trust flags for navigation requests and committed
+        // documents. A compromised renderer must not be able to lower these.
+        load_data.has_trustworthy_ancestor_origin = parent_pipeline_id
+            .is_some_and(|parent_id| self.ancestors_include_trustworthy_origin(parent_id));
+        if let Some(policy) = parent_pipeline_id
+            .and_then(|id| self.pipelines.get(&id))
+            .map(|pipeline| pipeline.service_worker_document.insecure_requests_policy)
+            .or_else(|| {
+                self.browsing_contexts
+                    .get(&browsing_context_id)
+                    .and_then(|ctx| self.pipelines.get(&ctx.pipeline_id))
+                    .map(|pipeline| pipeline.service_worker_document.insecure_requests_policy)
+            })
+            .or_else(|| {
+                opener
+                    .and_then(|id| self.browsing_contexts.get(&id))
+                    .map(|ctx| ctx.pipeline_id)
+                    .and_then(|id| self.pipelines.get(&id))
+                    .map(|pipeline| pipeline.service_worker_document.insecure_requests_policy)
+            })
+        {
+            load_data.inherited_insecure_requests_policy = Some(policy);
+        }
+
         let user_content_manager_id = self
             .webviews
             .get(&webview_id)
@@ -1817,6 +1884,8 @@ where
                 }
             }
         }
+        let inherited_permissions_policy =
+            self.auxiliary_permissions_policy(info.browsing_context_id, info.opener);
         let result = if let Some((_, destination, isolate)) = &selected {
             // Only the network determines the destination. A CSP-sandboxed response or a
             // response without a verified site must not reuse an existing site's process.
@@ -1851,6 +1920,7 @@ where
             Ok(mut pipeline) => {
                 pipeline.selection_group = Some(selection_group);
                 pipeline.opener_policy = opener_policy.final_policy;
+                pipeline.inherited_permissions_policy = inherited_permissions_policy;
                 self.pipelines.insert(id, pipeline);
             },
             Err(error) => {
@@ -2784,6 +2854,8 @@ where
             policy = policy.intersect(&policy_container.permissions_policy);
         } else if pipeline.browsing_context_id != pipeline.webview_id {
             return None;
+        } else if let Some(inherited) = &pipeline.inherited_permissions_policy {
+            policy = policy.intersect(inherited);
         }
         let webview_id = pipeline.webview_id;
         let mut visited = FxHashSet::default();
@@ -2817,6 +2889,135 @@ where
             current_pipeline_id = parent_pipeline_id;
         }
         Some(policy)
+    }
+
+    /// Effective Permissions-Policy inherited by an auxiliary popup context,
+    /// if this navigation belongs to one. The active pipeline value is kept
+    /// across popup navigations; an opener browsing context is used when a new
+    /// auxiliary pipeline is being created.
+    fn auxiliary_permissions_policy(
+        &self,
+        browsing_context_id: BrowsingContextId,
+        opener: Option<BrowsingContextId>,
+    ) -> Option<net_traits::policy_container::PermissionsPolicy> {
+        let active = self
+            .browsing_contexts
+            .get(&browsing_context_id)
+            .and_then(|ctx| self.pipelines.get(&ctx.pipeline_id))
+            .and_then(|pipeline| pipeline.inherited_permissions_policy.clone());
+        active.or_else(|| {
+            opener
+                .and_then(|id| self.browsing_contexts.get(&id))
+                .map(|ctx| ctx.pipeline_id)
+                .and_then(|id| self.permissions_policy_for_pipeline(id))
+        })
+    }
+
+    /// Browser-effective policy container for a pipeline, or `None` if its
+    /// inherited policy state is missing or stale (fail closed).
+    fn effective_policy_container_for_pipeline(
+        &self,
+        pipeline_id: PipelineId,
+    ) -> Option<net_traits::policy_container::PolicyContainer> {
+        let pipeline = self.pipelines.get(&pipeline_id)?;
+        let permissions_policy = self.permissions_policy_for_pipeline(pipeline_id)?;
+        let mut container = pipeline.effective_policy_container();
+        container.permissions_policy = permissions_policy;
+        Some(container)
+    }
+
+    /// Policy container inherited by an auxiliary (popup) browsing context
+    /// navigation from its current document or its opener. Returns `None` for
+    /// unrelated top-level browsing contexts.
+    fn auxiliary_policy_container(
+        &self,
+        browsing_context_id: BrowsingContextId,
+        opener: Option<BrowsingContextId>,
+    ) -> Option<net_traits::policy_container::PolicyContainer> {
+        let inherited_permissions =
+            self.auxiliary_permissions_policy(browsing_context_id, opener)?;
+        let active_id = self
+            .browsing_contexts
+            .get(&browsing_context_id)
+            .map(|context| context.pipeline_id);
+        let mut container = active_id
+            .and_then(|id| self.effective_policy_container_for_pipeline(id))
+            .or_else(|| {
+                opener
+                    .and_then(|id| self.browsing_contexts.get(&id))
+                    .map(|context| context.pipeline_id)
+                    .and_then(|id| self.effective_policy_container_for_pipeline(id))
+            })
+            .unwrap_or_default();
+        container.permissions_policy = container
+            .permissions_policy
+            .intersect(&inherited_permissions);
+        Some(container)
+    }
+
+    /// Whether any active ancestor pipeline of `parent_pipeline_id` (including
+    /// itself) has a committed document with a potentially trustworthy origin.
+    /// Unknown or cyclic ancestry fails closed as trustworthy.
+    fn ancestors_include_trustworthy_origin(&self, parent_pipeline_id: PipelineId) -> bool {
+        let mut visited = FxHashSet::default();
+        let mut current = Some(parent_pipeline_id);
+        while let Some(pipeline_id) = current {
+            if !visited.insert(pipeline_id) {
+                return true;
+            }
+            let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+                return true;
+            };
+            if pipeline
+                .service_worker_document
+                .committed_origin
+                .as_ref()
+                .is_some_and(|origin| origin.is_potentially_trustworthy())
+            {
+                return true;
+            }
+            current = self
+                .browsing_contexts
+                .get(&pipeline.browsing_context_id)
+                .and_then(|context| context.parent_pipeline_id);
+        }
+        false
+    }
+
+    fn browsing_context_ancestors_include_trustworthy_origin(
+        &self,
+        browsing_context_id: BrowsingContextId,
+    ) -> bool {
+        self.browsing_contexts
+            .get(&browsing_context_id)
+            .and_then(|context| context.parent_pipeline_id)
+            .is_some_and(|parent_id| self.ancestors_include_trustworthy_origin(parent_id))
+    }
+
+    /// Browser-attested referrer URL for a local-scheme document created by
+    /// `pipeline`: its parent's or creator's committed HTTP(S) URL.
+    fn local_document_referrer_source(&self, pipeline: &Pipeline) -> Option<ServoUrl> {
+        let parent_pipeline_id = self
+            .browsing_contexts
+            .get(&pipeline.browsing_context_id)
+            .and_then(|context| context.parent_pipeline_id);
+        let creator_pipeline_id = if let Some(parent_id) = parent_pipeline_id {
+            Some(parent_id)
+        } else if let Some(opener_id) = pipeline.opener {
+            self.browsing_contexts
+                .get(&opener_id)
+                .map(|context| context.pipeline_id)
+        } else if pipeline.load_data.is_initial_about_blank {
+            // A noopener popup starts with an about:blank document that has no
+            // creator and therefore no referrer.
+            None
+        } else {
+            pipeline.load_data.creator_pipeline_id
+        };
+        creator_pipeline_id
+            .and_then(|id| self.pipelines.get(&id))
+            .filter(|creator| matches!(creator.url.scheme(), "http" | "https"))
+            .map(|creator| creator.url.clone())
     }
 
     /// Whether the pipeline's effective Permissions-Policy allows `feature`.
@@ -3360,6 +3561,14 @@ where
                 }
             },
             ScriptToConstellationMessage::EditClipboard(edit) => {
+                let feature = match &edit {
+                    embedder_traits::ClipboardEdit::Read(_) => "clipboard-read",
+                    embedder_traits::ClipboardEdit::Write(_)
+                    | embedder_traits::ClipboardEdit::Clear => "clipboard-write",
+                };
+                if !self.pipeline_allows_feature(source_pipeline_id, feature) {
+                    return edit.deny();
+                }
                 let Some(pipeline) = self.pipelines.get(&source_pipeline_id) else {
                     return edit.deny();
                 };
@@ -3393,6 +3602,14 @@ where
                     return request.deny();
                 };
                 let feature = request.feature();
+                let feature_name = match feature {
+                    embedder_traits::PermissionFeature::ClipboardRead => "clipboard-read",
+                    embedder_traits::PermissionFeature::ClipboardWrite => "clipboard-write",
+                    _ => return request.deny(),
+                };
+                if !self.pipeline_allows_feature(source_pipeline_id, feature_name) {
+                    return request.deny();
+                }
                 if let Some(webview) = self.webviews.get_mut(&webview_id)
                     && let Some(token) =
                         webview.reserve_clipboard(source_pipeline_id, origin.clone(), request)
@@ -3659,6 +3876,19 @@ where
                                 }
                         })
                     });
+                let trusted_trustworthy_ancestor = self
+                    .pipelines
+                    .get(&source_pipeline_id)
+                    .is_some_and(|pipeline| {
+                        self.browsing_context_ancestors_include_trustworthy_origin(
+                            pipeline.browsing_context_id,
+                        )
+                    });
+                let local_referrer_source = self
+                    .pipelines
+                    .get(&source_pipeline_id)
+                    .filter(|pipeline| !matches!(pipeline.url.scheme(), "http" | "https"))
+                    .and_then(|pipeline| self.local_document_referrer_source(pipeline));
                 let mut controller_client = None;
                 let restored = self
                     .pipelines
@@ -3718,6 +3948,12 @@ where
                             controller_client =
                                 Some((key.clone(), pipeline.url.clone(), token, reply));
                         }
+                        let policy_container = pipeline.effective_policy_container();
+                        let referrer_source = if matches!(pipeline.url.scheme(), "http" | "https") {
+                            Some(pipeline.url.clone())
+                        } else {
+                            local_referrer_source.clone()
+                        };
                         let context = pipeline
                             .service_worker_document
                             .network_client_context()
@@ -3732,6 +3968,14 @@ where
                                 webview: pipeline.webview_id,
                                 pipeline: pipeline.id,
                                 client,
+                                policy_container,
+                                insecure_requests_policy: pipeline
+                                    .service_worker_document
+                                    .insecure_requests_policy,
+                                has_trustworthy_ancestor_origin: trusted_trustworthy_ancestor,
+                                is_nested_browsing_context: pipeline.browsing_context_id
+                                    != pipeline.webview_id,
+                                referrer_source,
                             });
                         let _ = network.core_thread.send(
                             net_traits::CoreResourceMsg::SetNetworkDocumentContext(
@@ -4796,10 +5040,15 @@ where
         let creator_origin = creator
             .and_then(|p| p.service_worker_document.partition.as_ref())
             .map(|partition| &partition.origin);
-        let ancestors = parent
-            .and_then(same_mode)
-            .and_then(|p| p.service_worker_document.child_ancestry());
+        let parent_pipeline = parent.and_then(same_mode);
+        let ancestors = parent_pipeline.and_then(|p| p.service_worker_document.child_ancestry());
+        let inherited_insecure_requests_policy =
+            parent_pipeline.map(|p| p.service_worker_document.insecure_requests_policy);
         let mut document = ServiceWorkerDocument::new(load, creator_origin, ancestors, is_private);
+        if let Some(policy) = inherited_insecure_requests_policy {
+            document.inherited_insecure_requests_policy = policy;
+            document.insecure_requests_policy = policy;
+        }
         if load.url.matches_about_blank() || load.url.matches_about_srcdoc() {
             document.inherited_cookie_url =
                 creator.and_then(|parent| parent.cookie_creation_url.clone());
@@ -6384,7 +6633,7 @@ where
     }
 
     #[servo_tracing::instrument(skip_all)]
-    fn handle_script_new_iframe(&mut self, load_info: IFrameLoadInfoWithData) {
+    fn handle_script_new_iframe(&mut self, mut load_info: IFrameLoadInfoWithData) {
         if !load_info.load_data.url.matches_about_blank()
             || load_info.load_data.js_eval_result.is_some()
         {
@@ -6398,6 +6647,21 @@ where
             is_private,
             ..
         } = load_info.info;
+        let parent_container = self
+            .effective_policy_container_for_pipeline(parent_pipeline_id)
+            .unwrap_or_else(net_traits::policy_container::PolicyContainer::deny_all_permissions);
+        let mut container = load_info
+            .load_data
+            .policy_container
+            .as_ref()
+            .map(|container| (**container).clone())
+            .unwrap_or_else(net_traits::policy_container::PolicyContainer::deny_all_permissions);
+        container.csp_list = parent_container.csp_list;
+        container.referrer_policy = parent_container.referrer_policy;
+        container.permissions_policy = container
+            .permissions_policy
+            .intersect(&parent_container.permissions_policy);
+        load_info.load_data.policy_container = Some(std::sync::Arc::new(container));
 
         let (script_sender, parent_browsing_context_id) =
             match self.pipelines.get(&parent_pipeline_id) {
@@ -6472,14 +6736,20 @@ where
         load_info: AuxiliaryWebViewCreationRequest,
     ) {
         let AuxiliaryWebViewCreationRequest {
-            load_data,
+            mut load_data,
             has_opener,
             response_sender,
         } = load_info;
+        let creator_container = self
+            .effective_policy_container_for_pipeline(creator_id)
+            .unwrap_or_else(net_traits::policy_container::PolicyContainer::deny_all_permissions);
+        let creator_policy = creator_container.permissions_policy.clone();
         let Some(source) = self.pipelines.get(&creator_id) else {
             let _ = response_sender.send(None);
             return;
         };
+        let inherited_insecure_requests_policy =
+            source.service_worker_document.insecure_requests_policy;
         let inherited_opener_policy = source.opener_policy;
         let opener_webview_id = source.webview_id;
         let opener_browsing_context_id = source.browsing_context_id;
@@ -6499,6 +6769,15 @@ where
             let _ = response_sender.send(None);
             return;
         }
+        let mut container = load_data
+            .policy_container
+            .as_ref()
+            .map(|container| (**container).clone())
+            .unwrap_or_default();
+        container.csp_list = creator_container.csp_list;
+        container.referrer_policy = creator_container.referrer_policy;
+        container.permissions_policy = container.permissions_policy.intersect(&creator_policy);
+        load_data.policy_container = Some(std::sync::Arc::new(container));
 
         let Some(browsing_context_group) =
             self.browsing_context_group_for_webview_id(&opener_webview_id)
@@ -6532,8 +6811,10 @@ where
         let new_browsing_context_id = BrowsingContextId::from(new_webview_id);
 
         let new_pipeline_id = PipelineId::new();
-        let sw_document =
+        let mut sw_document =
             self.service_worker_document(&load_data, None, Some(creator_id), is_opener_private);
+        sw_document.inherited_insecure_requests_policy = inherited_insecure_requests_policy;
+        sw_document.insecure_requests_policy = inherited_insecure_requests_policy;
         let mut pipeline = Pipeline::new_already_spawned(
             new_pipeline_id,
             new_browsing_context_id,
@@ -6549,6 +6830,7 @@ where
             sw_document,
         );
         pipeline.opener_policy = inherited_opener_policy;
+        pipeline.inherited_permissions_policy = Some(creator_policy);
         if has_opener {
             let threads = if is_opener_private {
                 &self.private_storage_threads
