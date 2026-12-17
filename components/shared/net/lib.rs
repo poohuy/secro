@@ -1622,6 +1622,9 @@ pub enum CoreResourceMsg {
         Option<request::NetworkClientContext>,
         Option<GenericSender<()>>,
     ),
+    /// Browser-only registration of a per-worker policy context token bound to
+    /// its worker-manager token. Content processes cannot send this message.
+    RegisterNetworkWorkerContext(request::NetworkWorkerToken, request::NetworkWorkerToken),
     ListCookies(GenericSender<Result<Vec<SiteDescriptor>, SiteDataError>>),
     /// Gets a list of origin descriptors derived from entries in the cache
     GetCacheEntries(GenericSender<Vec<CacheEntryDescriptor>>),

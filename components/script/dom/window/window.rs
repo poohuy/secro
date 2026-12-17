@@ -1109,6 +1109,8 @@ impl Window {
         RequestClient {
             network_worker_token: None,
             network_document_token: document.network_document_token(),
+            network_worker_context_token: None,
+            network_creator_worker_token: None,
             preloaded_resources,
             policy_container: document.policy_container().clone(),
             origin: Origin::Origin(document.origin().immutable().clone()),

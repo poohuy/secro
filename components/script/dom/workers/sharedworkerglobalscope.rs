@@ -285,8 +285,10 @@ impl SharedWorkerGlobalScope {
         let webview_id = creation.webview_id;
         let referrer = creation.referrer;
         let request_client = RequestClient {
-            network_worker_token: None,
+            network_worker_token: init.resource_threads.worker_token,
             network_document_token: init.network_document_token.take(),
+            network_worker_context_token: init.network_worker_context_token,
+            network_creator_worker_token: None,
             preloaded_resources: PreloadedResources::default(),
             policy_container: creation.policy_container,
             origin: Origin::Origin(init.origin.clone()),

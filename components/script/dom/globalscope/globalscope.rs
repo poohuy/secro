@@ -2353,6 +2353,10 @@ impl GlobalScope {
         RequestClient {
             network_worker_token: self.resource_threads().worker_token,
             network_document_token: self.network_document_token(),
+            network_worker_context_token: self
+                .downcast::<WorkerGlobalScope>()
+                .and_then(WorkerGlobalScope::network_worker_context_token),
+            network_creator_worker_token: None,
             preloaded_resources: Default::default(),
             policy_container: self.policy_container(),
             origin: RequestOrigin::Origin(self.origin().immutable().clone()),

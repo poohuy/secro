@@ -507,6 +507,8 @@ fn test_cors_preflight_cache_fetch() {
     request.client = Some(net_traits::request::RequestClient {
         network_worker_token: None,
         network_document_token: None,
+        network_worker_context_token: None,
+        network_creator_worker_token: None,
         preloaded_resources: Default::default(),
         policy_container: Default::default(),
         origin: request.origin.clone(),

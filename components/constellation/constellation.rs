@@ -4782,22 +4782,41 @@ where
             self.shared_worker_managers
                 .insert(key.clone(), (manager_id, connection));
         }
-        let (_, manager) = &self.shared_worker_managers[&key];
-        request.creation.init.resource_threads.worker_token = Some(manager.token);
+        let manager_token = self.shared_worker_managers[&key].1.token;
+        let worker_context_token = net_traits::request::NetworkWorkerToken::issue();
+        let registered = self.shared_worker_managers[&key]
+            .1
+            .network
+            .send(net_traits::CoreResourceMsg::RegisterNetworkWorkerContext(
+                manager_token,
+                worker_context_token,
+            ))
+            .is_ok();
+        if !registered {
+            warn!("Failed to register shared worker network context");
+            if let Some((manager_id, _)) = self.shared_worker_managers.remove(&key) {
+                self.shared_worker_manager_hosts.remove(&manager_id);
+            }
+            self.reject_shared_worker_connection(*request);
+            return;
+        }
+        request.creation.init.network_worker_context_token = Some(worker_context_token);
+        request.creation.init.network_creator_worker_token = None;
+        request.creation.init.resource_threads.worker_token = Some(manager_token);
         let failure_reply = request.reply.clone();
         let port_id = *request.port.message_port_id();
         let port_token = request.port.transfer_token;
         let blob_transfer = request.creation.url.transfer_guard();
+        let manager_sender = self.shared_worker_managers[&key].1.sender.clone();
         // <https://html.spec.whatwg.org/multipage/#dom-sharedworker>
         // Step 11. Enqueue the following steps to the shared worker manager:
-        match manager
-            .sender
-            .send(SharedWorkerManagerMessage::Connect(request))
-        {
+        match manager_sender.send(SharedWorkerManagerMessage::Connect(request)) {
             Ok(()) => blob_transfer.commit(),
             Err(error) => {
                 warn!("Failed to send SharedWorker connection: {error}");
-                self.shared_worker_managers.remove(&key);
+                if let Some((manager_id, _)) = self.shared_worker_managers.remove(&key) {
+                    self.shared_worker_manager_hosts.remove(&manager_id);
+                }
                 let _ = failure_reply.send(SharedWorkerClientMessage::Error);
                 self.message_ports.discard_transfer(port_id, port_token);
             },
@@ -5092,6 +5111,7 @@ where
             return;
         };
         let sender = manager.sender.clone();
+        let network = manager.network.clone();
         let token = manager.token;
         let trustworthy_origin = key.origin.is_potentially_trustworthy();
         let mut resource_threads = self.public_resource_threads.content.clone();
@@ -5116,9 +5136,22 @@ where
                 return;
             };
             let worker_id = WorkerId::issue();
+            let worker_context_token = net_traits::request::NetworkWorkerToken::issue();
+            if network
+                .send(net_traits::CoreResourceMsg::RegisterNetworkWorkerContext(
+                    token,
+                    worker_context_token,
+                ))
+                .is_err()
+            {
+                warn!("Failed to register restored service worker network context");
+                return;
+            }
             let init = servo_constellation_traits::WorkerGlobalScopeInit {
                 worker_id,
                 network_document_token: None,
+                network_worker_context_token: Some(worker_context_token),
+                network_creator_worker_token: None,
                 resource_threads: resource_threads.clone(),
                 mem_profiler_chan,
                 time_profiler_chan: self.time_profiler_chan.clone(),
@@ -5147,6 +5180,8 @@ where
                 creator_client: net_traits::request::RequestClient {
                     network_worker_token: Some(token),
                     network_document_token: None,
+                    network_worker_context_token: Some(worker_context_token),
+                    network_creator_worker_token: None,
                     preloaded_resources: Default::default(),
                     policy_container: Arc::new(net_traits::policy_container::PolicyContainer {
                         permissions_policy:
@@ -5444,11 +5479,34 @@ where
             reject(JobError::TypeError);
             return;
         };
+        let mut context_registration_failed = false;
         if let ServiceWorkerAlgorithm::StartRegister(job) = &mut algorithm
             && let Some(scope) = &mut job.scope_things
         {
-            scope.init.resource_threads.worker_token = Some(sw_manager.token);
-            scope.creator_client.network_worker_token = None;
+            let worker_context_token = net_traits::request::NetworkWorkerToken::issue();
+            if sw_manager
+                .network
+                .send(net_traits::CoreResourceMsg::RegisterNetworkWorkerContext(
+                    sw_manager.token,
+                    worker_context_token,
+                ))
+                .is_err()
+            {
+                context_registration_failed = true;
+            } else {
+                scope.init.resource_threads.worker_token = Some(sw_manager.token);
+                scope.init.network_worker_context_token = Some(worker_context_token);
+                scope.init.network_creator_worker_token = None;
+                scope.creator_client.network_worker_token = Some(sw_manager.token);
+                scope.creator_client.network_worker_context_token = Some(worker_context_token);
+                scope.creator_client.network_creator_worker_token = None;
+            }
+        }
+        if context_registration_failed {
+            self.drop_sw_manager(&manager_key);
+            warn!("Failed to register service worker network context");
+            reject(JobError::TypeError);
+            return;
         }
         if sw_manager
             .sender

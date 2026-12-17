@@ -21,7 +21,7 @@ use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
     CredentialsMode, Destination, Initiator, InsecureRequestsPolicy, InternalRequest, Origin,
     ParserMetadata, RedirectMode, Referrer, Request, RequestBody, RequestMode, ResponseTainting,
-    UpgradeInsecureNavigations, is_cors_safelisted_method,
+    UpgradeInsecureNavigations, is_cors_safelisted_method, is_worker_script_destination,
 };
 use net_traits::response::{Response, ResponseBody, ResponseType, TerminationReason};
 use net_traits::{
@@ -195,8 +195,12 @@ fn authorize_network_request(request: &mut Request, context: &FetchContext) -> b
         .lock()
         .unwrap()
         .apply_trusted_document_state(request);
-    if request.client.as_ref().is_some_and(|client| client.network_document_token.is_some())
-        && !has_trusted_document
+    if request.client.as_ref().is_some_and(|client| {
+        client.network_document_token.is_some()
+            || client.network_worker_token.is_some()
+            || client.network_worker_context_token.is_some()
+            || client.network_creator_worker_token.is_some()
+    }) && !has_trusted_document
         && !request.has_valid_keepalive_authorization()
     {
         return false;
@@ -725,12 +729,12 @@ pub async fn main_fetch(
     if recursive_flag {
         return response;
     }
-    if fetch_params.request.destination == Destination::Worker {
+    if is_worker_script_destination(fetch_params.request.destination) {
         context
             .preloaded_resources
             .lock()
             .unwrap()
-            .record_dedicated_worker_response(&fetch_params.request, &response);
+            .record_worker_script_response(&fetch_params.request, &response);
     }
 
     // reborrow request to avoid double mutable borrow
@@ -1574,6 +1578,8 @@ mod policy_request_tests {
             let client = RequestClient {
                 network_worker_token: None,
                 network_document_token: None,
+                network_worker_context_token: None,
+                network_creator_worker_token: None,
                 preloaded_resources: Default::default(),
                 policy_container: Default::default(),
                 origin: RequestOrigin::Origin(initiator.origin()),

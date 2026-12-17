@@ -476,6 +476,8 @@ impl DedicatedWorkerGlobalScope {
                 let request_client = RequestClient {
                     network_worker_token: init.resource_threads.worker_token,
                     network_document_token: init.network_document_token,
+                    network_worker_context_token: init.network_worker_context_token,
+                    network_creator_worker_token: init.network_creator_worker_token,
                     preloaded_resources: PreloadedResources::default(),
                     policy_container,
                     origin: Origin::Origin(origin.clone()),

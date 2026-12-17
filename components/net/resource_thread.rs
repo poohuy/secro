@@ -503,6 +503,8 @@ fn prepare_content_message(message: &mut CoreResourceMsg) -> bool {
                     .is_none_or(|client| {
                         client.network_document_token.is_none()
                             && client.network_worker_token.is_none()
+                            && client.network_worker_context_token.is_none()
+                            && client.network_creator_worker_token.is_none()
                     }));
         // The browser starts HTTP navigations and attaches their own response observer.
         // A WebSocket handshake has a separate typed reply channel.
@@ -1099,6 +1101,13 @@ impl CoreResourceManager {
                         .revoke_client(net_traits::filemanager_thread::BlobClient::Worker(token));
                 }
             },
+            CoreResourceMsg::RegisterNetworkWorkerContext(manager_token, context_token) => {
+                http_state
+                    .preloaded_resources
+                    .lock()
+                    .unwrap()
+                    .expect_worker_context(manager_token, context_token);
+            },
             CoreResourceMsg::ListCookies(sender) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
                 cookie_jar.remove_all_expired_cookies();
@@ -1686,6 +1695,8 @@ mod profile_control_tests {
         let with_token = with_pipeline.client(RequestClient {
             network_worker_token: None,
             network_document_token: Some(NetworkDocumentToken::issue()),
+            network_worker_context_token: None,
+            network_creator_worker_token: None,
             preloaded_resources: Default::default(),
             policy_container: Default::default(),
             origin: Origin::Origin(origin),
@@ -1705,6 +1716,15 @@ mod profile_control_tests {
             servo_base::id::TEST_PIPELINE_ID,
             uuid::Uuid::new_v4(),
             reply,
+        );
+        assert!(!prepare_content_message(&mut message));
+    }
+
+    #[test]
+    fn worker_context_registration_requires_the_browser_network_port() {
+        let mut message = CoreResourceMsg::RegisterNetworkWorkerContext(
+            net_traits::request::NetworkWorkerToken::issue(),
+            net_traits::request::NetworkWorkerToken::issue(),
         );
         assert!(!prepare_content_message(&mut message));
     }

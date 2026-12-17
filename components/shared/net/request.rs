@@ -214,6 +214,14 @@ pub enum Initiator {
 /// A request [destination](https://fetch.spec.whatwg.org/#concept-request-destination)
 pub use csp::Destination;
 
+/// Whether this destination identifies the initial load of a worker script.
+pub fn is_worker_script_destination(destination: Destination) -> bool {
+    matches!(
+        destination,
+        Destination::Worker | Destination::SharedWorker | Destination::ServiceWorker
+    )
+}
+
 /// <https://fetch.spec.whatwg.org/#navigation-request>
 pub fn is_navigation_destination(destination: Destination) -> bool {
     matches!(
@@ -439,6 +447,14 @@ pub struct RequestClient {
     pub network_worker_token: Option<NetworkWorkerToken>,
     #[serde(default)]
     pub network_document_token: Option<NetworkDocumentToken>,
+    /// Per-worker policy token for shared/service worker globals, bound to the
+    /// registered worker-manager token in the network process.
+    #[serde(default)]
+    pub network_worker_context_token: Option<NetworkWorkerToken>,
+    /// Dedicated worker token that created a nested dedicated worker, used to
+    /// inherit the creator worker's browser-attested policy on its initial load.
+    #[serde(default)]
+    pub network_creator_worker_token: Option<NetworkWorkerToken>,
     /// <https://html.spec.whatwg.org/multipage/#map-of-preloaded-resources>
     pub preloaded_resources: PreloadedResources,
     /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-policy-container>

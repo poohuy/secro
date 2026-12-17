@@ -269,9 +269,14 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
         init.network_document_token = global.network_document_token();
         // Dedicated workers with a document-backed creator receive their own
         // network token so the network process can bind a browser-attested
-        // policy parsed from the worker script response to this worker.
+        // policy parsed from the worker script response to this worker. Keep
+        // the creating worker's token for nested workers so their initial load
+        // inherits its browser-attested policy.
+        let creator_worker_token = init.resource_threads.worker_token;
         if init.network_document_token.is_some() {
             init.resource_threads.worker_token = Some(NetworkWorkerToken::issue());
+            init.network_worker_context_token = None;
+            init.network_creator_worker_token = creator_worker_token;
         }
         let animation_frame_provider_supported = global
             .downcast::<DedicatedWorkerGlobalScope>()

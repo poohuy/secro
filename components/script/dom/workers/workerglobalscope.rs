@@ -162,6 +162,8 @@ pub(crate) fn prepare_workerscope_init(
 
     WorkerGlobalScopeInit {
         network_document_token: None,
+        network_worker_context_token: None,
+        network_creator_worker_token: None,
         resource_threads: global.resource_threads().clone(),
         mem_profiler_chan: global.mem_profiler_chan().clone(),
         #[cfg(feature = "devtools")]
@@ -337,6 +339,9 @@ pub(crate) struct WorkerGlobalScope {
     network_document_token: Option<net_traits::request::NetworkDocumentToken>,
 
     #[no_trace]
+    network_worker_context_token: Option<net_traits::request::NetworkWorkerToken>,
+
+    #[no_trace]
     network_partition_key: NetworkPartitionKey,
 
     worker_name: TracedDOMString,
@@ -499,6 +504,12 @@ impl WorkerGlobalScope {
         self.network_document_token
     }
 
+    pub(crate) fn network_worker_context_token(
+        &self,
+    ) -> Option<net_traits::request::NetworkWorkerToken> {
+        self.network_worker_context_token
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_inherited(
         init: WorkerGlobalScopeInit,
@@ -539,6 +550,7 @@ impl WorkerGlobalScope {
             ),
             network_partition_key: init.network_partition_key,
             network_document_token: init.network_document_token,
+            network_worker_context_token: init.network_worker_context_token,
             caches: Default::default(),
             worker_id: init.worker_id,
             #[cfg(feature = "webgl")]

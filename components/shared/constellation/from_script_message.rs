@@ -281,6 +281,8 @@ impl LoadData {
         let request_client = RequestClient {
             network_worker_token: None,
             network_document_token: None,
+            network_worker_context_token: None,
+            network_creator_worker_token: None,
             preloaded_resources: PreloadedResources::default(),
             policy_container: self.policy_container.clone().unwrap_or_default(),
             origin: Origin::Origin(client_origin),
@@ -782,6 +784,12 @@ pub struct IFrameLoadInfoWithData {
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct WorkerGlobalScopeInit {
     pub network_document_token: Option<net_traits::request::NetworkDocumentToken>,
+    /// Per-worker policy token for shared/service worker globals.
+    #[serde(default)]
+    pub network_worker_context_token: Option<net_traits::request::NetworkWorkerToken>,
+    /// Creator dedicated worker token for a nested dedicated worker.
+    #[serde(default)]
+    pub network_creator_worker_token: Option<net_traits::request::NetworkWorkerToken>,
     /// Chan to a resource thread
     pub resource_threads: ResourceThreads,
     /// Chan to the memory profiler

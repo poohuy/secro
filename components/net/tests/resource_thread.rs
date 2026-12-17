@@ -57,6 +57,98 @@ fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
 }
 
+/// Browser-register a worker context token and record its initial policy from a
+/// data URL worker script response so tests can exercise authorized worker
+/// network requests without a local-network round trip.
+fn register_worker_context(
+    net: &net_traits::BrowserResourceThreads,
+    manager: net_traits::request::NetworkWorkerToken,
+    context_token: net_traits::request::NetworkWorkerToken,
+    manager_context: &net_traits::request::NetworkClientContext,
+    client_origin: &servo_url::ImmutableOrigin,
+    client_site: &net_traits::pub_domains::Site,
+) {
+    use net_traits::blob_url_store::UrlWithBlobClaim;
+    use net_traits::request::{
+        CacheMode, CredentialsMode, Destination, InsecureRequestsPolicy, Origin, Referrer,
+        RequestBuilder, RequestClient, RequestMode, ServiceWorkersMode,
+    };
+    use servo_base::id::TEST_WEBVIEW_ID;
+    use servo_url::ServoUrl;
+
+    let (ready, registered) = generic_channel::channel::<()>().unwrap();
+    net.browser
+        .core_thread
+        .send(CoreResourceMsg::RegisterNetworkWorkerContext(
+            manager,
+            context_token,
+        ))
+        .unwrap();
+    // Re-registering the identical manager context acts as a FIFO barrier on the
+    // browser port without clearing the expected context token.
+    net.browser
+        .core_thread
+        .send(CoreResourceMsg::SetNetworkWorkerContext(
+            manager,
+            Some(manager_context.clone()),
+            Some(ready),
+        ))
+        .unwrap();
+    assert!(
+        registered
+            .try_recv_timeout(Duration::from_secs(5))
+            .is_ok()
+    );
+
+    let client = RequestClient {
+        network_worker_token: Some(manager),
+        network_document_token: None,
+        network_worker_context_token: Some(context_token),
+        network_creator_worker_token: None,
+        preloaded_resources: Default::default(),
+        policy_container: Default::default(),
+        origin: Origin::Origin(client_origin.clone()),
+        is_nested_browsing_context: false,
+        insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+        upgrade_insecure_navigations_set: Default::default(),
+        has_trustworthy_ancestor_origin: true,
+        network_partition_key: Some(client_site.clone()),
+    };
+    let script_url = ServoUrl::parse("about:blank").unwrap();
+    let request = RequestBuilder::new(
+        Some(TEST_WEBVIEW_ID),
+        UrlWithBlobClaim::new(script_url, None),
+        Referrer::NoReferrer,
+    )
+    .origin(client_origin.clone())
+    .client(client)
+    .pipeline_id(Some(TEST_PIPELINE_ID))
+    .destination(Destination::ServiceWorker)
+    .mode(RequestMode::NoCors)
+    .service_workers_mode(ServiceWorkersMode::None)
+    .credentials_mode(CredentialsMode::Omit)
+    .cache_mode(CacheMode::NoStore);
+    let (notify, events) = GenericCallback::new_blocking().unwrap();
+    let events = events.route_preserving_errors();
+    net.content
+        .core_thread
+        .send(Fetch(
+            Box::new(request),
+            FetchChannels::ResponseMsg(notify, None),
+        ))
+        .unwrap();
+    loop {
+        if let FetchResponseMsg::ProcessResponseEOF(_, result, _) = events
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap()
+        {
+            result.unwrap();
+            break;
+        }
+    }
+}
+
 #[test]
 fn confirmed_cookie_deletion_survives_process_kill() {
     use std::path::PathBuf;
@@ -886,6 +978,8 @@ fn ordinary_content_fetch_requires_a_live_client_before_contacting_the_server() 
     let client = RequestClient {
         network_worker_token: Some(owner),
         network_document_token: None,
+        network_worker_context_token: None,
+        network_creator_worker_token: None,
         preloaded_resources: Default::default(),
         policy_container: Default::default(),
         origin: Origin::Origin(origin.clone()),
@@ -895,8 +989,14 @@ fn ordinary_content_fetch_requires_a_live_client_before_contacting_the_server() 
         has_trustworthy_ancestor_origin: true,
         network_partition_key: Some(site.clone()),
     };
+    let opaque_origin = servo_url::ImmutableOrigin::new_opaque();
     let mut opaque_worker = client.clone();
-    opaque_worker.origin = Origin::Origin(servo_url::ImmutableOrigin::new_opaque());
+    opaque_worker.origin = Origin::Origin(opaque_origin.clone());
+    let context_token = NetworkWorkerToken::issue();
+    let mut client = client;
+    client.network_worker_context_token = Some(context_token);
+    let mut opaque_worker = opaque_worker;
+    opaque_worker.network_worker_context_token = Some(context_token);
     for (phase, provided, expected) in [
         ("missing", None, None),
         ("abandoned", Some(client.clone()), None),
@@ -917,7 +1017,7 @@ fn ordinary_content_fetch_requires_a_live_client_before_contacting_the_server() 
             .core_thread
             .send(CoreResourceMsg::SetNetworkWorkerContext(
                 owner,
-                context,
+                context.clone(),
                 Some(ready),
             ))
             .unwrap();
@@ -926,6 +1026,22 @@ fn ordinary_content_fetch_requires_a_live_client_before_contacting_the_server() 
         } else {
             // Wait for the network thread to finish processing the abandoned registration.
             let _ = net.browser.cache_entries();
+        }
+        if matches!(phase, "active" | "opaque" | "permission" | "redirect") {
+            let manager_context = context.as_ref().unwrap();
+            let client_origin = if phase == "opaque" {
+                &opaque_origin
+            } else {
+                &origin
+            };
+            register_worker_context(
+                &net,
+                owner,
+                context_token,
+                manager_context,
+                client_origin,
+                &site,
+            );
         }
         let url = base.join(&format!("/observe?{phase}")).unwrap();
         let mut request = RequestBuilder::new(
@@ -1085,24 +1201,33 @@ fn tls_response_and_request_use_only_the_workers_current_cookie_partition() {
             .origin(),
     );
     let workers = [
-        (NetworkWorkerToken::issue(), first),
-        (NetworkWorkerToken::issue(), second),
+        (NetworkWorkerToken::issue(), NetworkWorkerToken::issue(), first),
+        (NetworkWorkerToken::issue(), NetworkWorkerToken::issue(), second),
     ];
-    for (token, site) in &workers {
+    for (token, context_token, site) in &workers {
         let (ready, done) = generic_channel::channel().unwrap();
+        let manager_context = NetworkClientContext {
+            origin: origin.clone(),
+            top_level_site: site.clone(),
+            cross_site: true,
+        };
         net.browser
             .core_thread
             .send(CoreResourceMsg::SetNetworkWorkerContext(
                 *token,
-                Some(NetworkClientContext {
-                    origin: origin.clone(),
-                    top_level_site: site.clone(),
-                    cross_site: true,
-                }),
+                Some(manager_context.clone()),
                 Some(ready),
             ))
             .unwrap();
         done.recv().unwrap();
+        register_worker_context(
+            &net,
+            *token,
+            *context_token,
+            &manager_context,
+            &origin,
+            site,
+        );
     }
     for (which, query, expected) in [
         (0, Some("one"), None),
@@ -1110,12 +1235,14 @@ fn tls_response_and_request_use_only_the_workers_current_cookie_partition() {
         (0, None, Some("id=one")),
         (1, None, Some("id=two")),
     ] {
-        let (token, site) = &workers[which];
+        let (token, context_token, site) = &workers[which];
         let mut target = url.clone();
         target.as_mut_url().set_query(query);
         let client = RequestClient {
             network_worker_token: Some(*token),
             network_document_token: None,
+            network_worker_context_token: Some(*context_token),
+            network_creator_worker_token: None,
             preloaded_resources: Default::default(),
             policy_container: Default::default(),
             origin: Origin::Origin(origin.clone()),
@@ -1283,6 +1410,7 @@ fn check_websocket_cookies(cross_site: bool, worker: bool) {
         cross_site,
     };
     let worker_token = worker.then(net_traits::request::NetworkWorkerToken::issue);
+    let worker_context_token = worker.then(net_traits::request::NetworkWorkerToken::issue);
     net.browser
         .core_thread
         .send(CoreResourceMsg::SetNetworkDocumentContext(
@@ -1304,6 +1432,7 @@ fn check_websocket_cookies(cross_site: bool, worker: bool) {
         ))
         .unwrap();
     if let Some(worker_token) = worker_token {
+        let manager_context = context.clone();
         net.browser
             .core_thread
             .send(CoreResourceMsg::SetNetworkWorkerContext(
@@ -1316,6 +1445,14 @@ fn check_websocket_cookies(cross_site: bool, worker: bool) {
             .core_thread
             .send(CoreResourceMsg::RevokeDocumentResources(token))
             .unwrap();
+        register_worker_context(
+            &net,
+            worker_token,
+            worker_context_token.unwrap(),
+            &manager_context,
+            &origin,
+            &site,
+        );
     }
     net.browser.set_cookie_for_url_sync(
         http_url.clone(),
@@ -1359,6 +1496,8 @@ fn check_websocket_cookies(cross_site: bool, worker: bool) {
     .client(RequestClient {
         network_worker_token: worker_token,
         network_document_token: (!worker).then_some(token),
+        network_worker_context_token: worker_context_token,
+        network_creator_worker_token: None,
         preloaded_resources: Default::default(),
         policy_container: Default::default(),
         origin: Origin::Origin(origin),
@@ -1480,6 +1619,8 @@ fn keepalive_content_fetch_with_cookies_survives_revocation_but_ordinary_fetch_i
     let client = RequestClient {
         network_worker_token: Some(owner),
         network_document_token: None,
+        network_worker_context_token: None,
+        network_creator_worker_token: None,
         preloaded_resources: Default::default(),
         policy_container: Default::default(),
         origin: Origin::Origin(origin.clone()),
@@ -1496,6 +1637,9 @@ fn keepalive_content_fetch_with_cookies_survives_revocation_but_ordinary_fetch_i
     };
 
     for (keep_alive, expected_success) in [(true, true), (false, false)] {
+        let context_token = NetworkWorkerToken::issue();
+        let mut client = client.clone();
+        client.network_worker_context_token = Some(context_token);
         let (ready, registered) = generic_channel::channel::<()>().unwrap();
         net.browser
             .core_thread
@@ -1506,6 +1650,7 @@ fn keepalive_content_fetch_with_cookies_survives_revocation_but_ordinary_fetch_i
             ))
             .unwrap();
         registered.recv().unwrap();
+        register_worker_context(&net, owner, context_token, &context, &origin, &site);
 
         let path = if keep_alive {
             "/keepalive"

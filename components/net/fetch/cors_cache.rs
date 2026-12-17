@@ -183,6 +183,8 @@ mod tests {
             .client(RequestClient {
                 network_worker_token: None,
                 network_document_token: None,
+                network_worker_context_token: None,
+                network_creator_worker_token: None,
                 preloaded_resources: Default::default(),
                 policy_container: Default::default(),
                 origin: Origin::Origin(initiator),
