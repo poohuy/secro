@@ -95,6 +95,12 @@ pub fn spawn_multiprocess(
         // Never leak the host environment into a sandboxed content process.
         // `setup_common` re-adds only the explicitly allowed variables.
         child_process.env_clear();
+        // The bootstrap token is passed through argv and IPC sockets are
+        // created after exec, so no inherited descriptor is required. Close
+        // every inherited fd above stdio before exec to prevent accidental
+        // writable-file or pre-opened AF_UNIX datagram leaks into the sandbox.
+        #[cfg(unix)]
+        servo_sandbox::close_inherited_fds_on_spawn(&mut child_process);
     }
     setup_common(&mut child_process, token);
 
