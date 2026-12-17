@@ -7,28 +7,41 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use crossbeam_channel::Sender;
+use servo_base::generic_channel::GenericSender;
+use servo_base::id::WorkerId;
+use servo_constellation_traits::{
+    DedicatedWorkerChildMsg, ScriptToConstellationChan, ScriptToConstellationMessage,
+};
 
-use crate::dom::dedicatedworkerglobalscope::DedicatedWorkerControlMsg;
-use crate::runtime::script_runtime::ThreadSafeJSContext;
 use crate::sharedworker_host::SharedWorkerThreadControl;
 
 #[derive(JSTraceable, MallocSizeOf)]
 pub(crate) struct AutoCloseWorker {
-    /// <https://html.spec.whatwg.org/multipage/#dom-workerglobalscope-closing>
-    #[conditional_malloc_size_of]
-    pub(super) closing: Arc<AtomicBool>,
+    /// Identifier of the dedicated worker owned by this global.
+    #[no_trace]
+    pub(super) worker_id: WorkerId,
+    /// Constellation channel used to notify the browser when the worker
+    /// should be terminated and removed.
+    #[no_trace = "Constellation channel does not contain JS-managed values"]
+    #[ignore_malloc_size_of = "constellation channel"]
+    pub(super) script_to_constellation: ScriptToConstellationChan,
+    /// Proxy sender to the dedicated worker runtime.
+    #[no_trace]
+    #[ignore_malloc_size_of = "generic channel sender"]
+    pub(super) parent_sender: GenericSender<DedicatedWorkerChildMsg>,
     #[conditional_malloc_size_of]
     pub(super) animation_frame_provider_supported: Arc<AtomicBool>,
-    /// A handle to join on the worker thread.
+    /// A handle to join on the in-process worker runtime thread.
+    #[no_trace = "JoinHandle does not contain JS-managed values"]
     #[ignore_malloc_size_of = "JoinHandle"]
-    pub(super) join_handle: Option<JoinHandle<()>>,
-    /// A sender of control messages.
+    pub(super) runtime_thread: Option<JoinHandle<()>>,
+    /// Stops the parent-side relay thread that dispatches worker messages.
     #[no_trace]
-    pub(super) control_sender: Sender<DedicatedWorkerControlMsg>,
-    /// The context to request an interrupt on the worker thread.
-    #[ignore_malloc_size_of = "mozjs"]
-    #[no_trace]
-    pub(super) context: ThreadSafeJSContext,
+    #[ignore_malloc_size_of = "control sender"]
+    pub(super) relay_stop_sender: Option<Sender<()>>,
+    #[ignore_malloc_size_of = "JoinHandle"]
+    #[no_trace = "JoinHandle does not contain JS-managed values"]
+    pub(super) relay_handle: Option<JoinHandle<()>>,
     #[no_trace]
     #[ignore_malloc_size_of = "Shared worker execution control"]
     pub(super) shared_worker_control: Option<Arc<SharedWorkerThreadControl>>,
@@ -38,33 +51,33 @@ impl Drop for AutoCloseWorker {
     /// <https://html.spec.whatwg.org/multipage/#terminate-a-worker>
     fn drop(&mut self) {
         // Step 1. Set the worker's `WorkerGlobalScope` object's closing flag to true.
-        self.closing.store(true, Ordering::SeqCst);
+        self.animation_frame_provider_supported
+            .store(false, Ordering::SeqCst);
         if let Some(control) = &self.shared_worker_control {
             control.wake_waiters();
         }
 
-        if self
-            .control_sender
-            .send(DedicatedWorkerControlMsg::Exit)
-            .is_err()
-        {
-            warn!("Couldn't send an exit message to a dedicated worker.");
+        let _ = self
+            .parent_sender
+            .send(DedicatedWorkerChildMsg::Terminate);
+        let _ = self
+            .script_to_constellation
+            .send(ScriptToConstellationMessage::TerminateDedicatedWorker(
+                self.worker_id,
+            ));
+
+        if let Some(stop_sender) = self.relay_stop_sender.take() {
+            let _ = stop_sender.send(());
         }
-
-        self.context.request_interrupt_callback();
-
-        // Step 2. If there are any tasks queued in the `WorkerGlobalScope` object's relevant agent's event loop's task queues, discard them without processing them.
-        // Step 3. Abort the script currently running in the worker.
-        // Step 4. If the worker's WorkerGlobalScope object is actually a DedicatedWorkerGlobalScope object (i.e. the worker is a dedicated worker), then empty the port message queue of the port that the worker's implicit port is entangled with.
-        // TODO Steps 2-4.
-        if self
-            .join_handle
-            .take()
-            .expect("No handle to join on worker.")
-            .join()
-            .is_err()
+        if let Some(handle) = self.runtime_thread.take() &&
+            handle.join().is_err()
         {
-            warn!("Failed to join on dedicated worker thread.");
+            warn!("Failed to join on dedicated worker runtime thread.");
+        }
+        if let Some(handle) = self.relay_handle.take() &&
+            handle.join().is_err()
+        {
+            warn!("Failed to join on dedicated worker relay thread.");
         }
     }
 }

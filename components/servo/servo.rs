@@ -1912,7 +1912,14 @@ pub fn run_content_process(token: String) {
             FetchThread::exit();
         },
         UnprivilegedContent::DedicatedWorker(content) => {
-            content.start();
+            media_platform::init();
+            script::run_dedicated_worker_process(
+                content.init,
+                Arc::new(ImageCacheFactoryImpl::new(
+                    resources::read_bytes(resources::Resource::BrokenImageIcon),
+                )),
+            );
+            FetchThread::exit();
         },
     }
 }

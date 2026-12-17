@@ -57,7 +57,6 @@ use js::context::{JSContext, NoGC};
 use js::glue::GetWindowProxyClass;
 use js::jsapi::{GCReason, JSContext as UnsafeJSContext};
 use js::jsval::UndefinedValue;
-use js::rust::ParentRuntime;
 use js::rust::wrappers2::{JS_AddInterruptCallback, JS_GC, SetWindowProxyClass};
 use layout_api::{LayoutConfig, LayoutFactory, RestyleReason, ScriptThreadFactory};
 use media::WindowGLContext;
@@ -581,12 +580,6 @@ impl ScriptThread {
         let shared_state = Rc::new(shared_state.clone());
         webview_states.insert(shared_state.id, Rc::downgrade(&shared_state));
         shared_state
-    }
-
-    pub(crate) fn runtime_handle() -> ParentRuntime {
-        with_optional_script_thread(|script_thread| {
-            script_thread.unwrap().js_runtime.prepare_for_new_child()
-        })
     }
 
     pub(crate) fn can_continue_running() -> bool {

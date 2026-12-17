@@ -31,7 +31,7 @@ use js::panic::maybe_resume_unwind;
 use js::realm::CurrentRealm;
 use js::rust::wrappers2::{Compile1, CurrentGlobalOrNull, JS_ExecuteScript};
 use js::rust::{
-    HandleValue, MutableHandleValue, ParentRuntime, get_object_class, transform_str_to_source_text,
+    HandleValue, MutableHandleValue, get_object_class, transform_str_to_source_text,
 };
 use js::{JSCLASS_IS_DOMJSCLASS, JSCLASS_IS_GLOBAL};
 use net_traits::blob_url_store::BlobBuf;
@@ -57,7 +57,9 @@ use script_bindings::interfaces::GlobalScopeHelpers;
 use script_bindings::reflector::DomObject;
 use script_bindings::settings_stack::run_a_script;
 use servo_base::generic_channel;
-use servo_base::generic_channel::{GenericCallback, GenericSend};
+use servo_base::generic_channel::{
+    GenericCallback, GenericSend, GenericSender,
+};
 use servo_base::id::{
     BlobId, BroadcastChannelRouterId, MessagePortId, MessagePortRouterId, PipelineId,
     ServiceWorkerId, ServiceWorkerRegistrationId, TEST_WEBVIEW_ID, WebViewId,
@@ -65,10 +67,11 @@ use servo_base::id::{
 #[cfg(feature = "webgl")]
 use servo_canvas_traits::webgl::WebGLChan;
 use servo_constellation_traits::{
-    BlobData, BlobImpl, BroadcastChannelMsg, ConstellationInterest, FileBlob, MessagePortImpl,
-    PortMessageTask, PortPost, PortToken, ScriptToConstellationChan, ScriptToConstellationMessage,
-    ScriptToConstellationSender, ServiceWorkerInfo, ServiceWorkerRegistrationInfo,
-    ServiceWorkerState, StructuredSerializedData,
+    BlobData, BlobImpl, BroadcastChannelMsg, ConstellationInterest, DedicatedWorkerChildMsg,
+    FileBlob, MessagePortImpl, PortMessageTask, PortPost, PortToken,
+    ScriptToConstellationChan, ScriptToConstellationMessage, ScriptToConstellationSender,
+    ServiceWorkerInfo, ServiceWorkerRegistrationInfo, ServiceWorkerState,
+    StructuredSerializedData,
 };
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use strum::VariantArray;
@@ -105,9 +108,7 @@ use crate::dom::bindings::structuredclone;
 use crate::dom::bindings::trace::{CustomTraceable, HashMapTracedValues};
 use crate::dom::bindings::weakref::{DOMTracker, WeakRef};
 use crate::dom::blob::Blob;
-use crate::dom::dedicatedworkerglobalscope::{
-    DedicatedWorkerControlMsg, DedicatedWorkerGlobalScope,
-};
+use crate::dom::dedicatedworkerglobalscope::DedicatedWorkerGlobalScope;
 use crate::dom::dissimilaroriginwindow::DissimilarOriginWindow;
 use crate::dom::errorevent::ErrorEvent;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
@@ -156,7 +157,6 @@ use crate::fetch::network_listener::{FetchResponseListener, NetworkListener};
 use crate::messaging::{CommonScriptMsg, ScriptEventLoopReceiver, ScriptEventLoopSender};
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::MicrotaskRunnable;
-use crate::runtime::script_runtime::ThreadSafeJSContext;
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::import_map::ImportMap;
 use crate::scripting::script_execution::{
@@ -1983,20 +1983,24 @@ impl GlobalScope {
 
     pub(crate) fn track_worker(
         &self,
-        closing: Arc<AtomicBool>,
+        worker_id: servo_base::id::WorkerId,
+        parent_sender: GenericSender<DedicatedWorkerChildMsg>,
         animation_frame_provider_supported: Arc<AtomicBool>,
-        join_handle: JoinHandle<()>,
-        control_sender: Sender<DedicatedWorkerControlMsg>,
-        context: ThreadSafeJSContext,
+        runtime_thread: Option<JoinHandle<()>>,
+        relay_stop_sender: Sender<()>,
+        relay_handle: JoinHandle<()>,
     ) {
+        let script_to_constellation = self.script_to_constellation_chan();
         self.list_auto_close_worker
             .borrow_mut()
             .push(AutoCloseWorker {
-                closing,
+                worker_id,
+                script_to_constellation,
+                parent_sender,
                 animation_frame_provider_supported,
-                join_handle: Some(join_handle),
-                control_sender,
-                context,
+                runtime_thread,
+                relay_stop_sender: Some(relay_stop_sender),
+                relay_handle: Some(relay_handle),
                 shared_worker_control: self
                     .downcast::<WorkerGlobalScope>()
                     .and_then(WorkerGlobalScope::shared_worker_control),
@@ -2009,8 +2013,8 @@ impl GlobalScope {
                 .animation_frame_provider_supported
                 .store(false, Ordering::SeqCst);
             let _ = worker
-                .control_sender
-                .send(DedicatedWorkerControlMsg::AnimationFrameProviderUnsupported);
+                .parent_sender
+                .send(DedicatedWorkerChildMsg::AnimationFrameProviderUnsupported);
         }
     }
 
@@ -2912,16 +2916,6 @@ impl GlobalScope {
         unreachable!();
     }
 
-    pub(crate) fn runtime_handle(&self) -> ParentRuntime {
-        if self.is::<Window>() {
-            ScriptThread::runtime_handle()
-        } else if let Some(worker) = self.downcast::<WorkerGlobalScope>() {
-            worker.runtime_handle()
-        } else {
-            unreachable!()
-        }
-    }
-
     /// Returns the ["current"] global object.
     ///
     /// ["current"]: https://html.spec.whatwg.org/multipage/#current
@@ -3315,9 +3309,9 @@ impl GlobalScope {
 
     pub(crate) fn set_network_online_state_on_dedicated_workers(&self, online: bool) {
         for worker in &*self.list_auto_close_worker.borrow() {
-            _ = worker
-                .control_sender
-                .send(DedicatedWorkerControlMsg::SetNetworkOnlineState(online));
+            let _ = worker
+                .parent_sender
+                .send(DedicatedWorkerChildMsg::SetNetworkOnlineState(online));
         }
     }
 }

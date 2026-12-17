@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use common::{ServoTest, WebViewDelegateImpl, evaluate_javascript};
 use embedder_traits::WebResourceResponse;
-use http::{HeaderValue, header};
+use http::{HeaderValue, StatusCode, header};
 use servo::{
     JSValue, WebResourceLoad, WebView, WebViewBuilder, WebViewDelegate, run_content_process,
 };
@@ -117,6 +117,167 @@ fn test_multiprocess_preference_observer() {
         });
         assert_eq!(loaded.page_title().as_deref(), Some(host));
     }
+
+    // Exercise process-isolated dedicated workers in a fresh process because
+    // Servo options are process-global.
+    let status = std::process::Command::new(
+        std::env::current_exe().expect("current test executable"),
+    )
+    .arg("--run-dedicated-worker-isolation")
+    .status()
+    .expect("start dedicated worker isolation test");
+    assert!(status.success(), "dedicated worker isolation test failed");
+}
+
+fn dedicated_worker_process_isolation() {
+    let profile = tempfile::tempdir().expect("profile tempdir");
+    let servo_test = ServoTest::new_with_builder(|builder| {
+        builder
+            .preferences(servo::Preferences {
+                network_http_proxy_uri: String::new(),
+                network_https_proxy_uri: String::new(),
+                ..Default::default()
+            })
+            .opts(opts::Opts {
+                multiprocess: true,
+                sandbox: true,
+                storage_directory: Some(profile.path().into()),
+                ..Default::default()
+            })
+    });
+
+    struct WorkerProcessDelegate;
+    impl WebViewDelegate for WorkerProcessDelegate {
+        fn load_web_resource(&self, _: WebView, load: WebResourceLoad) {
+            let url = load.request().url.clone().into_url();
+            let (mime, body, csp): (&str, &str, Option<&'static str>) = match url.path() {
+                "/page" => (
+                    "text/html",
+                    r#"<!doctype html>
+<title>wait</title>
+<script>
+const results = {};
+function report() {
+    if (results.allowed && results.blocked && results.port && results.nested && results.module)
+        document.title = 'worker:' + results.allowed + '|' + results.blocked + '|' + results.port + '|' + results.nested + '|' + results.module;
+}
+function fail(name) {
+    return event => { document.title = 'worker-error:' + (event.message || name); };
+}
+const allowed = new Worker('/worker.js');
+allowed.onmessage = event => { results.allowed = event.data; report(); };
+allowed.onerror = fail('allowed');
+const blocked = new Worker('/blocked.js');
+blocked.onmessage = event => { results.blocked = event.data; report(); };
+blocked.onerror = fail('blocked');
+const channel = new MessageChannel();
+channel.port1.onmessage = event => { results.port = event.data; report(); };
+const portWorker = new Worker('/port.js');
+portWorker.onerror = fail('port');
+portWorker.postMessage('ping', [channel.port2]);
+const nested = new Worker('/nested-parent.js');
+nested.onmessage = event => { results.nested = event.data; report(); };
+nested.onerror = fail('nested');
+const moduleWorker = new Worker('/module.js', {type: 'module'});
+moduleWorker.onmessage = event => { results.module = event.data; report(); };
+moduleWorker.onerror = fail('module');
+</script>"#,
+                    None,
+                ),
+                "/worker.js" => (
+                    "application/javascript",
+                    r#"importScripts('/imported.js');
+fetch('/probe').then(
+    response => postMessage('ok:' + importedValue + ':' + response.status),
+    error => postMessage('blocked:' + error.name)
+);"#,
+                    Some("connect-src 'self'"),
+                ),
+                "/blocked.js" => (
+                    "application/javascript",
+                    r#"fetch('/probe').then(
+    response => postMessage('allowed:' + response.status),
+    error => postMessage('blocked:' + error.name)
+);"#,
+                    Some("connect-src 'none'"),
+                ),
+                "/port.js" => (
+                    "application/javascript",
+                    r#"onmessage = event => event.ports[0].postMessage('pong:' + event.data);"#,
+                    None,
+                ),
+                "/nested-parent.js" => (
+                    "application/javascript",
+                    r#"const child = new Worker('/nested-child.js');
+child.onmessage = event => postMessage('nested:' + event.data);
+child.onerror = () => postMessage('nested:child-error');"#,
+                    Some("connect-src 'self'"),
+                ),
+                "/nested-child.js" => (
+                    "application/javascript",
+                    r#"fetch('/probe').then(
+    response => postMessage('allowed:' + response.status),
+    error => postMessage('blocked:' + error.name)
+);"#,
+                    Some("connect-src 'none'"),
+                ),
+                "/module.js" => (
+                    "application/javascript",
+                    r#"import { value } from '/module-dep.js';
+fetch('/probe').then(
+    response => postMessage('ok:' + value + ':' + response.status),
+    error => postMessage('blocked:' + error.name)
+);"#,
+                    Some("connect-src 'self'"),
+                ),
+                "/module-dep.js" => ("application/javascript", "export const value = 7;", None),
+                "/imported.js" => ("application/javascript", "var importedValue = 42;", None),
+                "/probe" => ("text/plain", "ok", None),
+                _ => {
+                    let mut response = WebResourceResponse::new(url);
+                    response.status_code = StatusCode::NOT_FOUND;
+                    load.intercept(response).finish();
+                    return;
+                },
+            };
+            let mut response = WebResourceResponse::new(url);
+            response.status_code = StatusCode::OK;
+            response
+                .headers
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            response
+                .headers
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            if let Some(csp) = csp {
+                response.headers.insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(csp),
+                );
+            }
+            let mut stream = load.intercept(response);
+            stream.send_body_data(body.as_bytes().to_vec());
+            stream.finish();
+        }
+    }
+
+    let delegate = Rc::new(WorkerProcessDelegate);
+    let view = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate)
+        .url("https://wtest.test/page".parse().unwrap())
+        .build();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    servo_test.spin(|| {
+        let title = view.page_title();
+        !title.as_deref().is_some_and(|title| title.starts_with("worker:")) &&
+            !title
+                .as_deref()
+                .is_some_and(|title| title.starts_with("worker-error:")) &&
+            Instant::now() < deadline
+    });
+    assert_eq!(
+        view.page_title().as_deref(),
+        Some("worker:ok:42:200|blocked:TypeError|pong:ping|nested:blocked:TypeError|ok:7:200")
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -235,8 +396,17 @@ fn main() {
     // ```
     if args.contains(&String::from("--list")) {
         println!("test_multiprocess_preference_observer: test");
+        println!("test_dedicated_worker_process_isolation: test");
         #[cfg(target_os = "macos")]
         println!("test_seatbelt_webview: test");
+        return;
+    }
+
+    if args
+        .iter()
+        .any(|arg| arg == "--run-dedicated-worker-isolation")
+    {
+        dedicated_worker_process_isolation();
         return;
     }
 

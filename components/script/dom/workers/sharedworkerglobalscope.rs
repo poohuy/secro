@@ -104,7 +104,6 @@ impl QueuedTaskConversion for SharedWorkerScriptMsg {
             return None;
         };
         Some(QueuedTask {
-            worker: None,
             event_category,
             task,
             pipeline_id,
@@ -169,13 +168,6 @@ impl WorkerEventLoopMethods for SharedWorkerGlobalScope {
 
     fn handle_event(&self, event: MixedMessage, cx: &mut JSContext) -> bool {
         self.handle_mixed_message(event, cx)
-    }
-
-    fn handle_worker_post_event(
-        &self,
-        _worker: &crate::dom::worker::TrustedWorkerAddress,
-    ) -> Option<crate::dom::dedicatedworkerglobalscope::AutoWorkerReset<'_>> {
-        None
     }
 
     fn from_control_msg(msg: SharedWorkerControlMsg) -> MixedMessage {
@@ -432,7 +424,7 @@ impl SharedWorkerGlobalScope {
             || {
                 // Step 15 of onComplete. Event loop: Run the responsible event loop specified by inside settings until it is destroyed.
                 while !scope.is_closing() {
-                    run_worker_event_loop(&*global, None, cx);
+                    run_worker_event_loop(&*global, cx);
                 }
             },
             format!("shared-worker-reporter-{}", scope.worker_id()),
@@ -588,12 +580,6 @@ impl SharedWorkerGlobalScope {
                         .borrow_mut()
                         .push_back(Dom::from_ref(&*port));
                 }
-            },
-            SharedWorkerScriptMsg::CommonWorker(WorkerScriptMsg::DOMMessage(_)) => {
-                debug_assert!(
-                    false,
-                    "SharedWorker messages must arrive through MessagePorts"
-                );
             },
             SharedWorkerScriptMsg::WakeUp => {},
         }

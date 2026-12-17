@@ -25,7 +25,7 @@ use js::context::JSContext;
 use js::conversions::ToJSValConvertible;
 use js::jsapi::{Heap, JSContext as RawJSContext, Value};
 use js::realm::CurrentRealm;
-use js::rust::{HandleValue, MutableHandleValue, ParentRuntime};
+use js::rust::{HandleValue, MutableHandleValue};
 use mime::Mime;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::policy_container::{
@@ -54,7 +54,7 @@ use servo_base::generic_channel::{GenericSend, RoutedReceiver};
 use servo_base::id::{PipelineId, PipelineNamespace, WorkerId};
 #[cfg(feature = "webgl")]
 use servo_canvas_traits::webgl::WebGLChan;
-use servo_constellation_traits::WorkerGlobalScopeInit;
+use servo_constellation_traits::{DedicatedWorkerBootstrapStatus, WorkerGlobalScopeInit};
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use style::Atom;
 use timers::TimerScheduler;
@@ -690,14 +690,6 @@ impl WorkerGlobalScope {
         true
     }
 
-    pub(crate) fn runtime_handle(&self) -> ParentRuntime {
-        self.runtime
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .prepare_for_new_child()
-    }
-
     #[cfg(feature = "devtools")]
     pub(crate) fn devtools_receiver(&self) -> Option<&RoutedReceiver<DevtoolScriptControlMsg>> {
         self.devtools_receiver.as_ref()
@@ -921,6 +913,7 @@ impl WorkerGlobalScope {
                 // Step 1.1. Queue a global task on the DOM manipulation task source given
                 // worker's relevant global object to fire an event named error at worker.
                 if let Some(dedicated) = self.downcast::<DedicatedWorkerGlobalScope>() {
+                    dedicated.report_bootstrap_status(DedicatedWorkerBootstrapStatus::Failed);
                     dedicated.forward_simple_error_at_worker();
                 } else if let Some(shared) = self.downcast::<SharedWorkerGlobalScope>() {
                     shared.forward_simple_error_at_worker();
@@ -949,6 +942,9 @@ impl WorkerGlobalScope {
             define_all_exposed_interfaces(cx, self.upcast());
             // Step 9. Set inside settings's execution ready flag.
             self.execution_ready.store(true, Ordering::Relaxed);
+            if let Some(dedicated) = self.downcast::<DedicatedWorkerGlobalScope>() {
+                dedicated.report_bootstrap_status(DedicatedWorkerBootstrapStatus::ScriptLoaded);
+            }
             match script {
                 Script::Classic(script) => {
                     _ = self.globalscope.run_a_classic_script(

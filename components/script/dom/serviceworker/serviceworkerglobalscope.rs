@@ -56,7 +56,6 @@ use crate::dom::client::Client;
 use crate::dom::csp::Violation;
 #[cfg(feature = "devtools")]
 use crate::dom::debugger::debuggerglobalscope::DebuggerGlobalScope;
-use crate::dom::dedicatedworkerglobalscope::AutoWorkerReset;
 use crate::dom::extendableevent::ExtendableEvent;
 use crate::dom::extendablemessageevent::ExtendableMessageEvent;
 use crate::dom::globalscope::GlobalScope;
@@ -64,7 +63,6 @@ use crate::dom::htmlscriptelement::SCRIPT_JS_MIMES;
 use crate::dom::serviceworker::serviceworkerregistration::ServiceWorkerRegistration;
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
-use crate::dom::worker::TrustedWorkerAddress;
 use crate::dom::workerglobalscope::{
     ClassicWorkerScript, WorkerDebuggerGlobalScope, WorkerDevtoolsControlMsg, WorkerGlobalScope,
 };
@@ -110,7 +108,6 @@ impl QueuedTaskConversion for ServiceWorkerScriptMsg {
             _ => return None,
         };
         Some(QueuedTask {
-            worker: None,
             event_category,
             task,
             pipeline_id,
@@ -220,13 +217,6 @@ impl WorkerEventLoopMethods for ServiceWorkerGlobalScope {
 
     fn handle_event(&self, event: MixedMessage, cx: &mut JSContext) -> bool {
         self.handle_mixed_message(event, cx)
-    }
-
-    fn handle_worker_post_event(
-        &self,
-        _worker: &TrustedWorkerAddress,
-    ) -> Option<AutoWorkerReset<'_>> {
-        None
     }
 
     fn from_control_msg(msg: ServiceWorkerControlMsg) -> MixedMessage {
@@ -676,7 +666,7 @@ impl ServiceWorkerGlobalScope {
                         // which happens after the closing flag is set to true,
                         // or until the worker has run beyond its allocated time.
                         while !worker_global_scope.is_closing() {
-                            run_worker_event_loop(&*service_worker_global_scope, None, cx);
+                            run_worker_event_loop(&*service_worker_global_scope, cx);
                         }
                     },
                     reporter_name,

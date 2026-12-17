@@ -130,6 +130,8 @@ mod from_script {
     impl LogTarget for servo_constellation_traits::ScriptToConstellationMessage {
         fn log_target(&self) -> &'static str {
             match self {
+                Self::CreateDedicatedWorker(..) => target!("CreateDedicatedWorker"),
+                Self::TerminateDedicatedWorker(..) => target!("TerminateDedicatedWorker"),
                 Self::ConnectSharedWorker(..) => target!("ConnectSharedWorker"),
                 Self::ServiceWorkerStateUpdateDone(..) => target!("ServiceWorkerStateUpdateDone"),
                 Self::ServiceWorkerAlgorithm(..) => target!("ServiceWorkerAlgorithm"),

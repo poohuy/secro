@@ -15,7 +15,6 @@ use script_bindings::root::DomRoot;
 use servo_base::id::PipelineId;
 
 use crate::dom::GlobalScope;
-use crate::dom::worker::TrustedWorkerAddress;
 use crate::realms::enter_auto_realm;
 use crate::runtime::script_runtime::ScriptThreadEventCategory;
 use crate::tasks::task::TaskBox;
@@ -30,7 +29,6 @@ fn inactive_queue_has_capacity(queue_len: usize) -> bool {
 
 #[derive(MallocSizeOf)]
 pub(crate) struct QueuedTask {
-    pub(crate) worker: Option<TrustedWorkerAddress>,
     pub(crate) event_category: ScriptThreadEventCategory,
     #[ignore_malloc_size_of = "TaskBox is difficult"]
     pub(crate) task: Box<dyn TaskBox>,

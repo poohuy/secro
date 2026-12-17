@@ -8,6 +8,7 @@
 //! embedding/rendering layer all the way to script, thus it should have very minimal dependencies
 //! on other parts of Servo.
 
+mod dedicated_worker;
 mod from_script_message;
 mod sharedworker;
 mod structured_data;
@@ -23,6 +24,7 @@ use embedder_traits::{
     MediaSessionActionType, NewWebViewDetails, PaintHitTestResult, Theme, TraversalId, UrlRequest,
     ViewportDetails, WebDriverCommandMsg,
 };
+pub use dedicated_worker::*;
 pub use from_script_message::*;
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::PinchZoomInfos;

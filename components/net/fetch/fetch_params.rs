@@ -317,6 +317,16 @@ fn request_matches_worker_page(
         && pipeline.is_none_or(|pipeline| request.pipeline_id == Some(pipeline))
 }
 
+fn creator_uses_worker(creator: DedicatedWorkerCreator, token: NetworkWorkerToken) -> bool {
+    match creator {
+        DedicatedWorkerCreator::Worker(worker) => worker == token,
+        DedicatedWorkerCreator::Manager { manager, context } => {
+            manager == token || context == token
+        },
+        DedicatedWorkerCreator::Document(_) => false,
+    }
+}
+
 /// Browser-parsed policy state of one shared/service worker global or one
 /// dedicated worker nested inside a managed worker, keyed by its per-worker
 /// context token and bound to its manager token.
@@ -1491,6 +1501,11 @@ impl DocumentPreloads {
                 .get(&context)
                 .filter(|parent| parent.manager == manager)
                 .map(|parent| parent.security.clone()),
+            DedicatedWorkerCreator::Worker(worker_token) => self
+                .dedicated_workers
+                .get(&worker_token)
+                .filter(|worker| worker.process_bound)
+                .map(|worker| worker.security.clone()),
         }
     }
 
@@ -1601,6 +1616,16 @@ impl DocumentPreloads {
                 }
                 (owner.clone(), None, None)
             },
+            DedicatedWorkerCreator::Worker(worker_token) => {
+                let Some(parent) = self
+                    .dedicated_workers
+                    .get(&worker_token)
+                    .filter(|worker| worker.process_bound)
+                else {
+                    return false;
+                };
+                (parent.client.clone(), parent.webview, parent.pipeline)
+            },
         };
         if !script_url.is_local_scheme() && script_url.origin() != client.origin {
             return false;
@@ -1630,6 +1655,31 @@ impl DocumentPreloads {
         self.dedicated_worker_process_tokens.remove(&token);
         self.expected_dedicated_workers.remove(&token);
         self.dedicated_workers.remove(&token);
+        self.revoke_dedicated_process_children(token);
+    }
+
+    fn revoke_dedicated_process_children(&mut self, token: NetworkWorkerToken) {
+        loop {
+            let mut removed = Vec::new();
+            for (worker_token, expected) in &self.expected_dedicated_workers {
+                if creator_uses_worker(expected.creator, token) {
+                    removed.push(*worker_token);
+                }
+            }
+            for (worker_token, worker) in &self.dedicated_workers {
+                if creator_uses_worker(worker.creator, token) {
+                    removed.push(*worker_token);
+                }
+            }
+            if removed.is_empty() {
+                break;
+            }
+            for worker_token in removed {
+                self.dedicated_worker_process_tokens.remove(&worker_token);
+                self.expected_dedicated_workers.remove(&worker_token);
+                self.dedicated_workers.remove(&worker_token);
+            }
+        }
     }
 
     pub(crate) fn authorize_worker_process_message(
@@ -1672,8 +1722,13 @@ impl DocumentPreloads {
                     .dedicated_workers
                     .get(&channel_token)
                     .is_some_and(|worker| worker.process_bound)
-                    || request.destination == Destination::Worker
+                    || (request.destination == Destination::Worker &&
+                        request.mode != net_traits::request::RequestMode::CorsMode)
                 {
+                    // Module worker dependencies keep Destination::Worker but use
+                    // CORS mode; they remain bounded by the recorded process-bound
+                    // worker policy and CSP. Post-record SameOrigin worker-script
+                    // fetches stay rejected.
                     return false;
                 }
                 matches!(channels, net_traits::FetchChannels::ResponseMsg(_, None))
@@ -1856,6 +1911,7 @@ impl DocumentPreloads {
             for worker_token in revoked_dedicated {
                 self.dedicated_workers.remove(&worker_token);
                 self.dedicated_worker_process_tokens.remove(&worker_token);
+                self.revoke_dedicated_process_children(worker_token);
             }
             let revoked_expected: Vec<_> = self
                 .expected_dedicated_workers
@@ -1868,6 +1924,7 @@ impl DocumentPreloads {
             for worker_token in revoked_expected {
                 self.expected_dedicated_workers.remove(&worker_token);
                 self.dedicated_worker_process_tokens.remove(&worker_token);
+                self.revoke_dedicated_process_children(worker_token);
             }
         }
         if let Some(context) = context {
@@ -1946,6 +2003,7 @@ impl DocumentPreloads {
         for worker_token in revoked_dedicated {
             self.dedicated_workers.remove(&worker_token);
             self.dedicated_worker_process_tokens.remove(&worker_token);
+            self.revoke_dedicated_process_children(worker_token);
         }
         let revoked_expected: Vec<_> = self
             .expected_dedicated_workers
@@ -1958,6 +2016,7 @@ impl DocumentPreloads {
         for worker_token in revoked_expected {
             self.expected_dedicated_workers.remove(&worker_token);
             self.dedicated_worker_process_tokens.remove(&worker_token);
+            self.revoke_dedicated_process_children(worker_token);
         }
         self.documents.remove(&token);
         self.entries.retain(|_, entry| entry.document != token);
@@ -3723,6 +3782,25 @@ mod dedicated_worker_process_tests {
             worker_url.clone(),
         );
         assert!(!store.authorize_worker_process_message(worker_token, &mut recorded_worker));
+        let module_dep_builder = RequestBuilder::new(
+            Some(TEST_WEBVIEW_ID),
+            UrlWithBlobClaim::from_url_without_having_claimed_blob(
+                ServoUrl::parse("https://docs.example/module-dep.js").unwrap(),
+            ),
+            Referrer::ReferrerUrl(document.clone()),
+        )
+        .origin(origin.clone())
+        .client(worker_client.clone())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .mode(RequestMode::CorsMode)
+        .destination(Destination::Worker);
+        let module_dep_callback =
+            GenericCallback::<FetchResponseMsg>::new(|_| {}).expect("callback");
+        let mut module_dep = CoreResourceMsg::Fetch(
+            Box::new(module_dep_builder),
+            FetchChannels::ResponseMsg(module_dep_callback, None),
+        );
+        assert!(store.authorize_worker_process_message(worker_token, &mut module_dep));
         let mut recorded_script = make_message(
             worker_client.clone(),
             Destination::Script,
@@ -3940,5 +4018,176 @@ mod dedicated_worker_process_tests {
         assert!(csp.contains("connect-src 'self'"), "{csp}");
         assert!(csp.contains("connect-src 'none'"), "{csp}");
         assert_eq!(probe.referrer, Referrer::ReferrerUrl(child_url));
+    }
+
+    #[test]
+    fn nested_process_dedicated_worker_inherits_parent_ceiling_and_revokes_recursively() {
+        use http::header::{HeaderMap, HeaderValue};
+        use net_traits::ReferrerPolicy;
+        use net_traits::blob_url_store::UrlWithBlobClaim;
+        use net_traits::policy_container::{PolicyContainer, parse_csp_list_from_metadata};
+        use net_traits::request::{
+            DedicatedWorkerCreator, Destination, Origin as RequestOrigin, RequestMode,
+        };
+        use net_traits::{ResourceFetchTiming, ResourceTimingType};
+
+        let document = ServoUrl::parse("https://docs.example/page").unwrap();
+        let origin = document.origin();
+        let site = net_traits::pub_domains::Site::from_origin(&origin);
+        let document_token = NetworkDocumentToken::issue();
+        let mut document_headers = HeaderMap::new();
+        document_headers.insert(
+            "content-security-policy",
+            HeaderValue::from_static("default-src 'self'"),
+        );
+        let mut document_policy = PolicyContainer::default();
+        document_policy.csp_list = parse_csp_list_from_metadata(Some(&document_headers));
+        document_policy.referrer_policy = ReferrerPolicy::StrictOrigin;
+        let mut store = DocumentPreloads::default();
+        store.set_document(
+            document_token,
+            Some(NetworkDocumentContext {
+                file_navigation: None,
+                internal_document_url: None,
+                allows_browser_internals: false,
+                webview: TEST_WEBVIEW_ID,
+                pipeline: TEST_PIPELINE_ID,
+                client: NetworkClientContext {
+                    origin: origin.clone(),
+                    top_level_site: site.clone(),
+                    cross_site: false,
+                },
+                policy_container: document_policy,
+                insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+                has_trustworthy_ancestor_origin: true,
+                is_nested_browsing_context: false,
+                referrer_source: Some(document.clone()),
+            }),
+        );
+        let make_request = |worker_token: NetworkWorkerToken,
+                            destination: Destination,
+                            target: ServoUrl| {
+            let client = RequestClient {
+                network_worker_token: Some(worker_token),
+                network_document_token: None,
+                network_worker_context_token: None,
+                network_creator_worker_token: None,
+                preloaded_resources: Default::default(),
+                policy_container: Default::default(),
+                origin: RequestOrigin::Origin(origin.clone()),
+                is_nested_browsing_context: false,
+                insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+                upgrade_insecure_navigations_set: Default::default(),
+                has_trustworthy_ancestor_origin: false,
+                network_partition_key: Some(site.clone()),
+            };
+            let mut request = RequestBuilder::new(
+                Some(TEST_WEBVIEW_ID),
+                UrlWithBlobClaim::from_url_without_having_claimed_blob(target),
+                Referrer::ReferrerUrl(document.clone()),
+            )
+            .origin(origin.clone())
+            .client(client)
+            .pipeline_id(Some(TEST_PIPELINE_ID))
+            .mode(RequestMode::SameOrigin)
+            .destination(destination)
+            .build();
+            request.require_network_client = true;
+            request
+        };
+
+        let parent_url = ServoUrl::parse("https://docs.example/parent.js").unwrap();
+        let child_url = ServoUrl::parse("https://docs.example/child.js").unwrap();
+        let grandchild_url = ServoUrl::parse("https://docs.example/grandchild.js").unwrap();
+        let parent_token = NetworkWorkerToken::issue();
+        let child_token = NetworkWorkerToken::issue();
+        let grandchild_token = NetworkWorkerToken::issue();
+        assert!(store.register_dedicated_worker_process(
+            parent_token,
+            DedicatedWorkerCreator::Document(document_token),
+            &parent_url,
+        ));
+        let mut parent_script =
+            make_request(parent_token, Destination::Worker, parent_url.clone());
+        assert!(store.authorize_network_request(&mut parent_script));
+        let mut parent_response = Response::new(
+            parent_url,
+            ResourceFetchTiming::new(ResourceTimingType::Navigation),
+        );
+        parent_response.headers.insert(
+            "content-security-policy",
+            HeaderValue::from_static("connect-src 'self'"),
+        );
+        store.record_worker_script_response(&parent_script, &parent_response);
+
+        assert!(!store.register_dedicated_worker_process(
+            grandchild_token,
+            DedicatedWorkerCreator::Worker(NetworkWorkerToken::issue()),
+            &grandchild_url,
+        ));
+        assert!(store.register_dedicated_worker_process(
+            child_token,
+            DedicatedWorkerCreator::Worker(parent_token),
+            &child_url,
+        ));
+        assert!(!store.register_dedicated_worker_process(
+            grandchild_token,
+            DedicatedWorkerCreator::Worker(child_token),
+            &grandchild_url,
+        ));
+
+        let mut child_script =
+            make_request(child_token, Destination::Worker, child_url.clone());
+        assert!(store.authorize_network_request(&mut child_script));
+        let initial_policy = child_script
+            .policy_container
+            .policy_container()
+            .expect("nested initial worker policy");
+        let initial_csp = initial_policy.csp_list.as_ref().expect("csp").to_string();
+        assert!(initial_csp.contains("default-src 'self'"), "{initial_csp}");
+        assert!(initial_csp.contains("connect-src 'self'"), "{initial_csp}");
+        let mut child_response = Response::new(
+            child_url.clone(),
+            ResourceFetchTiming::new(ResourceTimingType::Navigation),
+        );
+        child_response.headers.insert(
+            "content-security-policy",
+            HeaderValue::from_static("connect-src 'none'"),
+        );
+        store.record_worker_script_response(&child_script, &child_response);
+        assert!(store.register_dedicated_worker_process(
+            grandchild_token,
+            DedicatedWorkerCreator::Worker(child_token),
+            &grandchild_url,
+        ));
+        let mut probe = make_request(
+            child_token,
+            Destination::None,
+            ServoUrl::parse("https://docs.example/probe").unwrap(),
+        );
+        assert!(store.authorize_network_request(&mut probe));
+        let trusted = probe
+            .policy_container
+            .policy_container()
+            .expect("nested worker policy");
+        let csp = trusted.csp_list.as_ref().expect("csp").to_string();
+        assert!(csp.contains("default-src 'self'"), "{csp}");
+        assert!(csp.contains("connect-src 'self'"), "{csp}");
+        assert!(csp.contains("connect-src 'none'"), "{csp}");
+
+        store.revoke_dedicated_worker_process(child_token);
+        assert!(store.is_dedicated_worker_process_token(parent_token));
+        assert!(!store.is_dedicated_worker_process_token(child_token));
+        assert!(!store.is_dedicated_worker_process_token(grandchild_token));
+
+        let second_child_token = NetworkWorkerToken::issue();
+        assert!(store.register_dedicated_worker_process(
+            second_child_token,
+            DedicatedWorkerCreator::Worker(parent_token),
+            &child_url,
+        ));
+        store.revoke_dedicated_worker_process(parent_token);
+        assert!(!store.is_dedicated_worker_process_token(parent_token));
+        assert!(!store.is_dedicated_worker_process_token(second_child_token));
     }
 }

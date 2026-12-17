@@ -128,6 +128,8 @@ use log::{debug, error, info, trace, warn};
 use media::WindowGLContext;
 use net::image_cache::ImageCacheFactoryImpl;
 use net_traits::pub_domains::Site;
+#[cfg(feature = "multiprocess")]
+use net_traits::request::{DedicatedWorkerCreator, NetworkWorkerToken};
 use net_traits::request::{RequestId, UpgradeInsecureNavigations};
 use net_traits::{self, AsyncRuntime, BrowserResourceThreads, FetchThread, NavigationReady};
 use paint_api::{
@@ -161,8 +163,11 @@ use servo_canvas::canvas_paint_thread::CanvasPaintThread;
 use servo_canvas_traits::ConstellationCanvasMsg;
 use servo_canvas_traits::canvas::{CanvasId, CanvasMsg};
 use servo_config::{opts, pref};
+#[cfg(feature = "multiprocess")]
+use servo_constellation_traits::DedicatedWorkerCreationRequest;
 use servo_constellation_traits::{
     AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, ConstellationInterest,
+    DedicatedWorkerParentMsg,
     EmbedderToConstellationMessage, HistoryTraversalSource, IFrameLoadInfo, IFrameLoadInfoWithData,
     IFrameSizeMsg, JobError, JobResult, LoadData, LogEntry, NavigationHistoryBehavior,
     PaintMetricEvent, RemoteFocusOperation, SWManagerSenders, ScreenshotReadinessResponse,
@@ -191,6 +196,11 @@ use crate::browsingcontext::{
     NewBrowsingContextInfo,
 };
 use crate::constellation_webview::{ConstellationWebView, OngoingHistoryTraversalRequest};
+#[cfg(feature = "multiprocess")]
+use crate::dedicatedworker::{
+    DedicatedWorkerBrowserResources, DedicatedWorkerHost, DedicatedWorkerProcess,
+    reject_dedicated_worker_creation,
+};
 use crate::event_loop::EventLoop;
 use crate::messageport::{MessagePorts, RouterOwner};
 use crate::pipeline::{
@@ -413,6 +423,8 @@ impl ScriptSource {
                         // sender. Keep this match exhaustive so new variants fail
                         // closed until explicitly classified.
                         Msg::ConnectSharedWorker(..)
+                        | Msg::CreateDedicatedWorker(..)
+                        | Msg::TerminateDedicatedWorker(..)
                         | Msg::ServiceWorkerStateUpdateDone(..)
                         | Msg::ServiceWorkerAlgorithm(..)
                         | Msg::CompleteMessagePortTransfer(..)
@@ -524,6 +536,11 @@ impl ScriptSource {
                     },
                     Msg::Storage(_)
                     | Msg::ConnectSharedWorker(_)
+                    | Msg::CreateDedicatedWorker(..)
+                    | Msg::TerminateDedicatedWorker(..)
+                    | Msg::RegisterWorkerAnimationFrameProvider(..)
+                    | Msg::UnregisterWorkerAnimationFrameProvider(..)
+                    | Msg::ChangeWorkerAnimationFrameProviderState(..)
                     | Msg::ServiceWorkerAlgorithm(_)
                     | Msg::ForwardDOMMessage(..)
                     | Msg::NewBroadcastChannelRouter(..)
@@ -543,7 +560,7 @@ impl ScriptSource {
 
 #[test]
 fn script_channels_are_bound_to_their_owner_and_role() {
-    use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
+    use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID, WorkerId};
     let id = ScriptEventLoopId::new();
     let sender = ScriptSource::EventLoop(id, TEST_PIPELINE_ID.namespace_id);
     let view = TEST_WEBVIEW_ID;
@@ -627,6 +644,17 @@ fn script_channels_are_bound_to_their_owner_and_role() {
     );
     assert!(!sender.accepts(view, pipeline, owner, &forwarded));
     assert!(worker.accepts(view, pipeline, owner, &forwarded));
+
+    let terminate = ScriptToConstellationMessage::TerminateDedicatedWorker(WorkerId::issue());
+    assert!(sender.accepts(view, pipeline, owner, &terminate));
+    assert!(worker.accepts(view, pipeline, owner, &terminate));
+    let (tick_sender, _tick_receiver) = generic_channel::channel().expect("create tick channel");
+    let animation_frame = ScriptToConstellationMessage::RegisterWorkerAnimationFrameProvider(
+        WorkerId::issue(),
+        tick_sender,
+    );
+    assert!(sender.accepts(view, pipeline, owner, &animation_frame));
+    assert!(worker.accepts(view, pipeline, owner, &animation_frame));
 }
 
 type ServiceWorkerManagerEvent = (
@@ -939,6 +967,10 @@ pub struct Constellation<STF, SWF> {
 
     worker_animation_frame_providers: FxHashMap<WorkerId, WorkerAnimationFrameProvider>,
 
+    /// Browser-owned dedicated worker processes, keyed by their `WorkerId`.
+    #[cfg(feature = "multiprocess")]
+    dedicated_worker_hosts: FxHashMap<WorkerId, DedicatedWorkerHost>,
+
     /// The set of all the browsing contexts in the browser.
     browsing_contexts: FxHashMap<BrowsingContextId, BrowsingContext>,
 
@@ -1233,6 +1265,8 @@ where
                     navigation_sender,
                     navigation_receiver,
                     worker_animation_frame_providers: Default::default(),
+                    #[cfg(feature = "multiprocess")]
+                    dedicated_worker_hosts: Default::default(),
                     browsing_contexts: Default::default(),
                     next_pipeline_namespace_id: Cell::new(FIRST_CONTENT_PIPELINE_NAMESPACE_ID),
                     time_profiler_chan: state.time_profiler_chan,
@@ -1291,6 +1325,17 @@ where
         self.online
     }
 
+    fn has_dedicated_worker_hosts(&self) -> bool {
+        #[cfg(feature = "multiprocess")]
+        {
+            !self.dedicated_worker_hosts.is_empty()
+        }
+        #[cfg(not(feature = "multiprocess"))]
+        {
+            false
+        }
+    }
+
     fn event_loops(&self) -> Vec<Rc<EventLoop>> {
         self.event_loops
             .iter()
@@ -1319,6 +1364,7 @@ where
             || !self.pipelines.is_empty()
             || !self.pending_http.is_empty()
             || !self.shared_worker_manager_hosts.is_empty()
+            || self.has_dedicated_worker_hosts()
         {
             // Randomly close a pipeline if --random-pipeline-closure-probability is set
             // This is for testing the hardening of the constellation.
@@ -2142,9 +2188,21 @@ where
                 self.retry_certificate_navigation(view, owner, retry)
             },
             Request::SharedWorkerManagerExited(manager_id) => {
+                #[cfg(feature = "multiprocess")]
+                let manager_tokens = self
+                    .shared_worker_managers
+                    .iter()
+                    .filter_map(|(_, (id, connection))| {
+                        (*id == manager_id).then_some(connection.token)
+                    })
+                    .collect::<Vec<_>>();
                 if let Some(host) = self.shared_worker_manager_hosts.remove(&manager_id) {
                     self.shared_worker_managers
                         .retain(|_, (id, _)| *id != manager_id);
+                    #[cfg(feature = "multiprocess")]
+                    for token in manager_tokens {
+                        self.terminate_dedicated_workers_for_manager_token(token);
+                    }
                     match host {
                         SharedWorkerManagerHost::Thread(handle) => {
                             if handle.join().is_err() {
@@ -2232,6 +2290,15 @@ where
         event_loop_id: ScriptEventLoopId,
         reason: String,
     ) {
+        #[cfg(feature = "multiprocess")]
+        if let Some(worker_id) = self
+            .dedicated_worker_hosts
+            .iter()
+            .find_map(|(id, host)| (host.monitor_id == event_loop_id).then_some(*id))
+        {
+            self.terminate_dedicated_worker_and_children(worker_id);
+            return;
+        }
         if let Some(key) = self
             .sw_manager_process_ids
             .iter()
@@ -2244,8 +2311,19 @@ where
             .shared_worker_manager_hosts
             .contains_key(&event_loop_id)
         {
+            let manager_tokens = self
+                .shared_worker_managers
+                .iter()
+                .filter_map(|(_, (id, connection))| {
+                    (*id == event_loop_id).then_some(connection.token)
+                })
+                .collect::<Vec<_>>();
             self.shared_worker_managers
                 .retain(|_, (id, _)| *id != event_loop_id);
+            #[cfg(feature = "multiprocess")]
+            for token in manager_tokens {
+                self.terminate_dedicated_workers_for_manager_token(token);
+            }
             if let Some(host) = self.shared_worker_manager_hosts.remove(&event_loop_id) {
                 match host {
                     SharedWorkerManagerHost::Thread(handle) => {
@@ -3310,8 +3388,15 @@ where
         &self,
         source: ScriptSource,
     ) -> Result<ScriptToConstellationSender, SendError> {
+        self.script_endpoint_for(source, Arc::new(()))
+    }
+
+    pub(crate) fn script_endpoint_for(
+        &self,
+        source: ScriptSource,
+        endpoint: Arc<()>,
+    ) -> Result<ScriptToConstellationSender, SendError> {
         let sender = self.script_sender.clone();
-        let endpoint = Arc::new(());
         GenericCallback::new(move |message| {
             let _ =
                 sender.send(message.map(|envelope| (source.clone(), endpoint.clone(), envelope)));
@@ -3349,6 +3434,11 @@ where
                 },
                 ScriptToConstellationMessage::EditClipboard(edit) => edit.deny(),
                 ScriptToConstellationMessage::RequestClipboardText(request) => request.deny(),
+                ScriptToConstellationMessage::CreateDedicatedWorker(request) => {
+                    let _ = request
+                        .worker_to_parent
+                        .send(DedicatedWorkerParentMsg::ForwardSimpleError);
+                },
                 _ => {},
             }
             return;
@@ -3376,6 +3466,8 @@ where
             net_traits::fetch::headers::remove_forbidden_request_headers(&mut load.headers);
         }
         trace_script_msg!(content, "Received script message from {source_pipeline_id}");
+        #[cfg(feature = "multiprocess")]
+        let dedicated_endpoint = endpoint.clone();
         let owner = RouterOwner {
             endpoint,
             pipeline: source_pipeline_id,
@@ -3383,6 +3475,35 @@ where
         };
 
         match content {
+            ScriptToConstellationMessage::CreateDedicatedWorker(request) => {
+                #[cfg(feature = "multiprocess")]
+                self.handle_create_dedicated_worker(
+                    webview_id,
+                    source_pipeline_id,
+                    &source,
+                    dedicated_endpoint,
+                    request,
+                );
+                #[cfg(not(feature = "multiprocess"))]
+                {
+                    let _ = request
+                        .worker_to_parent
+                        .send(DedicatedWorkerParentMsg::ForwardSimpleError);
+                }
+            },
+            ScriptToConstellationMessage::TerminateDedicatedWorker(worker_id) => {
+                #[cfg(feature = "multiprocess")]
+                self.handle_terminate_dedicated_worker(
+                    webview_id,
+                    source_pipeline_id,
+                    &dedicated_endpoint,
+                    worker_id,
+                );
+                #[cfg(not(feature = "multiprocess"))]
+                {
+                    let _ = (webview_id, source_pipeline_id, worker_id);
+                }
+            },
             ScriptToConstellationMessage::ApproveCertificate(token) => {
                 let Some(pipeline) = self.pipelines.get(&source_pipeline_id) else {
                     return;
@@ -4660,6 +4781,274 @@ where
             .discard_transfer(*request.port.message_port_id(), request.port.transfer_token);
     }
 
+    #[cfg(feature = "multiprocess")]
+    fn dedicated_worker_creator_uses_token(
+        creator: DedicatedWorkerCreator,
+        token: NetworkWorkerToken,
+    ) -> bool {
+        match creator {
+            DedicatedWorkerCreator::Worker(worker) => worker == token,
+            DedicatedWorkerCreator::Manager { manager, context } => {
+                manager == token || context == token
+            },
+            DedicatedWorkerCreator::Document(_) => false,
+        }
+    }
+
+    #[cfg(feature = "multiprocess")]
+    fn terminate_dedicated_worker_and_children(&mut self, worker_id: WorkerId) {
+        let Some(host) = self.dedicated_worker_hosts.remove(&worker_id) else {
+            return;
+        };
+        let token = host.process.worker_token();
+        let monitor_id = host.monitor_id;
+        let children = self
+            .dedicated_worker_hosts
+            .iter()
+            .filter_map(|(id, child)| {
+                Self::dedicated_worker_creator_uses_token(child.creator, token).then_some(*id)
+            })
+            .collect::<Vec<_>>();
+        let _ = self.process_manager.remove_named(monitor_id);
+        drop(host);
+        for child_id in children {
+            self.terminate_dedicated_worker_and_children(child_id);
+        }
+    }
+
+    #[cfg(feature = "multiprocess")]
+    fn terminate_dedicated_workers_for_manager_token(&mut self, manager_token: NetworkWorkerToken) {
+        let worker_ids = self
+            .dedicated_worker_hosts
+            .iter()
+            .filter_map(|(id, host)| match host.creator {
+                DedicatedWorkerCreator::Manager { manager, context } => {
+                    (manager == manager_token || context == manager_token).then_some(*id)
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for worker_id in worker_ids {
+            self.terminate_dedicated_worker_and_children(worker_id);
+        }
+    }
+
+    #[cfg(feature = "multiprocess")]
+    fn terminate_dedicated_workers_for_pipeline(&mut self, pipeline_id: PipelineId) {
+        let worker_ids = self
+            .dedicated_worker_hosts
+            .iter()
+            .filter_map(|(id, host)| (host.pipeline_id == pipeline_id).then_some(*id))
+            .collect::<Vec<_>>();
+        for worker_id in worker_ids {
+            self.terminate_dedicated_worker_and_children(worker_id);
+        }
+    }
+
+    #[cfg(feature = "multiprocess")]
+    fn handle_terminate_dedicated_worker(
+        &mut self,
+        webview_id: WebViewId,
+        source_pipeline_id: PipelineId,
+        endpoint: &Arc<()>,
+        worker_id: WorkerId,
+    ) {
+        let Some(host) = self.dedicated_worker_hosts.get(&worker_id) else {
+            return;
+        };
+        if host.webview_id != webview_id ||
+            host.pipeline_id != source_pipeline_id ||
+            !Arc::ptr_eq(&host.creator_endpoint, endpoint)
+        {
+            warn!("Ignoring unauthorized dedicated worker termination: {worker_id:?}");
+            return;
+        }
+        self.terminate_dedicated_worker_and_children(worker_id);
+    }
+
+    #[cfg(feature = "multiprocess")]
+    fn handle_create_dedicated_worker(
+        &mut self,
+        webview_id: WebViewId,
+        source_pipeline_id: PipelineId,
+        source: &ScriptSource,
+        endpoint: Arc<()>,
+        request: Box<DedicatedWorkerCreationRequest>,
+    ) {
+        let mut request = *request;
+        macro_rules! reject {
+            ($reason:expr) => {{
+                reject_dedicated_worker_creation(request, $reason);
+                return;
+            }};
+        }
+
+        let Some(pipeline) = self.pipelines.get(&source_pipeline_id) else {
+            reject!("creator pipeline is not available");
+        };
+        if self.shutting_down ||
+            request.webview_id != webview_id ||
+            request.pipeline_id != source_pipeline_id ||
+            pipeline.webview_id != webview_id ||
+            pipeline.is_closing() ||
+            request.inherited_secure_context.is_none() ||
+            self.dedicated_worker_hosts.contains_key(&request.worker_id)
+        {
+            reject!("invalid dedicated worker creation request");
+        }
+        let worker_url = request.worker_url.url();
+        if !worker_url.is_local_scheme() && worker_url.origin() != request.origin {
+            reject!("worker script origin does not match the creator origin");
+        }
+        let parent_animation_frame_provider_supported = match request.creator {
+            DedicatedWorkerCreator::Document(token) => {
+                if source.event_loop().is_none() ||
+                    pipeline.network_document_token != Some(token)
+                {
+                    reject!("document creator does not own the requesting endpoint");
+                }
+                true
+            },
+            DedicatedWorkerCreator::Manager { .. } => {
+                if source.event_loop().is_some() {
+                    reject!("managed worker creator cannot use a document endpoint");
+                }
+                false
+            },
+            DedicatedWorkerCreator::Worker(token) => {
+                if source.event_loop().is_some() {
+                    reject!("worker creator cannot use a document endpoint");
+                }
+                let Some(parent) = self.dedicated_worker_hosts.values().find(|host| {
+                    host.process.worker_token() == token &&
+                        host.webview_id == webview_id &&
+                        host.pipeline_id == source_pipeline_id &&
+                        Arc::ptr_eq(&host.endpoint, &endpoint)
+                }) else {
+                    reject!("worker creator token is not bound to the requesting endpoint");
+                };
+                parent.animation_frame_provider_supported
+            },
+        };
+        let Some(permissions_policy) = self.permissions_policy_for_pipeline(source_pipeline_id)
+        else {
+            reject!("creator permissions policy is not available");
+        };
+        let Some(key) = pipeline
+            .service_worker_document
+            .storage_key_for_origin(&request.origin)
+            .cloned()
+        else {
+            reject!("creator storage key is not available for the worker origin");
+        };
+        let mut policy_container = pipeline.effective_policy_container();
+        policy_container.permissions_policy = policy_container
+            .permissions_policy
+            .intersect(&permissions_policy);
+        policy_container.permissions_policy = policy_container
+            .permissions_policy
+            .intersect(&request.policy_container.permissions_policy);
+        if let Some(requested_csp) = &request.policy_container.csp_list {
+            match &mut policy_container.csp_list {
+                Some(csp_list) => csp_list.append(requested_csp.clone()),
+                None => policy_container.csp_list = Some(requested_csp.clone()),
+            }
+        }
+        let is_private = pipeline.event_loop.is_private();
+        let may_be_secure = pipeline
+            .service_worker_document
+            .registration_partition()
+            .is_some();
+        let ancestors_are_trustworthy = pipeline
+            .service_worker_document
+            .ancestors_are_trustworthy();
+        let is_nested_browsing_context = pipeline.browsing_context_id != pipeline.webview_id;
+        let insecure_requests_policy = pipeline.service_worker_document.insecure_requests_policy;
+        let online = self.online;
+        if !self.process_manager.has_capacity() {
+            reject!("dedicated worker process capacity is exhausted");
+        }
+        request.network_partition_key = Some(key.top_level_site.clone());
+        request.policy_container = Arc::new(policy_container);
+        request.inherited_secure_context = request
+            .inherited_secure_context
+            .map(|secure| secure && may_be_secure);
+        request.has_trustworthy_ancestor_origin &= ancestors_are_trustworthy;
+        request.is_nested_browsing_context = is_nested_browsing_context;
+        request.insecure_requests_policy = insecure_requests_policy;
+        request.online = online;
+        request.animation_frame_provider_supported &= parent_animation_frame_provider_supported;
+        let animation_frame_provider_supported = request.animation_frame_provider_supported;
+        let browser_network_sender = if is_private {
+            self.private_resource_threads.browser.core_thread.clone()
+        } else {
+            self.public_resource_threads.browser.core_thread.clone()
+        };
+        let worker_endpoint = Arc::new(());
+        let source_for_endpoint =
+            ScriptSource::Worker(webview_id, source_pipeline_id, Arc::new(key), None);
+        let Ok(script_to_constellation_chan) =
+            self.script_endpoint_for(source_for_endpoint, worker_endpoint.clone())
+        else {
+            reject!("could not create dedicated worker script endpoint");
+        };
+        let script_to_embedder_chan = embedder_traits::ScriptToEmbedderChan::new(
+            self.embedder_proxy.sender.clone(),
+            self.embedder_proxy.event_loop_waker.clone(),
+        );
+        let Ok(mem_profiler_chan) = self.mem_profiler_chan.reporter_channel(is_private) else {
+            reject!("could not create dedicated worker memory profiler channel");
+        };
+        let time_profiler_chan = if is_private {
+            time::ProfilerChan(None)
+        } else {
+            self.time_profiler_chan.clone()
+        };
+        let resources = DedicatedWorkerBrowserResources {
+            browser_network_sender,
+            script_to_constellation_chan,
+            script_to_embedder_chan,
+            mem_profiler_chan,
+            time_profiler_chan,
+            paint_api: self.paint_proxy.cross_process_paint_api.clone(),
+            system_font_service_sender: self.system_font_service.to_sender(),
+            namespace_request_sender: self.namespace_ipc_sender.clone(),
+        };
+        let creator = request.creator;
+        let worker_id = request.worker_id;
+        let blob_transfer = request.worker_url.transfer_guard();
+        let process = match DedicatedWorkerProcess::spawn_from_request(creator, request, resources) {
+            Ok(process) => {
+                blob_transfer.commit();
+                process
+            },
+            Err(error) => {
+                warn!("Failed to spawn dedicated worker process: {error}");
+                return;
+            },
+        };
+        let monitor_id = ScriptEventLoopId::new();
+        let mut process = process;
+        let Some(os_process) = process.take_process() else {
+            warn!("Dedicated worker process was not available for registration");
+            return;
+        };
+        self.process_manager.add_named(monitor_id, os_process);
+        self.dedicated_worker_hosts.insert(
+            worker_id,
+            DedicatedWorkerHost {
+                process,
+                monitor_id,
+                webview_id,
+                pipeline_id: source_pipeline_id,
+                creator,
+                endpoint: worker_endpoint,
+                creator_endpoint: endpoint,
+                animation_frame_provider_supported,
+            },
+        );
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#shared-worker-managerr>
     /// Implementations could use one per origin; that would not be observably different and enables more concurrency.
     fn connect_shared_worker(
@@ -5232,9 +5621,15 @@ where
     }
 
     fn drop_sw_manager(&mut self, key: &DocumentStorageKey) {
+        #[cfg(feature = "multiprocess")]
+        let manager_token = self.sw_managers.get(key).map(|manager| manager.token);
         self.sw_manager_process_ids.remove(key);
         if let Some(manager) = self.sw_managers.remove(key) {
             let _ = manager.sender.send(ServiceWorkerMsg::Exit);
+        }
+        #[cfg(feature = "multiprocess")]
+        if let Some(token) = manager_token {
+            self.terminate_dedicated_workers_for_manager_token(token);
         }
         let network = if key.is_private {
             &self.private_resource_threads.browser
@@ -5687,6 +6082,18 @@ where
     fn handle_shutdown(&mut self) {
         debug!("Handling shutdown.");
 
+        #[cfg(feature = "multiprocess")]
+        {
+            let hosts = self
+                .dedicated_worker_hosts
+                .drain()
+                .collect::<Vec<_>>();
+            for (_, mut host) in hosts {
+                let _ = self.process_manager.remove_named(host.monitor_id);
+                host.process.terminate_and_revoke();
+            }
+        }
+
         for join_handle in self.event_loop_join_handles.drain(..) {
             if join_handle.join().is_err() {
                 error!("Failed to join on a script-thread.");
@@ -5930,6 +6337,8 @@ where
 
     fn handle_pipeline_exited(&mut self, pipeline_id: PipelineId, exit_source: PipelineExitSource) {
         debug!("{}: Exited", pipeline_id);
+        #[cfg(feature = "multiprocess")]
+        self.terminate_dedicated_workers_for_pipeline(pipeline_id);
         for (_, manager) in self.shared_worker_managers.values() {
             if let Err(error) = manager
                 .sender

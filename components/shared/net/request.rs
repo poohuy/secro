@@ -179,6 +179,9 @@ pub enum DedicatedWorkerCreator {
         manager: NetworkWorkerToken,
         context: NetworkWorkerToken,
     },
+    /// The worker was created by a process-isolated dedicated worker holding
+    /// this browser-issued worker token.
+    Worker(NetworkWorkerToken),
 }
 
 /// A transport permission query, sent only from Net to the trusted browser.

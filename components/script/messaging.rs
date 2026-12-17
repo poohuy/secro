@@ -38,7 +38,6 @@ use crate::dom::csp::Violation;
 use crate::dom::dedicatedworkerglobalscope::DedicatedWorkerScriptMsg;
 use crate::dom::serviceworkerglobalscope::ServiceWorkerScriptMsg;
 use crate::dom::sharedworkerglobalscope::SharedWorkerScriptMsg;
-use crate::dom::worker::TrustedWorkerAddress;
 use crate::runtime::script_runtime::ScriptThreadEventCategory;
 use crate::tasks::task::TaskBox;
 use crate::tasks::task_queue::{QueuedTask, QueuedTaskConversion, TaskQueue};
@@ -228,12 +227,7 @@ pub(crate) enum ScriptEventLoopSender {
     /// A wrapper that sends to the event loops of all threads belonging to a `Worklet`
     Worklet(WorkletExecutor),
     /// A sender that sends to a dedicated worker (such as a generic Web Worker) event loop.
-    /// Note that this sender keeps the main thread Worker DOM object alive as long as it or
-    /// or any message it sends is not dropped.
-    DedicatedWorker {
-        sender: Sender<DedicatedWorkerScriptMsg>,
-        main_thread_worker: TrustedWorkerAddress,
-    },
+    DedicatedWorker(Sender<DedicatedWorkerScriptMsg>),
 }
 
 impl ScriptEventLoopSender {
@@ -251,18 +245,9 @@ impl ScriptEventLoopSender {
             Self::ServiceWorker(sender) => sender
                 .send(ServiceWorkerScriptMsg::Common(message))
                 .map_err(|_| SendError(())),
-            Self::DedicatedWorker {
-                sender,
-                main_thread_worker,
-            } => {
-                let common_message = WorkerScriptMsg::Common(message);
-                sender
-                    .send(DedicatedWorkerScriptMsg::CommonWorker(
-                        main_thread_worker.clone(),
-                        common_message,
-                    ))
-                    .map_err(|_| SendError(()))
-            },
+            Self::DedicatedWorker(sender) => sender
+                .send(DedicatedWorkerScriptMsg::Common(message))
+                .map_err(|_| SendError(())),
             Self::Worklet(executor) => executor.send_common_message(message),
         }
     }
@@ -296,9 +281,7 @@ impl ScriptEventLoopReceiver {
                 Err(_) => Err(()),
             },
             Self::DedicatedWorker(receiver) => match receiver.recv() {
-                Ok(DedicatedWorkerScriptMsg::CommonWorker(_, WorkerScriptMsg::Common(message))) => {
-                    Ok(message)
-                },
+                Ok(DedicatedWorkerScriptMsg::Common(message)) => Ok(message),
                 Ok(_) => panic!("unexpected worker event message!"),
                 Err(_) => Err(()),
             },
@@ -322,9 +305,7 @@ impl ScriptEventLoopReceiver {
                 _ => panic!("unexpected shared worker event message!"),
             },
             Self::DedicatedWorker(receiver) => match receiver.recv_deadline(deadline)? {
-                DedicatedWorkerScriptMsg::CommonWorker(_, WorkerScriptMsg::Common(message)) => {
-                    Ok(message)
-                },
+                DedicatedWorkerScriptMsg::Common(message) => Ok(message),
                 _ => panic!("unexpected worker event message!"),
             },
         }
@@ -355,7 +336,6 @@ impl QueuedTaskConversion for MainThreadScriptMsg {
             _ => return None,
         };
         Some(QueuedTask {
-            worker: None,
             event_category,
             task,
             pipeline_id,

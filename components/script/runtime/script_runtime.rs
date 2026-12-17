@@ -46,10 +46,7 @@ use js::rust::wrappers2::{
     SetDOMCallbacks, SetGCSliceCallback, SetPreserveWrapperCallbacks,
     SetPromiseRejectionTrackerCallback, SetUpEventLoopDispatch,
 };
-use js::rust::{
-    Handle, HandleObject as RustHandleObject, HandleValue, IntoHandle, ParentRuntime,
-    Runtime as RustRuntime, Trace,
-};
+use js::rust::{Handle, HandleObject as RustHandleObject, HandleValue, IntoHandle, Runtime as RustRuntime, Trace};
 use malloc_size_of::MallocSizeOfOps;
 use malloc_size_of_derive::MallocSizeOf;
 use profile_traits::mem::{Report, ReportKind};
@@ -558,50 +555,12 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
-    /// Create a new runtime, optionally with the given [`SendableTaskSource`] for networking.
-    ///
-    /// # Safety
-    ///
-    /// If panicking does not abort the program, any threads with child runtimes will continue
-    /// executing after the thread with the parent runtime panics, but they will be in an
-    /// invalid and undefined state.
-    ///
-    /// This, like many calls to SpiderMoney API, is unsafe.
+    /// Create a new independent runtime, optionally with the given
+    /// [`ScriptEventLoopSender`] for networking. Dedicated workers do not share
+    /// a parent runtime pointer with their creator.
     #[expect(unsafe_code)]
-    pub(crate) fn new(main_thread_sender: Option<ScriptEventLoopSender>) -> Runtime {
-        unsafe { Self::new_with_parent(None, main_thread_sender) }
-    }
-
-    #[allow(unsafe_code)]
-    /// ## Safety
-    /// - only one `JSContext` can exist on the thread at a time (see note in [JSContext::from_ptr])
-    /// - the `JSContext` must not outlive the `Runtime`
-    pub(crate) unsafe fn cx(&self) -> JSContext {
-        unsafe { JSContext::from_ptr(RustRuntime::get().unwrap()) }
-    }
-
-    /// Create a new runtime, optionally with the given [`ParentRuntime`] and [`SendableTaskSource`]
-    /// for networking.
-    ///
-    /// # Safety
-    ///
-    /// If panicking does not abort the program, any threads with child runtimes will continue
-    /// executing after the thread with the parent runtime panics, but they will be in an
-    /// invalid and undefined state.
-    ///
-    /// The `parent` pointer in the [`ParentRuntime`] argument must point to a valid object in memory.
-    ///
-    /// This, like many calls to the SpiderMoney API, is unsafe.
-    #[expect(unsafe_code)]
-    pub(crate) unsafe fn new_with_parent(
-        parent: Option<ParentRuntime>,
-        script_event_loop_sender: Option<ScriptEventLoopSender>,
-    ) -> Runtime {
-        let mut runtime = if let Some(parent) = parent {
-            unsafe { RustRuntime::create_with_parent(parent) }
-        } else {
-            RustRuntime::new(current_js_engine_handle())
-        };
+    pub(crate) fn new(script_event_loop_sender: Option<ScriptEventLoopSender>) -> Runtime {
+        let mut runtime = RustRuntime::new(current_js_engine_handle());
         let cx = runtime.cx();
 
         let have_event_loop_sender = script_event_loop_sender.is_some();
@@ -862,6 +821,14 @@ impl Runtime {
             job_queue,
             runtime_callback_data: unsafe { Box::from_raw(runtime_callback_data) },
         }
+    }
+
+    #[allow(unsafe_code)]
+    /// ## Safety
+    /// - only one `JSContext` can exist on the thread at a time (see note in [JSContext::from_ptr])
+    /// - the `JSContext` must not outlive the `Runtime`
+    pub(crate) unsafe fn cx(&self) -> JSContext {
+        unsafe { JSContext::from_ptr(RustRuntime::get().unwrap()) }
     }
 
     pub(crate) fn set_script_thread(&mut self, script_thread: Weak<ScriptThread>) {

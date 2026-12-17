@@ -13,9 +13,7 @@ use servo_base::generic_channel::RoutedReceiver;
 use servo_constellation_traits::WorkerAnimationFrameTick;
 
 use crate::dom::bindings::conversions::DerivedFrom;
-use crate::dom::dedicatedworkerglobalscope::AutoWorkerReset;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::worker::TrustedWorkerAddress;
 use crate::dom::workerglobalscope::WorkerGlobalScope;
 use crate::realms::enter_auto_realm;
 use crate::tasks::task_queue::{QueuedTaskConversion, TaskQueue};
@@ -26,10 +24,6 @@ pub(crate) trait WorkerEventLoopMethods {
     type Event;
     fn task_queue(&self) -> &TaskQueue<Self::WorkerMsg>;
     fn handle_event(&self, event: Self::Event, cx: &mut js::context::JSContext) -> bool;
-    fn handle_worker_post_event(
-        &self,
-        worker: &TrustedWorkerAddress,
-    ) -> Option<AutoWorkerReset<'_>>;
     fn from_control_msg(msg: Self::ControlMsg) -> Self::Event;
     fn from_worker_msg(msg: Self::WorkerMsg) -> Self::Event;
     #[cfg(feature = "devtools")]
@@ -47,7 +41,6 @@ pub(crate) trait WorkerEventLoopMethods {
 /// <https://html.spec.whatwg.org/multipage/#worker-event-loop>
 pub(crate) fn run_worker_event_loop<T, WorkerMsg, Event>(
     worker_scope: &T,
-    worker: Option<&TrustedWorkerAddress>,
     cx: &mut js::context::JSContext,
 ) where
     WorkerMsg: QueuedTaskConversion + Send,
@@ -173,10 +166,6 @@ pub(crate) fn run_worker_event_loop<T, WorkerMsg, Event>(
         let _script_budget = scope.begin_script_execution_budget();
         let mut realm = enter_auto_realm(cx, worker_scope);
         let cx = &mut realm.current_realm();
-        let _ar = match worker {
-            Some(worker) => worker_scope.handle_worker_post_event(worker),
-            None => None,
-        };
         if !worker_scope.handle_event(event, cx) {
             // Shutdown
             return;

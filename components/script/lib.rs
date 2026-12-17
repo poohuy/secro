@@ -54,6 +54,17 @@ mod xpath;
 
 pub use event_loop::script_thread::ScriptThread;
 pub(crate) use script_bindings::DomTypes;
+
+/// Run a process-isolated dedicated worker runtime until the worker exits.
+pub fn run_dedicated_worker_process(
+    init: servo_constellation_traits::DedicatedWorkerProcessInit,
+    image_cache_factory: std::sync::Arc<dyn net_traits::image_cache::ImageCacheFactory>,
+) {
+    crate::dom::dedicatedworkerglobalscope::DedicatedWorkerGlobalScope::run_dedicated_worker_process(
+        init,
+        image_cache_factory,
+    );
+}
 pub(crate) use script_bindings::reflector::{DomObject, MutDomObject, Reflector};
 
 pub(crate) use crate::dom::bindings::codegen::DomTypeHolder::DomTypeHolder;

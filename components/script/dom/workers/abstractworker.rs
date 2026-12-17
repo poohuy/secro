@@ -15,8 +15,6 @@ use crate::messaging::CommonScriptMsg;
 pub(crate) enum WorkerScriptMsg {
     /// Common variants associated with the script messages
     Common(CommonScriptMsg),
-    /// Message sent through Worker.postMessage
-    DOMMessage(MessageData),
 }
 
 #[derive(MallocSizeOf)]

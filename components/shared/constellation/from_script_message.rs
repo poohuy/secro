@@ -906,6 +906,10 @@ pub struct SerializedHistoryState {
 /// Messages from the script to the constellation.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum ScriptToConstellationMessage {
+    /// Request creation of a process-isolated dedicated worker.
+    CreateDedicatedWorker(Box<crate::DedicatedWorkerCreationRequest>),
+    /// Terminate a process-isolated dedicated worker owned by the sender.
+    TerminateDedicatedWorker(WorkerId),
     ConnectSharedWorker(Box<SharedWorkerConnect>),
     ServiceWorkerStateUpdateDone(ServiceWorkerId),
     ServiceWorkerAlgorithm(ServiceWorkerAlgorithm),

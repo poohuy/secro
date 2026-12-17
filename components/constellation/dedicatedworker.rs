@@ -6,24 +6,23 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use net_traits::blob_url_store::UrlWithBlobClaim;
-use net_traits::policy_container::PolicyContainer;
-use net_traits::request::{
-    CredentialsMode, DedicatedWorkerCreator, Destination, InsecureRequestsPolicy,
-    NetworkPartitionKey, NetworkWorkerToken, Origin, ParserMetadata, Referrer, RequestBuilder,
-    RequestClient, RequestMode,
-};
-use net_traits::{
-    CoreResourceMsg, CoreResourceThread, FetchChannels, FetchResponseMsg, ResourceThreads,
-};
-use serde::{Deserialize, Serialize};
+use embedder_traits::ScriptToEmbedderChan;
+use fonts::SystemFontServiceProxySender;
+use net_traits::request::{DedicatedWorkerCreator, NetworkWorkerToken};
+use net_traits::{CoreResourceMsg, CoreResourceThread, ResourceThreads};
+use paint_api::CrossProcessPaintApi;
+use profile_traits::{mem, time as profile_time};
 use servo_base::generic_channel::{
-    self, GenericCallback, GenericReceiver, GenericSender, SendError,
+    self, GenericReceiver, GenericSender,
 };
-use servo_base::id::{PipelineId, WebViewId, WorkerId};
+use servo_base::id::{PipelineId, PipelineNamespaceRequest, ScriptEventLoopId, WebViewId};
 use servo_config::opts::{self, Opts};
 use servo_config::prefs::{self, Preferences};
-use servo_url::{ImmutableOrigin, ServoUrl};
+use servo_constellation_traits::{
+    DedicatedWorkerCreationRequest, DedicatedWorkerNetworkIdentity, DedicatedWorkerParentMsg,
+    DedicatedWorkerProcessInit, ScriptToConstellationSender,
+};
+pub use servo_constellation_traits::{DedicatedWorkerBootstrapStatus, DedicatedWorkerProcessControlMsg};
 
 use crate::process_manager::Process;
 use crate::sandboxing::{UnprivilegedContent, spawn_multiprocess};
@@ -32,178 +31,35 @@ use crate::sandboxing::{UnprivilegedContent, spawn_multiprocess};
 /// dedicated worker process registration before revoking the worker token.
 const DEDICATED_WORKER_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Progress of the process-isolated dedicated worker bootstrap.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub enum DedicatedWorkerBootstrapStatus {
-    /// The initial worker script fetch completed successfully and its response
-    /// policy was recorded by the network process.
-    ScriptLoaded,
-    /// The initial worker script fetch failed or the bootstrap was rejected.
-    Failed,
+/// Browser-side channels required to create a process-isolated dedicated
+/// worker.
+pub struct DedicatedWorkerBrowserResources {
+    pub browser_network_sender: CoreResourceThread,
+    pub script_to_constellation_chan: ScriptToConstellationSender,
+    pub script_to_embedder_chan: ScriptToEmbedderChan,
+    pub mem_profiler_chan: mem::ProfilerChan,
+    pub time_profiler_chan: profile_time::ProfilerChan,
+    pub paint_api: CrossProcessPaintApi,
+    pub system_font_service_sender: SystemFontServiceProxySender,
+    pub namespace_request_sender: GenericSender<PipelineNamespaceRequest>,
 }
 
-/// Control messages sent by the browser/creator process to the event loop of a
-/// process-isolated dedicated worker.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub enum DedicatedWorkerProcessControlMsg {
-    /// Shut down the dedicated worker process event loop.
-    Exit,
-}
-
-/// Serializable bootstrap context supplied by the browser for a
-/// process-isolated dedicated worker.
+/// Serializable bootstrap wrapper for a process-isolated dedicated worker.
 ///
-/// This intentionally excludes creator document and manager/context tokens;
-/// those are registered directly with the network process by the browser and
-/// are never placed in the worker process.
-#[derive(Clone)]
-pub struct DedicatedWorkerBootstrapContext {
-    pub worker_url: ServoUrl,
-    pub origin: ImmutableOrigin,
-    pub network_partition_key: NetworkPartitionKey,
-    pub policy_container: Arc<PolicyContainer>,
-    pub insecure_requests_policy: InsecureRequestsPolicy,
-    pub has_trustworthy_ancestor_origin: bool,
-    pub is_nested_browsing_context: bool,
-    pub is_module: bool,
-    pub worker_name: String,
-    pub credentials: CredentialsMode,
-    pub webview_id: WebViewId,
-    pub pipeline_id: PipelineId,
-    pub worker_id: WorkerId,
-}
-
-/// Serializable bootstrap context for a process-isolated dedicated worker.
-///
-/// The startup message intentionally carries only the worker's own network
-/// token. Creator document and manager tokens are registered with the network
-/// process by the browser and are never placed in the worker process.
-#[derive(Deserialize, Serialize)]
+/// The startup message carries only the worker's own network token. Creator
+/// document and manager tokens are registered with the network process by the
+/// browser and are never placed in the worker process.
+#[derive(serde::Deserialize, serde::Serialize)]
 pub struct DedicatedWorkerUnprivilegedContent {
     pub opts: Opts,
     pub prefs: Box<Preferences>,
-    pub worker_url: ServoUrl,
-    pub origin: ImmutableOrigin,
-    pub network_partition_key: NetworkPartitionKey,
-    pub policy_container: Arc<PolicyContainer>,
-    pub insecure_requests_policy: InsecureRequestsPolicy,
-    pub has_trustworthy_ancestor_origin: bool,
-    pub is_nested_browsing_context: bool,
-    pub is_module: bool,
-    pub worker_name: String,
-    pub credentials: CredentialsMode,
-    pub webview_id: WebViewId,
-    pub pipeline_id: PipelineId,
-    pub worker_id: WorkerId,
-    /// Browser-issued network token bound to this worker process's dedicated
-    /// network channel.
-    pub worker_token: NetworkWorkerToken,
-    /// Dedicated network channel of this worker process. It is the only
-    /// resource thread endpoint available in the worker process.
-    pub resource_threads: ResourceThreads,
-    /// Control channel used by the browser/creator process to stop the worker
-    /// process event loop.
-    pub control_receiver: GenericReceiver<DedicatedWorkerProcessControlMsg>,
-    /// Optional bootstrap progress receiver used by tests and future callers.
-    pub bootstrap_status: Option<GenericSender<DedicatedWorkerBootstrapStatus>>,
+    pub init: DedicatedWorkerProcessInit,
 }
 
 impl DedicatedWorkerUnprivilegedContent {
     /// Start the worker process in its own content process.
     pub fn spawn_multiprocess(self) -> Result<Process, ipc_channel::IpcError> {
         spawn_multiprocess(UnprivilegedContent::DedicatedWorker(self))
-    }
-
-    /// Run the worker process bootstrap: fetch the worker script through the
-    /// worker's dedicated network channel using only the browser-issued worker
-    /// token, report the result, and keep the process event loop alive until
-    /// the browser terminates it or the control channel closes.
-    pub fn start(self) {
-        let status = self.fetch_worker_script();
-        if let Some(sender) = &self.bootstrap_status {
-            let _ = sender.send(status);
-        }
-        if status == DedicatedWorkerBootstrapStatus::ScriptLoaded {
-            self.run_event_loop();
-        }
-    }
-
-    /// Bootstrap event loop of the worker process. Stage 1 waits for the
-    /// browser's shutdown control message or control-channel closure; Stage 2
-    /// will extend this into a persistent proxy/runtime event loop.
-    fn run_event_loop(&self) {
-        let _ = self.control_receiver.recv();
-    }
-
-    fn fetch_worker_script(&self) -> DedicatedWorkerBootstrapStatus {
-        let Some((response_sender, response_receiver)) =
-            generic_channel::channel::<FetchResponseMsg>()
-        else {
-            return DedicatedWorkerBootstrapStatus::Failed;
-        };
-        let Ok(callback) =
-            GenericCallback::new(move |result: Result<FetchResponseMsg, SendError>| {
-                if let Ok(message) = result {
-                    let _ = response_sender.send(message);
-                }
-            })
-        else {
-            return DedicatedWorkerBootstrapStatus::Failed;
-        };
-
-        let client = RequestClient {
-            network_worker_token: Some(self.worker_token),
-            network_document_token: None,
-            network_worker_context_token: None,
-            network_creator_worker_token: None,
-            preloaded_resources: Default::default(),
-            policy_container: self.policy_container.clone(),
-            origin: Origin::Origin(self.origin.clone()),
-            is_nested_browsing_context: self.is_nested_browsing_context,
-            insecure_requests_policy: self.insecure_requests_policy,
-            upgrade_insecure_navigations_set: Default::default(),
-            has_trustworthy_ancestor_origin: self.has_trustworthy_ancestor_origin,
-            network_partition_key: self.network_partition_key.clone(),
-        };
-        let url = UrlWithBlobClaim::from_url_without_having_claimed_blob(self.worker_url.clone());
-        let request_builder = RequestBuilder::new(Some(self.webview_id), url, Referrer::NoReferrer)
-            .client(client)
-            .destination(Destination::Worker)
-            .mode(RequestMode::SameOrigin)
-            .credentials_mode(self.credentials)
-            .parser_metadata(ParserMetadata::NotParserInserted)
-            .use_url_credentials(true)
-            .pipeline_id(Some(self.pipeline_id));
-
-        if self
-            .resource_threads
-            .core_thread
-            .send(CoreResourceMsg::Fetch(
-                Box::new(request_builder),
-                FetchChannels::ResponseMsg(callback, None),
-            ))
-            .is_err()
-        {
-            return DedicatedWorkerBootstrapStatus::Failed;
-        }
-
-        let mut script_loaded = false;
-        loop {
-            match response_receiver.recv() {
-                Ok(FetchResponseMsg::ProcessResponse(_, Ok(metadata))) => {
-                    script_loaded = metadata.metadata().status.is_success();
-                },
-                Ok(FetchResponseMsg::ProcessResponseEOF(_, Ok(()), _)) => {
-                    return if script_loaded {
-                        DedicatedWorkerBootstrapStatus::ScriptLoaded
-                    } else {
-                        DedicatedWorkerBootstrapStatus::Failed
-                    };
-                },
-                Ok(_) => {},
-                Err(_) => return DedicatedWorkerBootstrapStatus::Failed,
-            }
-        }
     }
 }
 
@@ -235,17 +91,21 @@ impl fmt::Display for DedicatedWorkerSpawnError {
             Self::RegistrationTimeout => {
                 formatter.write_str("dedicated worker registration timed out")
             },
-            Self::Spawn(error) => write!(formatter, "dedicated worker process spawn failed: {error}"),
+            Self::Spawn(error) => {
+                write!(formatter, "dedicated worker process spawn failed: {error}")
+            },
         }
     }
 }
 
 impl std::error::Error for DedicatedWorkerSpawnError {}
 
-pub(crate) struct DedicatedWorkerProcessRegistration {
+pub(crate) struct PreparedDedicatedWorkerProcess {
     pub worker_token: NetworkWorkerToken,
     pub control_sender: GenericSender<DedicatedWorkerProcessControlMsg>,
     pub status_receiver: GenericReceiver<DedicatedWorkerBootstrapStatus>,
+    pub worker_to_parent: GenericSender<DedicatedWorkerParentMsg>,
+    pub browser_network_sender: CoreResourceThread,
     pub content: DedicatedWorkerUnprivilegedContent,
 }
 
@@ -254,71 +114,181 @@ pub(crate) struct DedicatedWorkerProcessRegistration {
 /// The browser issues the worker token, creates the worker's dedicated network
 /// channel, registers the token/creator/script URL/channel with the network
 /// process through the browser-only port, and builds the serializable worker
-/// startup context. The returned content can be spawned or inspected in tests.
+/// startup context.
 pub(crate) fn prepare_dedicated_worker_process(
     creator: DedicatedWorkerCreator,
-    context: DedicatedWorkerBootstrapContext,
-    browser_network_sender: &CoreResourceThread,
-) -> Result<DedicatedWorkerProcessRegistration, DedicatedWorkerSpawnError> {
+    request: DedicatedWorkerCreationRequest,
+    resources: DedicatedWorkerBrowserResources,
+) -> Result<PreparedDedicatedWorkerProcess, DedicatedWorkerSpawnError> {
+    let error_sender = request.worker_to_parent.clone();
+    let DedicatedWorkerCreationRequest {
+        worker_id,
+        webview_id,
+        pipeline_id,
+        worker_url,
+        origin,
+        network_partition_key,
+        policy_container,
+        insecure_requests_policy,
+        has_trustworthy_ancestor_origin,
+        is_nested_browsing_context,
+        is_module,
+        worker_name,
+        credentials,
+        worker_load_origin,
+        referrer,
+        browsing_context,
+        inherited_secure_context,
+        upgrade_insecure_navigations_set,
+        unminify_js,
+        online,
+        animation_frame_provider_supported,
+        parent_to_worker,
+        worker_to_parent,
+        #[cfg(feature = "devtools")]
+        to_devtools_sender,
+        #[cfg(feature = "devtools")]
+        from_devtools_sender,
+        #[cfg(feature = "devtools")]
+        devtools_receiver,
+        #[cfg(feature = "webgl")]
+        webgl_chan,
+        ..
+    } = request;
+
     let worker_token = NetworkWorkerToken::issue();
-    let (network_sender, network_receiver) = generic_channel::channel::<CoreResourceMsg>()
-        .ok_or(DedicatedWorkerSpawnError::Channel)?;
+    let notification_sender = error_sender.clone();
+    let channel_error = |error: DedicatedWorkerSpawnError| {
+        let _ = notification_sender.send(DedicatedWorkerParentMsg::ForwardSimpleError);
+        error
+    };
+    let (network_sender, network_receiver) =
+        generic_channel::channel::<CoreResourceMsg>().ok_or_else(|| channel_error(DedicatedWorkerSpawnError::Channel))?;
     let (control_sender, control_receiver) =
         generic_channel::channel::<DedicatedWorkerProcessControlMsg>()
-            .ok_or(DedicatedWorkerSpawnError::Channel)?;
+            .ok_or_else(|| channel_error(DedicatedWorkerSpawnError::Channel))?;
     let (status_sender, status_receiver) =
         generic_channel::channel::<DedicatedWorkerBootstrapStatus>()
-            .ok_or(DedicatedWorkerSpawnError::Channel)?;
-    let (register_sender, register_receiver) = generic_channel::channel::<bool>()
-        .ok_or(DedicatedWorkerSpawnError::Channel)?;
+            .ok_or_else(|| channel_error(DedicatedWorkerSpawnError::Channel))?;
+    let (register_sender, register_receiver) =
+        generic_channel::channel::<bool>().ok_or_else(|| channel_error(DedicatedWorkerSpawnError::Channel))?;
 
-    browser_network_sender
+    resources
+        .browser_network_sender
         .send(CoreResourceMsg::RegisterDedicatedWorkerProcess {
             worker_token,
             creator,
-            script_url: context.worker_url.clone(),
+            script_url: worker_url.url(),
             receiver: network_receiver,
             ready: register_sender,
         })
-        .map_err(|_| DedicatedWorkerSpawnError::RegistrationSend)?;
+        .map_err(|_| {
+            let _ = error_sender.send(DedicatedWorkerParentMsg::ForwardSimpleError);
+            DedicatedWorkerSpawnError::RegistrationSend
+        })?;
 
     match register_receiver.try_recv_timeout(DEDICATED_WORKER_REGISTRATION_TIMEOUT) {
         Ok(true) => {},
-        Ok(false) => return Err(DedicatedWorkerSpawnError::RegistrationRefused),
+        Ok(false) => {
+            let _ = error_sender.send(DedicatedWorkerParentMsg::ForwardSimpleError);
+            return Err(DedicatedWorkerSpawnError::RegistrationRefused);
+        },
         Err(_) => {
-            let _ = browser_network_sender
+            let _ = resources
+                .browser_network_sender
                 .send(CoreResourceMsg::RevokeDedicatedWorkerProcess(worker_token));
+            let _ = error_sender.send(DedicatedWorkerParentMsg::ForwardSimpleError);
             return Err(DedicatedWorkerSpawnError::RegistrationTimeout);
         },
     }
 
+    let init = DedicatedWorkerProcessInit {
+        worker_url,
+        origin,
+        network_identity: DedicatedWorkerNetworkIdentity::ProcessBound(worker_token),
+        network_partition_key,
+        policy_container,
+        insecure_requests_policy,
+        has_trustworthy_ancestor_origin,
+        is_nested_browsing_context,
+        is_module,
+        worker_name,
+        credentials,
+        webview_id,
+        pipeline_id,
+        worker_id,
+        resource_threads: ResourceThreads::new(network_sender.clone()),
+        parent_to_worker,
+        worker_to_parent,
+        process_control_receiver: Some(control_receiver),
+        bootstrap_status: Some(status_sender),
+        worker_load_origin,
+        referrer,
+        browsing_context,
+        inherited_secure_context,
+        upgrade_insecure_navigations_set,
+        unminify_js,
+        online,
+        animation_frame_provider_supported,
+        script_to_constellation_chan: resources.script_to_constellation_chan,
+        script_to_embedder_chan: resources.script_to_embedder_chan,
+        mem_profiler_chan: resources.mem_profiler_chan,
+        time_profiler_chan: resources.time_profiler_chan,
+        paint_api: Some(resources.paint_api),
+        system_font_service_sender: Some(resources.system_font_service_sender),
+        namespace_request_sender: Some(resources.namespace_request_sender),
+        #[cfg(feature = "devtools")]
+        to_devtools_sender,
+        #[cfg(feature = "devtools")]
+        from_devtools_sender,
+        #[cfg(feature = "devtools")]
+        devtools_receiver,
+        #[cfg(feature = "webgl")]
+        webgl_chan,
+    };
     let content = DedicatedWorkerUnprivilegedContent {
         opts: opts::get().clone(),
         prefs: Box::new(prefs::get().clone()),
-        worker_url: context.worker_url,
-        origin: context.origin,
-        network_partition_key: context.network_partition_key,
-        policy_container: context.policy_container,
-        insecure_requests_policy: context.insecure_requests_policy,
-        has_trustworthy_ancestor_origin: context.has_trustworthy_ancestor_origin,
-        is_nested_browsing_context: context.is_nested_browsing_context,
-        is_module: context.is_module,
-        worker_name: context.worker_name,
-        credentials: context.credentials,
-        webview_id: context.webview_id,
-        pipeline_id: context.pipeline_id,
-        worker_id: context.worker_id,
-        worker_token,
-        resource_threads: ResourceThreads::new(network_sender),
-        control_receiver,
-        bootstrap_status: Some(status_sender),
+        init,
     };
-    Ok(DedicatedWorkerProcessRegistration {
+    Ok(PreparedDedicatedWorkerProcess {
         worker_token,
         control_sender,
         status_receiver,
+        worker_to_parent: error_sender,
+        browser_network_sender: resources.browser_network_sender,
         content,
     })
+}
+
+/// Reject a dedicated worker creation request and notify the creator's parent
+/// relay so the `Worker` object can report the failure.
+pub(crate) fn reject_dedicated_worker_creation(
+    request: DedicatedWorkerCreationRequest,
+    reason: &str,
+) {
+    log::warn!("Rejected dedicated worker creation: {reason}");
+    let _ = request
+        .worker_to_parent
+        .send(DedicatedWorkerParentMsg::ForwardSimpleError);
+}
+
+/// Browser-owned state for one live process-isolated dedicated worker.
+pub(crate) struct DedicatedWorkerHost {
+    pub process: DedicatedWorkerProcess,
+    /// Script event loop id used for process accounting and hang alerts.
+    pub monitor_id: ScriptEventLoopId,
+    pub webview_id: WebViewId,
+    pub pipeline_id: PipelineId,
+    pub creator: DedicatedWorkerCreator,
+    /// Script endpoint owned by this worker process. Nested worker messages
+    /// carry this endpoint and are bound to it by the constellation.
+    pub endpoint: Arc<()>,
+    /// Script endpoint that created this worker. Only that endpoint (the
+    /// creator document or creator worker process) may terminate it.
+    pub creator_endpoint: Arc<()>,
+    /// Whether this worker was allowed to use the animation frame provider.
+    pub animation_frame_provider_supported: bool,
 }
 
 /// Browser-owned handle for one process-isolated dedicated worker process.
@@ -330,38 +300,42 @@ pub struct DedicatedWorkerProcess {
     control_sender: GenericSender<DedicatedWorkerProcessControlMsg>,
     browser_network_sender: CoreResourceThread,
     status_receiver: GenericReceiver<DedicatedWorkerBootstrapStatus>,
-    process: Process,
+    process: Option<Process>,
     revoked: bool,
 }
 
 impl DedicatedWorkerProcess {
     /// Issue the worker token, register the worker's dedicated network channel
     /// with the network process, and spawn the worker content process.
-    pub fn spawn(
+    pub(crate) fn spawn_from_request(
         creator: DedicatedWorkerCreator,
-        context: DedicatedWorkerBootstrapContext,
-        browser_network_sender: &CoreResourceThread,
+        request: DedicatedWorkerCreationRequest,
+        resources: DedicatedWorkerBrowserResources,
     ) -> Result<Self, DedicatedWorkerSpawnError> {
-        let DedicatedWorkerProcessRegistration {
+        let PreparedDedicatedWorkerProcess {
             worker_token,
             control_sender,
             status_receiver,
+            worker_to_parent,
+            browser_network_sender,
             content,
-        } = prepare_dedicated_worker_process(creator, context, browser_network_sender)?;
+        } = prepare_dedicated_worker_process(creator, request, resources)?;
         let process = match content.spawn_multiprocess() {
             Ok(process) => process,
             Err(error) => {
+                let _ = worker_to_parent.send(DedicatedWorkerParentMsg::ForwardSimpleError);
                 let _ = browser_network_sender
                     .send(CoreResourceMsg::RevokeDedicatedWorkerProcess(worker_token));
                 return Err(DedicatedWorkerSpawnError::Spawn(error));
             },
         };
+        drop(worker_to_parent);
         Ok(Self {
             worker_token,
             control_sender,
-            browser_network_sender: browser_network_sender.clone(),
+            browser_network_sender,
             status_receiver,
-            process,
+            process: Some(process),
             revoked: false,
         })
     }
@@ -405,7 +379,12 @@ impl DedicatedWorkerProcess {
 
     /// Forcibly kill the worker content process.
     pub fn kill(&mut self) -> bool {
-        self.process.kill()
+        self.process.as_mut().is_some_and(Process::kill)
+    }
+
+    /// Transfer ownership of the OS process to the browser `ProcessManager`.
+    pub(crate) fn take_process(&mut self) -> Option<Process> {
+        self.process.take()
     }
 }
 
@@ -419,186 +398,155 @@ impl Drop for DedicatedWorkerProcess {
                 CoreResourceMsg::RevokeDedicatedWorkerProcess(self.worker_token),
             );
         }
-        let _ = self.process.kill();
+        if let Some(mut process) = self.process.take() {
+            let _ = process.kill();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use net_traits::NetworkError;
+    use embedder_traits::{EmbedderMsg, EventLoopWaker, ScriptToEmbedderChan};
+    use fonts::{SystemFontServiceMessage, SystemFontServiceProxySender};
+    use net_traits::blob_url_store::UrlWithBlobClaim;
     use net_traits::request::{
-        DedicatedWorkerCreator, InsecureRequestsPolicy, NetworkDocumentToken,
+        InsecureRequestsPolicy, NetworkDocumentToken, Referrer, UpgradeInsecureNavigations,
     };
+    use net_traits::CoreResourceMsg;
+    use paint_api::CrossProcessPaintApi;
+    use profile_traits::{mem, time as profile_time};
+    use servo_base::generic_channel::{GenericCallback, SendError};
+    use servo_base::id::{PipelineId, TEST_PIPELINE_ID, TEST_WEBVIEW_ID, WorkerId};
+    use servo_constellation_traits::{ScriptToConstellationMessage, StructuredSerializedData};
+    use servo_url::ServoUrl;
 
     use super::*;
 
-    fn test_bootstrap_context(worker_url: &ServoUrl) -> DedicatedWorkerBootstrapContext {
-        DedicatedWorkerBootstrapContext {
-            worker_url: worker_url.clone(),
-            origin: worker_url.origin(),
+    #[derive(Clone)]
+    struct DummyEventLoopWaker;
+
+    impl EventLoopWaker for DummyEventLoopWaker {
+        fn clone_box(&self) -> Box<dyn EventLoopWaker> {
+            Box::new(self.clone())
+        }
+
+        fn wake(&self) {}
+    }
+
+    fn test_creation_request(
+        worker_id: WorkerId,
+        child_sender: GenericSender<servo_constellation_traits::DedicatedWorkerChildMsg>,
+        child_receiver: GenericReceiver<servo_constellation_traits::DedicatedWorkerChildMsg>,
+        parent_sender: GenericSender<DedicatedWorkerParentMsg>,
+        parent_receiver: GenericReceiver<DedicatedWorkerParentMsg>,
+        pending: &mut Option<GenericReceiver<DedicatedWorkerParentMsg>>,
+    ) -> DedicatedWorkerCreationRequest {
+        let _ = child_sender;
+        let _ = parent_sender;
+        *pending = Some(parent_receiver);
+        DedicatedWorkerCreationRequest {
+            worker_id,
+            webview_id: TEST_WEBVIEW_ID,
+            pipeline_id: TEST_PIPELINE_ID,
+            creator: DedicatedWorkerCreator::Document(NetworkDocumentToken::issue()),
+            worker_url: UrlWithBlobClaim::new(
+                ServoUrl::parse("https://worker.test/bootstrap.js").unwrap(),
+                None,
+            )
+            .into_transfer()
+            .expect("transferable url"),
+            origin: ServoUrl::parse("https://worker.test/bootstrap.js")
+                .unwrap()
+                .origin(),
             network_partition_key: None,
-            policy_container: Arc::new(PolicyContainer::default()),
+            policy_container: Arc::new(net_traits::policy_container::PolicyContainer::default()),
             insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
             has_trustworthy_ancestor_origin: false,
             is_nested_browsing_context: false,
-            is_module: false,
-            worker_name: "bootstrap".to_owned(),
-            credentials: CredentialsMode::CredentialsSameOrigin,
-            webview_id: servo_base::id::TEST_WEBVIEW_ID,
-            pipeline_id: servo_base::id::TEST_PIPELINE_ID,
-            worker_id: WorkerId::issue(),
+            is_module: true,
+            worker_name: "named".to_owned(),
+            credentials: net_traits::request::CredentialsMode::CredentialsSameOrigin,
+            worker_load_origin: servo_constellation_traits::WorkerScriptLoadOrigin {
+                referrer_url: None,
+                referrer_policy: net_traits::ReferrerPolicy::EmptyString,
+                pipeline_id: TEST_PIPELINE_ID,
+            },
+            referrer: Referrer::NoReferrer,
+            browsing_context: None,
+            inherited_secure_context: Some(true),
+            upgrade_insecure_navigations_set: std::collections::HashSet::<
+                UpgradeInsecureNavigations,
+            >::default(),
+            unminify_js: false,
+            online: true,
+            animation_frame_provider_supported: false,
+            parent_to_worker: child_receiver,
+            worker_to_parent: parent_sender,
+            #[cfg(feature = "devtools")]
+            to_devtools_sender: None,
+            #[cfg(feature = "devtools")]
+            from_devtools_sender: None,
+            #[cfg(feature = "devtools")]
+            devtools_receiver: None,
+            #[cfg(feature = "webgl")]
+            webgl_chan: None,
         }
     }
 
-    #[test]
-    fn worker_bootstrap_fetches_with_only_the_worker_token() -> Result<(), &'static str> {
-        let worker_url = ServoUrl::parse("https://worker.test/worker.js").expect("worker url");
-        let origin = worker_url.origin();
-        let worker_token = NetworkWorkerToken::issue();
-        let context = test_bootstrap_context(&worker_url);
-        let (core_thread, core_receiver) =
-            generic_channel::channel::<CoreResourceMsg>().ok_or("network channel")?;
-        let (control_sender, control_receiver) =
-            generic_channel::channel::<DedicatedWorkerProcessControlMsg>()
-                .ok_or("control channel")?;
-        let (status_sender, status_receiver) =
-            generic_channel::channel::<DedicatedWorkerBootstrapStatus>().ok_or("status channel")?;
-        let content = DedicatedWorkerUnprivilegedContent {
-            opts: opts::get().clone(),
-            prefs: Box::new(prefs::get().clone()),
-            worker_url: context.worker_url,
-            origin: origin.clone(),
-            network_partition_key: None,
-            policy_container: Arc::new(PolicyContainer::default()),
-            insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
-            has_trustworthy_ancestor_origin: false,
-            is_nested_browsing_context: false,
-            is_module: false,
-            worker_name: context.worker_name,
-            credentials: context.credentials,
-            webview_id: servo_base::id::TEST_WEBVIEW_ID,
-            pipeline_id: servo_base::id::TEST_PIPELINE_ID,
-            worker_id: WorkerId::issue(),
-            worker_token,
-            resource_threads: ResourceThreads::new(core_thread),
-            control_receiver,
-            bootstrap_status: Some(status_sender),
-        };
-
-        let handle = std::thread::spawn(move || content.start());
-        let message = core_receiver.recv().map_err(|_| "worker fetch message")?;
-        let CoreResourceMsg::Fetch(request, FetchChannels::ResponseMsg(callback, None)) = message
-        else {
-            return Err("worker bootstrap must send a response Fetch");
-        };
-        let client = request.client.as_ref().ok_or("worker request client")?;
-        assert_eq!(client.network_worker_token, Some(worker_token));
-        assert!(client.network_document_token.is_none());
-        assert!(client.network_worker_context_token.is_none());
-        assert!(client.network_creator_worker_token.is_none());
-        assert_eq!(request.destination, Destination::Worker);
-        assert_eq!(request.url.url(), worker_url);
-
-        let metadata = net_traits::FetchMetadata::Unfiltered(net_traits::Metadata::default(
-            worker_url.clone(),
-        ));
-        callback
-            .send(FetchResponseMsg::ProcessResponse(request.id, Ok(metadata)))
-            .map_err(|_| "deliver response headers")?;
-        callback
-            .send(FetchResponseMsg::ProcessResponseEOF(
-                request.id,
-                Ok(()),
-                net_traits::ResourceFetchTiming::new(net_traits::ResourceTimingType::Resource),
-            ))
-            .map_err(|_| "deliver response eof")?;
-        let status = status_receiver.recv().map_err(|_| "bootstrap status")?;
-        assert_eq!(status, DedicatedWorkerBootstrapStatus::ScriptLoaded);
-        assert!(
-            !handle.is_finished(),
-            "worker process event loop must stay alive after script load"
-        );
-        control_sender
-            .send(DedicatedWorkerProcessControlMsg::Exit)
-            .map_err(|_| "send exit")?;
-        handle.join().map_err(|_| "bootstrap thread")?;
-        Ok(())
-    }
-
-    #[test]
-    fn worker_bootstrap_reports_failed_fetch_and_exits() -> Result<(), &'static str> {
-        let worker_url = ServoUrl::parse("https://worker.test/missing.js").expect("worker url");
-        let worker_token = NetworkWorkerToken::issue();
-        let (core_thread, core_receiver) =
-            generic_channel::channel::<CoreResourceMsg>().ok_or("network channel")?;
-        let (_control_sender, control_receiver) =
-            generic_channel::channel::<DedicatedWorkerProcessControlMsg>()
-                .ok_or("control channel")?;
-        let (status_sender, status_receiver) =
-            generic_channel::channel::<DedicatedWorkerBootstrapStatus>().ok_or("status channel")?;
-        let content = DedicatedWorkerUnprivilegedContent {
-            opts: opts::get().clone(),
-            prefs: Box::new(prefs::get().clone()),
-            worker_url: worker_url.clone(),
-            origin: worker_url.origin(),
-            network_partition_key: None,
-            policy_container: Arc::new(PolicyContainer::default()),
-            insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
-            has_trustworthy_ancestor_origin: false,
-            is_nested_browsing_context: false,
-            is_module: false,
-            worker_name: "failing".to_owned(),
-            credentials: CredentialsMode::CredentialsSameOrigin,
-            webview_id: servo_base::id::TEST_WEBVIEW_ID,
-            pipeline_id: servo_base::id::TEST_PIPELINE_ID,
-            worker_id: WorkerId::issue(),
-            worker_token,
-            resource_threads: ResourceThreads::new(core_thread),
-            control_receiver,
-            bootstrap_status: Some(status_sender),
-        };
-
-        let handle = std::thread::spawn(move || content.start());
-        let message = core_receiver.recv().map_err(|_| "worker fetch message")?;
-        let CoreResourceMsg::Fetch(request, FetchChannels::ResponseMsg(callback, None)) = message
-        else {
-            return Err("worker bootstrap must send a response Fetch");
-        };
-        callback
-            .send(FetchResponseMsg::ProcessResponse(
-                request.id,
-                Err(NetworkError::ConnectionFailure),
-            ))
-            .map_err(|_| "deliver response error")?;
-        callback
-            .send(FetchResponseMsg::ProcessResponseEOF(
-                request.id,
-                Ok(()),
-                net_traits::ResourceFetchTiming::new(net_traits::ResourceTimingType::Error),
-            ))
-            .map_err(|_| "deliver response eof")?;
-        let status = status_receiver.recv().map_err(|_| "bootstrap status")?;
-        assert_eq!(status, DedicatedWorkerBootstrapStatus::Failed);
-        handle.join().map_err(|_| "bootstrap thread")?;
-        Ok(())
+    fn test_resources(browser_sender: CoreResourceThread) -> DedicatedWorkerBrowserResources {
+        let (mem_sender, _mem_receiver) =
+            generic_channel::channel::<profile_traits::mem::ProfilerMsg>().expect("mem channel");
+        let (embedder_sender, _embedder_receiver) = crossbeam_channel::unbounded::<EmbedderMsg>();
+        let (font_sender, _font_receiver) =
+            generic_channel::channel::<SystemFontServiceMessage>()
+                .expect("font channel");
+        let (namespace_sender, _namespace_receiver) =
+            generic_channel::channel::<PipelineNamespaceRequest>().expect("namespace channel");
+        DedicatedWorkerBrowserResources {
+            browser_network_sender: browser_sender,
+            script_to_constellation_chan: GenericCallback::<(
+                servo_base::id::WebViewId,
+                PipelineId,
+                ScriptToConstellationMessage,
+            )>::new(|_: Result<_, SendError>| {})
+            .expect("constellation callback"),
+            script_to_embedder_chan: ScriptToEmbedderChan::new(
+                embedder_sender,
+                Box::new(DummyEventLoopWaker),
+            ),
+            mem_profiler_chan: mem::ProfilerChan(mem_sender),
+            time_profiler_chan: profile_time::ProfilerChan(None),
+            paint_api: CrossProcessPaintApi::dummy(),
+            system_font_service_sender: SystemFontServiceProxySender(font_sender),
+            namespace_request_sender: namespace_sender,
+        }
     }
 
     #[test]
     fn browser_registration_issues_token_and_binds_dedicated_network_channel()
     -> Result<(), &'static str> {
-        let worker_url = ServoUrl::parse("https://worker.test/bootstrap.js").expect("worker url");
-        let creator = DedicatedWorkerCreator::Document(NetworkDocumentToken::issue());
-        let mut context = test_bootstrap_context(&worker_url);
-        context.is_module = true;
-        context.worker_name = "named".to_owned();
         let (browser_sender, browser_receiver) =
             generic_channel::channel::<CoreResourceMsg>().ok_or("browser channel")?;
+        let (child_sender, child_receiver) =
+            generic_channel::channel().ok_or("child channel")?;
+        let (parent_sender, parent_receiver) =
+            generic_channel::channel().ok_or("parent channel")?;
+        let mut received_parent = None;
+        let creator = DedicatedWorkerCreator::Document(NetworkDocumentToken::issue());
+        let worker_id = WorkerId::issue();
+        let request = test_creation_request(
+            worker_id,
+            child_sender.clone(),
+            child_receiver,
+            parent_sender,
+            parent_receiver,
+            &mut received_parent,
+        );
+        let resources = test_resources(browser_sender);
         let handle = std::thread::spawn(move || {
-            prepare_dedicated_worker_process(creator, context, &browser_sender)
+            prepare_dedicated_worker_process(creator, request, resources)
         });
-        let message = browser_receiver
-            .recv()
-            .map_err(|_| "registration message")?;
+        let message = browser_receiver.recv().map_err(|_| "registration message")?;
         let CoreResourceMsg::RegisterDedicatedWorkerProcess {
             worker_token,
             creator: registered_creator,
@@ -610,24 +558,43 @@ mod tests {
             return Err("browser must send a dedicated worker registration");
         };
         assert_eq!(registered_creator, creator);
-        assert_eq!(script_url, worker_url);
+        assert_eq!(
+            script_url,
+            ServoUrl::parse("https://worker.test/bootstrap.js").unwrap()
+        );
         ready.send(true).map_err(|_| "registration ready")?;
         let prepared = handle
             .join()
             .map_err(|_| "prepare thread")?
             .map_err(|_| "prepare registration")?;
         assert_eq!(prepared.worker_token, worker_token);
-        assert_eq!(prepared.content.worker_token, worker_token);
-        assert_eq!(prepared.content.worker_url, worker_url);
-        assert!(prepared.content.is_module);
-        assert_eq!(prepared.content.worker_name, "named");
+        assert_eq!(prepared.content.init.worker_id, worker_id);
+        assert!(prepared.content.init.is_module);
+        assert_eq!(prepared.content.init.worker_name, "named");
         assert_eq!(
-            prepared.content.credentials,
-            CredentialsMode::CredentialsSameOrigin
+            prepared.content.init.credentials,
+            net_traits::request::CredentialsMode::CredentialsSameOrigin
         );
+        assert!(matches!(
+            prepared.content.init.network_identity,
+            DedicatedWorkerNetworkIdentity::ProcessBound(token) if token == worker_token
+        ));
+
+        child_sender
+            .send(servo_constellation_traits::DedicatedWorkerChildMsg::PostMessage {
+                origin: prepared.content.init.origin.clone(),
+                data: Box::new(StructuredSerializedData::default()),
+                pipeline_id: TEST_PIPELINE_ID,
+            })
+            .map_err(|_| "child message send")?;
+        assert!(matches!(
+            prepared.content.init.parent_to_worker.recv(),
+            Ok(servo_constellation_traits::DedicatedWorkerChildMsg::PostMessage { .. })
+        ));
 
         prepared
             .content
+            .init
             .resource_threads
             .core_thread
             .send(CoreResourceMsg::Cancel(vec![]))
@@ -639,6 +606,7 @@ mod tests {
 
         prepared
             .content
+            .init
             .bootstrap_status
             .as_ref()
             .ok_or("bootstrap status sender")?
@@ -653,11 +621,31 @@ mod tests {
         );
 
         prepared
+            .content
+            .init
+            .worker_to_parent
+            .send(DedicatedWorkerParentMsg::ForwardSimpleError)
+            .map_err(|_| "parent message send")?;
+        assert!(matches!(
+            received_parent
+                .as_ref()
+                .ok_or("parent receiver")?
+                .try_recv_timeout(Duration::from_secs(1)),
+            Ok(DedicatedWorkerParentMsg::ForwardSimpleError)
+        ));
+
+        prepared
             .control_sender
             .send(DedicatedWorkerProcessControlMsg::Exit)
             .map_err(|_| "control send")?;
         assert!(matches!(
-            prepared.content.control_receiver.recv(),
+            prepared
+                .content
+                .init
+                .process_control_receiver
+                .as_ref()
+                .ok_or("control receiver")?
+                .recv(),
             Ok(DedicatedWorkerProcessControlMsg::Exit)
         ));
         Ok(())
@@ -665,17 +653,27 @@ mod tests {
 
     #[test]
     fn browser_registration_refuses_rejected_registration() -> Result<(), &'static str> {
-        let worker_url = ServoUrl::parse("https://worker.test/rejected.js").expect("worker url");
-        let creator = DedicatedWorkerCreator::Document(NetworkDocumentToken::issue());
-        let context = test_bootstrap_context(&worker_url);
         let (browser_sender, browser_receiver) =
             generic_channel::channel::<CoreResourceMsg>().ok_or("browser channel")?;
+        let (child_sender, child_receiver) =
+            generic_channel::channel().ok_or("child channel")?;
+        let (parent_sender, parent_receiver) =
+            generic_channel::channel().ok_or("parent channel")?;
+        let mut received_parent = None;
+        let creator = DedicatedWorkerCreator::Document(NetworkDocumentToken::issue());
+        let request = test_creation_request(
+            WorkerId::issue(),
+            child_sender,
+            child_receiver,
+            parent_sender,
+            parent_receiver,
+            &mut received_parent,
+        );
+        let resources = test_resources(browser_sender);
         let handle = std::thread::spawn(move || {
-            prepare_dedicated_worker_process(creator, context, &browser_sender)
+            prepare_dedicated_worker_process(creator, request, resources)
         });
-        let message = browser_receiver
-            .recv()
-            .map_err(|_| "registration message")?;
+        let message = browser_receiver.recv().map_err(|_| "registration message")?;
         let CoreResourceMsg::RegisterDedicatedWorkerProcess { ready, .. } = message else {
             return Err("browser must send a dedicated worker registration");
         };
@@ -684,6 +682,13 @@ mod tests {
         assert!(matches!(
             result,
             Err(DedicatedWorkerSpawnError::RegistrationRefused)
+        ));
+        assert!(matches!(
+            received_parent
+                .as_ref()
+                .ok_or("parent receiver")?
+                .try_recv_timeout(Duration::from_secs(1)),
+            Ok(DedicatedWorkerParentMsg::ForwardSimpleError)
         ));
         Ok(())
     }

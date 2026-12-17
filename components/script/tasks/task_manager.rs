@@ -113,13 +113,6 @@ impl TaskManager {
         self.cancellers.get(name)
     }
 
-    /// Update the sender for this [`TaskSource`]. This is used by dedicated workers, which only have a
-    /// sender while handling messages (as their sender prevents the main thread Worker object from being
-    /// garbage collected).
-    pub(crate) fn set_sender(&self, sender: Option<ScriptEventLoopSender>) {
-        *self.sender.borrow_mut() = sender;
-    }
-
     /// Cancel all queued but unexecuted tasks and ignore all subsequently queued tasks.
     pub(crate) fn cancel_all_tasks_and_ignore_future_tasks(&self) {
         self.cancellers.cancel_all_tasks_and_ignore_future_tasks();

@@ -6,41 +6,43 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Select, Sender, unbounded};
 #[cfg(feature = "devtools")]
 use devtools_traits::DevtoolScriptControlMsg;
 use dom_struct::dom_struct;
-use fonts::FontContext;
+use fonts::{FontContext, SystemFontServiceProxy};
 use js::context::JSContext;
 use js::jsapi::JSObject;
 use js::jsval::UndefinedValue;
 use js::rust::{CustomAutoRooterGuard, HandleValue};
 use net_traits::blob_url_store::UrlWithBlobClaim;
-use net_traits::image_cache::ImageCache;
-use net_traits::policy_container::PolicyContainer;
+use net_traits::image_cache::{ImageCache, ImageCacheFactory};
 use net_traits::request::{
     CredentialsMode, Destination, InsecureRequestsPolicy, Origin, ParserMetadata,
     PreloadedResources, Referrer, RequestBuilder, RequestClient, RequestMode,
 };
+use parking_lot::Mutex;
 use script_bindings::cell::DomRefCell;
 use script_bindings::interfaces::HasOrigin;
-#[cfg(feature = "devtools")]
-use servo_base::generic_channel::GenericReceiver;
-use servo_base::generic_channel::{self, GenericSender, RoutedReceiver};
-use servo_base::id::{BrowsingContextId, PipelineId, ScriptEventLoopId, WebViewId};
+use servo_base::generic_channel::{self, GenericReceiver, GenericSender, RoutedReceiver};
+use servo_base::id::{
+    BrowsingContextId, PipelineId, PipelineNamespace, ScriptEventLoopId, WebViewId,
+};
 use servo_constellation_traits::{
-    ScriptToConstellationMessage, WorkerAnimationFrameTick, WorkerGlobalScopeInit,
-    WorkerScriptLoadOrigin,
+    DedicatedWorkerBootstrapStatus, DedicatedWorkerChildMsg, DedicatedWorkerErrorInfo,
+    DedicatedWorkerNetworkIdentity, DedicatedWorkerParentMsg, DedicatedWorkerProcessControlMsg,
+    DedicatedWorkerProcessInit, ScriptToConstellationMessage, WorkerAnimationFrameTick,
+    WorkerGlobalScopeInit,
 };
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use style::thread_state::{self, ThreadState};
 
-use crate::conversions::Convert;
-use crate::dom::abstractworker::{MessageData, SimpleWorkerErrorHandler, WorkerScriptMsg};
+use crate::dom::abstractworker::MessageData;
 use crate::dom::abstractworkerglobalscope::{WorkerEventLoopMethods, run_worker_event_loop};
 use crate::dom::bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
 use crate::dom::bindings::codegen::Bindings::AnimationFrameProviderBinding::FrameRequestCallback;
@@ -48,19 +50,15 @@ use crate::dom::bindings::codegen::Bindings::DedicatedWorkerGlobalScopeBinding;
 use crate::dom::bindings::codegen::Bindings::DedicatedWorkerGlobalScopeBinding::DedicatedWorkerGlobalScopeMethods;
 use crate::dom::bindings::codegen::Bindings::MessagePortBinding::StructuredSerializeOptions;
 use crate::dom::bindings::codegen::Bindings::PerformanceBinding::PerformanceMethods;
-use crate::dom::bindings::codegen::Bindings::WorkerBinding::{WorkerOptions, WorkerType};
+use crate::dom::bindings::codegen::Bindings::WorkerBinding::WorkerType;
 use crate::dom::bindings::error::{Error, ErrorInfo, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::structuredclone;
 use crate::dom::bindings::trace::{CustomTraceable, RootedTraceableBox};
 use crate::dom::csp::Violation;
-use crate::dom::errorevent::ErrorEvent;
-use crate::dom::event::{Event, EventBubbles, EventCancelable};
-use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlscriptelement::Script;
 use crate::dom::messageevent::MessageEvent;
@@ -68,46 +66,15 @@ use crate::dom::messageevent::MessageEvent;
 use crate::dom::types::DebuggerGlobalScope;
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
-use crate::dom::worker::{TrustedWorkerAddress, Worker};
 use crate::dom::workerglobalscope::{
     ScriptFetchContext, WorkerDevtoolsControlMsg, WorkerGlobalScope,
 };
+use crate::event_loop::svg_font::SvgFontResolver;
 use crate::messaging::{CommonScriptMsg, ScriptEventLoopReceiver, ScriptEventLoopSender};
 use crate::realms::enter_auto_realm;
-use crate::runtime::script_runtime::ScriptThreadEventCategory::WorkerEvent;
 use crate::runtime::script_runtime::{IntroductionType, Runtime, ThreadSafeJSContext};
 use crate::scripting::script_module::fetch_a_module_script_graph;
 use crate::tasks::task_queue::{QueuedTask, QueuedTaskConversion, TaskQueue};
-use crate::tasks::task_source::TaskSourceName;
-
-/// Set the `worker` field of a related DedicatedWorkerGlobalScope object to a particular
-/// value for the duration of this object's lifetime. This ensures that the related Worker
-/// object only lives as long as necessary (ie. while events are being executed), while
-/// providing a reference that can be cloned freely.
-pub(crate) struct AutoWorkerReset<'a> {
-    workerscope: &'a DedicatedWorkerGlobalScope,
-    old_worker: Option<TrustedWorkerAddress>,
-}
-
-impl<'a> AutoWorkerReset<'a> {
-    pub(crate) fn new(
-        workerscope: &'a DedicatedWorkerGlobalScope,
-        worker: TrustedWorkerAddress,
-    ) -> AutoWorkerReset<'a> {
-        let old_worker = workerscope.replace_worker(Some(worker));
-        AutoWorkerReset {
-            workerscope,
-            old_worker,
-        }
-    }
-}
-
-impl Drop for AutoWorkerReset<'_> {
-    fn drop(&mut self) {
-        self.workerscope
-            .replace_worker(std::mem::take(&mut self.old_worker));
-    }
-}
 
 /// Messages sent from the owning global.
 pub(crate) enum DedicatedWorkerControlMsg {
@@ -119,8 +86,10 @@ pub(crate) enum DedicatedWorkerControlMsg {
 
 #[derive(MallocSizeOf)]
 pub(crate) enum DedicatedWorkerScriptMsg {
-    /// Standard message from a worker.
-    CommonWorker(TrustedWorkerAddress, WorkerScriptMsg),
+    /// Message sent through `Worker.postMessage`.
+    DOMMessage(MessageData),
+    /// Common script task queued on this worker's own task queue.
+    Common(CommonScriptMsg),
     /// Wake-up call from the task queue.
     WakeUp,
 }
@@ -142,24 +111,16 @@ impl QueuedTaskConversion for DedicatedWorkerScriptMsg {
     }
 
     fn into_queued_task(self) -> Option<QueuedTask> {
-        let (worker, common_worker_msg) = match self {
-            DedicatedWorkerScriptMsg::CommonWorker(worker, common_worker_msg) => {
-                (worker, common_worker_msg)
-            },
-            _ => return None,
-        };
-        let script_msg = match common_worker_msg {
-            WorkerScriptMsg::Common(script_msg) => script_msg,
-            _ => return None,
-        };
-        let (event_category, task, pipeline_id, task_source) = match script_msg {
-            CommonScriptMsg::Task(category, boxed, pipeline_id, task_source) => {
-                (category, boxed, pipeline_id, task_source)
-            },
-            _ => return None,
+        let DedicatedWorkerScriptMsg::Common(CommonScriptMsg::Task(
+            event_category,
+            task,
+            pipeline_id,
+            task_source,
+        )) = self
+        else {
+            return None;
         };
         Some(QueuedTask {
-            worker: Some(worker),
             event_category,
             task,
             pipeline_id,
@@ -168,16 +129,12 @@ impl QueuedTaskConversion for DedicatedWorkerScriptMsg {
     }
 
     fn from_queued_task(queued_task: QueuedTask) -> Self {
-        let script_msg = CommonScriptMsg::Task(
+        DedicatedWorkerScriptMsg::Common(CommonScriptMsg::Task(
             queued_task.event_category,
             queued_task.task,
             queued_task.pipeline_id,
             queued_task.task_source,
-        );
-        DedicatedWorkerScriptMsg::CommonWorker(
-            queued_task.worker.unwrap(),
-            WorkerScriptMsg::Common(script_msg),
-        )
+        ))
     }
 
     fn inactive_msg() -> Self {
@@ -196,6 +153,45 @@ impl QueuedTaskConversion for DedicatedWorkerScriptMsg {
 
 unsafe_no_jsmanaged_fields!(TaskQueue<DedicatedWorkerScriptMsg>);
 
+/// Force a process-isolated worker process to exit if its runtime does not
+/// terminate within a bounded grace period after the browser requested
+/// termination or the control channel closed. In-process fallback workers
+/// never arm this watchdog because exiting the process would terminate the
+/// browser.
+fn spawn_force_exit_watchdog(process_isolated: bool) {
+    if !process_isolated {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("DedicatedWorkerForceExit".to_owned())
+        .spawn(|| {
+            thread::sleep(std::time::Duration::from_secs(2));
+            std::process::exit(0);
+        });
+}
+
+pub(crate) struct DedicatedWorkerRuntimeHandles {
+    pub runtime: JoinHandle<()>,
+}
+
+struct DedicatedWorkerRuntimeControl {
+    closing: Arc<AtomicBool>,
+    context: Mutex<Option<ThreadSafeJSContext>>,
+}
+
+impl DedicatedWorkerRuntimeControl {
+    fn set_context(&self, context: ThreadSafeJSContext) {
+        *self.context.lock() = Some(context);
+    }
+
+    fn terminate(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        if let Some(context) = self.context.lock().as_ref() {
+            context.request_interrupt_callback();
+        }
+    }
+}
+
 /// <https://html.spec.whatwg.org/multipage/#dedicatedworkerglobalscope>
 #[dom_struct]
 pub(crate) struct DedicatedWorkerGlobalScope {
@@ -205,9 +201,12 @@ pub(crate) struct DedicatedWorkerGlobalScope {
     webview_id: WebViewId,
     task_queue: TaskQueue<DedicatedWorkerScriptMsg>,
     own_sender: Sender<DedicatedWorkerScriptMsg>,
-    worker: DomRefCell<Option<TrustedWorkerAddress>>,
-    /// Sender to the parent thread.
-    parent_event_loop_sender: ScriptEventLoopSender,
+    /// Proxy sender to the parent content process.
+    #[no_trace]
+    parent_sender: GenericSender<DedicatedWorkerParentMsg>,
+    /// Optional one-shot bootstrap completion status receiver.
+    #[no_trace]
+    bootstrap_status: Option<GenericSender<DedicatedWorkerBootstrapStatus>>,
     #[ignore_malloc_size_of = "ImageCache"]
     #[no_trace]
     image_cache: Arc<dyn ImageCache>,
@@ -252,14 +251,6 @@ impl WorkerEventLoopMethods for DedicatedWorkerGlobalScope {
         self.handle_mixed_message(event, cx)
     }
 
-    fn handle_worker_post_event(
-        &self,
-        worker: &TrustedWorkerAddress,
-    ) -> Option<AutoWorkerReset<'_>> {
-        let ar = AutoWorkerReset::new(self, worker.clone());
-        Some(ar)
-    }
-
     fn from_control_msg(msg: DedicatedWorkerControlMsg) -> MixedMessage {
         MixedMessage::Control(msg)
     }
@@ -300,7 +291,8 @@ impl DedicatedWorkerGlobalScope {
         worker_url: ServoUrl,
         from_devtools_receiver: Option<RoutedReceiver<WorkerDevtoolsControlMsg>>,
         runtime: Runtime,
-        parent_event_loop_sender: ScriptEventLoopSender,
+        parent_sender: GenericSender<DedicatedWorkerParentMsg>,
+        bootstrap_status: Option<GenericSender<DedicatedWorkerBootstrapStatus>>,
         own_sender: Sender<DedicatedWorkerScriptMsg>,
         receiver: Receiver<DedicatedWorkerScriptMsg>,
         closing: Arc<AtomicBool>,
@@ -327,13 +319,13 @@ impl DedicatedWorkerGlobalScope {
                 gpu_id_hub,
                 insecure_requests_policy,
                 font_context,
-                None,
+                Some(ScriptEventLoopSender::DedicatedWorker(own_sender.clone())),
             ),
             webview_id,
             task_queue: TaskQueue::new(receiver),
             own_sender,
-            parent_event_loop_sender,
-            worker: DomRefCell::new(None),
+            parent_sender,
+            bootstrap_status,
             image_cache,
             browsing_context,
             animation_frame_provider_supported,
@@ -359,7 +351,8 @@ impl DedicatedWorkerGlobalScope {
         worker_url: ServoUrl,
         from_devtools_receiver: Option<RoutedReceiver<WorkerDevtoolsControlMsg>>,
         runtime: Runtime,
-        parent_event_loop_sender: ScriptEventLoopSender,
+        parent_sender: GenericSender<DedicatedWorkerParentMsg>,
+        bootstrap_status: Option<GenericSender<DedicatedWorkerBootstrapStatus>>,
         own_sender: Sender<DedicatedWorkerScriptMsg>,
         receiver: Receiver<DedicatedWorkerScriptMsg>,
         closing: Arc<AtomicBool>,
@@ -383,7 +376,8 @@ impl DedicatedWorkerGlobalScope {
             worker_url,
             from_devtools_receiver,
             runtime,
-            parent_event_loop_sender,
+            parent_sender,
+            bootstrap_status,
             own_sender,
             receiver,
             closing,
@@ -412,256 +406,450 @@ impl DedicatedWorkerGlobalScope {
         scope
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#run-a-worker>
-    #[expect(unsafe_code)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_worker_scope(
-        mut init: WorkerGlobalScopeInit,
-        webview_id: WebViewId,
-        worker_url: UrlWithBlobClaim,
-        #[cfg(feature = "devtools")] from_devtools_receiver: GenericReceiver<
-            DevtoolScriptControlMsg,
-        >,
-        worker: TrustedWorkerAddress,
-        parent_event_loop_sender: ScriptEventLoopSender,
-        own_sender: Sender<DedicatedWorkerScriptMsg>,
-        receiver: Receiver<DedicatedWorkerScriptMsg>,
-        worker_load_origin: WorkerScriptLoadOrigin,
-        worker_options: &WorkerOptions,
-        closing: Arc<AtomicBool>,
-        animation_frame_provider_supported: Arc<AtomicBool>,
+    /// Install the dedicated worker runtime from a browser-built init payload.
+    pub fn run_dedicated_worker_process(
+        init: DedicatedWorkerProcessInit,
+        image_cache_factory: Arc<dyn ImageCacheFactory>,
+    ) {
+        let Some(paint_api) = init.paint_api.clone() else {
+            log::error!("Dedicated worker process init is missing paint_api");
+            return;
+        };
+        let Some(font_sender) = init.system_font_service_sender.as_ref() else {
+            log::error!("Dedicated worker process init is missing system font service");
+            return;
+        };
+        let font_context = FontContext::new(
+            SystemFontServiceProxy::new(font_sender),
+            paint_api.clone(),
+            init.resource_threads.clone(),
+        );
+        let font_context = Arc::new(font_context.new_for_worker());
+        let image_cache = image_cache_factory.create(
+            init.webview_id,
+            init.pipeline_id,
+            &paint_api,
+            Arc::new(SvgFontResolver::new(font_context.clone())),
+        );
+        match Self::spawn_dedicated_worker_runtime(init, image_cache, font_context) {
+            Ok(handles) => {
+                let _ = handles.runtime.join();
+            },
+            Err(error) => log::error!("Failed to spawn dedicated worker runtime: {error}"),
+        }
+    }
+
+    pub(crate) fn spawn_dedicated_worker_runtime(
+        init: DedicatedWorkerProcessInit,
         image_cache: Arc<dyn ImageCache>,
-        browsing_context: Option<BrowsingContextId>,
-        #[cfg(feature = "webgpu")] gpu_id_hub: Arc<IdentityHub>,
-        control_receiver: Receiver<DedicatedWorkerControlMsg>,
-        context_sender: Sender<ThreadSafeJSContext>,
-        insecure_requests_policy: InsecureRequestsPolicy,
-        policy_container: Arc<PolicyContainer>,
         font_context: Arc<FontContext>,
-    ) -> JoinHandle<()> {
-        let event_loop_id = ScriptEventLoopId::installed()
-            .expect("Should always be in a ScriptThread or in a dedicated worker");
-        let current_global = GlobalScope::current().expect("No current global object");
-        let shared_worker_control = current_global
-            .downcast::<WorkerGlobalScope>()
-            .and_then(WorkerGlobalScope::shared_worker_control);
-        let origin = current_global.origin().immutable().clone();
-        let referrer = current_global.get_referrer();
-        let parent = current_global.runtime_handle();
-        let current_global_ancestor_trustworthy = current_global.has_trustworthy_ancestor_origin();
-        let is_secure_context = current_global.is_secure_context();
-        let upgrade_insecure_navigations_set =
-            current_global.upgrade_insecure_navigations_set().clone();
-        let is_nested_browsing_context = current_global.is_nested_browsing_context();
-
-        let worker_type = worker_options.type_;
-        let worker_name = worker_options.name.to_string();
-        let credentials = worker_options.credentials.convert();
-
-        thread::Builder::new()
-            .name(format!("WW:{}", worker_url.debug_compact()))
+    ) -> io::Result<DedicatedWorkerRuntimeHandles> {
+        let (own_sender, receiver) = unbounded();
+        let (control_sender, control_receiver) = unbounded();
+        let closing = Arc::new(AtomicBool::new(false));
+        let runtime_control = Arc::new(DedicatedWorkerRuntimeControl {
+            closing: closing.clone(),
+            context: Mutex::new(None),
+        });
+        let runtime_handle = thread::Builder::new()
+            .name(format!("WW:{}", init.worker_url.url().debug_compact()))
             .spawn(move || {
-                thread_state::initialize(ThreadState::SCRIPT | ThreadState::IN_WORKER);
-                ScriptEventLoopId::install(event_loop_id);
-
-                let WorkerScriptLoadOrigin {
-                    referrer_url,
-                    #[cfg(feature = "devtools")]
-                    pipeline_id,
-                    ..
-                } = worker_load_origin;
-
-                let referrer = referrer_url.map(Referrer::ReferrerUrl).unwrap_or(referrer);
-
-                let request_client = RequestClient {
-                    network_worker_token: init.resource_threads.worker_token,
-                    network_document_token: init.network_document_token,
-                    network_worker_context_token: init.network_worker_context_token,
-                    network_creator_worker_token: init.network_creator_worker_token,
-                    preloaded_resources: PreloadedResources::default(),
-                    policy_container,
-                    origin: Origin::Origin(origin.clone()),
-                    is_nested_browsing_context,
-                    insecure_requests_policy,
-                    upgrade_insecure_navigations_set,
-                    has_trustworthy_ancestor_origin: current_global_ancestor_trustworthy,
-                    network_partition_key: init.network_partition_key.clone(),
-                };
-
-                let event_loop_sender = ScriptEventLoopSender::DedicatedWorker {
-                    sender: own_sender.clone(),
-                    main_thread_worker: worker.clone(),
-                };
-
-                let runtime = unsafe {
-                    Runtime::new_with_parent(Some(parent), Some(event_loop_sender.clone()))
-                };
-                // SAFETY: We are in a new thread, so this first cx.
-                // It is OK to have it separated of runtime here,
-                // because it will never outlive it (runtime destruction happens at the end of this function)
-                let mut cx = unsafe { runtime.cx() };
-                let cx = &mut cx;
-
-                #[cfg(feature = "devtools")]
-                let debugger_global = DebuggerGlobalScope::new_if_needed(
-                    cx,
-                    pipeline_id,
-                    &init.to_devtools_sender,
-                    &init.from_devtools_sender,
-                    &init.mem_profiler_chan,
-                    &init.time_profiler_chan,
-                    &init.script_to_constellation_chan,
-                    &init.script_to_embedder_chan,
-                    &init.resource_threads,
-                    #[cfg(feature = "webgpu")]
-                    &gpu_id_hub,
-                );
-
-                let context_for_interrupt = runtime.thread_safe_js_context();
-                let _ = context_sender.send(context_for_interrupt);
-
-                #[cfg(feature = "devtools")]
-                let devtools_mpsc_port = Some(from_devtools_receiver.route_preserving_errors());
-                #[cfg(not(feature = "devtools"))]
-                let devtools_mpsc_port = None;
-                let animation_frame_channel = init
-                    .animation_frame_provider_supported
-                    .then(|| generic_channel::channel().expect("Failed to create generic channel"));
-                let (animation_frame_tick_sender, animation_frame_tick_receiver) =
-                    match animation_frame_channel {
-                        Some((sender, receiver)) => {
-                            (Some(sender), Some(receiver.route_preserving_errors()))
-                        },
-                        None => (None, None),
-                    };
-
-                // Step 8 "Set up a worker environment settings object [...]"
-                //
-                // <https://html.spec.whatwg.org/multipage/#script-settings-for-workers>
-                //
-                // > The origin: Return a unique opaque origin if `worker global
-                // > scope`'s url's scheme is "data", and `inherited origin`
-                // > otherwise.
-                if worker_url.scheme() == "data" {
-                    // Workers created from a data: url are secure if they were created from secure contexts
-                    if is_secure_context {
-                        init.origin = ImmutableOrigin::new_opaque_data_url_worker();
-                    } else {
-                        init.origin = ImmutableOrigin::new_opaque();
-                    }
-                }
-
-                let worker_id = init.worker_id;
-                #[cfg(feature = "devtools")]
-                let devtools_enabled = init.to_devtools_sender.is_some();
-                let dedicated_worker_global_scope = DedicatedWorkerGlobalScope::new(
+                Self::run_dedicated_worker_runtime_thread(
                     init,
-                    webview_id,
-                    worker_name.into(),
-                    worker_type,
-                    worker_url.url(),
-                    devtools_mpsc_port,
-                    runtime,
-                    parent_event_loop_sender,
                     own_sender,
                     receiver,
-                    closing,
-                    animation_frame_provider_supported,
-                    image_cache,
-                    browsing_context,
-                    animation_frame_tick_sender,
-                    animation_frame_tick_receiver,
-                    #[cfg(feature = "webgpu")]
-                    gpu_id_hub,
+                    control_sender,
                     control_receiver,
-                    insecure_requests_policy,
+                    closing,
+                    runtime_control,
+                    image_cache,
                     font_context,
-                    #[cfg(feature = "devtools")]
-                    debugger_global.as_deref(),
-                    cx,
                 );
+            })?;
+        Ok(DedicatedWorkerRuntimeHandles {
+            runtime: runtime_handle,
+        })
+    }
 
-                #[cfg(feature = "devtools")]
-                if devtools_enabled && let Some(debugger_global) = &debugger_global {
-                    debugger_global.fire_add_debuggee(
-                        cx,
-                        dedicated_worker_global_scope.upcast(),
-                        pipeline_id,
-                        Some(worker_id),
-                    );
-                }
-                let worker_global_scope =
-                    dedicated_worker_global_scope.upcast::<WorkerGlobalScope>();
-                if let Some(control) = shared_worker_control {
-                    // <https://html.spec.whatwg.org/multipage/#active-needed-worker>
-                    // Step 2.2. If owner is a WorkerGlobalScope that is actively needed, then return true.
-                    worker_global_scope.set_shared_worker_control(control);
-                }
-                let global_scope = dedicated_worker_global_scope.upcast::<GlobalScope>();
+    #[expect(unsafe_code)]
+    #[allow(clippy::too_many_arguments)]
+    fn run_dedicated_worker_runtime_thread(
+        init: DedicatedWorkerProcessInit,
+        own_sender: Sender<DedicatedWorkerScriptMsg>,
+        receiver: Receiver<DedicatedWorkerScriptMsg>,
+        control_sender: Sender<DedicatedWorkerControlMsg>,
+        control_receiver: Receiver<DedicatedWorkerControlMsg>,
+        closing: Arc<AtomicBool>,
+        runtime_control: Arc<DedicatedWorkerRuntimeControl>,
+        image_cache: Arc<dyn ImageCache>,
+        font_context: Arc<FontContext>,
+    ) {
+        thread_state::initialize(ThreadState::SCRIPT | ThreadState::IN_WORKER);
+        let event_loop_id = ScriptEventLoopId::new();
+        ScriptEventLoopId::install(event_loop_id);
 
-                // Step 12. Obtain script by switching on options["type"]:
-                {
-                    let _ar = AutoWorkerReset::new(&dedicated_worker_global_scope, worker.clone());
-                    match worker_type {
-                        WorkerType::Classic => {
-                            fetch_a_classic_worker_script(
-                                worker_global_scope,
-                                worker_url,
-                                request_client,
-                                Destination::Worker,
-                                Some(webview_id),
-                                referrer,
-                            );
-                        },
-                        WorkerType::Module => {
-                            let worker_scope = DomRoot::from_ref(worker_global_scope);
-                            fetch_a_module_script_graph(
-                                cx,
-                                global_scope,
-                                worker_url,
-                                request_client,
-                                Destination::Worker,
-                                referrer,
-                                credentials,
-                                Some(IntroductionType::WORKER),
-                                move |cx, module_tree| {
-                                    let module_script = module_tree.map(|module| {
-                                        Script::Module(RootedTraceableBox::new(module))
-                                    });
-                                    worker_scope.on_complete(cx, module_script);
-                                },
-                            );
-                        },
+        let DedicatedWorkerProcessInit {
+            worker_url,
+            origin,
+            network_identity,
+            network_partition_key,
+            policy_container,
+            insecure_requests_policy,
+            has_trustworthy_ancestor_origin,
+            is_nested_browsing_context,
+            is_module,
+            worker_name,
+            credentials,
+            webview_id,
+            pipeline_id,
+            worker_id,
+            mut resource_threads,
+            parent_to_worker,
+            worker_to_parent,
+            process_control_receiver,
+            bootstrap_status,
+            worker_load_origin,
+            referrer,
+            browsing_context,
+            inherited_secure_context,
+            upgrade_insecure_navigations_set,
+            unminify_js,
+            online,
+            animation_frame_provider_supported,
+            script_to_constellation_chan,
+            script_to_embedder_chan,
+            mem_profiler_chan,
+            time_profiler_chan,
+            paint_api: _,
+            system_font_service_sender: _,
+            namespace_request_sender,
+            #[cfg(feature = "devtools")]
+            to_devtools_sender,
+            #[cfg(feature = "devtools")]
+            from_devtools_sender,
+            #[cfg(feature = "devtools")]
+            devtools_receiver,
+            #[cfg(feature = "webgl")]
+            webgl_chan,
+        } = init;
+
+        if let Some(namespace_request_sender) = namespace_request_sender {
+            PipelineNamespace::set_installer_sender(namespace_request_sender);
+        }
+
+        let parent_sender = worker_to_parent;
+        let _ = Self::spawn_dedicated_worker_control_thread(
+            parent_to_worker,
+            process_control_receiver,
+            own_sender.clone(),
+            control_sender,
+            runtime_control.clone(),
+        );
+
+        let (worker_token, document_token, worker_context_token, creator_worker_token) =
+            match network_identity {
+                DedicatedWorkerNetworkIdentity::ProcessBound(token) => (token, None, None, None),
+                DedicatedWorkerNetworkIdentity::Legacy {
+                    worker_token,
+                    document_token,
+                    worker_context_token,
+                    creator_worker_token,
+                } => (
+                    worker_token,
+                    document_token,
+                    worker_context_token,
+                    creator_worker_token,
+                ),
+            };
+        resource_threads.worker_token = Some(worker_token);
+
+        let worker_url_claim = worker_url.into_url();
+        let worker_url_servo = worker_url_claim.url();
+        let is_secure_context = inherited_secure_context.unwrap_or(false);
+        let creator_origin = origin;
+        let scope_origin = if worker_url_servo.scheme() == "data" {
+            if is_secure_context {
+                ImmutableOrigin::new_opaque_data_url_worker()
+            } else {
+                ImmutableOrigin::new_opaque()
+            }
+        } else {
+            creator_origin.clone()
+        };
+
+        let referrer = worker_load_origin
+            .referrer_url
+            .clone()
+            .map(Referrer::ReferrerUrl)
+            .unwrap_or(referrer);
+
+        let request_client = RequestClient {
+            network_worker_token: Some(worker_token),
+            network_document_token: document_token,
+            network_worker_context_token: worker_context_token,
+            network_creator_worker_token: creator_worker_token,
+            preloaded_resources: PreloadedResources::default(),
+            policy_container,
+            origin: Origin::Origin(creator_origin),
+            is_nested_browsing_context,
+            insecure_requests_policy,
+            upgrade_insecure_navigations_set: upgrade_insecure_navigations_set.clone(),
+            has_trustworthy_ancestor_origin,
+            network_partition_key: network_partition_key.clone(),
+        };
+
+        let animation_frame_provider_supported_flag =
+            Arc::new(AtomicBool::new(animation_frame_provider_supported));
+        let worker_scope_init = WorkerGlobalScopeInit {
+            network_document_token: document_token,
+            network_worker_context_token: worker_context_token,
+            network_creator_worker_token: creator_worker_token,
+            resource_threads,
+            mem_profiler_chan,
+            time_profiler_chan,
+            #[cfg(feature = "devtools")]
+            to_devtools_sender,
+            #[cfg(feature = "devtools")]
+            from_devtools_sender,
+            script_to_constellation_chan,
+            script_to_embedder_chan,
+            worker_id,
+            animation_frame_provider_supported,
+            pipeline_id,
+            origin: scope_origin,
+            network_partition_key,
+            inherited_secure_context,
+            inherited_upgrade_insecure_navigations_set: upgrade_insecure_navigations_set,
+            unminify_js,
+            #[cfg(feature = "webgl")]
+            webgl_chan,
+            online,
+        };
+
+        #[cfg(feature = "webgpu")]
+        let gpu_id_hub = Arc::new(IdentityHub::default());
+
+        let event_loop_sender = ScriptEventLoopSender::DedicatedWorker(own_sender.clone());
+        let runtime = Runtime::new(Some(event_loop_sender.clone()));
+        // SAFETY: We are in a new thread, so this is the first cx.
+        // It is OK to have it separated from runtime here,
+        // because it will never outlive it (runtime destruction happens in the scope).
+        let mut cx = unsafe { runtime.cx() };
+        let cx = &mut cx;
+        runtime_control.set_context(runtime.thread_safe_js_context());
+
+        #[cfg(feature = "devtools")]
+        let debugger_global = DebuggerGlobalScope::new_if_needed(
+            cx,
+            pipeline_id,
+            &worker_scope_init.to_devtools_sender,
+            &worker_scope_init.from_devtools_sender,
+            &worker_scope_init.mem_profiler_chan,
+            &worker_scope_init.time_profiler_chan,
+            &worker_scope_init.script_to_constellation_chan,
+            &worker_scope_init.script_to_embedder_chan,
+            &worker_scope_init.resource_threads,
+            #[cfg(feature = "webgpu")]
+            &gpu_id_hub,
+        );
+
+        #[cfg(feature = "devtools")]
+        let devtools_mpsc_port =
+            devtools_receiver.map(|receiver| receiver.route_preserving_errors());
+        #[cfg(not(feature = "devtools"))]
+        let devtools_mpsc_port = None;
+
+        let animation_frame_channel = animation_frame_provider_supported
+            .then(|| generic_channel::channel().expect("Failed to create generic channel"));
+        let (animation_frame_tick_sender, animation_frame_tick_receiver) =
+            match animation_frame_channel {
+                Some((sender, receiver)) => {
+                    (Some(sender), Some(receiver.route_preserving_errors()))
+                },
+                None => (None, None),
+            };
+
+        let worker_type = if is_module {
+            WorkerType::Module
+        } else {
+            WorkerType::Classic
+        };
+        #[cfg(feature = "devtools")]
+        let devtools_enabled = worker_scope_init.to_devtools_sender.is_some();
+        #[cfg(feature = "devtools")]
+        let debugger_global_ref = debugger_global.as_deref();
+        #[cfg(not(feature = "devtools"))]
+        let debugger_global_ref = ();
+        let dedicated_worker_global_scope = DedicatedWorkerGlobalScope::new(
+            worker_scope_init,
+            webview_id,
+            worker_name.into(),
+            worker_type,
+            worker_url_servo,
+            devtools_mpsc_port,
+            runtime,
+            parent_sender,
+            bootstrap_status,
+            own_sender,
+            receiver,
+            closing,
+            animation_frame_provider_supported_flag,
+            image_cache,
+            browsing_context,
+            animation_frame_tick_sender,
+            animation_frame_tick_receiver,
+            #[cfg(feature = "webgpu")]
+            gpu_id_hub,
+            control_receiver,
+            insecure_requests_policy,
+            font_context,
+            #[cfg(feature = "devtools")]
+            debugger_global_ref,
+            cx,
+        );
+        #[cfg(not(feature = "devtools"))]
+        let _ = debugger_global_ref;
+
+        #[cfg(feature = "devtools")]
+        if devtools_enabled && let Some(debugger_global) = &debugger_global {
+            debugger_global.fire_add_debuggee(
+                cx,
+                dedicated_worker_global_scope.upcast(),
+                pipeline_id,
+                Some(worker_id),
+            );
+        }
+        let worker_global_scope = dedicated_worker_global_scope.upcast::<WorkerGlobalScope>();
+        let global_scope = dedicated_worker_global_scope.upcast::<GlobalScope>();
+
+        match worker_type {
+            WorkerType::Classic => {
+                fetch_a_classic_worker_script(
+                    worker_global_scope,
+                    worker_url_claim,
+                    request_client,
+                    Destination::Worker,
+                    Some(webview_id),
+                    referrer,
+                );
+            },
+            WorkerType::Module => {
+                let worker_scope = DomRoot::from_ref(worker_global_scope);
+                fetch_a_module_script_graph(
+                    cx,
+                    global_scope,
+                    worker_url_claim,
+                    request_client,
+                    Destination::Worker,
+                    referrer,
+                    credentials,
+                    Some(IntroductionType::WORKER),
+                    move |cx, module_tree| {
+                        let module_script = module_tree
+                            .map(|module| Script::Module(RootedTraceableBox::new(module)));
+                        worker_scope.on_complete(cx, module_script);
+                    },
+                );
+            },
+        }
+
+        let reporter_name = format!("dedicated-worker-reporter-{}", worker_id);
+        global_scope.mem_profiler_chan().run_with_memory_reporting(
+            || {
+                // Step 27: run the worker event loop until the closing flag is set.
+                while !worker_global_scope.is_closing() {
+                    run_worker_event_loop(&*dedicated_worker_global_scope, cx);
+                }
+            },
+            reporter_name,
+            event_loop_sender,
+            CommonScriptMsg::CollectReports,
+        );
+
+        dedicated_worker_global_scope.clear_animation_frame_callbacks_and_unregister();
+        global_scope.tear_down();
+        worker_global_scope.clear_js_runtime();
+    }
+
+    fn spawn_dedicated_worker_control_thread(
+        parent_to_worker: GenericReceiver<DedicatedWorkerChildMsg>,
+        process_control_receiver: Option<GenericReceiver<DedicatedWorkerProcessControlMsg>>,
+        task_sender: Sender<DedicatedWorkerScriptMsg>,
+        control_sender: Sender<DedicatedWorkerControlMsg>,
+        runtime_control: Arc<DedicatedWorkerRuntimeControl>,
+    ) -> io::Result<JoinHandle<()>> {
+        let process_isolated = process_control_receiver.is_some();
+        let parent_receiver = parent_to_worker.route_preserving_errors();
+        let process_receiver =
+            process_control_receiver.map(|receiver| receiver.route_preserving_errors());
+        thread::Builder::new()
+            .name("DedicatedWorkerProxy".to_owned())
+            .spawn(move || {
+                let mut select = Select::new();
+                let parent_index = select.recv(&parent_receiver);
+                let process_index = process_receiver
+                    .as_ref()
+                    .map(|receiver| select.recv(receiver));
+                loop {
+                    if runtime_control.closing.load(Ordering::SeqCst) {
+                        break;
                     }
-
-                    let reporter_name = format!("dedicated-worker-reporter-{}", worker_id);
-                    global_scope.mem_profiler_chan().run_with_memory_reporting(
-                        || {
-                            // Step 27, Run the responsible event loop specified
-                            // by inside settings until it is destroyed.
-                            // The worker processing model remains on this step
-                            // until the event loop is destroyed,
-                            // which happens after the closing flag is set to true.
-                            while !worker_global_scope.is_closing() {
-                                run_worker_event_loop(
-                                    &*dedicated_worker_global_scope,
-                                    Some(&worker),
-                                    cx,
+                    let Ok(operation) = select.select_timeout(std::time::Duration::from_millis(100))
+                    else {
+                        continue;
+                    };
+                    let index = operation.index();
+                    if index == parent_index {
+                        match operation.recv(&parent_receiver) {
+                            Ok(Ok(DedicatedWorkerChildMsg::PostMessage {
+                                origin,
+                                data,
+                                pipeline_id,
+                            })) => {
+                                let _ = task_sender.send(DedicatedWorkerScriptMsg::DOMMessage(
+                                    MessageData {
+                                        origin,
+                                        data,
+                                        pipeline_id,
+                                    },
+                                ));
+                            },
+                            Ok(Ok(DedicatedWorkerChildMsg::SetNetworkOnlineState(online))) => {
+                                let _ = control_sender
+                                    .send(DedicatedWorkerControlMsg::SetNetworkOnlineState(online));
+                            },
+                            Ok(Ok(DedicatedWorkerChildMsg::AnimationFrameProviderUnsupported)) => {
+                                let _ = control_sender.send(
+                                    DedicatedWorkerControlMsg::AnimationFrameProviderUnsupported,
                                 );
-                            }
-                        },
-                        reporter_name,
-                        event_loop_sender,
-                        CommonScriptMsg::CollectReports,
-                    );
+                            },
+                            Ok(Ok(DedicatedWorkerChildMsg::Terminate)) | Ok(Err(_)) | Err(_) => {
+                                runtime_control.terminate();
+                                let _ = control_sender.send(DedicatedWorkerControlMsg::Exit);
+                                spawn_force_exit_watchdog(process_isolated);
+                                break;
+                            },
+                        }
+                    } else if Some(index) == process_index {
+                        let Some(process_receiver) = process_receiver.as_ref() else {
+                            continue;
+                        };
+                        match operation.recv(process_receiver) {
+                            Ok(Ok(
+                                DedicatedWorkerProcessControlMsg::Exit |
+                                DedicatedWorkerProcessControlMsg::Terminate,
+                            ))
+                            | Ok(Err(_))
+                            | Err(_) => {
+                                runtime_control.terminate();
+                                let _ = control_sender.send(DedicatedWorkerControlMsg::Exit);
+                                spawn_force_exit_watchdog(process_isolated);
+                                break;
+                            },
+                        }
+                    }
                 }
-
-                // Drop worker rAF state before destroying the JS runtime.
-                dedicated_worker_global_scope.clear_animation_frame_callbacks_and_unregister();
-                global_scope.tear_down();
-                worker_global_scope.clear_js_runtime();
             })
-            .expect("Thread spawning failed")
     }
 
     pub(crate) fn webview_id(&self) -> WebViewId {
@@ -671,10 +859,6 @@ impl DedicatedWorkerGlobalScope {
     pub(crate) fn animation_frame_provider_supported(&self) -> bool {
         self.animation_frame_provider_supported
             .load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn animation_frame_provider_supported_flag(&self) -> Arc<AtomicBool> {
-        self.animation_frame_provider_supported.clone()
     }
 
     fn register_animation_frame_provider(&self) {
@@ -883,49 +1067,26 @@ impl DedicatedWorkerGlobalScope {
         self.unregister_animation_frame_provider();
     }
 
-    /// The non-None value of the `worker` field can contain a rooted [`TrustedWorkerAddress`]
-    /// version of the main thread's worker object. This is set while handling messages and then
-    /// unset otherwise, ensuring that the main thread object can be garbage collected. See
-    /// [`AutoWorkerReset`].
-    fn replace_worker(
-        &self,
-        new_worker: Option<TrustedWorkerAddress>,
-    ) -> Option<TrustedWorkerAddress> {
-        let old_worker = std::mem::replace(&mut *self.worker.borrow_mut(), new_worker);
-
-        // The `TaskManager` maintains a handle to this `DedicatedWorkerGlobalScope`'s
-        // event_loop_sender, which might in turn have a `TrustedWorkerAddress` rooting of the main
-        // thread's worker, which prevents garbage collection. Resetting it here ensures that
-        // garbage collection of the main thread object can happen again (assuming the new `worker`
-        // is `None`).
-        self.upcast::<GlobalScope>()
-            .task_manager()
-            .set_sender(self.event_loop_sender());
-
-        old_worker
-    }
-
     pub(crate) fn image_cache(&self) -> Arc<dyn ImageCache> {
         self.image_cache.clone()
     }
 
     pub(crate) fn event_loop_sender(&self) -> Option<ScriptEventLoopSender> {
-        Some(ScriptEventLoopSender::DedicatedWorker {
-            sender: self.own_sender.clone(),
-            main_thread_worker: self.worker.borrow().clone()?,
-        })
+        Some(ScriptEventLoopSender::DedicatedWorker(self.own_sender.clone()))
     }
 
     pub(crate) fn new_script_pair(&self) -> (ScriptEventLoopSender, ScriptEventLoopReceiver) {
         let (sender, receiver) = unbounded();
-        let main_thread_worker = self.worker.borrow().as_ref().unwrap().clone();
         (
-            ScriptEventLoopSender::DedicatedWorker {
-                sender,
-                main_thread_worker,
-            },
+            ScriptEventLoopSender::DedicatedWorker(sender),
             ScriptEventLoopReceiver::DedicatedWorker(receiver),
         )
+    }
+
+    pub(crate) fn report_bootstrap_status(&self, status: DedicatedWorkerBootstrapStatus) {
+        if let Some(sender) = &self.bootstrap_status {
+            let _ = sender.send(status);
+        }
     }
 
     pub(crate) fn fire_queued_messages(&self, cx: &mut JSContext) {
@@ -961,18 +1122,19 @@ impl DedicatedWorkerGlobalScope {
         }
     }
 
-    fn handle_script_event(&self, msg: WorkerScriptMsg, cx: &mut JSContext) {
+    fn handle_script_event(&self, msg: DedicatedWorkerScriptMsg, cx: &mut JSContext) {
         match msg {
-            WorkerScriptMsg::DOMMessage(message_data) => {
+            DedicatedWorkerScriptMsg::DOMMessage(message_data) => {
                 if self.upcast::<WorkerGlobalScope>().is_execution_ready() {
                     self.dispatch_message_event(cx, message_data);
                 } else {
                     self.queued_worker_tasks.borrow_mut().push(message_data);
                 }
             },
-            WorkerScriptMsg::Common(msg) => {
+            DedicatedWorkerScriptMsg::Common(msg) => {
                 self.upcast::<WorkerGlobalScope>().process_event(msg, cx);
             },
+            DedicatedWorkerScriptMsg::WakeUp => {},
         }
     }
 
@@ -981,17 +1143,15 @@ impl DedicatedWorkerGlobalScope {
         if self.upcast::<WorkerGlobalScope>().is_closing() {
             return false;
         }
-        // FIXME(#26324): `self.worker` is None in devtools messages.
+        // FIXME(#26324): worker messages are handled by the worker global itself.
         match msg {
             #[cfg(feature = "devtools")]
             MixedMessage::Devtools(msg) => self
                 .upcast::<WorkerGlobalScope>()
                 .handle_devtools_message(msg, cx),
-            MixedMessage::Worker(DedicatedWorkerScriptMsg::CommonWorker(linked_worker, msg)) => {
-                let _ar = AutoWorkerReset::new(self, linked_worker);
+            MixedMessage::Worker(msg) => {
                 self.handle_script_event(msg, cx);
             },
-            MixedMessage::Worker(DedicatedWorkerScriptMsg::WakeUp) => {},
             MixedMessage::Control(DedicatedWorkerControlMsg::Exit) => {
                 return false;
             },
@@ -1021,41 +1181,14 @@ impl DedicatedWorkerGlobalScope {
 
     /// Step 7.2 of <https://html.spec.whatwg.org/multipage/#report-an-exception>
     pub(crate) fn forward_error_to_worker_object(&self, error_info: ErrorInfo) {
-        // Step 7.2.1. Let workerObject be the Worker object associated with global.
-        let worker = self.worker.borrow().as_ref().unwrap().clone();
-        let pipeline_id = self.upcast::<GlobalScope>().pipeline_id();
-        let task = Box::new(task!(forward_error_to_worker_object: move |cx| {
-            let worker = worker.root();
-            let global = worker.global();
-
-            // Step 7.2.2. Set notHandled to the result of firing an event named error at workerObject, using ErrorEvent,
-            // with the cancelable attribute initialized to true, and additional attributes initialized according to errorInfo.
-            let event = ErrorEvent::new(
-                cx,
-                &global,
-                atom!("error"),
-                EventBubbles::DoesNotBubble,
-                EventCancelable::Cancelable,
-                error_info.message.as_str().into(),
-                error_info.filename.as_str().into(),
-                error_info.lineno,
-                error_info.column,
-                HandleValue::null(),
-            );
-
-            // Step 7.2.3. If notHandled is true, then report exception for workerObject's relevant global object with omitError set to true.
-            if event.upcast::<Event>().fire(cx, worker.upcast::<EventTarget>()) {
-                global.report_an_error(cx, error_info, HandleValue::null());
-            }
-        }));
-        self.parent_event_loop_sender
-            .send(CommonScriptMsg::Task(
-                WorkerEvent,
-                task,
-                Some(pipeline_id),
-                TaskSourceName::DOMManipulation,
-            ))
-            .unwrap();
+        let _ = self
+            .parent_sender
+            .send(DedicatedWorkerParentMsg::ForwardError(DedicatedWorkerErrorInfo {
+                message: error_info.message,
+                filename: error_info.filename,
+                lineno: error_info.lineno,
+                column: error_info.column,
+            }));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-dedicatedworkerglobalscope-postmessage>
@@ -1066,20 +1199,14 @@ impl DedicatedWorkerGlobalScope {
         transfer: CustomAutoRooterGuard<Vec<*mut JSObject>>,
     ) -> ErrorResult {
         let data = structuredclone::write(cx, message, Some(transfer))?;
-        let worker = self.worker.borrow().as_ref().unwrap().clone();
         let global_scope = self.upcast::<GlobalScope>();
-        let pipeline_id = global_scope.pipeline_id();
-        let task = Box::new(task!(post_worker_message: move |cx| {
-            Worker::handle_message(worker, data, cx);
-        }));
-        self.parent_event_loop_sender
-            .send(CommonScriptMsg::Task(
-                WorkerEvent,
-                task,
-                Some(pipeline_id),
-                TaskSourceName::DOMManipulation,
-            ))
-            .expect("Sending to parent failed");
+        let _ = self
+            .parent_sender
+            .send(DedicatedWorkerParentMsg::PostMessage {
+                origin: global_scope.origin().immutable().clone(),
+                data: Box::new(data),
+                pipeline_id: global_scope.pipeline_id(),
+            });
         Ok(())
     }
 
@@ -1088,28 +1215,15 @@ impl DedicatedWorkerGlobalScope {
     }
 
     pub(crate) fn report_csp_violations(&self, violations: Vec<Violation>) {
-        let pipeline_id = self.upcast::<GlobalScope>().pipeline_id();
-        self.parent_event_loop_sender
-            .send(CommonScriptMsg::ReportCspViolations(
-                pipeline_id,
-                violations,
-            ))
-            .unwrap_or_else(|error| {
-                log::warn!("Failed to send CSP violations to parent event loop: {error}");
-            });
+        let _ = self
+            .parent_sender
+            .send(DedicatedWorkerParentMsg::ReportCspViolations(violations));
     }
 
     pub(crate) fn forward_simple_error_at_worker(&self) {
-        let pipeline_id = self.upcast::<GlobalScope>().pipeline_id();
-        let worker = self.worker.borrow().clone().expect("worker must be set");
-        self.parent_event_loop_sender
-            .send(CommonScriptMsg::Task(
-                WorkerEvent,
-                Box::new(SimpleWorkerErrorHandler::new(worker)),
-                Some(pipeline_id),
-                TaskSourceName::DOMManipulation,
-            ))
-            .expect("Sending to parent failed");
+        let _ = self
+            .parent_sender
+            .send(DedicatedWorkerParentMsg::ForwardSimpleError);
     }
 }
 
