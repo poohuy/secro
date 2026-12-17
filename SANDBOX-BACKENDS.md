@@ -235,18 +235,28 @@ namespace-based fallback are unsupported and fail closed.
   `sendto` with an explicit destination as defense in depth; enabling
   `allow_network` requires Landlock ABI v9+ and fails closed on older kernels
   so AF_UNIX pathname connect/sendmsg cannot reopen.
-- Runtime sandbox policy tests are executed in a Linux 6.8 container (ABI v4):
-  allowed reads, denied secret reads/writes, denied `O_TRUNC`, denied
-  `ftruncate` on a pre-opened descriptor, denied metadata changes, random
-  device, threads, network, fork/process creation and signals; the runtime
-  probe also verifies that AF_UNIX `SOCK_DGRAM` creation, `socketpair` and
-  `socket(2)` SEQPACKET are denied, while `SOCK_STREAM`/`SOCK_SEQPACKET` pairs
-  and connected `sendto`/`sendmsg` IPC continue to work. Landlock ABI v6/v9
-  abstract/pathname scoping remains defense in depth and was
-  unit/cross-compile tested but not runtime-verified on an ABI v6/v9 kernel;
-  unit tests cover the `allow_network` ABI v9+ fail-closed check.
+- Runtime coverage: sandboxed content spawn calls
+  `close_inherited_fds_on_spawn`, which closes all inherited descriptors above
+  stdio before `exec` (`close_range(2)` on Linux/Android, bounded close loop on
+  macOS); the `fd_hygiene` test verifies inherited pipe descriptors are gone
+  while stdio survives. `sandbox_policy` also verifies AF_UNIX `SOCK_DGRAM`
+  creation, `socketpair(2)` and `socket(2)` SEQPACKET denial, connected
+  STREAM/SEQPACKET IPC, `allow_network` ABI v9+ fail-closed behavior, and raw
+  `socketcall(2)` denial on arm/powerpc64.
+- Runtime verification now covers:
+  - Linux 6.8 Docker container, Landlock ABI v4, arm64: full unit/policy/fd suite;
+  - Linux 7.0 QEMU (`7.0.0-44-generic`), Landlock ABI v8, arm64: full suite plus
+    direct Landlock probe showing abstract UNIX socket scope denied while
+    pathname connect remains controlled by seccomp on ABI v8;
+  - Linux 7.3 QEMU (`7.3.0-9-generic`), Landlock ABI v11, arm64/armhf/ppc64le:
+    full suite plus direct probe showing abstract scope and
+    `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` pathname connect denied; the
+    `allow_network` integration probe verifies AF_UNIX abstract and pathname
+    connect remain denied when TCP is allowed; raw `socketcall(2)` calls are
+    denied on armhf and ppc64le at runtime.
   Cross-compilation checks pass for `x86_64-unknown-linux-gnu`,
-  `aarch64-unknown-linux-gnu` and `aarch64-linux-android`.
+  `aarch64-unknown-linux-gnu`, `armv7-unknown-linux-gnueabihf`,
+  `powerpc64le-unknown-linux-gnu` and `aarch64-linux-android`.
 
 ## Android / GrapheneOS support
 
@@ -292,10 +302,12 @@ seccomp + application-sandbox fallback.
   `SECRO_SANDBOX_PROBE_ROOT` so an instrumented app test can use an
   app-writable directory; emulator runs used the adb root/shell context, so
   final on-device validation on a GrapheneOS 6.12/6.18 device in an app
-  process is still required. The same Linux residual limits apply: inherited
-  writable file descriptors require the embedder not to pass them; AF_UNIX
+  process is still required. The same Linux residual limits apply: sandboxed
+  content spawn closes inherited descriptors above stdio before `exec`; AF_UNIX
   socket egress is blocked by the seccomp socket-type restriction on ABI v4+
-  (Landlock ABI v6/v9 abstract/pathname scoping remains defense in depth).
+  and Landlock ABI v6/v9 abstract/pathname scoping is runtime-verified on Linux
+  QEMU ABI v8/v11; direct callers that invoke `activate_in_child` with an
+  already-open untrusted descriptor still require embedder discipline.
 
 A security review against the security-blue checklist is still recommended
 before a release; the new seccomp denials were verified by tests and container

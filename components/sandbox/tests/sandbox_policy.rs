@@ -398,9 +398,179 @@ mod policy {
                 let tid = libc::syscall(libc::SYS_gettid) as libc::pid_t;
                 assert_eq!(libc::syscall(libc::SYS_tgkill, pid, tid, 0), 0);
             }
+
+            #[cfg(any(target_arch = "arm", target_arch = "powerpc64"))]
+            {
+                // The legacy socketcall multiplexor hides socket arguments
+                // behind a userspace pointer, so seccomp denies it entirely.
+                let socketcall_args = [0usize; 6];
+                for subcall in [1usize, 8] {
+                    let result = unsafe {
+                        libc::syscall(102, subcall, socketcall_args.as_ptr())
+                    };
+                    assert_eq!(result, -1, "socketcall({subcall}) must be denied");
+                    assert_eq!(
+                        std::io::Error::last_os_error().raw_os_error(),
+                        Some(libc::EPERM)
+                    );
+                }
+            }
         }
 
         println!("{OK_MARKER}");
+        std::process::exit(0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const NETWORK_CHILD_ENV: &str = "SECRO_SANDBOX_NETWORK_PROBE_CHILD";
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const NETWORK_DIR_ENV: &str = "SECRO_SANDBOX_NETWORK_PROBE_DIR";
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const NETWORK_OK_MARKER: &str = "SECRO_SANDBOX_NETWORK_PROBE_OK";
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const NETWORK_UNSUPPORTED_MARKER: &str = "SECRO_SANDBOX_NETWORK_PROBE_UNSUPPORTED";
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn network_profile_blocks_af_unix_on_abi9() {
+        if std::env::var_os(NETWORK_CHILD_ENV).is_some() {
+            return;
+        }
+        if !is_supported() {
+            return;
+        }
+        let dir = unique_probe_dir();
+        std::fs::create_dir_all(&dir).expect("create network probe dir");
+        let dir = std::fs::canonicalize(&dir).expect("canonicalize network probe dir");
+        let output = Command::new(std::env::current_exe().expect("current test exe"))
+            .args([
+                "--exact",
+                "policy::network_profile_child_probe",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(NETWORK_CHILD_ENV, "1")
+            .env(NETWORK_DIR_ENV, &dir)
+            .output()
+            .expect("run network profile child probe");
+        let _ = std::fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "network profile child failed: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains(NETWORK_OK_MARKER) || stdout.contains(NETWORK_UNSUPPORTED_MARKER),
+            "network profile child did not finish\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn network_profile_child_probe() {
+        if std::env::var_os(NETWORK_CHILD_ENV).is_none() {
+            return;
+        }
+        let dir = PathBuf::from(std::env::var_os(NETWORK_DIR_ENV).expect("network probe dir"));
+        let path = dir.join("probe.sock");
+
+        fn bind_unix_listener(address: &libc::sockaddr_un, length: libc::socklen_t) -> i32 {
+            let fd = unsafe {
+                libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+            };
+            assert!(fd >= 0, "create AF_UNIX listener");
+            assert_eq!(
+                unsafe {
+                    libc::bind(
+                        fd,
+                        address as *const _ as *const libc::sockaddr,
+                        length,
+                    )
+                },
+                0,
+                "bind AF_UNIX listener: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(unsafe { libc::listen(fd, 8) }, 0, "listen AF_UNIX listener");
+            fd
+        }
+
+        fn connect_unix(address: &libc::sockaddr_un, length: libc::socklen_t) -> i32 {
+            let fd = unsafe {
+                libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+            };
+            assert!(fd >= 0, "create AF_UNIX client");
+            let result = unsafe {
+                libc::connect(
+                    fd,
+                    address as *const _ as *const libc::sockaddr,
+                    length,
+                )
+            };
+            let error = std::io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            if result == 0 {
+                0
+            } else {
+                error.raw_os_error().unwrap_or(libc::EIO)
+            }
+        }
+
+        let mut abstract_address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        abstract_address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let abstract_name = format!("secro-network-probe-{}", std::process::id());
+        abstract_address.sun_path[0] = 0;
+        for (index, byte) in abstract_name.as_bytes().iter().enumerate() {
+            abstract_address.sun_path[index + 1] = *byte as libc::c_char;
+        }
+        let abstract_length = (std::mem::offset_of!(libc::sockaddr_un, sun_path)
+            + 1
+            + abstract_name.len()) as libc::socklen_t;
+        let abstract_listener = bind_unix_listener(&abstract_address, abstract_length);
+        assert_eq!(
+            connect_unix(&abstract_address, abstract_length),
+            0,
+            "abstract control connect"
+        );
+
+        let mut path_address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        path_address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let path_bytes = path.as_os_str().as_encoded_bytes();
+        for (index, byte) in path_bytes.iter().enumerate() {
+            path_address.sun_path[index] = *byte as libc::c_char;
+        }
+        let path_length = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+            as libc::socklen_t;
+        let path_listener = bind_unix_listener(&path_address, path_length);
+        assert_eq!(connect_unix(&path_address, path_length), 0, "path control connect");
+
+        let mut profile = SandboxProfile::new();
+        profile.add_read_only_dir(&dir);
+        profile.allow_network(true);
+        if let Err(error) = activate_in_child(&profile) {
+            assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+            println!("{NETWORK_UNSUPPORTED_MARKER}");
+            unsafe {
+                libc::close(abstract_listener);
+                libc::close(path_listener);
+            }
+            std::process::exit(0);
+        }
+
+        let abstract_result = connect_unix(&abstract_address, abstract_length);
+        assert!(
+            matches!(abstract_result, libc::EACCES | libc::EPERM),
+            "allow_network profile must still deny abstract AF_UNIX connect, got errno {abstract_result}"
+        );
+        let path_result = connect_unix(&path_address, path_length);
+        assert!(
+            matches!(path_result, libc::EACCES | libc::EPERM),
+            "allow_network profile must still deny pathname AF_UNIX connect on ABI v9+, got errno {path_result}"
+        );
+        let _ = (abstract_listener, path_listener);
+        println!("{NETWORK_OK_MARKER}");
         std::process::exit(0);
     }
 }
