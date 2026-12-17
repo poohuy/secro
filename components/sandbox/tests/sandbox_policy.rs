@@ -186,6 +186,7 @@ mod policy {
                 .expect_err("AF_INET socket creation must be denied");
             assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
             assert!(std::os::unix::net::UnixStream::pair().is_ok());
+            let message = b"probe";
 
             // Outbound AF_UNIX connect must be denied so a compromised content
             // process cannot reach user services (D-Bus, Wayland, X11, systemd).
@@ -212,6 +213,20 @@ mod policy {
             assert_eq!(
                 std::io::Error::last_os_error().raw_os_error(),
                 Some(libc::EPERM)
+            );
+            let mut stream_iov = libc::iovec {
+                iov_base: message.as_ptr() as *mut libc::c_void,
+                iov_len: message.len(),
+            };
+            let mut stream_msghdr: libc::msghdr = unsafe { std::mem::zeroed() };
+            stream_msghdr.msg_name = &address as *const _ as *mut libc::c_void;
+            stream_msghdr.msg_namelen = length;
+            stream_msghdr.msg_iov = &mut stream_iov;
+            stream_msghdr.msg_iovlen = 1;
+            let stream_sendmsg = unsafe { libc::sendmsg(stream_fd, &stream_msghdr, 0) };
+            assert_eq!(
+                stream_sendmsg, -1,
+                "unconnected AF_UNIX stream sendmsg to an explicit destination must fail"
             );
             unsafe { libc::close(stream_fd) };
 
@@ -254,6 +269,20 @@ mod policy {
                 Some(libc::EPERM)
             );
 
+            // AF_UNIX SEQPACKET is reserved for connected socketpair(2) IPC
+            // endpoints; an unconnected socket(2) creation is denied.
+            let seqpacket_socket = unsafe {
+                libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0)
+            };
+            assert_eq!(
+                seqpacket_socket, -1,
+                "AF_UNIX seqpacket socket(2) creation must be denied"
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM)
+            );
+
             // ipc-channel uses AF_UNIX SOCK_SEQPACKET socketpairs; connected
             // sendto(2)/sendmsg(2) with a NULL destination must remain usable.
             let mut seqpacket_pair = [-1; 2];
@@ -269,7 +298,6 @@ mod policy {
                 seqpacket_result, 0,
                 "AF_UNIX seqpacket socketpair must work"
             );
-            let message = b"probe";
             let connected_send = unsafe {
                 libc::sendto(
                     seqpacket_pair[0],

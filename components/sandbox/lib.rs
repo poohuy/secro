@@ -96,14 +96,18 @@ impl SandboxProfile {
     /// Allows outbound IP network access. When enabled on Linux/Android, the
     /// seccomp filter still permits only `AF_UNIX`, `AF_INET` and `AF_INET6`
     /// sockets; `AF_PACKET`, `AF_NETLINK`, `AF_VSOCK`, `AF_ALG` and other
-    /// families remain denied. AF_UNIX sockets remain restricted to
-    /// `SOCK_STREAM` and `SOCK_SEQPACKET` even when network access is allowed,
-    /// so local datagram services cannot be reached through `sendmsg(2)`; on
-    /// powerpc64 `socketcall(2)` is denied entirely, and 32-bit x86 is
+    /// families remain denied. AF_UNIX `socket(2)` remains restricted to
+    /// `SOCK_STREAM` and `socketpair(2)` to `SOCK_STREAM`/`SOCK_SEQPACKET`, so
+    /// local datagram services cannot be reached through `sendmsg(2)`; on ARM
+    /// and powerpc64 `socketcall(2)` is denied entirely, and 32-bit x86 is
     /// unsupported and fails closed because its libc may route socket calls
     /// through `socketcall(2)` with the socket type hidden behind a userspace
-    /// pointer. Content processes do not need this option by default: all
-    /// network requests go through the trusted network process.
+    /// pointer. Because enabling TCP also removes the seccomp
+    /// connect/sendto/sendmmsg denials on Linux/Android, this option requires
+    /// Landlock ABI v9+ (which mediates pathname AF_UNIX connect/sendmsg) and
+    /// fails closed with `Unsupported` on older kernels. Content processes do
+    /// not need this option by default: all network requests go through the
+    /// trusted network process.
     pub fn allow_network(&mut self, allow: bool) {
         self.allow_network = allow;
     }

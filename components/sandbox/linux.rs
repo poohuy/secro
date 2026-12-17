@@ -18,15 +18,17 @@
 //! * a seccomp-bpf filter that denies process creation, ptrace, mount and
 //!   other dangerous syscalls, and allows only socket families in the policy
 //!   (`AF_UNIX`, plus `AF_INET`/`AF_INET6` when network access is enabled).
-//!   AF_UNIX sockets are restricted to `SOCK_STREAM` and `SOCK_SEQPACKET` at
-//!   both `socket(2)` and `socketpair(2)`, so no new unconnected or connected
-//!   datagram socket can be created for `sendmsg(2)` with an explicit
+//!   AF_UNIX `socket(2)` is restricted to `SOCK_STREAM`, and `socketpair(2)` is
+//!   restricted to `SOCK_STREAM`/`SOCK_SEQPACKET`, so no new unconnected or
+//!   connected datagram socket can be created for `sendmsg(2)` with an explicit
 //!   destination. Without network access, outbound AF_UNIX `connect`,
 //!   `sendmmsg`, and `sendto` with an explicit destination address are denied
 //!   as defense in depth so the content process cannot reach user services
-//!   (D-Bus, Wayland, X11, systemd). On powerpc64 `socketcall(2)` is denied
-//!   entirely; 32-bit x86 is unsupported and fails closed because its libc may
-//!   route `socketpair(2)` through `socketcall(2)`.
+//!   (D-Bus, Wayland, X11, systemd). On ARM and powerpc64 `socketcall(2)` is
+//!   denied entirely; 32-bit x86 is unsupported and fails closed because its
+//!   libc may route `socketpair(2)` through `socketcall(2)`. Enabling
+//!   `allow_network` requires Landlock ABI v9+ so pathname AF_UNIX
+//!   connect/sendmsg remains restricted, and fails closed on older kernels.
 //!
 //! On Android the allowlist includes the platform fonts, APEX/system
 //! libraries, linker configuration and timezone data required by an app
@@ -220,9 +222,10 @@ fn landlock_abi() -> Option<u32> {
 }
 
 pub(crate) fn activate_in_child(profile: &SandboxProfile) -> io::Result<()> {
-    landlock_abi()
+    let abi = landlock_abi()
         .filter(|abi| *abi >= MIN_LANDLOCK_ABI)
         .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, landlock_unavailable_reason()))?;
+    validate_landlock_profile(profile, abi)?;
 
     // Disable core dumps and debugging of the content process. Failing to
     // apply either restriction must abort sandbox activation (fail closed).
@@ -246,8 +249,23 @@ pub(crate) fn activate_in_child(profile: &SandboxProfile) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
 
-    apply_landlock(profile)?;
+    apply_landlock(profile, abi)?;
     seccomp::apply(profile)?;
+    Ok(())
+}
+
+fn validate_landlock_profile(profile: &SandboxProfile, abi: u32) -> io::Result<()> {
+    // Enabling TCP access also removes the seccomp connect/sendto/sendmmsg
+    // denials. On Linux/Android, only Landlock ABI v9+ mediates pathname
+    // AF_UNIX connect/sendmsg (LANDLOCK_ACCESS_FS_RESOLVE_UNIX) and ABI v6+
+    // scopes abstract UNIX sockets, so older kernels would reopen local user
+    // service egress. Fail closed for network profiles there.
+    if profile.allows_network() && abi < LANDLOCK_ABI_RESOLVE_UNIX {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "allow_network requires Landlock ABI v9+ so AF_UNIX pathname connect/sendmsg remains restricted",
+        ));
+    }
     Ok(())
 }
 
@@ -269,10 +287,7 @@ fn handled_filesystem_access() -> u64 {
         | LANDLOCK_ACCESS_FS_TRUNCATE
 }
 
-fn apply_landlock(profile: &SandboxProfile) -> io::Result<()> {
-    let abi = landlock_abi()
-        .filter(|abi| *abi >= MIN_LANDLOCK_ABI)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, landlock_unavailable_reason()))?;
+fn apply_landlock(profile: &SandboxProfile, abi: u32) -> io::Result<()> {
     let mut handled_access_fs = handled_filesystem_access();
     if abi >= LANDLOCK_ABI_RESOLVE_UNIX {
         handled_access_fs |= LANDLOCK_ACCESS_FS_RESOLVE_UNIX;
@@ -459,6 +474,17 @@ mod tests {
         assert_ne!(v4 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
         assert_ne!(v4 & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
         assert_ne!(v4 & LANDLOCK_ACCESS_FS_READ_FILE, 0);
+    }
+
+    #[test]
+    fn network_profiles_require_landlock_resolve_unix_abi() {
+        let mut network_profile = SandboxProfile::new();
+        network_profile.allow_network(true);
+        let error = validate_landlock_profile(&network_profile, LANDLOCK_ABI_RESOLVE_UNIX - 1)
+            .expect_err("network profiles must fail closed before ABI v9");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(validate_landlock_profile(&network_profile, LANDLOCK_ABI_RESOLVE_UNIX).is_ok());
+        assert!(validate_landlock_profile(&SandboxProfile::new(), MIN_LANDLOCK_ABI).is_ok());
     }
 
     #[test]
