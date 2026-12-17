@@ -1,12 +1,13 @@
 # Worker process isolation design
 
 Status: Stage 1 (worker process bootstrap and network capability split) is
-implemented in `faeff55223`; Stages 2-3 are pending. Production dedicated
-workers still run in the creator content process, so the A2 (compromised
-content process) residuals in T-04 and T-35 remain open until Stage 3 lands.
-The per-worker token, managed-context, and browser-attested response-policy
-work (T-35 and RT-06) is implemented and remains necessary for this design; it
-is not a substitute for process isolation.
+complete in `60025009ae` (initial bootstrap in `faeff55223`); Stages 2-3 are
+pending. Production dedicated workers still run in the creator content
+process, so the A2 (compromised content process) residuals in T-04 and T-35
+remain open until Stage 3 lands. The per-worker token, managed-context, and
+browser-attested response-policy work (T-35 and RT-06) is implemented and
+remains necessary for this design; it is not a substitute for process
+isolation.
 
 ## Why same-process tokens cannot close the A2 residual
 
@@ -92,51 +93,77 @@ separate trust domain with a distinct token set.
   expectations.
 - Inherited fd hygiene and Linux sandbox runtime verification.
 
-### Stage 1 — implemented in `faeff55223` (worker process bootstrap and network capability split)
+### Stage 1 — complete in `60025009ae` (worker process bootstrap and network capability split)
 
 - `UnprivilegedContent::DedicatedWorker` and the serializable
   `DedicatedWorkerUnprivilegedContent` startup context carry only the worker
-  URL, origin, partition key, initial policy container, worker options, and
-  the browser-issued `NetworkWorkerToken`; creator document and manager/context
-  tokens are never placed in the worker process.
+  URL, origin, partition key, initial policy container, worker options (type,
+  name, credentials), and the browser-issued `NetworkWorkerToken`; creator
+  document and manager/context tokens are never placed in the worker process.
+- `DedicatedWorkerProcess::spawn` runs in the browser: it issues the worker
+  token, creates the dedicated network channel and control/status channels,
+  registers the token/creator/script URL/channel through the browser-only
+  `CoreResourceMsg::RegisterDedicatedWorkerProcess` with a ready handshake,
+  and spawns the content process. The returned handle exposes bootstrap status,
+  graceful `terminate`, explicit `revoke`, `kill`, and `terminate_and_revoke`;
+  dropping it sends shutdown, revokes the network registration, and kills the
+  worker process. Registration failure, timeout, or spawn failure revokes the
+  token fail-closed.
 - `DedicatedWorkerUnprivilegedContent::start()` fetches the worker script
   through the worker's dedicated network channel with a `RequestClient` that
   carries only `network_worker_token` (document, manager, context, and creator
-  tokens are `None`).
+  tokens are `None`), reports `DedicatedWorkerBootstrapStatus::ScriptLoaded` or
+  `Failed`, and after a successful load keeps the worker process bootstrap
+  event loop alive until the browser sends `DedicatedWorkerProcessControlMsg::Exit`
+  or the control channel closes. A failed fetch exits immediately.
 - The browser-only `CoreResourceMsg::RegisterDedicatedWorkerProcess` command
   binds the worker token to a `DedicatedWorkerCreator` (document token, or
   manager token + context token), the expected script URL, and the creator's
-  page webview/pipeline; it is rejected on the shared content port. The
-  network process spawns a per-registration port thread that feeds a
-  profile-scoped demultiplexer, tagging each message with the channel's worker
-  token as `DedicatedWorkerNetworkMessage`.
+  page webview/pipeline; it is rejected on the shared content port. Local-scheme
+  script URLs (data/about/blob) are accepted for both document and manager
+  creators, consistent with the in-process legacy path. The network process
+  spawns a per-registration port thread that feeds a profile-scoped
+  demultiplexer, tagging each message with the channel's worker token as
+  `DedicatedWorkerNetworkMessage`.
 - Worker-channel messages are authorized against the channel token:
   `Fetch` must carry exactly that worker token with no document, manager,
-  context, or creator token, match the expected initial `Destination::Worker`
-  script URL (or a recorded process-bound worker context), and use
-  `ResponseMsg` without an observer or `Prefetch`; only `Cancel` and
-  `SetResponseBackpressure` are otherwise allowed. Missing, document-token,
-  manager-context, and foreign worker tokens are rejected, as are
-  registration/privileged messages. The ordinary content port rejects any
-  `Fetch` carrying a registered process-bound worker token, with or without a
-  document token.
-- The initial worker script response is recorded once with the creator policy
-  ceiling (creator document policy, or the managed parent's recorded response
-  policy) and final-URL origin validation; subsequent worker fetches use the
-  recorded process-bound policy. Revoking the creator document or rebinding
-  the parent manager worker clears linked process-bound worker tokens and
-  contexts.
-- Acceptance tests: token-isolation and managed-parent-ceiling unit tests in
-  `components/net/fetch/fetch_params.rs` (`dedicated_worker_process_tests`),
-  registration/internal-message/content-port rejection in
-  `components/net/resource_thread.rs`, end-to-end channel binding and
-  foreign-token rejection in `components/net/tests/resource_thread.rs`, and
-  the bootstrap fetch with only the worker token in
+  context, or creator token, and use `ResponseMsg` without an observer (no
+  `Prefetch`). Before policy recording the request must be a
+  `Destination::Worker` fetch of the expected script URL for the expected
+  creator webview/pipeline; after recording only non-worker destinations are
+  accepted. Missing, document-token, manager-context, foreign worker tokens,
+  registration/privileged messages, `RevokeDedicatedWorkerProcess`, and
+  `DedicatedWorkerProcessClosed` are rejected on worker/content ports; only
+  `Cancel` and `SetResponseBackpressure` are otherwise allowed. The ordinary
+  content port also rejects any `Fetch` carrying a registered process-bound
+  worker token, with or without a document token.
+- The network process revokes the process-bound token and recorded/expected
+  contexts on the browser-only `CoreResourceMsg::RevokeDedicatedWorkerProcess`
+  command and automatically when the dedicated network channel closes
+  (`CoreResourceMsg::DedicatedWorkerProcessClosed` emitted by the worker port
+  thread). The initial worker script response is recorded once with the
+  creator policy ceiling (creator document policy, or the managed parent's
+  recorded response policy) and final-URL origin validation; subsequent worker
+  fetches use the recorded process-bound policy. Revoking the creator document
+  or rebinding the parent manager worker clears linked process-bound worker
+  tokens and contexts.
+- Acceptance tests: token-isolation, managed-parent-ceiling,
+  webview/pipeline, Prefetch and post-record `Destination::Worker` rejection
+  unit tests in `components/net/fetch/fetch_params.rs`
+  (`dedicated_worker_process_tests`); registration/internal-message/content-port
+  rejection in `components/net/resource_thread.rs`; end-to-end channel binding,
+  document/manager/foreign token rejection, explicit revocation, channel-close
+  auto-revocation, and document revocation in
+  `components/net/tests/resource_thread.rs`; bootstrap-only-token fetch,
+  failure exit, persistent event-loop shutdown, browser registration/ready
+  handshake, and registration refusal in
   `components/constellation/dedicatedworker.rs`.
-- Stage 1 is a bootstrap slice: `start()` performs the initial script fetch
-  once and reports `DedicatedWorkerBootstrapStatus`; there is no persistent
-  worker event loop, SpiderMonkey runtime, or parent-child IPC yet, and
-  production worker dispatch still uses the in-process path until Stage 2.
+- Stage 1 scope boundary: the worker process event loop is a bootstrap/shutdown
+  loop and does not yet host the SpiderMonkey worker global or parent-child
+  proxy messaging; `Worker::Constructor` still creates in-process workers until
+  Stage 2 implements the serialized proxy/runtime bridge and wires production
+  dispatch through `DedicatedWorkerProcess::spawn` and `ProcessManager` limits
+  and hang monitoring.
 
 ### Stage 2 — worker messaging and transferables
 
@@ -164,10 +191,12 @@ separate trust domain with a distinct token set.
 ## Why the residual is still open
 
 Stage 1 landed the worker process bootstrap and network capability split in
-`faeff55223`, but production dedicated workers still run in the creator
-content process until Stage 2 adds the serialized worker runtime/messaging
-bridge and Stage 3 switches the default and removes the in-process path. A
-partial implementation that keeps the in-process worker path active would not
-close the A2 residual and would add a second, less-tested execution path. The
-residual therefore remains documented in `THREAT-MODEL.json` (T-04, T-35)
-until Stage 3 passes the full worker integration suite.
+`faeff55223` and completed the browser registration/lifecycle and revocation
+pieces in `60025009ae`, but production dedicated workers still run in the
+creator content process until Stage 2 adds the serialized worker
+runtime/messaging bridge and Stage 3 switches the default and removes the
+in-process path. A partial implementation that keeps the in-process worker path
+active would not close the A2 residual and would add a second, less-tested
+execution path. The residual therefore remains documented in
+`THREAT-MODEL.json` (T-04, T-35) until Stage 3 passes the full worker
+integration suite.
