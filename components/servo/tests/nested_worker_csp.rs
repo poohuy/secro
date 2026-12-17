@@ -35,18 +35,20 @@ impl NestedWorkerDelegate {
 <script>
 const results = {};
 function report() {
-    if (results.blocked && results.allowed && results.shared)
-        document.title = 'nested:' + results.blocked + ',' + results.allowed + ',' + results.shared;
+    if (results.blocked && results.allowed && results.shared && results.sharedblocked)
+        document.title = 'nested:' + results.blocked + ',' + results.allowed + ',' + results.shared + ',' + results.sharedblocked;
 }
 for (const [name, script] of [['blocked', '/parent-blocked.js'], ['allowed', '/parent-allowed.js']]) {
     const worker = new Worker(script);
     worker.onmessage = event => { results[name] = event.data; report(); };
     worker.onerror = () => { results[name] = 'error'; report(); };
 }
-const shared = new SharedWorker('/shared-parent.js');
-shared.onerror = () => { results.shared = 'error'; report(); };
-shared.port.onmessage = event => { results.shared = event.data; report(); };
-shared.port.start();
+for (const [name, script] of [['shared', '/shared-parent.js'], ['sharedblocked', '/shared-parent-blocked.js']]) {
+    const worker = new SharedWorker(script);
+    worker.onerror = () => { results[name] = 'error'; report(); };
+    worker.port.onmessage = event => { results[name] = event.data; report(); };
+    worker.port.start();
+}
 </script>"#,
                 None,
             ),
@@ -71,13 +73,27 @@ child.onerror = () => postMessage('child-error');"#,
 };"#,
                 Some("connect-src 'self'"),
             ),
-            "/child.js" => (
+            "/shared-parent-blocked.js" => (
+                "application/javascript",
+                r#"onconnect = event => {
+    const port = event.ports[0];
+    const child = new Worker('/child-blocked.js');
+    child.onmessage = event => port.postMessage(event.data);
+    child.onerror = () => port.postMessage('child-error');
+};"#,
+                Some("connect-src 'self'"),
+            ),
+            "/child.js" | "/child-blocked.js" => (
                 "application/javascript",
                 r#"fetch('/probe').then(
     response => postMessage('allowed:' + response.status),
     error => postMessage('blocked:' + error.name)
 );"#,
-                Some("connect-src 'self'"),
+                if path == "/child-blocked.js" {
+                    Some("connect-src 'none'")
+                } else {
+                    Some("connect-src 'self'")
+                },
             ),
             "/probe" => ("text/plain", "ok", None),
             _ => {
@@ -143,7 +159,7 @@ fn nested_dedicated_worker_inherits_creator_worker_csp() {
     });
     assert_eq!(
         view.page_title().as_deref(),
-        Some("nested:blocked:TypeError,allowed:200,allowed:200"),
+        Some("nested:blocked:TypeError,allowed:200,allowed:200,blocked:TypeError"),
         "nested worker response CSP was not enforced"
     );
     assert_eq!(delegate.probe_requests.get(), 2);

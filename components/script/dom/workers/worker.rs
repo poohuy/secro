@@ -267,9 +267,10 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
             webgl_chan,
         );
         init.network_document_token = global.network_document_token();
-        init.network_worker_context_token = global
+        let parent_worker_context = global
             .downcast::<WorkerGlobalScope>()
             .and_then(WorkerGlobalScope::network_worker_context_token);
+        init.network_worker_context_token = parent_worker_context;
         // Dedicated workers with a document-backed creator receive their own
         // network token so the network process can bind a browser-attested
         // policy parsed from the worker script response to this worker. Keep
@@ -280,6 +281,15 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
             init.resource_threads.worker_token = Some(NetworkWorkerToken::issue());
             init.network_worker_context_token = None;
             init.network_creator_worker_token = creator_worker_token;
+        } else if let Some(parent_context) = parent_worker_context {
+            // A dedicated worker created inside a managed shared/service/dedicated
+            // worker has no document token. Keep the parent's manager token for
+            // ownership, allocate a fresh policy context token for this child,
+            // and bind its initial worker-script fetch to the parent's recorded
+            // managed context so its own response CSP is parsed once and
+            // combined with the parent ceiling.
+            init.network_worker_context_token = Some(NetworkWorkerToken::issue());
+            init.network_creator_worker_token = Some(parent_context);
         }
         let animation_frame_provider_supported = global
             .downcast::<DedicatedWorkerGlobalScope>()
