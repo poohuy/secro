@@ -195,9 +195,8 @@ fn authorize_network_request(request: &mut Request, context: &FetchContext) -> b
         .lock()
         .unwrap()
         .apply_trusted_document_state(request);
-    if request.client.as_ref().is_some_and(|client| {
-        client.network_document_token.is_some() && client.network_worker_token.is_none()
-    }) && !has_trusted_document
+    if request.client.as_ref().is_some_and(|client| client.network_document_token.is_some())
+        && !has_trusted_document
         && !request.has_valid_keepalive_authorization()
     {
         return false;
@@ -725,6 +724,13 @@ pub async fn main_fetch(
     // Step 13. If recursive is true, then return response.
     if recursive_flag {
         return response;
+    }
+    if fetch_params.request.destination == Destination::Worker {
+        context
+            .preloaded_resources
+            .lock()
+            .unwrap()
+            .record_dedicated_worker_response(&fetch_params.request, &response);
     }
 
     // reborrow request to avoid double mutable borrow

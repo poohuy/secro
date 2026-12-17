@@ -29,7 +29,9 @@ impl BlobClient {
         worker: Option<crate::request::NetworkWorkerToken>,
     ) -> Self {
         match (document, worker) {
-            (Some(token), None) => Self::Document(token),
+            // Dedicated workers carry both their creator document token and a
+            // per-worker network token; blob attribution stays with the document.
+            (Some(token), _) => Self::Document(token),
             (None, Some(token)) => Self::Worker(token),
             _ => Self::Unbound,
         }

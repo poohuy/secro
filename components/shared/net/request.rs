@@ -151,7 +151,8 @@ impl std::fmt::Debug for NetworkDocumentToken {
     }
 }
 
-/// Network authority of one worker manager in its profile and storage partition.
+/// Network authority of one worker context: a shared/service worker manager in
+/// its profile and storage partition, or a dedicated worker policy binding.
 #[derive(Clone, Copy, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
 pub struct NetworkWorkerToken(Uuid);
 

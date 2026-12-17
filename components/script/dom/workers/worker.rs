@@ -16,7 +16,7 @@ use js::context::JSContext;
 use js::jsapi::JSObject;
 use js::jsval::UndefinedValue;
 use js::rust::{CustomAutoRooterGuard, HandleObject, HandleValue};
-use net_traits::request::Referrer;
+use net_traits::request::{NetworkWorkerToken, Referrer};
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 #[cfg(feature = "devtools")]
@@ -267,6 +267,12 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
             webgl_chan,
         );
         init.network_document_token = global.network_document_token();
+        // Dedicated workers with a document-backed creator receive their own
+        // network token so the network process can bind a browser-attested
+        // policy parsed from the worker script response to this worker.
+        if init.network_document_token.is_some() {
+            init.resource_threads.worker_token = Some(NetworkWorkerToken::issue());
+        }
         let animation_frame_provider_supported = global
             .downcast::<DedicatedWorkerGlobalScope>()
             .map(|worker| worker.animation_frame_provider_supported_flag())
