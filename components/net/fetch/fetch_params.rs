@@ -9,14 +9,14 @@ use headers::{HeaderMapExt, ReferrerPolicy as ReferrerPolicyHeader};
 use http::header::{self, HeaderMap, HeaderName};
 use net_traits::fetch::fetch_controller::{FetchController, FetchControllerState};
 use net_traits::request::{
-    MAX_KEEPALIVE_BYTES, MAX_KEEPALIVE_REQUESTS, NetworkClientContext, NetworkDocumentContext,
-    NetworkDocumentToken, NetworkWorkerToken, Origin, PreloadId, PreloadKey, Request, RequestClient,
-    get_cors_unsafe_header_names,
+    DedicatedWorkerCreator, Destination, MAX_KEEPALIVE_BYTES, MAX_KEEPALIVE_REQUESTS,
+    NetworkClientContext, NetworkDocumentContext, NetworkDocumentToken, NetworkWorkerToken, Origin,
+    PreloadId, PreloadKey, Request, RequestClient, get_cors_unsafe_header_names,
 };
 use net_traits::response::Response;
 use net_traits::{NetworkError, ResourceFetchTimingContainer};
 use rustc_hash::FxHashMap;
-use servo_base::id::PipelineId;
+use servo_base::id::{PipelineId, WebViewId};
 use tokio::sync::oneshot;
 
 /// Fetch supplies these two defaults after receiving the author's headers. Keep the
@@ -48,7 +48,9 @@ pub(crate) enum KeepAliveQuotaKey {
 
 /// Byte and request totals for HTTP keepalive requests in this network profile.
 #[derive(Clone, Default)]
-pub struct InFlightKeepAliveBytes(Arc<parking_lot::Mutex<FxHashMap<KeepAliveQuotaKey, KeepAliveUsage>>>);
+pub struct InFlightKeepAliveBytes(
+    Arc<parking_lot::Mutex<FxHashMap<KeepAliveQuotaKey, KeepAliveUsage>>>,
+);
 
 #[derive(Clone, Copy, Default)]
 struct KeepAliveUsage {
@@ -69,8 +71,8 @@ impl InFlightKeepAliveBytes {
     ) -> Result<KeepAliveReservation, NetworkError> {
         let mut totals = self.0.lock();
         let existing = totals.get(&key).copied().unwrap_or_default();
-        if bytes > MAX_KEEPALIVE_BYTES.saturating_sub(existing.bytes) ||
-            existing.requests >= MAX_KEEPALIVE_REQUESTS
+        if bytes > MAX_KEEPALIVE_BYTES.saturating_sub(existing.bytes)
+            || existing.requests >= MAX_KEEPALIVE_REQUESTS
         {
             return Err(NetworkError::TooManyInFlightKeepAliveRequests);
         }
@@ -225,6 +227,12 @@ pub struct DocumentPreloads {
     /// Browser-attested per-worker policy for dedicated workers that carry both
     /// the creator document token and a dedicated worker network token.
     dedicated_workers: FxHashMap<NetworkWorkerToken, DedicatedWorkerContext>,
+    /// Tokens of browser-registered process-isolated dedicated workers. These
+    /// tokens are valid only on the worker's dedicated network channel.
+    dedicated_worker_process_tokens: FxHashMap<NetworkWorkerToken, DedicatedWorkerCreator>,
+    /// Browser-registered process-isolated dedicated workers awaiting their
+    /// initial worker script response.
+    expected_dedicated_workers: FxHashMap<NetworkWorkerToken, ExpectedDedicatedWorker>,
     /// Browser-attested per-worker policy for shared and service worker globals,
     /// keyed by their per-worker context token and bound to a manager token.
     manager_workers: FxHashMap<NetworkWorkerToken, ManagerWorkerContext>,
@@ -272,11 +280,41 @@ struct WorkerSecurityPolicy {
     referrer_source: Option<servo_url::ServoUrl>,
 }
 
+/// Browser-registered expectation for a process-isolated dedicated worker.
+#[derive(Clone)]
+struct ExpectedDedicatedWorker {
+    creator: DedicatedWorkerCreator,
+    script_url: servo_url::ServoUrl,
+    client: NetworkClientContext,
+    webview: Option<WebViewId>,
+    pipeline: Option<PipelineId>,
+}
+
 /// Browser-parsed policy state of one dedicated worker, bound to its creator
-/// document and populated from the worker script's final network response.
+/// document or managed worker context and populated from the worker script's
+/// final network response.
 struct DedicatedWorkerContext {
-    document: NetworkDocumentToken,
+    creator: DedicatedWorkerCreator,
+    client: NetworkClientContext,
+    webview: Option<WebViewId>,
+    pipeline: Option<PipelineId>,
+    /// Whether this worker runs in its own content process and holds a
+    /// browser-issued network token bound to a dedicated network channel.
+    process_bound: bool,
     security: WorkerSecurityPolicy,
+}
+
+fn belongs_to_document(creator: DedicatedWorkerCreator, document: NetworkDocumentToken) -> bool {
+    matches!(creator, DedicatedWorkerCreator::Document(token) if token == document)
+}
+
+fn request_matches_worker_page(
+    request: &Request,
+    webview: Option<WebViewId>,
+    pipeline: Option<PipelineId>,
+) -> bool {
+    webview.is_none_or(|webview| request.target_webview_id == Some(webview))
+        && pipeline.is_none_or(|pipeline| request.pipeline_id == Some(pipeline))
 }
 
 /// Browser-parsed policy state of one shared/service worker global or one
@@ -300,6 +338,8 @@ enum TrustedSecurityState<'a> {
     ManagerWorker(&'a ManagerWorkerContext),
     InitialManagerWorker,
     InitialManagedDedicatedWorker(&'a ManagerWorkerContext),
+    InitialProcessDedicatedWorker(WorkerSecurityPolicy),
+    ProcessDedicatedWorker(&'a DedicatedWorkerContext),
 }
 
 fn combine_csp_lists(
@@ -327,9 +367,7 @@ fn csp_list_upgrades_insecure_requests(list: Option<&csp::CspList>) -> bool {
     })
 }
 
-fn normalize_referrer_policy(
-    policy: net_traits::ReferrerPolicy,
-) -> net_traits::ReferrerPolicy {
+fn normalize_referrer_policy(policy: net_traits::ReferrerPolicy) -> net_traits::ReferrerPolicy {
     if policy == net_traits::ReferrerPolicy::EmptyString {
         net_traits::ReferrerPolicy::default()
     } else {
@@ -379,11 +417,8 @@ fn narrowest_referrer_policy(
         target.clone(),
     );
     for &policy in policies.iter().skip(1) {
-        let candidate = crate::http_loader::determine_requests_referrer(
-            policy,
-            source.clone(),
-            target.clone(),
-        );
+        let candidate =
+            crate::http_loader::determine_requests_referrer(policy, source.clone(), target.clone());
         if referrer_result_more_private(&candidate, &chosen_referrer) {
             chosen_policy = policy;
             chosen_referrer = candidate;
@@ -392,10 +427,7 @@ fn narrowest_referrer_policy(
     (chosen_policy, chosen_referrer)
 }
 
-fn urls_match_ignoring_fragment(
-    left: &servo_url::ServoUrl,
-    right: &servo_url::ServoUrl,
-) -> bool {
+fn urls_match_ignoring_fragment(left: &servo_url::ServoUrl, right: &servo_url::ServoUrl) -> bool {
     let mut left = left.clone();
     let mut right = right.clone();
     left.set_fragment(None);
@@ -416,20 +448,23 @@ impl TrustedSecurityState<'_> {
             ),
             TrustedSecurityState::DedicatedWorker { worker, .. } => {
                 worker.security.policy_container.clone()
-            }
-            TrustedSecurityState::ManagerWorker(worker) => {
-                worker.security.policy_container.clone()
-            }
+            },
+            TrustedSecurityState::ManagerWorker(worker) => worker.security.policy_container.clone(),
             TrustedSecurityState::InitialManagerWorker => {
                 net_traits::policy_container::PolicyContainer {
-                    permissions_policy:
-                        net_traits::policy_container::PermissionsPolicy::deny_all(),
+                    permissions_policy: net_traits::policy_container::PermissionsPolicy::deny_all(),
                     ..Default::default()
                 }
-            }
+            },
             TrustedSecurityState::InitialManagedDedicatedWorker(worker) => {
                 worker.security.policy_container.clone()
-            }
+            },
+            TrustedSecurityState::InitialProcessDedicatedWorker(security) => {
+                security.policy_container.clone()
+            },
+            TrustedSecurityState::ProcessDedicatedWorker(worker) => {
+                worker.security.policy_container.clone()
+            },
         }
     }
 
@@ -444,16 +479,20 @@ impl TrustedSecurityState<'_> {
             }),
             TrustedSecurityState::DedicatedWorker { worker, .. } => {
                 worker.security.insecure_requests_policy
-            }
-            TrustedSecurityState::ManagerWorker(worker) => {
-                worker.security.insecure_requests_policy
-            }
+            },
+            TrustedSecurityState::ManagerWorker(worker) => worker.security.insecure_requests_policy,
             TrustedSecurityState::InitialManagerWorker => {
                 net_traits::request::InsecureRequestsPolicy::DoNotUpgrade
-            }
+            },
             TrustedSecurityState::InitialManagedDedicatedWorker(worker) => {
                 worker.security.insecure_requests_policy
-            }
+            },
+            TrustedSecurityState::InitialProcessDedicatedWorker(security) => {
+                security.insecure_requests_policy
+            },
+            TrustedSecurityState::ProcessDedicatedWorker(worker) => {
+                worker.security.insecure_requests_policy
+            },
         }
     }
 
@@ -474,6 +513,14 @@ impl TrustedSecurityState<'_> {
                 worker.security.has_trustworthy_ancestor_origin,
                 worker.security.is_nested_browsing_context,
             ),
+            TrustedSecurityState::InitialProcessDedicatedWorker(security) => (
+                security.has_trustworthy_ancestor_origin,
+                security.is_nested_browsing_context,
+            ),
+            TrustedSecurityState::ProcessDedicatedWorker(worker) => (
+                worker.security.has_trustworthy_ancestor_origin,
+                worker.security.is_nested_browsing_context,
+            ),
         }
     }
 
@@ -488,14 +535,18 @@ impl TrustedSecurityState<'_> {
                 .or(document.referrer_source.as_ref()),
             TrustedSecurityState::DedicatedWorker { worker, .. } => {
                 worker.security.referrer_source.as_ref()
-            }
-            TrustedSecurityState::ManagerWorker(worker) => {
-                worker.security.referrer_source.as_ref()
-            }
+            },
+            TrustedSecurityState::ManagerWorker(worker) => worker.security.referrer_source.as_ref(),
             TrustedSecurityState::InitialManagerWorker => None,
             TrustedSecurityState::InitialManagedDedicatedWorker(worker) => {
                 worker.security.referrer_source.as_ref()
-            }
+            },
+            TrustedSecurityState::InitialProcessDedicatedWorker(security) => {
+                security.referrer_source.as_ref()
+            },
+            TrustedSecurityState::ProcessDedicatedWorker(worker) => {
+                worker.security.referrer_source.as_ref()
+            },
         }
     }
 
@@ -503,7 +554,7 @@ impl TrustedSecurityState<'_> {
         match self {
             TrustedSecurityState::Document(document) => {
                 vec![document.policy_container.get_referrer_policy()]
-            }
+            },
             TrustedSecurityState::InitialWorker {
                 document,
                 creator_worker,
@@ -513,14 +564,20 @@ impl TrustedSecurityState<'_> {
             },
             TrustedSecurityState::DedicatedWorker { worker, .. } => {
                 worker.security.referrer_policies.clone()
-            }
+            },
             TrustedSecurityState::ManagerWorker(worker) => {
                 worker.security.referrer_policies.clone()
-            }
+            },
             TrustedSecurityState::InitialManagerWorker => Vec::new(),
             TrustedSecurityState::InitialManagedDedicatedWorker(worker) => {
                 worker.security.referrer_policies.clone()
-            }
+            },
+            TrustedSecurityState::InitialProcessDedicatedWorker(security) => {
+                security.referrer_policies.clone()
+            },
+            TrustedSecurityState::ProcessDedicatedWorker(worker) => {
+                worker.security.referrer_policies.clone()
+            },
         }
     }
 
@@ -530,6 +587,8 @@ impl TrustedSecurityState<'_> {
             TrustedSecurityState::DedicatedWorker { .. }
                 | TrustedSecurityState::ManagerWorker(_)
                 | TrustedSecurityState::InitialManagedDedicatedWorker(_)
+                | TrustedSecurityState::InitialProcessDedicatedWorker(_)
+                | TrustedSecurityState::ProcessDedicatedWorker(_)
                 | TrustedSecurityState::InitialWorker {
                     creator_worker: Some(_),
                     ..
@@ -723,23 +782,28 @@ impl DocumentPreloads {
         match client.network_worker_token {
             None => true,
             Some(worker_token) => {
+                if self
+                    .dedicated_worker_process_tokens
+                    .contains_key(&worker_token)
+                {
+                    return false;
+                }
                 if self.workers.contains_key(&worker_token) {
                     return false;
                 }
                 if let Some(worker) = self.dedicated_workers.get(&worker_token) {
-                    return worker.document == document;
+                    return !worker.process_bound && belongs_to_document(worker.creator, document);
                 }
                 if request.destination != Destination::Worker {
                     return false;
                 }
                 match client.network_creator_worker_token {
-                    Some(creator) => self
-                        .dedicated_workers
-                        .get(&creator)
-                        .is_some_and(|worker| worker.document == document),
+                    Some(creator) => self.dedicated_workers.get(&creator).is_some_and(|worker| {
+                        !worker.process_bound && belongs_to_document(worker.creator, document)
+                    }),
                     None => true,
                 }
-            }
+            },
         }
     }
 
@@ -782,7 +846,20 @@ impl DocumentPreloads {
             (Some(_), _) => self
                 .document_owner(request, client)
                 .map(|(_, owner)| &owner.client),
-            (None, Some(token)) => self.workers.get(&token),
+            (None, Some(token)) => self
+                .workers
+                .get(&token)
+                .or_else(|| {
+                    self.expected_dedicated_workers
+                        .get(&token)
+                        .map(|expected| &expected.client)
+                })
+                .or_else(|| {
+                    self.dedicated_workers
+                        .get(&token)
+                        .filter(|worker| worker.process_bound)
+                        .map(|worker| &worker.client)
+                }),
             _ => None,
         }
     }
@@ -812,8 +889,16 @@ impl DocumentPreloads {
             return match client.network_worker_token {
                 None => Some(TrustedSecurityState::Document(document)),
                 Some(worker_token) => {
+                    if self
+                        .dedicated_worker_process_tokens
+                        .contains_key(&worker_token)
+                    {
+                        return None;
+                    }
                     if let Some(worker) = self.dedicated_workers.get(&worker_token) {
-                        if worker.document != document_token {
+                        if worker.process_bound
+                            || !belongs_to_document(worker.creator, document_token)
+                        {
                             return None;
                         }
                         Some(TrustedSecurityState::DedicatedWorker { document, worker })
@@ -822,7 +907,10 @@ impl DocumentPreloads {
                             Some(creator) => self
                                 .dedicated_workers
                                 .get(&creator)
-                                .filter(|worker| worker.document == document_token)
+                                .filter(|worker| {
+                                    !worker.process_bound
+                                        && belongs_to_document(worker.creator, document_token)
+                                })
                                 .map(|creator_worker| TrustedSecurityState::InitialWorker {
                                     document,
                                     creator_worker: Some(creator_worker),
@@ -835,8 +923,31 @@ impl DocumentPreloads {
                     } else {
                         None
                     }
-                }
+                },
             };
+        }
+        if let Some(worker_token) = client.network_worker_token
+            && client.network_worker_context_token.is_none()
+            && client.network_creator_worker_token.is_none()
+            && self
+                .dedicated_worker_process_tokens
+                .contains_key(&worker_token)
+        {
+            if let Some(worker) = self.dedicated_workers.get(&worker_token).filter(|worker| {
+                worker.process_bound
+                    && request_matches_worker_page(request, worker.webview, worker.pipeline)
+            }) {
+                return Some(TrustedSecurityState::ProcessDedicatedWorker(worker));
+            }
+            let expected = self.expected_dedicated_workers.get(&worker_token)?;
+            if request.destination != Destination::Worker
+                || !urls_match_ignoring_fragment(&request.url(), &expected.script_url)
+                || !request_matches_worker_page(request, expected.webview, expected.pipeline)
+            {
+                return None;
+            }
+            let base = self.base_security_for_creator(expected.creator)?;
+            return Some(TrustedSecurityState::InitialProcessDedicatedWorker(base));
         }
         let manager_token = client.network_worker_token?;
         if !self.workers.contains_key(&manager_token) {
@@ -947,8 +1058,8 @@ impl DocumentPreloads {
             return;
         }
         let base_policy = trusted_policy.get_referrer_policy();
-        let requested_policy =
-            if request.referrer_policy == net_traits::ReferrerPolicy::EmptyString {
+        let requested_policy = if request.referrer_policy == net_traits::ReferrerPolicy::EmptyString
+        {
                 requested_policy
                     .as_ref()
                     .map_or(base_policy, |policy| policy.get_referrer_policy())
@@ -976,11 +1087,7 @@ impl DocumentPreloads {
         };
     }
 
-    pub(crate) fn record_worker_script_response(
-        &mut self,
-        request: &Request,
-        response: &Response,
-    ) {
+    pub(crate) fn record_worker_script_response(&mut self, request: &Request, response: &Response) {
         use net_traits::request::{Destination, is_worker_script_destination};
         if !is_worker_script_destination(request.destination)
             || response.is_network_error()
@@ -994,6 +1101,16 @@ impl DocumentPreloads {
         };
         if let Some(context_token) = client.network_worker_context_token {
             self.record_manager_worker_response(request, client, context_token, response);
+            return;
+        }
+        if client.network_document_token.is_none()
+            && client.network_creator_worker_token.is_none()
+            && let Some(worker_token) = client.network_worker_token
+            && self
+                .dedicated_worker_process_tokens
+                .contains_key(&worker_token)
+        {
+            self.record_process_dedicated_worker_response(worker_token, request, response);
             return;
         }
         if request.destination != Destination::Worker {
@@ -1019,11 +1136,9 @@ impl DocumentPreloads {
             return;
         }
         let creator_worker = match client.network_creator_worker_token {
-            Some(creator) => match self
-                .dedicated_workers
-                .get(&creator)
-                .filter(|worker| worker.document == document_token)
-            {
+            Some(creator) => match self.dedicated_workers.get(&creator).filter(|worker| {
+                !worker.process_bound && belongs_to_document(worker.creator, document_token)
+            }) {
                 Some(worker) => Some(worker),
                 None => return,
             },
@@ -1089,7 +1204,11 @@ impl DocumentPreloads {
         self.dedicated_workers.insert(
             worker_token,
             DedicatedWorkerContext {
-                document: document_token,
+                creator: DedicatedWorkerCreator::Document(document_token),
+                client: document_context.client.clone(),
+                webview: Some(document_context.webview),
+                pipeline: Some(document_context.pipeline),
+                process_bound: false,
                 security: WorkerSecurityPolicy {
                     policy_container,
                     insecure_requests_policy,
@@ -1137,7 +1256,13 @@ impl DocumentPreloads {
         let Some((expected_manager, expected_url, expected_document)) = self
             .expected_manager_workers
             .get(&context_token)
-            .map(|expected| (expected.manager, expected.script_url.clone(), expected.document))
+            .map(|expected| {
+                (
+                    expected.manager,
+                    expected.script_url.clone(),
+                    expected.document,
+                )
+            })
         else {
             return;
         };
@@ -1345,6 +1470,220 @@ impl DocumentPreloads {
         );
     }
 
+    fn base_security_for_creator(
+        &self,
+        creator: DedicatedWorkerCreator,
+    ) -> Option<WorkerSecurityPolicy> {
+        match creator {
+            DedicatedWorkerCreator::Document(document_token) => {
+                let document = self.documents.get(&document_token)?;
+                Some(WorkerSecurityPolicy {
+                    policy_container: document.policy_container.clone(),
+                    insecure_requests_policy: document.insecure_requests_policy,
+                    has_trustworthy_ancestor_origin: document.has_trustworthy_ancestor_origin,
+                    is_nested_browsing_context: document.is_nested_browsing_context,
+                    referrer_policies: vec![document.policy_container.get_referrer_policy()],
+                    referrer_source: document.referrer_source.clone(),
+                })
+            },
+            DedicatedWorkerCreator::Manager { manager, context } => self
+                .manager_workers
+                .get(&context)
+                .filter(|parent| parent.manager == manager)
+                .map(|parent| parent.security.clone()),
+        }
+    }
+
+    fn record_process_dedicated_worker_response(
+        &mut self,
+        worker_token: NetworkWorkerToken,
+        request: &Request,
+        response: &Response,
+    ) {
+        if request.destination != Destination::Worker
+            || self.dedicated_workers.contains_key(&worker_token)
+        {
+            return;
+        }
+        let Some(expected) = self.expected_dedicated_workers.get(&worker_token).cloned() else {
+            return;
+        };
+        let Some(mut security) = self.base_security_for_creator(expected.creator) else {
+            return;
+        };
+        let actual = response.actual_response();
+        let final_url = actual
+            .url()
+            .cloned()
+            .unwrap_or_else(|| request.current_url().clone());
+        if !final_url.is_local_scheme() && final_url.origin() != expected.client.origin {
+            return;
+        }
+        let headers = &actual.headers;
+        if !final_url.is_local_scheme() {
+            let response_csp =
+                net_traits::policy_container::parse_csp_list_from_metadata(Some(headers));
+            security.policy_container.csp_list = combine_csp_lists(
+                security.policy_container.csp_list.as_ref(),
+                response_csp.as_ref(),
+            );
+            let response_permissions =
+                net_traits::policy_container::PermissionsPolicy::from_headers(
+                    Some(headers),
+                    &final_url,
+                );
+            security.policy_container.permissions_policy = security
+                .policy_container
+                .permissions_policy
+                .intersect(&response_permissions);
+            let referrer_policy = normalize_referrer_policy(net_traits::ReferrerPolicy::from(
+                headers.typed_get::<ReferrerPolicyHeader>(),
+            ));
+            security.policy_container.referrer_policy = referrer_policy;
+            security.referrer_policies.push(referrer_policy);
+            if csp_list_upgrades_insecure_requests(response_csp.as_ref()) {
+                security.insecure_requests_policy =
+                    net_traits::request::InsecureRequestsPolicy::Upgrade;
+            }
+        }
+        security.referrer_source = Some(final_url);
+        self.expected_dedicated_workers.remove(&worker_token);
+        self.dedicated_workers.insert(
+            worker_token,
+            DedicatedWorkerContext {
+                creator: expected.creator,
+                client: expected.client,
+                webview: expected.webview,
+                pipeline: expected.pipeline,
+                process_bound: true,
+                security,
+            },
+        );
+    }
+
+    pub(crate) fn register_dedicated_worker_process(
+        &mut self,
+        worker_token: NetworkWorkerToken,
+        creator: DedicatedWorkerCreator,
+        script_url: &servo_url::ServoUrl,
+    ) -> bool {
+        if self
+            .dedicated_worker_process_tokens
+            .contains_key(&worker_token)
+            || self.workers.contains_key(&worker_token)
+            || self.dedicated_workers.contains_key(&worker_token)
+            || self.expected_manager_workers.contains_key(&worker_token)
+            || self.manager_workers.contains_key(&worker_token)
+        {
+            return false;
+        }
+        let (client, webview, pipeline) = match creator {
+            DedicatedWorkerCreator::Document(document_token) => {
+                let Some(document) = self.documents.get(&document_token) else {
+                    return false;
+                };
+                (
+                    document.client.clone(),
+                    Some(document.webview),
+                    Some(document.pipeline),
+                )
+            },
+            DedicatedWorkerCreator::Manager { manager, context } => {
+                let Some(owner) = self.workers.get(&manager) else {
+                    return false;
+                };
+                if !self
+                    .manager_workers
+                    .get(&context)
+                    .is_some_and(|parent| parent.manager == manager)
+                {
+                    return false;
+                }
+                (owner.clone(), None, None)
+            },
+        };
+        if script_url.is_local_scheme() && !matches!(creator, DedicatedWorkerCreator::Document(_)) {
+            return false;
+        }
+        if !script_url.is_local_scheme() && script_url.origin() != client.origin {
+            return false;
+        }
+        let mut script_url = script_url.clone();
+        script_url.set_fragment(None);
+        self.dedicated_worker_process_tokens
+            .insert(worker_token, creator);
+        self.expected_dedicated_workers.insert(
+            worker_token,
+            ExpectedDedicatedWorker {
+                creator,
+                script_url,
+                client,
+                webview,
+                pipeline,
+            },
+        );
+        true
+    }
+
+    pub(crate) fn is_dedicated_worker_process_token(&self, token: NetworkWorkerToken) -> bool {
+        self.dedicated_worker_process_tokens.contains_key(&token)
+    }
+
+    pub(crate) fn revoke_dedicated_worker_process(&mut self, token: NetworkWorkerToken) {
+        self.dedicated_worker_process_tokens.remove(&token);
+        self.expected_dedicated_workers.remove(&token);
+        self.dedicated_workers.remove(&token);
+    }
+
+    pub(crate) fn authorize_worker_process_message(
+        &self,
+        channel_token: NetworkWorkerToken,
+        message: &mut net_traits::CoreResourceMsg,
+    ) -> bool {
+        if !self
+            .dedicated_worker_process_tokens
+            .contains_key(&channel_token)
+        {
+            return false;
+        }
+        match message {
+            net_traits::CoreResourceMsg::Fetch(request, channels) => {
+                let Some(client) = request.client.as_ref() else {
+                    return false;
+                };
+                if client.network_worker_token != Some(channel_token)
+                    || client.network_document_token.is_some()
+                    || client.network_worker_context_token.is_some()
+                    || client.network_creator_worker_token.is_some()
+                {
+                    return false;
+                }
+                if let Some(expected) = self.expected_dedicated_workers.get(&channel_token) {
+                    let requested_url = request.url.url();
+                    if request.destination != Destination::Worker
+                        || !urls_match_ignoring_fragment(&requested_url, &expected.script_url)
+                    {
+                        return false;
+                    }
+                } else if !self
+                    .dedicated_workers
+                    .get(&channel_token)
+                    .is_some_and(|worker| worker.process_bound)
+                {
+                    return false;
+                }
+                matches!(
+                    channels,
+                    net_traits::FetchChannels::ResponseMsg(_, None)
+                        | net_traits::FetchChannels::Prefetch
+                )
+            },
+            net_traits::CoreResourceMsg::Cancel(_)
+            | net_traits::CoreResourceMsg::SetResponseBackpressure(..) => true,
+            _ => false,
+        }
+    }
+
     pub(crate) fn network_client(&self, request: &Request) -> Option<&NetworkClientContext> {
         let client = request.client.as_ref()?;
         let owner = self.owner(request)?;
@@ -1473,11 +1812,12 @@ impl DocumentPreloads {
             .filter(|expected| expected.manager == manager)
             .count();
         if pending >= MAX_PENDING_CONTEXTS_PER_MANAGER
-            && let Some(stale) = self.expected_manager_workers.iter().find_map(
-                |(candidate, expected)| {
+            && let Some(stale) =
+                self.expected_manager_workers
+                    .iter()
+                    .find_map(|(candidate, expected)| {
                     (expected.manager == manager && *candidate != context).then_some(*candidate)
-                },
-            )
+                    })
         {
             self.expected_manager_workers.remove(&stale);
         }
@@ -1505,6 +1845,30 @@ impl DocumentPreloads {
             self.expected_manager_workers
                 .retain(|_, expected| expected.manager != token);
             self.dedicated_workers.remove(&token);
+            let revoked_dedicated: Vec<_> = self
+                .dedicated_workers
+                .iter()
+                .filter(|(_, worker)| {
+                    matches!(worker.creator, DedicatedWorkerCreator::Manager { manager, .. } if manager == token)
+                })
+                .map(|(worker_token, _)| *worker_token)
+                .collect();
+            for worker_token in revoked_dedicated {
+                self.dedicated_workers.remove(&worker_token);
+                self.dedicated_worker_process_tokens.remove(&worker_token);
+            }
+            let revoked_expected: Vec<_> = self
+                .expected_dedicated_workers
+                .iter()
+                .filter(|(_, expected)| {
+                    matches!(expected.creator, DedicatedWorkerCreator::Manager { manager, .. } if manager == token)
+                })
+                .map(|(worker_token, _)| *worker_token)
+                .collect();
+            for worker_token in revoked_expected {
+                self.expected_dedicated_workers.remove(&worker_token);
+                self.dedicated_worker_process_tokens.remove(&worker_token);
+            }
         }
         if let Some(context) = context {
             self.workers.insert(token, context);
@@ -1571,8 +1935,30 @@ impl DocumentPreloads {
     pub(crate) fn revoke(&mut self, token: NetworkDocumentToken) {
         self.file_documents.remove(&token);
         self.controllers.remove(&token);
-        self.dedicated_workers
-            .retain(|_, worker| worker.document != token);
+        let revoked_dedicated: Vec<_> = self
+            .dedicated_workers
+            .iter()
+            .filter(|(_, worker)| {
+                matches!(worker.creator, DedicatedWorkerCreator::Document(document) if document == token)
+            })
+            .map(|(worker_token, _)| *worker_token)
+            .collect();
+        for worker_token in revoked_dedicated {
+            self.dedicated_workers.remove(&worker_token);
+            self.dedicated_worker_process_tokens.remove(&worker_token);
+        }
+        let revoked_expected: Vec<_> = self
+            .expected_dedicated_workers
+            .iter()
+            .filter(|(_, expected)| {
+                matches!(expected.creator, DedicatedWorkerCreator::Document(document) if document == token)
+            })
+            .map(|(worker_token, _)| *worker_token)
+            .collect();
+        for worker_token in revoked_expected {
+            self.expected_dedicated_workers.remove(&worker_token);
+            self.dedicated_worker_process_tokens.remove(&worker_token);
+        }
         self.documents.remove(&token);
         self.entries.retain(|_, entry| entry.document != token);
     }
@@ -2094,10 +2480,9 @@ mod preload_tests {
             "content-security-policy",
             HeaderValue::from_static("connect-src 'none'"),
         );
-        response.headers.insert(
-            "referrer-policy",
-            HeaderValue::from_static("no-referrer"),
-        );
+        response
+            .headers
+            .insert("referrer-policy", HeaderValue::from_static("no-referrer"));
         response.headers.insert(
             "permissions-policy",
             HeaderValue::from_static("geolocation=()"),
@@ -2213,7 +2598,8 @@ mod preload_tests {
             Some(document_token),
         ));
         let make_client = |context: Option<NetworkWorkerToken>,
-                           document: Option<NetworkDocumentToken>| RequestClient {
+                           document: Option<NetworkDocumentToken>| {
+            RequestClient {
             network_worker_token: Some(manager_token),
             network_document_token: document,
             network_worker_context_token: context,
@@ -2226,6 +2612,7 @@ mod preload_tests {
             upgrade_insecure_navigations_set: Default::default(),
             has_trustworthy_ancestor_origin: false,
             network_partition_key: Some(site.clone()),
+            }
         };
         let make_request = |client: RequestClient, destination: Destination, target: ServoUrl| {
             let mut request = RequestBuilder::new(
@@ -2300,10 +2687,9 @@ mod preload_tests {
             "content-security-policy",
             HeaderValue::from_static("connect-src 'none'"),
         );
-        response.headers.insert(
-            "referrer-policy",
-            HeaderValue::from_static("no-referrer"),
-        );
+        response
+            .headers
+            .insert("referrer-policy", HeaderValue::from_static("no-referrer"));
         response.headers.insert(
             "permissions-policy",
             HeaderValue::from_static("geolocation=()"),
@@ -2342,7 +2728,10 @@ mod preload_tests {
             .as_ref()
             .unwrap()
             .to_string();
-        assert!(script_policy.contains("connect-src 'none'"), "{script_policy}");
+        assert!(
+            script_policy.contains("connect-src 'none'"),
+            "{script_policy}"
+        );
 
         let mut permissive_response = Response::new(
             worker_url.clone(),
@@ -2463,7 +2852,8 @@ mod preload_tests {
             parent_url.clone(),
             Some(document_token),
         ));
-        let make_client = |context: Option<NetworkWorkerToken>,
+        let make_client =
+            |context: Option<NetworkWorkerToken>,
                            document: Option<NetworkDocumentToken>,
                            creator: Option<NetworkWorkerToken>| RequestClient {
             network_worker_token: Some(manager_token),
@@ -2552,10 +2942,9 @@ mod preload_tests {
             "content-security-policy",
             HeaderValue::from_static("connect-src 'none'"),
         );
-        child_response.headers.insert(
-            "referrer-policy",
-            HeaderValue::from_static("no-referrer"),
-        );
+        child_response
+            .headers
+            .insert("referrer-policy", HeaderValue::from_static("no-referrer"));
         child_response.headers.insert(
             "permissions-policy",
             HeaderValue::from_static("geolocation=()"),
@@ -2708,7 +3097,8 @@ mod preload_tests {
             Some(document_token),
         ));
         let make_client = |context: Option<NetworkWorkerToken>,
-                           document: Option<NetworkDocumentToken>| RequestClient {
+                           document: Option<NetworkDocumentToken>| {
+            RequestClient {
             network_worker_token: Some(manager_token),
             network_document_token: document,
             network_worker_context_token: context,
@@ -2721,6 +3111,7 @@ mod preload_tests {
             upgrade_insecure_navigations_set: Default::default(),
             has_trustworthy_ancestor_origin: false,
             network_partition_key: Some(site.clone()),
+            }
         };
         let make_request = |client: RequestClient, destination: Destination, target: ServoUrl| {
             let mut request = RequestBuilder::new(
@@ -2740,12 +3131,13 @@ mod preload_tests {
             request
         };
         let make_response = |url: ServoUrl, csp: &'static str| {
-            let mut response =
-                Response::new(url, ResourceFetchTiming::new(ResourceTimingType::Navigation));
-            response.headers.insert(
-                "content-security-policy",
-                HeaderValue::from_static(csp),
+            let mut response = Response::new(
+                url,
+                ResourceFetchTiming::new(ResourceTimingType::Navigation),
             );
+            response
+                .headers
+                .insert("content-security-policy", HeaderValue::from_static(csp));
             response
         };
 
@@ -2847,8 +3239,9 @@ mod preload_tests {
                 referrer_source: Some(document.clone()),
             }),
         );
-        let make_client = |worker_token: NetworkWorkerToken,
-                           creator_worker_token: Option<NetworkWorkerToken>| RequestClient {
+        let make_client =
+            |worker_token: NetworkWorkerToken, creator_worker_token: Option<NetworkWorkerToken>| {
+                RequestClient {
             network_worker_token: Some(worker_token),
             network_document_token: Some(document_token),
             network_worker_context_token: None,
@@ -2861,6 +3254,7 @@ mod preload_tests {
             upgrade_insecure_navigations_set: Default::default(),
             has_trustworthy_ancestor_origin: false,
             network_partition_key: Some(site.clone()),
+                }
         };
         let make_request = |client: RequestClient, destination: Destination, target: ServoUrl| {
             let mut request = RequestBuilder::new(
@@ -2921,10 +3315,9 @@ mod preload_tests {
             "content-security-policy",
             HeaderValue::from_static("connect-src 'self'"),
         );
-        child_response.headers.insert(
-            "referrer-policy",
-            HeaderValue::from_static("no-referrer"),
-        );
+        child_response
+            .headers
+            .insert("referrer-policy", HeaderValue::from_static("no-referrer"));
         store.record_worker_script_response(&child_request, &child_response);
         let mut probe = make_request(
             make_client(child_token, None),
@@ -2958,9 +3351,7 @@ mod keepalive_tests {
     fn simultaneous_reservations_share_one_budget_and_release_it() {
         let totals = InFlightKeepAliveBytes::default();
         let key = test_key();
-        let reservation = totals
-            .reserve(key, MAX_KEEPALIVE_BYTES - 1)
-            .unwrap();
+        let reservation = totals.reserve(key, MAX_KEEPALIVE_BYTES - 1).unwrap();
         let concurrent = totals.clone();
         let last = std::thread::spawn(move || concurrent.reserve(key, 1).unwrap())
             .join()
@@ -3024,7 +3415,8 @@ mod keepalive_tests {
             has_trustworthy_ancestor_origin: false,
             network_partition_key: Some(site),
         };
-        let make_request = |client: Option<RequestClient>,
+        let make_request =
+            |client: Option<RequestClient>,
                             require_network_client: bool,
                             pipeline_id: Option<servo_base::id::PipelineId>| {
             let mut request = RequestBuilder::new(
@@ -3065,5 +3457,430 @@ mod keepalive_tests {
             ResourceFetchTiming::new(ResourceTimingType::Resource).into(),
         );
         assert!(missing_group.reserve_keepalive_body(&totals).is_err());
+    }
+}
+
+#[cfg(test)]
+mod dedicated_worker_process_tests {
+    use net_traits::request::{InsecureRequestsPolicy, Referrer, RequestBuilder};
+    use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
+    use servo_url::ServoUrl;
+
+    use super::*;
+
+    #[test]
+    fn dedicated_worker_process_token_is_bound_to_creator_and_channel() {
+        use http::header::{HeaderMap, HeaderValue};
+        use net_traits::ReferrerPolicy;
+        use net_traits::blob_url_store::UrlWithBlobClaim;
+        use net_traits::policy_container::{PolicyContainer, parse_csp_list_from_metadata};
+        use net_traits::request::{
+            DedicatedWorkerCreator, Destination, Origin as RequestOrigin, RequestMode,
+        };
+        use net_traits::{
+            CoreResourceMsg, FetchChannels, FetchResponseMsg, ResourceFetchTiming,
+            ResourceTimingType,
+        };
+        use servo_base::generic_channel::GenericCallback;
+
+        let document = ServoUrl::parse("https://docs.example/page").unwrap();
+        let origin = document.origin();
+        let site = net_traits::pub_domains::Site::from_origin(&origin);
+        let document_token = NetworkDocumentToken::issue();
+        let mut document_headers = HeaderMap::new();
+        document_headers.insert(
+            "content-security-policy",
+            HeaderValue::from_static("default-src 'self'"),
+        );
+        let mut document_policy = PolicyContainer::default();
+        document_policy.csp_list = parse_csp_list_from_metadata(Some(&document_headers));
+        document_policy.referrer_policy = ReferrerPolicy::StrictOrigin;
+        let mut store = DocumentPreloads::default();
+        store.set_document(
+            document_token,
+            Some(NetworkDocumentContext {
+                file_navigation: None,
+                internal_document_url: None,
+                allows_browser_internals: false,
+                webview: TEST_WEBVIEW_ID,
+                pipeline: TEST_PIPELINE_ID,
+                client: NetworkClientContext {
+                    origin: origin.clone(),
+                    top_level_site: site.clone(),
+                    cross_site: false,
+                },
+                policy_container: document_policy,
+                insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+                has_trustworthy_ancestor_origin: true,
+                is_nested_browsing_context: false,
+                referrer_source: Some(document.clone()),
+            }),
+        );
+        let worker_url = ServoUrl::parse("https://docs.example/worker.js").unwrap();
+        let worker_token = NetworkWorkerToken::issue();
+        assert!(!store.register_dedicated_worker_process(
+            worker_token,
+            DedicatedWorkerCreator::Document(NetworkDocumentToken::issue()),
+            &worker_url,
+        ));
+        assert!(!store.register_dedicated_worker_process(
+            worker_token,
+            DedicatedWorkerCreator::Document(document_token),
+            &ServoUrl::parse("https://other.example/worker.js").unwrap(),
+        ));
+        assert!(store.register_dedicated_worker_process(
+            worker_token,
+            DedicatedWorkerCreator::Document(document_token),
+            &worker_url,
+        ));
+        assert!(store.is_dedicated_worker_process_token(worker_token));
+        assert!(!store.register_dedicated_worker_process(
+            worker_token,
+            DedicatedWorkerCreator::Document(document_token),
+            &worker_url,
+        ));
+
+        let worker_client = RequestClient {
+            network_worker_token: Some(worker_token),
+            network_document_token: None,
+            network_worker_context_token: None,
+            network_creator_worker_token: None,
+            preloaded_resources: Default::default(),
+            policy_container: Default::default(),
+            origin: RequestOrigin::Origin(origin.clone()),
+            is_nested_browsing_context: false,
+            insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+            upgrade_insecure_navigations_set: Default::default(),
+            has_trustworthy_ancestor_origin: false,
+            network_partition_key: Some(site.clone()),
+        };
+        let make_request = |client: RequestClient, destination: Destination, target: ServoUrl| {
+            let mut request = RequestBuilder::new(
+                Some(TEST_WEBVIEW_ID),
+                UrlWithBlobClaim::from_url_without_having_claimed_blob(target),
+                Referrer::ReferrerUrl(document.clone()),
+            )
+            .origin(origin.clone())
+            .client(client)
+            .pipeline_id(Some(TEST_PIPELINE_ID))
+            .mode(RequestMode::SameOrigin)
+            .destination(destination)
+            .build();
+            request.require_network_client = true;
+            request
+        };
+        let make_message = |client: RequestClient, destination: Destination, target: ServoUrl| {
+            let builder = RequestBuilder::new(
+                Some(TEST_WEBVIEW_ID),
+                UrlWithBlobClaim::from_url_without_having_claimed_blob(target),
+                Referrer::ReferrerUrl(document.clone()),
+            )
+            .origin(origin.clone())
+            .client(client)
+            .pipeline_id(Some(TEST_PIPELINE_ID))
+            .mode(RequestMode::SameOrigin)
+            .destination(destination);
+            let callback = GenericCallback::<FetchResponseMsg>::new(|_| {}).expect("callback");
+            CoreResourceMsg::Fetch(
+                Box::new(builder),
+                FetchChannels::ResponseMsg(callback, None),
+            )
+        };
+
+        let mut wrong_url = make_request(
+            worker_client.clone(),
+            Destination::Worker,
+            ServoUrl::parse("https://docs.example/other.js").unwrap(),
+        );
+        assert!(!store.authorize_network_request(&mut wrong_url));
+        let mut wrong_destination =
+            make_request(worker_client.clone(), Destination::None, worker_url.clone());
+        assert!(!store.authorize_network_request(&mut wrong_destination));
+
+        let mut script_request = make_request(
+            worker_client.clone(),
+            Destination::Worker,
+            worker_url.clone(),
+        );
+        assert!(store.authorize_network_request(&mut script_request));
+        let initial_policy = script_request
+            .policy_container
+            .policy_container()
+            .expect("initial worker policy");
+        let initial_csp = initial_policy.csp_list.as_ref().expect("csp").to_string();
+        assert!(initial_csp.contains("default-src 'self'"), "{initial_csp}");
+
+        let mut message = make_message(
+            worker_client.clone(),
+            Destination::Worker,
+            worker_url.clone(),
+        );
+        assert!(store.authorize_worker_process_message(worker_token, &mut message));
+        let mut wrong_channel = make_message(
+            worker_client.clone(),
+            Destination::Worker,
+            worker_url.clone(),
+        );
+        assert!(
+            !store
+                .authorize_worker_process_message(NetworkWorkerToken::issue(), &mut wrong_channel,)
+        );
+        let mut missing_token_client = worker_client.clone();
+        missing_token_client.network_worker_token = None;
+        let mut missing_token = make_message(
+            missing_token_client,
+            Destination::Worker,
+            worker_url.clone(),
+        );
+        assert!(!store.authorize_worker_process_message(worker_token, &mut missing_token));
+        let mut document_token_client = worker_client.clone();
+        document_token_client.network_document_token = Some(document_token);
+        let mut with_document = make_message(
+            document_token_client,
+            Destination::Worker,
+            worker_url.clone(),
+        );
+        assert!(!store.authorize_worker_process_message(worker_token, &mut with_document));
+        let mut manager_token_client = worker_client.clone();
+        manager_token_client.network_worker_context_token = Some(NetworkWorkerToken::issue());
+        let mut with_manager = make_message(
+            manager_token_client,
+            Destination::Worker,
+            worker_url.clone(),
+        );
+        assert!(!store.authorize_worker_process_message(worker_token, &mut with_manager));
+        let mut cancel = CoreResourceMsg::Cancel(vec![]);
+        assert!(store.authorize_worker_process_message(worker_token, &mut cancel));
+        let mut register = CoreResourceMsg::RegisterNetworkWorkerContext(
+            worker_token,
+            NetworkWorkerToken::issue(),
+            worker_url.clone(),
+            None,
+        );
+        assert!(!store.authorize_worker_process_message(worker_token, &mut register));
+
+        let mut both_client = worker_client.clone();
+        both_client.network_document_token = Some(document_token);
+        let mut both = make_request(both_client, Destination::Worker, worker_url.clone());
+        assert!(!store.authorize_network_request(&mut both));
+
+        let mut response = Response::new(
+            worker_url.clone(),
+            ResourceFetchTiming::new(ResourceTimingType::Navigation),
+        );
+        response.headers.insert(
+            "content-security-policy",
+            HeaderValue::from_static("connect-src 'none'"),
+        );
+        response.headers.insert(
+            "permissions-policy",
+            HeaderValue::from_static("geolocation=()"),
+        );
+        response
+            .headers
+            .insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+        store.record_worker_script_response(&script_request, &response);
+        let mut permissive = Response::new(
+            worker_url.clone(),
+            ResourceFetchTiming::new(ResourceTimingType::Navigation),
+        );
+        permissive.headers.insert(
+            "content-security-policy",
+            HeaderValue::from_static("connect-src *"),
+        );
+        store.record_worker_script_response(&script_request, &permissive);
+
+        let mut probe = make_request(
+            worker_client.clone(),
+            Destination::None,
+            ServoUrl::parse("https://evil.example/probe").unwrap(),
+        );
+        assert!(store.authorize_network_request(&mut probe));
+        let trusted = probe
+            .policy_container
+            .policy_container()
+            .expect("process worker policy");
+        let csp = trusted.csp_list.as_ref().expect("csp").to_string();
+        assert!(csp.contains("default-src 'self'"), "{csp}");
+        assert!(csp.contains("connect-src 'none'"), "{csp}");
+        assert!(!csp.contains("connect-src *"), "{csp}");
+        assert!(!trusted.permissions_policy.allows("geolocation", &origin));
+        assert_eq!(probe.referrer, Referrer::ReferrerUrl(worker_url));
+
+        store.revoke(document_token);
+        assert!(!store.is_dedicated_worker_process_token(worker_token));
+        let mut revoked = make_request(
+            worker_client,
+            Destination::None,
+            ServoUrl::parse("https://evil.example/after-revoke").unwrap(),
+        );
+        assert!(!store.authorize_network_request(&mut revoked));
+    }
+
+    #[test]
+    fn managed_dedicated_worker_process_uses_parent_ceiling() {
+        use http::header::{HeaderMap, HeaderValue};
+        use net_traits::ReferrerPolicy;
+        use net_traits::blob_url_store::UrlWithBlobClaim;
+        use net_traits::policy_container::{PolicyContainer, parse_csp_list_from_metadata};
+        use net_traits::request::{
+            DedicatedWorkerCreator, Destination, Origin as RequestOrigin, RequestMode,
+        };
+        use net_traits::{ResourceFetchTiming, ResourceTimingType};
+
+        let document = ServoUrl::parse("https://docs.example/page").unwrap();
+        let origin = document.origin();
+        let site = net_traits::pub_domains::Site::from_origin(&origin);
+        let document_token = NetworkDocumentToken::issue();
+        let manager_token = NetworkWorkerToken::issue();
+        let parent_context = NetworkWorkerToken::issue();
+        let mut document_headers = HeaderMap::new();
+        document_headers.insert(
+            "content-security-policy",
+            HeaderValue::from_static("default-src 'self'"),
+        );
+        let mut document_policy = PolicyContainer::default();
+        document_policy.csp_list = parse_csp_list_from_metadata(Some(&document_headers));
+        document_policy.referrer_policy = ReferrerPolicy::StrictOrigin;
+        let mut store = DocumentPreloads::default();
+        store.set_document(
+            document_token,
+            Some(NetworkDocumentContext {
+                file_navigation: None,
+                internal_document_url: None,
+                allows_browser_internals: false,
+                webview: TEST_WEBVIEW_ID,
+                pipeline: TEST_PIPELINE_ID,
+                client: NetworkClientContext {
+                    origin: origin.clone(),
+                    top_level_site: site.clone(),
+                    cross_site: false,
+                },
+                policy_container: document_policy,
+                insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+                has_trustworthy_ancestor_origin: true,
+                is_nested_browsing_context: false,
+                referrer_source: Some(document.clone()),
+            }),
+        );
+        store.set_worker(
+            manager_token,
+            Some(NetworkClientContext {
+                origin: origin.clone(),
+                top_level_site: site.clone(),
+                cross_site: false,
+            }),
+        );
+        let parent_url = ServoUrl::parse("https://docs.example/shared.js").unwrap();
+        assert!(store.expect_worker_context(
+            manager_token,
+            parent_context,
+            parent_url.clone(),
+            Some(document_token),
+        ));
+        let make_manager_client = |context: Option<NetworkWorkerToken>| RequestClient {
+            network_worker_token: Some(manager_token),
+            network_document_token: Some(document_token),
+            network_worker_context_token: context,
+            network_creator_worker_token: None,
+            preloaded_resources: Default::default(),
+            policy_container: Default::default(),
+            origin: RequestOrigin::Origin(origin.clone()),
+            is_nested_browsing_context: false,
+            insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+            upgrade_insecure_navigations_set: Default::default(),
+            has_trustworthy_ancestor_origin: false,
+            network_partition_key: Some(site.clone()),
+        };
+        let make_request = |client: RequestClient, destination: Destination, target: ServoUrl| {
+            let mut request = RequestBuilder::new(
+                Some(TEST_WEBVIEW_ID),
+                UrlWithBlobClaim::from_url_without_having_claimed_blob(target),
+                Referrer::ReferrerUrl(document.clone()),
+            )
+            .origin(origin.clone())
+            .client(client)
+            .pipeline_id(Some(TEST_PIPELINE_ID))
+            .mode(RequestMode::SameOrigin)
+            .destination(destination)
+            .build();
+            request.require_network_client = true;
+            request
+        };
+        let mut parent_script = make_request(
+            make_manager_client(Some(parent_context)),
+            Destination::SharedWorker,
+            parent_url.clone(),
+        );
+        assert!(store.authorize_network_request(&mut parent_script));
+        let mut parent_response = Response::new(
+            parent_url,
+            ResourceFetchTiming::new(ResourceTimingType::Navigation),
+        );
+        parent_response.headers.insert(
+            "content-security-policy",
+            HeaderValue::from_static("connect-src 'self'"),
+        );
+        store.record_worker_script_response(&parent_script, &parent_response);
+
+        let child_url = ServoUrl::parse("https://docs.example/child.js").unwrap();
+        let child_token = NetworkWorkerToken::issue();
+        assert!(store.register_dedicated_worker_process(
+            child_token,
+            DedicatedWorkerCreator::Manager {
+                manager: manager_token,
+                context: parent_context,
+            },
+            &child_url,
+        ));
+        let child_client = RequestClient {
+            network_worker_token: Some(child_token),
+            network_document_token: None,
+            network_worker_context_token: None,
+            network_creator_worker_token: None,
+            preloaded_resources: Default::default(),
+            policy_container: Default::default(),
+            origin: RequestOrigin::Origin(origin.clone()),
+            is_nested_browsing_context: false,
+            insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+            upgrade_insecure_navigations_set: Default::default(),
+            has_trustworthy_ancestor_origin: false,
+            network_partition_key: Some(site.clone()),
+        };
+        let mut child_script =
+            make_request(child_client.clone(), Destination::Worker, child_url.clone());
+        assert!(store.authorize_network_request(&mut child_script));
+        let child_initial = child_script
+            .policy_container
+            .policy_container()
+            .expect("child initial policy");
+        let initial_csp = child_initial.csp_list.as_ref().expect("csp").to_string();
+        assert!(initial_csp.contains("default-src 'self'"), "{initial_csp}");
+        assert!(initial_csp.contains("connect-src 'self'"), "{initial_csp}");
+        let mut child_response = Response::new(
+            child_url.clone(),
+            ResourceFetchTiming::new(ResourceTimingType::Navigation),
+        );
+        child_response.headers.insert(
+            "content-security-policy",
+            HeaderValue::from_static("connect-src 'none'"),
+        );
+        store.record_worker_script_response(&child_script, &child_response);
+
+        let mut probe = make_request(
+            child_client,
+            Destination::None,
+            ServoUrl::parse("https://evil.example/child-probe").unwrap(),
+        );
+        assert!(store.authorize_network_request(&mut probe));
+        let trusted = probe
+            .policy_container
+            .policy_container()
+            .expect("managed child worker policy");
+        let csp = trusted.csp_list.as_ref().expect("csp").to_string();
+        assert!(csp.contains("default-src 'self'"), "{csp}");
+        assert!(csp.contains("connect-src 'self'"), "{csp}");
+        assert!(csp.contains("connect-src 'none'"), "{csp}");
+        assert_eq!(probe.referrer, Referrer::ReferrerUrl(child_url));
     }
 }

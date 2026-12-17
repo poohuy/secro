@@ -168,6 +168,19 @@ impl std::fmt::Debug for NetworkWorkerToken {
     }
 }
 
+/// The browser-attested creator of a process-isolated dedicated worker.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum DedicatedWorkerCreator {
+    /// The worker was created by the document owning this browser-issued token.
+    Document(NetworkDocumentToken),
+    /// The worker was created by the managed worker context bound to this
+    /// manager token.
+    Manager {
+        manager: NetworkWorkerToken,
+        context: NetworkWorkerToken,
+    },
+}
+
 /// A transport permission query, sent only from Net to the trusted browser.
 #[derive(Clone, Debug)]
 pub struct LocalNetworkAccess {
@@ -1244,11 +1257,11 @@ impl Request {
         }
         match &self.authorized_keepalive_client {
             Some(client) => {
-                self.origin == Origin::Origin(client.origin.clone()) &&
-                    self.client.as_ref().is_some_and(|request_client| {
-                        request_client.origin == self.origin &&
-                            request_client.network_partition_key.as_ref() ==
-                                Some(&client.top_level_site)
+                self.origin == Origin::Origin(client.origin.clone())
+                    && self.client.as_ref().is_some_and(|request_client| {
+                        request_client.origin == self.origin
+                            && request_client.network_partition_key.as_ref()
+                                == Some(&client.top_level_site)
                     })
             },
             // Opaque origins never had a tuple network client context; their

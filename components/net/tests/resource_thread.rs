@@ -97,11 +97,7 @@ fn register_worker_context(
             Some(ready),
         ))
         .unwrap();
-    assert!(
-        registered
-            .try_recv_timeout(Duration::from_secs(5))
-            .is_ok()
-    );
+    assert!(registered.try_recv_timeout(Duration::from_secs(5)).is_ok());
 
     let client = RequestClient {
         network_worker_token: Some(manager),
@@ -1203,8 +1199,16 @@ fn tls_response_and_request_use_only_the_workers_current_cookie_partition() {
             .origin(),
     );
     let workers = [
-        (NetworkWorkerToken::issue(), NetworkWorkerToken::issue(), first),
-        (NetworkWorkerToken::issue(), NetworkWorkerToken::issue(), second),
+        (
+            NetworkWorkerToken::issue(),
+            NetworkWorkerToken::issue(),
+            first,
+        ),
+        (
+            NetworkWorkerToken::issue(),
+            NetworkWorkerToken::issue(),
+            second,
+        ),
     ];
     for (token, context_token, site) in &workers {
         let (ready, done) = generic_channel::channel().unwrap();
@@ -1829,4 +1833,280 @@ fn clear_private_session_discards_only_private_network_state() {
         .send(CoreResourceMsg::Exit(finished))
         .unwrap();
     done.recv().unwrap();
+}
+
+#[test]
+fn dedicated_worker_process_channel_binds_token_and_rejects_foreign_tokens() {
+    use net_traits::blob_url_store::UrlWithBlobClaim;
+    use net_traits::request::{
+        CredentialsMode, DedicatedWorkerCreator, Destination, InsecureRequestsPolicy,
+        NetworkDocumentToken, NetworkWorkerToken, Origin, ParserMetadata, Referrer, RequestBuilder,
+        RequestClient, RequestMode,
+    };
+    use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
+    use servo_url::ServoUrl;
+
+    let (_server, base_claim) = make_server(move |_, res| {
+        *res.body_mut() = make_frame_body(vec![Bytes::from_static(b"ok")])
+    });
+    let base = base_claim.url();
+    let origin = base.origin();
+    let site = net_traits::pub_domains::Site::from_origin(&origin);
+    let profile = TempDir::new().unwrap();
+    let (tx, _rx) = generic_channel::channel().unwrap();
+    let (mtx, _mrx) = generic_channel::channel().unwrap();
+    let (net, _private) = new_core_resource_channels(
+        None,
+        ProfilerChan(Some(tx)),
+        MemProfilerChan(mtx),
+        permission_for_test_listener(|_| {}),
+        profile.path().into(),
+        profile.path().into(),
+        CACertificates::Default,
+        false,
+        Arc::new(ProtocolRegistry::default()),
+    );
+    let document_token = NetworkDocumentToken::issue();
+    let (ready, document_ready) = generic_channel::channel().unwrap();
+    net.browser
+        .core_thread
+        .send(CoreResourceMsg::SetNetworkDocumentContext(
+            document_token,
+            Some(net_traits::request::NetworkDocumentContext {
+                file_navigation: None,
+                internal_document_url: None,
+                allows_browser_internals: false,
+                webview: TEST_WEBVIEW_ID,
+                pipeline: TEST_PIPELINE_ID,
+                client: net_traits::request::NetworkClientContext {
+                    origin: origin.clone(),
+                    top_level_site: site.clone(),
+                    cross_site: false,
+                },
+                policy_container: Default::default(),
+                insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+                has_trustworthy_ancestor_origin: true,
+                is_nested_browsing_context: false,
+                referrer_source: Some(base.clone()),
+            }),
+            Some((net_traits::request::PageMetadataToken::issue(), ready)),
+        ))
+        .unwrap();
+    assert!(
+        document_ready
+            .try_recv_timeout(Duration::from_secs(5))
+            .is_ok()
+    );
+
+    let worker_url = base.join("/worker.js").unwrap();
+    let worker_token = NetworkWorkerToken::issue();
+    let (worker_sender, worker_receiver) = generic_channel::channel::<CoreResourceMsg>().unwrap();
+    let (register_sender, register_receiver) = generic_channel::channel::<bool>().unwrap();
+    net.browser
+        .core_thread
+        .send(CoreResourceMsg::RegisterDedicatedWorkerProcess {
+            worker_token,
+            creator: DedicatedWorkerCreator::Document(document_token),
+            script_url: worker_url.clone(),
+            receiver: worker_receiver,
+            ready: register_sender,
+        })
+        .unwrap();
+    assert_eq!(
+        register_receiver
+            .try_recv_timeout(Duration::from_secs(5))
+            .ok(),
+        Some(true)
+    );
+
+    let other_url = base.join("/other.js").unwrap();
+    let other_token = NetworkWorkerToken::issue();
+    let (other_sender, other_receiver) = generic_channel::channel::<CoreResourceMsg>().unwrap();
+    let (other_register_sender, other_register_receiver) =
+        generic_channel::channel::<bool>().unwrap();
+    net.browser
+        .core_thread
+        .send(CoreResourceMsg::RegisterDedicatedWorkerProcess {
+            worker_token: other_token,
+            creator: DedicatedWorkerCreator::Document(document_token),
+            script_url: other_url.clone(),
+            receiver: other_receiver,
+            ready: other_register_sender,
+        })
+        .unwrap();
+    assert_eq!(
+        other_register_receiver
+            .try_recv_timeout(Duration::from_secs(5))
+            .ok(),
+        Some(true)
+    );
+
+    let make_client = |worker_token: Option<NetworkWorkerToken>,
+                       document_token: Option<NetworkDocumentToken>| {
+        RequestClient {
+            network_worker_token: worker_token,
+            network_document_token: document_token,
+            network_worker_context_token: None,
+            network_creator_worker_token: None,
+            preloaded_resources: Default::default(),
+            policy_container: Default::default(),
+            origin: Origin::Origin(origin.clone()),
+            is_nested_browsing_context: false,
+            insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+            upgrade_insecure_navigations_set: Default::default(),
+            has_trustworthy_ancestor_origin: true,
+            network_partition_key: Some(site.clone()),
+        }
+    };
+    let make_request = |client: RequestClient, destination: Destination, target: ServoUrl| {
+        RequestBuilder::new(
+            Some(TEST_WEBVIEW_ID),
+            UrlWithBlobClaim::from_url_without_having_claimed_blob(target),
+            Referrer::NoReferrer,
+        )
+        .origin(origin.clone())
+        .client(client)
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .destination(destination)
+        .mode(RequestMode::SameOrigin)
+        .credentials_mode(CredentialsMode::CredentialsSameOrigin)
+        .parser_metadata(ParserMetadata::NotParserInserted)
+        .use_url_credentials(true)
+    };
+    let fetch_result = |sender: &net_traits::CoreResourceThread, request: RequestBuilder| {
+        let (callback, events) = GenericCallback::new_blocking().unwrap();
+        let events = events.route_preserving_errors();
+        sender
+            .send(Fetch(
+                Box::new(request),
+                FetchChannels::ResponseMsg(callback, None),
+            ))
+            .unwrap();
+        let mut result = None;
+        loop {
+            match events
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap()
+                .unwrap()
+            {
+                FetchResponseMsg::ProcessResponse(_, response) => result = Some(response.is_ok()),
+                FetchResponseMsg::ProcessResponseEOF(..) => break,
+                _ => {},
+            }
+        }
+        result.unwrap_or(false)
+    };
+
+    // A token registered for a worker process is rejected on the shared content
+    // port, with or without a document token attached.
+    assert!(!fetch_result(
+        &net.content.core_thread,
+        make_request(
+            make_client(Some(worker_token), None),
+            Destination::Worker,
+            worker_url.clone(),
+        ),
+    ));
+    assert!(!fetch_result(
+        &net.content.core_thread,
+        make_request(
+            make_client(Some(worker_token), Some(document_token)),
+            Destination::Worker,
+            worker_url.clone(),
+        ),
+    ));
+
+    // The worker channel rejects document tokens, manager contexts, missing
+    // tokens, mismatched script URLs and another process's worker token.
+    assert!(!fetch_result(
+        &worker_sender,
+        make_request(
+            make_client(Some(worker_token), Some(document_token)),
+            Destination::Worker,
+            worker_url.clone(),
+        ),
+    ));
+    let mut manager_client = make_client(Some(worker_token), None);
+    manager_client.network_worker_context_token = Some(NetworkWorkerToken::issue());
+    assert!(!fetch_result(
+        &worker_sender,
+        make_request(manager_client, Destination::Worker, worker_url.clone()),
+    ));
+    assert!(!fetch_result(
+        &worker_sender,
+        make_request(
+            make_client(None, None),
+            Destination::Worker,
+            worker_url.clone(),
+        ),
+    ));
+    assert!(!fetch_result(
+        &worker_sender,
+        make_request(
+            make_client(Some(worker_token), None),
+            Destination::Worker,
+            other_url,
+        ),
+    ));
+    assert!(!fetch_result(
+        &worker_sender,
+        make_request(
+            make_client(Some(other_token), None),
+            Destination::Worker,
+            worker_url.clone(),
+        ),
+    ));
+
+    // Matching worker token, script URL and destination succeed; the follow-up
+    // request uses the recorded browser-attested process policy without any
+    // document or manager token.
+    assert!(fetch_result(
+        &worker_sender,
+        make_request(
+            make_client(Some(worker_token), None),
+            Destination::Worker,
+            worker_url.clone(),
+        ),
+    ));
+    assert!(fetch_result(
+        &worker_sender,
+        make_request(
+            make_client(Some(worker_token), None),
+            Destination::None,
+            base.join("/after.js").unwrap(),
+        ),
+    ));
+
+    // A different worker process cannot use the token either.
+    assert!(!fetch_result(
+        &other_sender,
+        make_request(
+            make_client(Some(worker_token), None),
+            Destination::Worker,
+            worker_url,
+        ),
+    ));
+
+    // Revoking the creator document invalidates the worker process token.
+    net.browser
+        .core_thread
+        .send(CoreResourceMsg::RevokeDocumentResources(document_token))
+        .unwrap();
+    let _ = net.browser.cache_entries();
+    assert!(!fetch_result(
+        &worker_sender,
+        make_request(
+            make_client(Some(worker_token), None),
+            Destination::None,
+            base.join("/revoked.js").unwrap(),
+        ),
+    ));
+
+    let (finished, done) = generic_channel::oneshot().unwrap();
+    net.browser
+        .core_thread
+        .send(CoreResourceMsg::Exit(finished))
+        .unwrap();
+    done.recv().unwrap();
+    drop((worker_sender, other_sender));
 }

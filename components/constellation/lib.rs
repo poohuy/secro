@@ -16,6 +16,8 @@ mod broadcastchannel;
 mod browsingcontext;
 mod constellation;
 mod constellation_webview;
+#[cfg(feature = "multiprocess")]
+mod dedicatedworker;
 mod embedder;
 mod event_loop;
 mod local_network;
@@ -32,6 +34,10 @@ mod session_history;
 mod sharedworker;
 
 pub use crate::constellation::{Constellation, InitialConstellationState};
+#[cfg(feature = "multiprocess")]
+pub use crate::dedicatedworker::{
+    DedicatedWorkerBootstrapStatus, DedicatedWorkerUnprivilegedContent,
+};
 pub use crate::embedder::ConstellationToEmbedderMsg;
 pub use crate::event_loop::EventLoop;
 #[cfg(feature = "multiprocess")]

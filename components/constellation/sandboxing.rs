@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use servo_config::opts::Opts;
 use servo_config::prefs::Preferences;
 
+use crate::dedicatedworker::DedicatedWorkerUnprivilegedContent;
 use crate::event_loop::NewScriptEventLoopProcessInfo;
 use crate::serviceworker::ServiceWorkerUnprivilegedContent;
 use crate::sharedworker::SharedWorkerUnprivilegedContent;
@@ -18,6 +19,7 @@ pub enum UnprivilegedContent {
     ScriptEventLoop(NewScriptEventLoopProcessInfo),
     ServiceWorker(ServiceWorkerUnprivilegedContent),
     SharedWorker(SharedWorkerUnprivilegedContent),
+    DedicatedWorker(DedicatedWorkerUnprivilegedContent),
 }
 
 impl UnprivilegedContent {
@@ -26,6 +28,7 @@ impl UnprivilegedContent {
             UnprivilegedContent::ScriptEventLoop(content) => content.opts.clone(),
             UnprivilegedContent::ServiceWorker(content) => content.opts.clone(),
             UnprivilegedContent::SharedWorker(content) => content.opts.clone(),
+            UnprivilegedContent::DedicatedWorker(content) => content.opts.clone(),
         }
     }
 
@@ -34,6 +37,7 @@ impl UnprivilegedContent {
             UnprivilegedContent::ScriptEventLoop(content) => content.opts.sandbox,
             UnprivilegedContent::ServiceWorker(content) => content.opts.sandbox,
             UnprivilegedContent::SharedWorker(content) => content.opts.sandbox,
+            UnprivilegedContent::DedicatedWorker(content) => content.opts.sandbox,
         }
     }
 
@@ -42,6 +46,7 @@ impl UnprivilegedContent {
             UnprivilegedContent::ScriptEventLoop(content) => &content.prefs,
             UnprivilegedContent::ServiceWorker(content) => &content.prefs,
             UnprivilegedContent::SharedWorker(content) => &content.prefs,
+            UnprivilegedContent::DedicatedWorker(content) => &content.prefs,
         }
     }
 }

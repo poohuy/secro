@@ -38,6 +38,7 @@ use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use servo_base::generic_channel::{
     self, CallbackSetter, GenericReceiver, GenericReceiverSet, GenericSelectionResult,
+    GenericSender,
 };
 use servo_url::ServoUrl;
 use tokio::sync::watch;
@@ -182,11 +183,14 @@ pub fn new_core_resource_channels(
     ignore_certificate_errors: bool,
     protocols: Arc<ProtocolRegistry>,
 ) -> (BrowserResourceThreads, BrowserResourceThreads) {
-    let ignore_certificate_errors = crate::effective_ignore_certificate_errors(ignore_certificate_errors);
+    let ignore_certificate_errors =
+        crate::effective_ignore_certificate_errors(ignore_certificate_errors);
     let (public_setup_chan, public_setup_port) = generic_channel::channel().unwrap();
     let (private_setup_chan, private_setup_port) = generic_channel::channel().unwrap();
     let (public_content, public_content_port) = generic_channel::channel().unwrap();
     let (private_content, private_content_port) = generic_channel::channel().unwrap();
+    let (public_worker_process, public_worker_process_port) = generic_channel::channel().unwrap();
+    let (private_worker_process, private_worker_process_port) = generic_channel::channel().unwrap();
     let (report_chan, report_port) = generic_channel::channel().unwrap();
     let blob_channels = || {
         let (revoke_sender, revoke) = generic_channel::channel().unwrap();
@@ -204,7 +208,7 @@ pub fn new_core_resource_channels(
     thread::Builder::new()
         .name("ResourceManager".to_owned())
         .spawn(move || {
-            let manager = |tokens| {
+            let manager = |tokens, worker_process_sender| {
                 CoreResourceManager::new(
                     devtools_sender.clone(),
                     time_profiler_chan.clone(),
@@ -212,12 +216,13 @@ pub fn new_core_resource_channels(
                     ca_certificates.clone(),
                     ignore_certificate_errors,
                     tokens,
+                    worker_process_sender,
                 )
             };
 
             let mut channel_manager = ResourceChannelManager {
-                public_manager: manager(public_tokens),
-                private_manager: manager(private_tokens),
+                public_manager: manager(public_tokens, public_worker_process),
+                private_manager: manager(private_tokens, private_worker_process),
                 storage_directory,
                 ca_certificates,
                 ignore_certificate_errors,
@@ -229,6 +234,7 @@ pub fn new_core_resource_channels(
                         public_setup_port,
                         private_setup_port,
                         (public_content_port, private_content_port),
+                        (public_worker_process_port, private_worker_process_port),
                         report_port,
                         public_token_ports,
                         private_token_ports,
@@ -395,7 +401,7 @@ fn create_http_states(
                 error.kind()
             );
             HstsList::default()
-        }
+        },
     };
     let cookie_jar = CookieStorage::load(&storage_directory, COOKIES_PER_HOST);
 
@@ -495,12 +501,9 @@ fn prepare_content_message(message: &mut CoreResourceMsg) -> bool {
             FetchChannels::ResponseMsg(_, Some(_)) => return false,
             FetchChannels::ResponseMsg(_, None) | FetchChannels::Prefetch => {},
         }
-        let keepalive_without_fetch_group = request.keep_alive &&
-            (request.pipeline_id.is_none()
-                || request
-                    .client
-                    .as_ref()
-                    .is_none_or(|client| {
+        let keepalive_without_fetch_group = request.keep_alive
+            && (request.pipeline_id.is_none()
+                || request.client.as_ref().is_none_or(|client| {
                         client.network_document_token.is_none()
                             && client.network_worker_token.is_none()
                             && client.network_worker_context_token.is_none()
@@ -561,6 +564,10 @@ impl ResourceChannelManager {
             GenericReceiver<CoreResourceMsg>,
             GenericReceiver<CoreResourceMsg>,
         ),
+        worker_process: (
+            GenericReceiver<CoreResourceMsg>,
+            GenericReceiver<CoreResourceMsg>,
+        ),
         memory_reporter: GenericReceiver<CoreResourceMsg>,
         public_tokens: (
             GenericReceiver<CoreResourceMsg>,
@@ -590,6 +597,8 @@ impl ResourceChannelManager {
         let public_id = rx_set.add(public_receiver);
         let public_content_id = rx_set.add(content.0);
         let private_content_id = rx_set.add(content.1);
+        let public_worker_id = rx_set.add(worker_process.0);
+        let private_worker_id = rx_set.add(worker_process.1);
         let reporter_id = rx_set.add(memory_reporter);
         let public_revoke = rx_set.add(public_tokens.0);
         let public_refresh = rx_set.add(public_tokens.1);
@@ -655,6 +664,69 @@ impl ResourceChannelManager {
                             } else {
                                 log::error!("memory reporter should only send CollectMemoryReport");
                             }
+                        } else if id == public_worker_id || id == private_worker_id {
+                            let CoreResourceMsg::DedicatedWorkerNetworkMessage(
+                                worker_token,
+                                mut inner,
+                            ) = msg
+                            else {
+                                log::error!(
+                                    "Dedicated worker network channel received unexpected message"
+                                );
+                                continue;
+                            };
+                            let is_private = id == private_worker_id;
+                            let (group, controls, manager) = if is_private {
+                                (
+                                    &private_http_state,
+                                    &mut private_controls,
+                                    &mut self.private_manager,
+                                )
+                            } else {
+                                (
+                                    &public_http_state,
+                                    &mut public_controls,
+                                    &mut self.public_manager,
+                                )
+                            };
+                            let authorized = group
+                                .preloaded_resources
+                                .lock()
+                                .unwrap()
+                                .authorize_worker_process_message(worker_token, &mut inner);
+                            if !authorized || !prepare_content_message(&mut inner) {
+                                if let CoreResourceMsg::Fetch(
+                                    request,
+                                    FetchChannels::ResponseMsg(sender, None),
+                                ) = *inner
+                                {
+                                    spawn_task(async move {
+                                        use net_traits::{
+                                            FetchResponseMsg, ResourceFetchTiming,
+                                            ResourceTimingType,
+                                        };
+                                        let _ = sender.send(FetchResponseMsg::ProcessResponse(
+                                            request.id,
+                                            Err(NetworkError::ConnectionFailure),
+                                        ));
+                                        let _ = sender.send(FetchResponseMsg::ProcessResponseEOF(
+                                            request.id,
+                                            Err(NetworkError::ConnectionFailure),
+                                            ResourceFetchTiming::new(ResourceTimingType::Error),
+                                        ));
+                                    });
+                                }
+                                continue;
+                            }
+                            if !manager.process_msg(
+                                *inner,
+                                group,
+                                controls,
+                                Arc::clone(&protocols),
+                                &self.storage_directory,
+                            ) {
+                                return;
+                            }
                         } else {
                             let from_content = id == public_content_id || id == private_content_id;
                             if from_content && !prepare_content_message(&mut msg) {
@@ -688,7 +760,8 @@ impl ResourceChannelManager {
                             // isolating it from any late messages or in-flight tasks of
                             // the previous private session. Only the private browser
                             // port can issue this command; content ports never reach here.
-                            if is_private && id == private_id
+                            if is_private
+                                && id == private_id
                                 && let CoreResourceMsg::ClearPrivateSession(reply) = msg
                             {
                                 private_http_state = Arc::new(create_private_http_state(
@@ -718,6 +791,49 @@ impl ResourceChannelManager {
                                         &mut self.public_manager,
                                     )
                                 };
+                            if from_content {
+                                let rejected = match &msg {
+                                    CoreResourceMsg::Fetch(request, _) => request
+                                        .client
+                                        .as_ref()
+                                        .and_then(|client| client.network_worker_token)
+                                        .is_some_and(|token| {
+                                            group
+                                                .preloaded_resources
+                                                .lock()
+                                                .unwrap()
+                                                .is_dedicated_worker_process_token(token)
+                                        }),
+                                    _ => false,
+                                };
+                                if rejected {
+                                    if let CoreResourceMsg::Fetch(
+                                        request,
+                                        FetchChannels::ResponseMsg(sender, None),
+                                    ) = msg
+                                    {
+                                        spawn_task(async move {
+                                            use net_traits::{
+                                                FetchResponseMsg, ResourceFetchTiming,
+                                                ResourceTimingType,
+                                            };
+                                            let _ = sender.send(FetchResponseMsg::ProcessResponse(
+                                                request.id,
+                                                Err(NetworkError::ConnectionFailure),
+                                            ));
+                                            let _ =
+                                                sender.send(FetchResponseMsg::ProcessResponseEOF(
+                                                    request.id,
+                                                    Err(NetworkError::ConnectionFailure),
+                                                    ResourceFetchTiming::new(
+                                                        ResourceTimingType::Error,
+                                                    ),
+                                                ));
+                                        });
+                                    }
+                                    continue;
+                                }
+                            }
                             if !manager.process_msg(
                                 msg,
                                 group,
@@ -834,7 +950,8 @@ impl CoreResourceManager {
                     .cancel_navigations(&request_ids);
                 for request_id in request_ids {
                     controls.remove_backpressure_channel(request_id);
-                    if let Some(cancellation_listener) = controls.cancellation_listener(request_id) {
+                    if let Some(cancellation_listener) = controls.cancellation_listener(request_id)
+                    {
                         cancellation_listener.cancel();
                     }
                 }
@@ -1111,12 +1228,53 @@ impl CoreResourceManager {
                     .preloaded_resources
                     .lock()
                     .unwrap()
-                    .expect_worker_context(
-                        manager_token,
-                        context_token,
-                        script_url,
-                        document,
-                    );
+                    .expect_worker_context(manager_token, context_token, script_url, document);
+            },
+            CoreResourceMsg::RegisterDedicatedWorkerProcess {
+                worker_token,
+                creator,
+                script_url,
+                receiver,
+                ready,
+            } => {
+                let registered = http_state
+                    .preloaded_resources
+                    .lock()
+                    .unwrap()
+                    .register_dedicated_worker_process(worker_token, creator, &script_url);
+                if !registered {
+                    let _ = ready.send(false);
+                    return true;
+                }
+                let sender = self.dedicated_worker_network_sender.clone();
+                let spawned = thread::Builder::new()
+                    .name("DedicatedWorkerNetPort".to_owned())
+                    .spawn(move || {
+                        while let Ok(message) = receiver.recv() {
+                            if sender
+                                .send(CoreResourceMsg::DedicatedWorkerNetworkMessage(
+                                    worker_token,
+                                    Box::new(message),
+                                ))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                if spawned.is_err() {
+                    http_state
+                        .preloaded_resources
+                        .lock()
+                        .unwrap()
+                        .revoke_dedicated_worker_process(worker_token);
+                    let _ = ready.send(false);
+                } else {
+                    let _ = ready.send(true);
+                }
+            },
+            CoreResourceMsg::DedicatedWorkerNetworkMessage(..) => {
+                log::error!("Dedicated worker network message received outside its worker channel");
             },
             CoreResourceMsg::ListCookies(sender) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
@@ -1209,6 +1367,7 @@ pub struct CoreResourceManager {
     request_interceptor: RequestInterceptor,
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
+    dedicated_worker_network_sender: GenericSender<CoreResourceMsg>,
 }
 
 impl CoreResourceManager {
@@ -1219,6 +1378,7 @@ impl CoreResourceManager {
         ca_certificates: CACertificates<'static>,
         ignore_certificate_errors: bool,
         blob_token_communicator: Arc<Mutex<BlobTokenCommunicator>>,
+        dedicated_worker_network_sender: GenericSender<CoreResourceMsg>,
     ) -> CoreResourceManager {
         CoreResourceManager {
             #[cfg(feature = "devtools")]
@@ -1227,6 +1387,7 @@ impl CoreResourceManager {
             request_interceptor: RequestInterceptor::new(embedder_proxy),
             ca_certificates,
             ignore_certificate_errors,
+            dedicated_worker_network_sender,
         }
     }
 
@@ -1739,6 +1900,27 @@ mod profile_control_tests {
             None,
         );
         assert!(!prepare_content_message(&mut message));
+    }
+
+    #[test]
+    fn dedicated_worker_registration_and_internal_messages_require_their_ports() {
+        let (_receiver_port, receiver) = servo_base::generic_channel::channel().unwrap();
+        let (ready, _ready_port) = servo_base::generic_channel::channel().unwrap();
+        let mut register = CoreResourceMsg::RegisterDedicatedWorkerProcess {
+            worker_token: net_traits::request::NetworkWorkerToken::issue(),
+            creator: net_traits::request::DedicatedWorkerCreator::Document(
+                net_traits::request::NetworkDocumentToken::issue(),
+            ),
+            script_url: ServoUrl::parse("https://example.test/worker.js").unwrap(),
+            receiver,
+            ready,
+        };
+        assert!(!prepare_content_message(&mut register));
+        let mut internal = CoreResourceMsg::DedicatedWorkerNetworkMessage(
+            net_traits::request::NetworkWorkerToken::issue(),
+            Box::new(CoreResourceMsg::Cancel(vec![])),
+        );
+        assert!(!prepare_content_message(&mut internal));
     }
 
     #[test]

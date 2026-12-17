@@ -1911,6 +1911,9 @@ pub fn run_content_process(token: String) {
                 .expect("Failed to join on the shared worker manager thread.");
             FetchThread::exit();
         },
+        UnprivilegedContent::DedicatedWorker(content) => {
+            content.start();
+        },
     }
 }
 

@@ -28,8 +28,8 @@ use rustc_hash::FxHashMap;
 use rustls::{CipherSuite, NamedGroup, ProtocolVersion};
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{
-    self, CallbackSetter, GenericCallback, GenericOneshotSender, GenericSend, GenericSender,
-    SendResult,
+    self, CallbackSetter, GenericCallback, GenericOneshotSender, GenericReceiver, GenericSend,
+    GenericSender, SendResult,
 };
 use servo_base::id::{PipelineId, ServiceWorkerRegistrationId};
 use servo_url::{ImmutableOrigin, ServoUrl};
@@ -1631,6 +1631,24 @@ pub enum CoreResourceMsg {
         ServoUrl,
         Option<request::NetworkDocumentToken>,
     ),
+    /// Browser-only registration of a process-isolated dedicated worker. The
+    /// browser-issued worker token is bound to the dedicated network channel
+    /// owned by the worker content process, and to the browser-attested creator
+    /// document or managed worker context. The network process rejects this
+    /// token on every other channel and rejects requests on this channel that
+    /// omit the token or carry document/manager tokens.
+    RegisterDedicatedWorkerProcess {
+        worker_token: request::NetworkWorkerToken,
+        creator: request::DedicatedWorkerCreator,
+        script_url: ServoUrl,
+        receiver: GenericReceiver<CoreResourceMsg>,
+        ready: GenericSender<bool>,
+    },
+    /// Network-process internal message forwarded from the dedicated network
+    /// channel of a process-isolated dedicated worker. It is produced only by
+    /// the network process itself from a registered worker channel and is
+    /// rejected on every other port.
+    DedicatedWorkerNetworkMessage(request::NetworkWorkerToken, Box<CoreResourceMsg>),
     ListCookies(GenericSender<Result<Vec<SiteDescriptor>, SiteDataError>>),
     /// Gets a list of origin descriptors derived from entries in the cache
     GetCacheEntries(GenericSender<Vec<CacheEntryDescriptor>>),
