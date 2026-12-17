@@ -267,6 +267,9 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
             webgl_chan,
         );
         init.network_document_token = global.network_document_token();
+        init.network_worker_context_token = global
+            .downcast::<WorkerGlobalScope>()
+            .and_then(WorkerGlobalScope::network_worker_context_token);
         // Dedicated workers with a document-backed creator receive their own
         // network token so the network process can bind a browser-attested
         // policy parsed from the worker script response to this worker. Keep

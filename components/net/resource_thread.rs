@@ -1101,12 +1101,22 @@ impl CoreResourceManager {
                         .revoke_client(net_traits::filemanager_thread::BlobClient::Worker(token));
                 }
             },
-            CoreResourceMsg::RegisterNetworkWorkerContext(manager_token, context_token) => {
+            CoreResourceMsg::RegisterNetworkWorkerContext(
+                manager_token,
+                context_token,
+                script_url,
+                document,
+            ) => {
                 http_state
                     .preloaded_resources
                     .lock()
                     .unwrap()
-                    .expect_worker_context(manager_token, context_token);
+                    .expect_worker_context(
+                        manager_token,
+                        context_token,
+                        script_url,
+                        document,
+                    );
             },
             CoreResourceMsg::ListCookies(sender) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
@@ -1725,6 +1735,8 @@ mod profile_control_tests {
         let mut message = CoreResourceMsg::RegisterNetworkWorkerContext(
             net_traits::request::NetworkWorkerToken::issue(),
             net_traits::request::NetworkWorkerToken::issue(),
+            ServoUrl::parse("https://example.test/worker.js").unwrap(),
+            None,
         );
         assert!(!prepare_content_message(&mut message));
     }

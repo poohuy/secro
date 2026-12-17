@@ -76,12 +76,15 @@ fn register_worker_context(
     use servo_base::id::TEST_WEBVIEW_ID;
     use servo_url::ServoUrl;
 
+    let script_url = ServoUrl::parse("about:blank").unwrap();
     let (ready, registered) = generic_channel::channel::<()>().unwrap();
     net.browser
         .core_thread
         .send(CoreResourceMsg::RegisterNetworkWorkerContext(
             manager,
             context_token,
+            script_url.clone(),
+            None,
         ))
         .unwrap();
     // Re-registering the identical manager context acts as a FIFO barrier on the
@@ -114,7 +117,6 @@ fn register_worker_context(
         has_trustworthy_ancestor_origin: true,
         network_partition_key: Some(client_site.clone()),
     };
-    let script_url = ServoUrl::parse("about:blank").unwrap();
     let request = RequestBuilder::new(
         Some(TEST_WEBVIEW_ID),
         UrlWithBlobClaim::new(script_url, None),

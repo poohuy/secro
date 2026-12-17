@@ -229,8 +229,8 @@ pub struct DocumentPreloads {
     /// keyed by their per-worker context token and bound to a manager token.
     manager_workers: FxHashMap<NetworkWorkerToken, ManagerWorkerContext>,
     /// Browser-registered worker context tokens awaiting their initial worker
-    /// script response. Maps context token to its manager token.
-    expected_manager_workers: FxHashMap<NetworkWorkerToken, NetworkWorkerToken>,
+    /// script response.
+    expected_manager_workers: FxHashMap<NetworkWorkerToken, ExpectedManagerWorkerContext>,
     worker_navigations: FxHashMap<
         net_traits::request::RequestId,
         (
@@ -251,6 +251,14 @@ struct PendingPreload {
     key: PreloadKey,
     integrity: String,
     response: oneshot::Receiver<Response>,
+}
+
+/// Browser-registered expectation for the first worker script response that may
+/// define a managed worker policy context.
+struct ExpectedManagerWorkerContext {
+    manager: NetworkWorkerToken,
+    script_url: servo_url::ServoUrl,
+    document: Option<NetworkDocumentToken>,
 }
 
 /// Browser-attested policy state shared by dedicated and managed workers.
@@ -379,6 +387,17 @@ fn narrowest_referrer_policy(
         }
     }
     (chosen_policy, chosen_referrer)
+}
+
+fn urls_match_ignoring_fragment(
+    left: &servo_url::ServoUrl,
+    right: &servo_url::ServoUrl,
+) -> bool {
+    let mut left = left.clone();
+    let mut right = right.clone();
+    left.set_fragment(None);
+    right.set_fragment(None);
+    left == right
 }
 
 impl TrustedSecurityState<'_> {
@@ -656,7 +675,9 @@ impl DocumentPreloads {
         if let Some(worker) = self.manager_workers.get(&context) {
             return worker.manager == manager;
         }
-        self.expected_manager_workers.get(&context) == Some(&manager)
+        self.expected_manager_workers
+            .get(&context)
+            .is_some_and(|expected| expected.manager == manager)
     }
 
     fn worker_token_allowed_for_document(
@@ -809,7 +830,10 @@ impl DocumentPreloads {
             return Some(TrustedSecurityState::ManagerWorker(worker));
         }
         if net_traits::request::is_worker_script_destination(request.destination)
-            && self.expected_manager_workers.get(&context_token) == Some(&manager_token)
+            && self
+                .expected_manager_workers
+                .get(&context_token)
+                .is_some_and(|expected| expected.manager == manager_token)
         {
             return Some(TrustedSecurityState::InitialManagerWorker);
         }
@@ -927,7 +951,11 @@ impl DocumentPreloads {
         response: &Response,
     ) {
         use net_traits::request::{Destination, is_worker_script_destination};
-        if !is_worker_script_destination(request.destination) || response.is_network_error() {
+        if !is_worker_script_destination(request.destination)
+            || response.is_network_error()
+            || request.method != http::Method::GET
+            || request.body.is_some()
+        {
             return;
         }
         let Some(client) = request.client.as_ref() else {
@@ -1062,7 +1090,19 @@ impl DocumentPreloads {
             // the policy recorded for the live worker context.
             return;
         }
-        if self.expected_manager_workers.get(&context_token) != Some(&manager_token) {
+        let Some((expected_manager, expected_url, expected_document)) = self
+            .expected_manager_workers
+            .get(&context_token)
+            .map(|expected| (expected.manager, expected.script_url.clone(), expected.document))
+        else {
+            return;
+        };
+        if expected_manager != manager_token
+            || request.method != http::Method::GET
+            || request.body.is_some()
+            || !urls_match_ignoring_fragment(&request.url(), &expected_url)
+            || client.network_document_token != expected_document
+        {
             return;
         }
         let base_document = if let Some(document_token) = client.network_document_token {
@@ -1267,10 +1307,20 @@ impl DocumentPreloads {
         &mut self,
         manager: NetworkWorkerToken,
         context: NetworkWorkerToken,
+        script_url: servo_url::ServoUrl,
+        document: Option<NetworkDocumentToken>,
     ) -> bool {
-        if !self.workers.contains_key(&manager) || self.manager_workers.contains_key(&context) {
+        let Some(manager_context) = self.workers.get(&manager) else {
+            return false;
+        };
+        if self.manager_workers.contains_key(&context) {
             return false;
         }
+        if !script_url.is_local_scheme() && script_url.origin() != manager_context.origin {
+            return false;
+        }
+        let mut script_url = script_url;
+        script_url.set_fragment(None);
         // Repeated SharedWorker connections reuse an existing worker without
         // consuming the fresh context token, so bound outstanding expectations
         // per manager token in the network process.
@@ -1278,18 +1328,25 @@ impl DocumentPreloads {
         let pending = self
             .expected_manager_workers
             .values()
-            .filter(|mapped| **mapped == manager)
+            .filter(|expected| expected.manager == manager)
             .count();
         if pending >= MAX_PENDING_CONTEXTS_PER_MANAGER
             && let Some(stale) = self.expected_manager_workers.iter().find_map(
-                |(candidate, mapped)| {
-                    (*mapped == manager && *candidate != context).then_some(*candidate)
+                |(candidate, expected)| {
+                    (expected.manager == manager && *candidate != context).then_some(*candidate)
                 },
             )
         {
             self.expected_manager_workers.remove(&stale);
         }
-        self.expected_manager_workers.insert(context, manager);
+        self.expected_manager_workers.insert(
+            context,
+            ExpectedManagerWorkerContext {
+                manager,
+                script_url,
+                document,
+            },
+        );
         true
     }
 
@@ -1304,7 +1361,7 @@ impl DocumentPreloads {
             self.manager_workers
                 .retain(|_, worker| worker.manager != token);
             self.expected_manager_workers
-                .retain(|_, manager| *manager != token);
+                .retain(|_, expected| expected.manager != token);
             self.dedicated_workers.remove(&token);
         }
         if let Some(context) = context {
@@ -2006,7 +2063,13 @@ mod preload_tests {
                 cross_site: false,
             }),
         );
-        assert!(store.expect_worker_context(manager_token, context_token));
+        let worker_url = ServoUrl::parse("https://docs.example/shared.js").unwrap();
+        assert!(store.expect_worker_context(
+            manager_token,
+            context_token,
+            worker_url.clone(),
+            Some(document_token),
+        ));
         let make_client = |context: Option<NetworkWorkerToken>,
                            document: Option<NetworkDocumentToken>| RequestClient {
             network_worker_token: Some(manager_token),
@@ -2039,7 +2102,6 @@ mod preload_tests {
             request.require_network_client = true;
             request
         };
-        let worker_url = ServoUrl::parse("https://docs.example/shared.js").unwrap();
         let mut minted_context = make_request(
             make_client(Some(NetworkWorkerToken::issue()), Some(document_token)),
             Destination::SharedWorker,
@@ -2202,6 +2264,7 @@ mod preload_tests {
         let origin = ServoUrl::parse("https://docs.example/").unwrap().origin();
         let site = net_traits::pub_domains::Site::from_origin(&origin);
         let manager = NetworkWorkerToken::issue();
+        let script_url = ServoUrl::parse("https://docs.example/worker.js").unwrap();
         let mut store = DocumentPreloads::default();
         store.set_worker(
             manager,
@@ -2212,11 +2275,16 @@ mod preload_tests {
             }),
         );
         for _ in 0..256 {
-            assert!(store.expect_worker_context(manager, NetworkWorkerToken::issue()));
+            assert!(store.expect_worker_context(
+                manager,
+                NetworkWorkerToken::issue(),
+                script_url.clone(),
+                None,
+            ));
             let pending = store
                 .expected_manager_workers
                 .values()
-                .filter(|mapped| **mapped == manager)
+                .filter(|expected| expected.manager == manager)
                 .count();
             assert!(pending <= 64);
         }
@@ -2224,12 +2292,167 @@ mod preload_tests {
             store
                 .expected_manager_workers
                 .values()
-                .filter(|mapped| **mapped == manager)
+                .filter(|expected| expected.manager == manager)
                 .count(),
             64
         );
         store.set_worker(manager, None);
         assert!(store.expected_manager_workers.is_empty());
+    }
+
+    #[test]
+    fn manager_worker_response_cannot_drop_document_ceiling_without_document_token() {
+        use http::header::{HeaderMap, HeaderValue};
+        use net_traits::ReferrerPolicy;
+        use net_traits::policy_container::{PolicyContainer, parse_csp_list_from_metadata};
+        use net_traits::request::{Destination, Origin as RequestOrigin, RequestMode};
+        use net_traits::{ResourceFetchTiming, ResourceTimingType};
+
+        let document = ServoUrl::parse("https://docs.example/page").unwrap();
+        let origin = document.origin();
+        let site = net_traits::pub_domains::Site::from_origin(&origin);
+        let document_token = NetworkDocumentToken::issue();
+        let manager_token = NetworkWorkerToken::issue();
+        let context_token = NetworkWorkerToken::issue();
+        let mut document_headers = HeaderMap::new();
+        document_headers.insert(
+            "content-security-policy",
+            HeaderValue::from_static("default-src 'none'"),
+        );
+        let mut document_policy = PolicyContainer::default();
+        document_policy.csp_list = parse_csp_list_from_metadata(Some(&document_headers));
+        document_policy.referrer_policy = ReferrerPolicy::StrictOrigin;
+        let mut store = DocumentPreloads::default();
+        store.set_document(
+            document_token,
+            Some(NetworkDocumentContext {
+                file_navigation: None,
+                internal_document_url: None,
+                allows_browser_internals: false,
+                webview: TEST_WEBVIEW_ID,
+                pipeline: TEST_PIPELINE_ID,
+                client: NetworkClientContext {
+                    origin: origin.clone(),
+                    top_level_site: site.clone(),
+                    cross_site: false,
+                },
+                policy_container: document_policy,
+                insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+                has_trustworthy_ancestor_origin: true,
+                is_nested_browsing_context: false,
+                referrer_source: Some(document.clone()),
+            }),
+        );
+        store.set_worker(
+            manager_token,
+            Some(NetworkClientContext {
+                origin: origin.clone(),
+                top_level_site: site.clone(),
+                cross_site: false,
+            }),
+        );
+        let worker_url = ServoUrl::parse("https://docs.example/worker.js").unwrap();
+        assert!(store.expect_worker_context(
+            manager_token,
+            context_token,
+            worker_url.clone(),
+            Some(document_token),
+        ));
+        let make_client = |context: Option<NetworkWorkerToken>,
+                           document: Option<NetworkDocumentToken>| RequestClient {
+            network_worker_token: Some(manager_token),
+            network_document_token: document,
+            network_worker_context_token: context,
+            network_creator_worker_token: None,
+            preloaded_resources: Default::default(),
+            policy_container: Default::default(),
+            origin: RequestOrigin::Origin(origin.clone()),
+            is_nested_browsing_context: false,
+            insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+            upgrade_insecure_navigations_set: Default::default(),
+            has_trustworthy_ancestor_origin: false,
+            network_partition_key: Some(site.clone()),
+        };
+        let make_request = |client: RequestClient, destination: Destination, target: ServoUrl| {
+            let mut request = RequestBuilder::new(
+                Some(TEST_WEBVIEW_ID),
+                net_traits::blob_url_store::UrlWithBlobClaim::from_url_without_having_claimed_blob(
+                    target,
+                ),
+                Referrer::ReferrerUrl(document.clone()),
+            )
+            .origin(origin.clone())
+            .client(client)
+            .pipeline_id(Some(TEST_PIPELINE_ID))
+            .mode(RequestMode::CorsMode)
+            .destination(destination)
+            .build();
+            request.require_network_client = true;
+            request
+        };
+        let make_response = |url: ServoUrl, csp: &'static str| {
+            let mut response =
+                Response::new(url, ResourceFetchTiming::new(ResourceTimingType::Navigation));
+            response.headers.insert(
+                "content-security-policy",
+                HeaderValue::from_static(csp),
+            );
+            response
+        };
+
+        // Omitting the creator document token must not record an empty-ceiling policy.
+        let poison_without_document = make_request(
+            make_client(Some(context_token), None),
+            Destination::SharedWorker,
+            worker_url.clone(),
+        );
+        store.record_worker_script_response(
+            &poison_without_document,
+            &make_response(worker_url.clone(), "connect-src *"),
+        );
+        assert!(!store.manager_workers.contains_key(&context_token));
+
+        // A different same-origin resource cannot satisfy the expected worker URL.
+        let attacker_url = ServoUrl::parse("https://docs.example/static.js").unwrap();
+        let poison_wrong_url = make_request(
+            make_client(Some(context_token), Some(document_token)),
+            Destination::SharedWorker,
+            attacker_url.clone(),
+        );
+        store.record_worker_script_response(
+            &poison_wrong_url,
+            &make_response(attacker_url, "connect-src *"),
+        );
+        assert!(!store.manager_workers.contains_key(&context_token));
+
+        // The genuine expected response combines the document ceiling with worker CSP.
+        let mut worker_request = make_request(
+            make_client(Some(context_token), Some(document_token)),
+            Destination::SharedWorker,
+            worker_url.clone(),
+        );
+        assert!(store.authorize_network_request(&mut worker_request));
+        store.record_worker_script_response(
+            &worker_request,
+            &make_response(worker_url, "connect-src 'self'"),
+        );
+        let mut probe = make_request(
+            make_client(Some(context_token), None),
+            Destination::None,
+            ServoUrl::parse("https://docs.example/probe").unwrap(),
+        );
+        assert!(store.authorize_network_request(&mut probe));
+        let csp = probe
+            .policy_container
+            .policy_container()
+            .unwrap()
+            .csp_list
+            .as_ref()
+            .unwrap()
+            .to_string();
+        assert!(csp.contains("default-src 'none'"), "{csp}");
+        assert!(csp.contains("connect-src 'self'"), "{csp}");
+        assert!(!csp.contains("connect-src *"), "{csp}");
     }
 
     #[test]

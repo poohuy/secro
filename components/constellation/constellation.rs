@@ -4784,12 +4784,16 @@ where
         }
         let manager_token = self.shared_worker_managers[&key].1.token;
         let worker_context_token = net_traits::request::NetworkWorkerToken::issue();
+        let worker_script_url = request.creation.url.url();
+        let worker_document = request.creation.init.network_document_token;
         let registered = self.shared_worker_managers[&key]
             .1
             .network
             .send(net_traits::CoreResourceMsg::RegisterNetworkWorkerContext(
                 manager_token,
                 worker_context_token,
+                worker_script_url,
+                worker_document,
             ))
             .is_ok();
         if !registered {
@@ -5141,6 +5145,8 @@ where
                 .send(net_traits::CoreResourceMsg::RegisterNetworkWorkerContext(
                     token,
                     worker_context_token,
+                    url.clone(),
+                    None,
                 ))
                 .is_err()
             {
@@ -5489,6 +5495,8 @@ where
                 .send(net_traits::CoreResourceMsg::RegisterNetworkWorkerContext(
                     sw_manager.token,
                     worker_context_token,
+                    scope.script_url.clone(),
+                    scope.creator_client.network_document_token,
                 ))
                 .is_err()
             {

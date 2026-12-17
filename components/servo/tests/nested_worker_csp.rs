@@ -35,14 +35,18 @@ impl NestedWorkerDelegate {
 <script>
 const results = {};
 function report() {
-    if (results.blocked && results.allowed)
-        document.title = 'nested:' + results.blocked + ',' + results.allowed;
+    if (results.blocked && results.allowed && results.shared)
+        document.title = 'nested:' + results.blocked + ',' + results.allowed + ',' + results.shared;
 }
 for (const [name, script] of [['blocked', '/parent-blocked.js'], ['allowed', '/parent-allowed.js']]) {
     const worker = new Worker(script);
     worker.onmessage = event => { results[name] = event.data; report(); };
     worker.onerror = () => { results[name] = 'error'; report(); };
 }
+const shared = new SharedWorker('/shared-parent.js');
+shared.onerror = () => { results.shared = 'error'; report(); };
+shared.port.onmessage = event => { results.shared = event.data; report(); };
+shared.port.start();
 </script>"#,
                 None,
             ),
@@ -56,6 +60,16 @@ child.onerror = () => postMessage('child-error');"#,
                 } else {
                     Some("connect-src 'self'")
                 },
+            ),
+            "/shared-parent.js" => (
+                "application/javascript",
+                r#"onconnect = event => {
+    const port = event.ports[0];
+    const child = new Worker('/child.js');
+    child.onmessage = event => port.postMessage(event.data);
+    child.onerror = () => port.postMessage('child-error');
+};"#,
+                Some("connect-src 'self'"),
             ),
             "/child.js" => (
                 "application/javascript",
@@ -107,6 +121,7 @@ impl WebViewDelegate for NestedWorkerDelegate {
 fn nested_dedicated_worker_inherits_creator_worker_csp() {
     let servo = ServoTest::new_with_builder(|builder| {
         builder.preferences(Preferences {
+            dom_sharedworker_enabled: true,
             network_http_proxy_uri: String::new(),
             network_https_proxy_uri: String::new(),
             ..Default::default()
@@ -128,8 +143,8 @@ fn nested_dedicated_worker_inherits_creator_worker_csp() {
     });
     assert_eq!(
         view.page_title().as_deref(),
-        Some("nested:blocked:TypeError,allowed:200"),
+        Some("nested:blocked:TypeError,allowed:200,allowed:200"),
         "nested worker response CSP was not enforced"
     );
-    assert_eq!(delegate.probe_requests.get(), 1);
+    assert_eq!(delegate.probe_requests.get(), 2);
 }
