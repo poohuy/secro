@@ -44,7 +44,85 @@ separate trust domain with a distinct token set.
    cluster).**
    `UnprivilegedContent::DedicatedWorker` is spawned through
    `constellation::sandboxing::spawn_multiprocess`, inheriting the existing
-   sandbox, environment clearing, and `close_inherited_fds_on_spawn` hygiene.
+   sandbox and environment clearing; the child calls `close_inherited_fds` at
+   startup after `exec` and before connecting bootstrap IPC or activating the
+   sandbox, closing inherited non-CLOEXEC descriptors while preserving
+   `Command::spawn` exec error reporting. Descriptor discovery uses
+   `/proc/self/fd` on Linux/Android and `/dev/fd` on macOS/FreeBSD, with an
+   rlimit-bounded fallback, so descriptors above 65536 are also closed.
+   Bootstrap acceptance polls the child while waiting through a pollable
+   one-shot-server accept timeout, enforces one absolute deadline across the
+   connection, the complete first message (including partial headers and
+   fragmented messages), and delivery of the `UnprivilegedContent` payload via
+   `send_with_timeout` with the remaining budget, validates peer-supplied
+   fragment and total-size headers before allocation or blocking reads, kills
+   the child on failure or timeout, and drops the server/listener
+   deterministically, without a background accept thread or wake connection
+   that could leak on resource exhaustion. Unix keeps an accepted connection
+   while no first-message bytes have arrived so short polling slices do not
+   discard a healthy bootstrap client, reports a timeout after a partial
+   fragmented read as an I/O timeout instead of an empty queue, and discards a
+   connection that stalls mid-message; Windows opens client pipe handles in
+   overlapped mode, preserves buffered bytes across `consume()`, and retains
+   partial first-message bytes across timeouts. Windows in-band frames are
+   bounded by `PIPE_BUFFER_SIZE` before allocation or OOB parsing, with larger
+   payloads carried through the big-data helper channel; incoming OOB
+   shared-memory lengths must be positive and below `u32::MAX` (zero, which
+   would map the whole section, is rejected), are mapped at their declared
+   length (rejecting lengths above the section), and every mapped page is
+   verified committed and readable before slices are built, while local
+   zero-length shared-memory regions use a minimal mapping with an empty
+   logical length; local zero-length regions are local-only because the
+   low-level sender rejects them before duplicating handles, while the
+   high-level wrapper encodes empty regions with a sentinel and transfers no
+   handle. Big-data sizes above `MAX_MESSAGE_SIZE` are rejected on the
+   send path before writing the header or transferring handles and on receive
+   before allocation; big-data reads in timed receive paths are bounded by the
+   caller's deadline, a timeout after consuming part of a big-data payload
+   reports an I/O timeout and drains the in-band message, a payload that
+   completed at the deadline boundary is returned, and non-blocking probes keep
+   one in-flight payload buffer and pending message for a later retry without
+   allocating a second full-size buffer. Timed Windows writes check the
+   deadline before copying the payload, before each chunk write, and
+   immediately before `WriteFile`; an empty timed write checks the deadline
+   before returning success. They count bytes of a write that completed before
+   cancellation, poison the sender after a partial write, and leak the owned
+   buffer and `OVERLAPPED` when cancellation cannot be confirmed (a synchronous
+   write that transferred the complete message before the deadline was observed
+   is still reported as success); malformed or incomplete framing errors discard
+   the parsed message (an invalid total-length header discards the whole
+   buffered stream) to keep the stream aligned, and handle recovery stops at the
+   first failed duplication, closes receiver-created partial duplicates, and
+   does not close peer-supplied source handles. Outgoing Windows sends check the
+   deadline before and between attachment transfers and track remote handles
+   they duplicated into the peer process; the guard owns its target-process
+   handle so cleanup never depends on local drop order. Sender-created copies
+   are released with `DuplicateHandle(DUPLICATE_CLOSE_SOURCE)` whenever the
+   in-band frame is confirmed not to have been delivered in full (failures
+   before `WriteFile`, immediate `WriteFile` errors with zero confirmed bytes,
+   atomic short writes, and `GetOverlappedResult` or cancellation results that
+   confirmed fewer bytes than the write; `build_in_band_frame` keeps the OOB
+   payload last so it cannot be complete in a partial frame). Deadline
+   cancellation maps the expected `ERROR_OPERATION_ABORTED` completion back to
+   `WAIT_TIMEOUT` so `send_with_timeout` still reports
+   `io::ErrorKind::TimedOut`, while genuine peer errors such as
+   `ERROR_BROKEN_PIPE` or `ERROR_NO_DATA` are preserved; `WinIpcError` to
+   `io::Error` conversion normalizes `HRESULT_FROM_WIN32` codes and classifies
+   timeout/abort errors as `TimedOut`. An ownership-uncertainty flag from
+   `write_slice_until` through `write_buf_inner` to `OsIpcSender::write` keeps
+   the handles in the recipient when completion is indeterminate, when the
+   full frame may have been delivered, or when best-effort release fails
+   (traced only), rather than closing values the kernel may still deliver.
+   A child that exits, hangs, or
+   stalls mid-message cannot block the constellation. Process tracking treats
+   an observed `ECHILD` from `waitpid` as an already reaped/foreign child:
+   after `ECHILD` it clears ownership and does not signal that PID, retaining
+   the PID only for logging and monitoring while `kill()` still distinguishes
+   an already reaped process.
+   This guarantee is limited to an observed `ECHILD`: `Process::kill()` on Unix
+   signals a tracked PID without verifying liveness, so an embedder that
+   externally reaps children (for example with `SIGCHLD` set to `SIG_IGN`)
+   before the first `has_exited()` observation can still race with PID reuse.
    The worker process runs its own SpiderMonkey `Runtime` without a parent
    runtime pointer; the parent content process only keeps a proxy `Worker` DOM
    object.
@@ -121,11 +199,16 @@ separate trust domain with a distinct token set.
 - Worker-channel messages are authorized against the channel token: `Fetch`
   must carry exactly that worker token with no document, manager, context, or
   creator token, and use `ResponseMsg` without an observer (no `Prefetch`).
-  Before policy recording the request must be a `Destination::Worker` fetch of
-  the expected script URL for the expected creator webview/pipeline; after
-  recording, non-worker destinations and CORS-mode `Destination::Worker`
-  module-graph dependencies are accepted (SameOrigin post-record worker-script
-  fetches stay rejected). Missing/document/manager-context/foreign tokens and
+  Before policy recording the request must be a GET with no body, a
+  `Destination::Worker` fetch of the expected script URL for the expected
+  creator webview/pipeline; after recording, non-worker destinations and
+  CORS-mode `Destination::Worker` module-graph dependencies are accepted
+  (SameOrigin post-record worker-script fetches stay rejected). Worker-script
+  response policy is recorded only for the final non-error response, after all
+  response-blocking filters (nosniff, MIME, mixed content, CSP) have replaced
+  blocked responses with network errors; a blocked worker script leaves the
+  token in the expected phase without recorded policy.
+  Missing/document/manager-context/foreign tokens and
   registration/privileged commands are rejected on worker/content ports; only
   `Cancel` and `SetResponseBackpressure` are otherwise allowed. The content
   port also rejects any `Fetch` carrying a registered process-bound worker
@@ -203,19 +286,60 @@ separate trust domain with a distinct token set.
 - **Nested process workers.** `DedicatedWorkerCreator::Worker(NetworkWorkerToken)`
   binds a nested worker's browser registration to its process-bound parent
   worker's recorded security policy. `revoke_dedicated_worker_process` and
-  worker binding/revocation cleanup recursively revoke linked child process
-  tokens to a fixed point.
+  `set_worker`/`revoke`/`set_document` cleanup traverse the creator graph to a
+  fixed point across `dedicated_worker_process_tokens`,
+  `expected_dedicated_workers`, and `dedicated_workers`, returning every
+  revoked token so `FileManager::revoke_client(BlobClient::Worker(token))`
+  removes attached blob entries on explicit revocation, document/manager
+  teardown, private-session clear (`ClearPrivateSession`), registration failure,
+  and channel closure.
+- **Worker Blob/File/WebSocket channel.** After the process-bound worker
+  response policy is recorded, its dedicated channel accepts bounded
+  `ClientFileManager` operations (`ReadFile`, `PromoteMemory`,
+  `AddSlicedURLEntry`, `DecRef`, `ActivateBlobURL`, `RevokeBlobURL`,
+  `GetTokenForFile`) only when the client is `BlobClient::Worker(channel_token)`
+  and the message origin matches the worker's recorded origin/partition;
+  `blob_owner` resolves recorded process-bound `dedicated_workers`, while the
+  shared content port rejects `Fetch` and `ClientFileManager` messages that
+  carry a registered process-bound worker token. Recorded workers may also
+  open `WebSocket` handshakes when `RequestMode::WebSocket` matches the
+  ws/wss `original_url`, has no fragment, uses `Destination::None`, and matches
+  the recorded webview/pipeline. Unauthorized Fetch, WebSocket, and
+  ClientFileManager messages receive explicit `ConnectionFailure` responses,
+  `WebSocketNetworkEvent::Fail`, or `FileManager::deny` replies instead of
+  being silently dropped. Local-network transport permission queries from a
+  process-bound worker require a live `DedicatedWorkerHost` whose worker token,
+  webview, creator pipeline, and committed document origin match the query,
+  and still go through embedder consent. Process-bound workers loaded from a
+  `data:` URL have an opaque global origin; their `ClientFileManager` messages
+  are accepted only with an opaque origin bound to the worker channel token and
+  owner partition, while tuple-origin workers still require exact origin
+  equality. Blob fetches from secure `data:` workers use their browser-issued
+  blob claim to recognize the opaque origin as potentially trustworthy for
+  mixed-content checks; insecure opaque claims stay blocked.
 - **Content-process dispatch.** `run_content_process` handles
   `UnprivilegedContent::DedicatedWorker` by running the script crate's
   dedicated-worker runtime with `ImageCacheFactoryImpl`, media-platform
   initialization, and `FetchThread::exit()` cleanup.
 - **Acceptance tests.** Network unit tests (`dedicated_worker_process_tests`)
-  cover token/channel binding, managed-parent ceiling, nested creator ceiling,
-  and recursive revocation; the end-to-end multiprocess test
+  cover token/channel binding (including expected-phase POST/body rejection),
+  managed-parent ceiling, nested creator ceiling, fixed-point revocation across
+  manager/worker chains, and Blob/WebSocket message authorization;
+  `components/net/tests/fetch.rs::blocked_worker_script_response_does_not_record_policy`
+  verifies that a MIME/nosniff-blocked worker script response records no
+  process-worker policy, with a valid JavaScript response as a positive
+  control that authorizes the probe after policy recording;
+  `components/net/tests/resource_thread.rs` covers
+  authorized/denied process-bound worker blob reads, slices, URL claiming,
+  WebSocket handshakes, and shared content-port rejection. The end-to-end
+  multiprocess test
   (`components/servo/tests/multiprocess.rs::test_dedicated_worker_process_isolation`)
   runs under the macOS Seatbelt sandbox and verifies classic `postMessage`,
   `importScripts`, worker CSP allow/block enforcement, `MessagePort` transfer,
-  nested process worker creation/CSP, and module workers with static imports.
+  nested process worker creation/CSP, module workers with static imports, and
+  in a process-isolated worker `Blob.text()`, `URL.createObjectURL` plus blob
+  fetch, `File`/`FileReader` slice reads, and `new WebSocket`, including the same
+  Blob/object-URL/File paths in a process-isolated opaque-origin `data:` worker.
 
 ### Stage 3 — complete in `b13ac5d722` (default isolation and residual closure)
 
@@ -259,8 +383,8 @@ enforces the process-bound channel token on every worker message, records the
 worker script response policy once against the creator ceiling, and rejects
 foreign/document/manager-context token combinations; revoking a creator
 document, shared/service manager, or parent dedicated worker recursively revokes
-and terminates linked worker processes. `THREAT-MODEL.json` model 2.5.29 records
-the verifying commit (`b13ac5d722`) and tests for T-04 and T-35.
+and terminates linked worker processes. `THREAT-MODEL.json` model 2.5.34 records
+the verifying tests and reviewed reference for T-04 and T-35.
 
 Remaining boundaries are explicit: single-process mode (`multiprocess=false`)
 is unsandboxed and keeps the in-process token-sharing model because no process

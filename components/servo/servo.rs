@@ -1836,6 +1836,14 @@ fn set_logger(script_to_constellation_sender: ScriptToConstellationSender) {
 /// Content process entry point.
 #[cfg(feature = "multiprocess")]
 pub fn run_content_process(token: String) {
+    // Close inherited descriptors before connecting bootstrap IPC or applying
+    // the sandbox. Doing this after exec avoids interfering with the error
+    // pipe used by `std::process::Command::spawn` to report exec failures.
+    #[cfg(unix)]
+    if let Err(error) = servo_sandbox::close_inherited_fds() {
+        eprintln!("Failed to close inherited file descriptors in content process: {error}");
+        std::process::exit(1);
+    }
     let (unprivileged_content_sender, unprivileged_content_receiver) =
         ipc::channel::<UnprivilegedContent>().unwrap();
     let connection_bootstrap: IpcSender<IpcSender<UnprivilegedContent>> =

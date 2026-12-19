@@ -189,6 +189,7 @@ pub enum DedicatedWorkerCreator {
 pub struct LocalNetworkAccess {
     pub peers: Vec<std::net::SocketAddr>,
     pub document_token: Option<NetworkDocumentToken>,
+    pub network_worker_token: Option<NetworkWorkerToken>,
     pub webview: WebViewId,
     pub pipeline: PipelineId,
     pub request: RequestId,
@@ -206,6 +207,18 @@ impl LocalNetworkAccess {
         origin: &ImmutableOrigin,
     ) -> bool {
         token.is_some() && self.document_token == token && self.initiator.as_ref() == Some(origin)
+    }
+
+    /// Process-bound dedicated workers have no document token; they are
+    /// identified by their browser-issued worker token and creator origin.
+    pub fn matches_process_dedicated_worker(
+        &self,
+        worker_token: NetworkWorkerToken,
+        origin: &ImmutableOrigin,
+    ) -> bool {
+        self.document_token.is_none() &&
+            self.network_worker_token == Some(worker_token) &&
+            self.initiator.as_ref() == Some(origin)
     }
 }
 

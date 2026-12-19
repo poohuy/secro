@@ -32,6 +32,12 @@ pub mod asynch;
 #[cfg(all(not(feature = "force-inprocess"), target_os = "windows"))]
 extern crate windows;
 
+/// Upper bound accepted for the declared size of an incoming IPC message.
+/// Headers are supplied by the peer, so allocation and reassembly must be
+/// bounded before waiting for or copying the remaining bytes.
+#[allow(dead_code)]
+pub(crate) const MAX_MESSAGE_SIZE: usize = 256 * 1024 * 1024;
+
 mod error;
 pub mod ipc;
 pub mod platform;

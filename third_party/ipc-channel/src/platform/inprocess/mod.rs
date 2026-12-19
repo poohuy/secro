@@ -17,7 +17,7 @@ use std::io;
 use std::ops::{Deref, RangeFrom};
 use std::slice;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -151,6 +151,16 @@ impl OsIpcSender {
         self.sender
             .send(ChannelMessage(ipc_message))
             .map_err(|_| ChannelError::BrokenPipeError)
+    }
+
+    pub fn send_until(
+        &self,
+        data: &[u8],
+        ports: Vec<OsIpcChannel>,
+        shared_memory_regions: Vec<OsIpcSharedMemory>,
+        _deadline: Instant,
+    ) -> Result<(), ChannelError> {
+        self.send(data, ports, shared_memory_regions)
     }
 }
 
@@ -318,6 +328,13 @@ impl OsIpcSelectionResult {
 pub struct OsIpcOneShotServer {
     receiver: OsIpcReceiver,
     name: String,
+    connected: bool,
+}
+
+impl Drop for OsIpcOneShotServer {
+    fn drop(&mut self) {
+        ONE_SHOT_SERVERS.lock().unwrap().remove(&self.name);
+    }
 }
 
 impl OsIpcOneShotServer {
@@ -334,6 +351,7 @@ impl OsIpcOneShotServer {
             OsIpcOneShotServer {
                 receiver,
                 name: name.clone(),
+                connected: false,
             },
             name.clone(),
         ))
@@ -348,8 +366,58 @@ impl OsIpcOneShotServer {
             .clone();
         record.accept();
         ONE_SHOT_SERVERS.lock().unwrap().remove(&self.name).unwrap();
-        let ipc_message = self.receiver.recv()?;
-        Ok((self.receiver, ipc_message))
+        let receiver = self.receiver.consume();
+        let ipc_message = receiver.recv()?;
+        Ok((receiver, ipc_message))
+    }
+
+    pub fn accept_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<(OsIpcReceiver, IpcMessage)>, ChannelError> {
+        if self.receiver.receiver.borrow().is_none() {
+            return Err(ChannelError::ChannelClosedError);
+        }
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return Ok(None);
+        };
+        if !self.connected {
+            let record = ONE_SHOT_SERVERS.lock().unwrap().get(&self.name).cloned();
+            let Some(record) = record else {
+                return Err(ChannelError::ChannelClosedError);
+            };
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Ok(None);
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                match record.conn_receiver.recv_timeout(remaining) {
+                    Ok(true) => {
+                        ONE_SHOT_SERVERS.lock().unwrap().remove(&self.name);
+                        self.connected = true;
+                        break;
+                    },
+                    Err(RecvTimeoutError::Timeout) => return Ok(None),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(ChannelError::ChannelClosedError);
+                    },
+                }
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        match self.receiver.try_recv_timeout(remaining) {
+            Ok(ipc_message) => {
+                let receiver = self.receiver.consume();
+                Ok(Some((receiver, ipc_message)))
+            },
+            Err(ChannelError::ChannelEmpty) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 }
 

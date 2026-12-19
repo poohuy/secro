@@ -16,7 +16,7 @@ use embedder_traits::GenericEmbedderProxy;
 use hyper_serde::Serde;
 use log::{debug, trace};
 use net_traits::blob_url_store::{BlobTokenCommunicator, parse_blob_url};
-use net_traits::filemanager_thread::FileTokenCheck;
+use net_traits::filemanager_thread::{BlobClient, FileTokenCheck};
 use net_traits::pub_domains::public_suffix_list_size_of;
 use net_traits::request::{BackpressureMode, RequestBuilder, RequestId};
 use net_traits::response::Response;
@@ -673,11 +673,19 @@ impl ResourceChannelManager {
                                     } else {
                                         &public_http_state
                                     };
-                                    group
+                                    let revoked = group
                                         .preloaded_resources
                                         .lock()
                                         .unwrap()
                                         .revoke_dedicated_worker_process(worker_token);
+                                    let filemanager = if is_private {
+                                        &self.private_manager.filemanager
+                                    } else {
+                                        &self.public_manager.filemanager
+                                    };
+                                    for token in revoked {
+                                        filemanager.revoke_client(BlobClient::Worker(token));
+                                    }
                                     continue;
                                 },
                                 CoreResourceMsg::DedicatedWorkerNetworkMessage(worker_token, inner) => {
@@ -709,26 +717,45 @@ impl ResourceChannelManager {
                                 .unwrap()
                                 .authorize_worker_process_message(worker_token, &mut inner);
                             if !authorized || !prepare_content_message(&mut inner) {
-                                if let CoreResourceMsg::Fetch(
-                                    request,
-                                    FetchChannels::ResponseMsg(sender, None),
-                                ) = inner
-                                {
-                                    spawn_task(async move {
-                                        use net_traits::{
-                                            FetchResponseMsg, ResourceFetchTiming,
-                                            ResourceTimingType,
-                                        };
-                                        let _ = sender.send(FetchResponseMsg::ProcessResponse(
-                                            request.id,
-                                            Err(NetworkError::ConnectionFailure),
-                                        ));
-                                        let _ = sender.send(FetchResponseMsg::ProcessResponseEOF(
-                                            request.id,
-                                            Err(NetworkError::ConnectionFailure),
-                                            ResourceFetchTiming::new(ResourceTimingType::Error),
-                                        ));
-                                    });
+                                match inner {
+                                    CoreResourceMsg::Fetch(
+                                        request,
+                                        FetchChannels::ResponseMsg(sender, None),
+                                    ) => {
+                                        spawn_task(async move {
+                                            use net_traits::{
+                                                FetchResponseMsg, ResourceFetchTiming,
+                                                ResourceTimingType,
+                                            };
+                                            let _ = sender.send(
+                                                FetchResponseMsg::ProcessResponse(
+                                                    request.id,
+                                                    Err(NetworkError::ConnectionFailure),
+                                                ),
+                                            );
+                                            let _ = sender.send(
+                                                FetchResponseMsg::ProcessResponseEOF(
+                                                    request.id,
+                                                    Err(NetworkError::ConnectionFailure),
+                                                    ResourceFetchTiming::new(
+                                                        ResourceTimingType::Error,
+                                                    ),
+                                                ),
+                                            );
+                                        });
+                                    },
+                                    CoreResourceMsg::Fetch(
+                                        _,
+                                        FetchChannels::WebSocket { event_sender, .. },
+                                    ) => {
+                                        spawn_task(async move {
+                                            let _ = event_sender.send(WebSocketNetworkEvent::Fail);
+                                        });
+                                    },
+                                    CoreResourceMsg::ClientFileManager(_, msg) => {
+                                        manager.filemanager.deny(msg);
+                                    },
+                                    _ => {},
                                 }
                                 continue;
                             }
@@ -743,32 +770,56 @@ impl ResourceChannelManager {
                             }
                         } else {
                             let from_content = id == public_content_id || id == private_content_id;
+                            let is_private = id == private_id || id == private_content_id;
                             if from_content && !prepare_content_message(&mut msg) {
-                                if let CoreResourceMsg::Fetch(
-                                    request,
-                                    FetchChannels::ResponseMsg(sender, None),
-                                ) = msg
-                                {
-                                    // Deliver both Fetch notifications outside the profile control loop.
-                                    spawn_task(async move {
-                                        use net_traits::{
-                                            FetchResponseMsg, ResourceFetchTiming,
-                                            ResourceTimingType,
+                                match msg {
+                                    CoreResourceMsg::Fetch(
+                                        request,
+                                        FetchChannels::ResponseMsg(sender, None),
+                                    ) => {
+                                        // Deliver both Fetch notifications outside the profile control loop.
+                                        spawn_task(async move {
+                                            use net_traits::{
+                                                FetchResponseMsg, ResourceFetchTiming,
+                                                ResourceTimingType,
+                                            };
+                                            let _ = sender.send(
+                                                FetchResponseMsg::ProcessResponse(
+                                                    request.id,
+                                                    Err(NetworkError::ConnectionFailure),
+                                                ),
+                                            );
+                                            let _ = sender.send(
+                                                FetchResponseMsg::ProcessResponseEOF(
+                                                    request.id,
+                                                    Err(NetworkError::ConnectionFailure),
+                                                    ResourceFetchTiming::new(
+                                                        ResourceTimingType::Error,
+                                                    ),
+                                                ),
+                                            );
+                                        });
+                                    },
+                                    CoreResourceMsg::Fetch(
+                                        _,
+                                        FetchChannels::WebSocket { event_sender, .. },
+                                    ) => {
+                                        spawn_task(async move {
+                                            let _ = event_sender.send(WebSocketNetworkEvent::Fail);
+                                        });
+                                    },
+                                    CoreResourceMsg::ClientFileManager(_, msg) => {
+                                        let filemanager = if is_private {
+                                            &self.private_manager.filemanager
+                                        } else {
+                                            &self.public_manager.filemanager
                                         };
-                                        let _ = sender.send(FetchResponseMsg::ProcessResponse(
-                                            request.id,
-                                            Err(NetworkError::ConnectionFailure),
-                                        ));
-                                        let _ = sender.send(FetchResponseMsg::ProcessResponseEOF(
-                                            request.id,
-                                            Err(NetworkError::ConnectionFailure),
-                                            ResourceFetchTiming::new(ResourceTimingType::Error),
-                                        ));
-                                    });
+                                        filemanager.deny(msg);
+                                    },
+                                    _ => {},
                                 }
                                 continue;
                             }
-                            let is_private = id == private_id || id == private_content_id;
                             debug_assert!(is_private || id == public_id || id == public_content_id);
                             // A new private session replaces the entire in-memory state,
                             // isolating it from any late messages or in-flight tasks of
@@ -778,6 +829,21 @@ impl ResourceChannelManager {
                                 && id == private_id
                                 && let CoreResourceMsg::ClearPrivateSession(reply) = msg
                             {
+                                let (documents, workers) = private_http_state
+                                    .preloaded_resources
+                                    .lock()
+                                    .unwrap()
+                                    .clear_all();
+                                for token in documents {
+                                    self.private_manager
+                                        .filemanager
+                                        .revoke_client(BlobClient::Document(token));
+                                }
+                                for token in workers {
+                                    self.private_manager
+                                        .filemanager
+                                        .revoke_client(BlobClient::Worker(token));
+                                }
                                 private_http_state = Arc::new(create_private_http_state(
                                     self.ca_certificates.clone(),
                                     self.ignore_certificate_errors,
@@ -818,32 +884,58 @@ impl ResourceChannelManager {
                                                 .unwrap()
                                                 .is_dedicated_worker_process_token(token)
                                         }),
+                                    CoreResourceMsg::ClientFileManager(
+                                        BlobClient::Worker(token),
+                                        _,
+                                    ) => group
+                                        .preloaded_resources
+                                        .lock()
+                                        .unwrap()
+                                        .is_dedicated_worker_process_token(*token),
+                                    CoreResourceMsg::ClientFileManager(_, _) => false,
                                     _ => false,
                                 };
                                 if rejected {
-                                    if let CoreResourceMsg::Fetch(
-                                        request,
-                                        FetchChannels::ResponseMsg(sender, None),
-                                    ) = msg
-                                    {
-                                        spawn_task(async move {
-                                            use net_traits::{
-                                                FetchResponseMsg, ResourceFetchTiming,
-                                                ResourceTimingType,
-                                            };
-                                            let _ = sender.send(FetchResponseMsg::ProcessResponse(
-                                                request.id,
-                                                Err(NetworkError::ConnectionFailure),
-                                            ));
-                                            let _ =
-                                                sender.send(FetchResponseMsg::ProcessResponseEOF(
-                                                    request.id,
-                                                    Err(NetworkError::ConnectionFailure),
-                                                    ResourceFetchTiming::new(
-                                                        ResourceTimingType::Error,
+                                    match msg {
+                                        CoreResourceMsg::Fetch(
+                                            request,
+                                            FetchChannels::ResponseMsg(sender, None),
+                                        ) => {
+                                            spawn_task(async move {
+                                                use net_traits::{
+                                                    FetchResponseMsg, ResourceFetchTiming,
+                                                    ResourceTimingType,
+                                                };
+                                                let _ = sender.send(
+                                                    FetchResponseMsg::ProcessResponse(
+                                                        request.id,
+                                                        Err(NetworkError::ConnectionFailure),
                                                     ),
-                                                ));
-                                        });
+                                                );
+                                                let _ = sender.send(
+                                                    FetchResponseMsg::ProcessResponseEOF(
+                                                        request.id,
+                                                        Err(NetworkError::ConnectionFailure),
+                                                        ResourceFetchTiming::new(
+                                                            ResourceTimingType::Error,
+                                                        ),
+                                                    ),
+                                                );
+                                            });
+                                        },
+                                        CoreResourceMsg::Fetch(
+                                            _,
+                                            FetchChannels::WebSocket { event_sender, .. },
+                                        ) => {
+                                            spawn_task(async move {
+                                                let _ = event_sender
+                                                    .send(WebSocketNetworkEvent::Fail);
+                                            });
+                                        },
+                                        CoreResourceMsg::ClientFileManager(_, msg) => {
+                                            manager.filemanager.deny(msg);
+                                        },
+                                        _ => {},
                                     }
                                     continue;
                                 }
@@ -1182,21 +1274,40 @@ impl CoreResourceManager {
                 http_state.cookie_jar.write().remove_listener(token);
             },
             CoreResourceMsg::SetNetworkDocumentContext(token, context, ready) => {
+                let had_context = context.is_some();
                 let network_token = context.as_ref().map(|_| token);
                 let allows_browser_internals = context
                     .as_ref()
                     .is_some_and(|document| document.allows_browser_internals);
-                http_state
+                let (changed, mut revoked) = http_state
                     .preloaded_resources
                     .lock()
                     .unwrap()
                     .set_document(token, context);
+                if changed {
+                    self.filemanager
+                        .revoke_client(BlobClient::Document(token));
+                }
                 if let Some((page_metadata_token, ready)) = ready {
-                    let _ = ready.send(Some(net_traits::request::DocumentGrant {
+                    let grant = net_traits::request::DocumentGrant {
                         token: network_token,
                         page_metadata_token,
                         allows_browser_internals,
-                    }));
+                    };
+                    if ready.send(Some(grant)).is_err() && changed && had_context {
+                        let (_, rollback_revoked) = http_state
+                            .preloaded_resources
+                            .lock()
+                            .unwrap()
+                            .set_document(token, None);
+                        revoked.extend(rollback_revoked);
+                        self.filemanager
+                            .revoke_client(BlobClient::Document(token));
+                    }
+                }
+                for worker_token in revoked {
+                    self.filemanager
+                        .revoke_client(BlobClient::Worker(worker_token));
                 }
             },
             CoreResourceMsg::SetDocumentWorker(token, route) => {
@@ -1207,29 +1318,42 @@ impl CoreResourceManager {
                     .set_controller(token, route);
             },
             CoreResourceMsg::RevokeDocumentResources(token) => {
+                let revoked = http_state
+                    .preloaded_resources
+                    .lock()
+                    .unwrap()
+                    .revoke(token);
                 self.filemanager
                     .revoke_client(net_traits::filemanager_thread::BlobClient::Document(token));
+                for worker_token in revoked {
+                    self.filemanager
+                        .revoke_client(BlobClient::Worker(worker_token));
+                }
                 http_state.cookie_jar.write().revoke_document(token);
-                http_state.preloaded_resources.lock().unwrap().revoke(token);
             },
             CoreResourceMsg::SetNetworkWorkerContext(token, context, ready) => {
                 let revoking = context.is_none();
-                http_state
+                let mut revoked = http_state
                     .preloaded_resources
                     .lock()
                     .unwrap()
                     .set_worker(token, context);
                 let abandoned = ready.is_some_and(|ready| ready.send(()).is_err());
                 if abandoned {
-                    http_state
-                        .preloaded_resources
-                        .lock()
-                        .unwrap()
-                        .set_worker(token, None);
+                    revoked.extend(
+                        http_state
+                            .preloaded_resources
+                            .lock()
+                            .unwrap()
+                            .set_worker(token, None),
+                    );
                 }
                 if revoking || abandoned {
+                    revoked.push(token);
+                }
+                for revoked_token in revoked {
                     self.filemanager
-                        .revoke_client(net_traits::filemanager_thread::BlobClient::Worker(token));
+                        .revoke_client(BlobClient::Worker(revoked_token));
                 }
             },
             CoreResourceMsg::RegisterNetworkWorkerContext(
@@ -1279,22 +1403,28 @@ impl CoreResourceManager {
                             .send(CoreResourceMsg::DedicatedWorkerProcessClosed(worker_token));
                     });
                 if spawned.is_err() {
-                    http_state
+                    let revoked = http_state
                         .preloaded_resources
                         .lock()
                         .unwrap()
                         .revoke_dedicated_worker_process(worker_token);
+                    for token in revoked {
+                        self.filemanager.revoke_client(BlobClient::Worker(token));
+                    }
                     let _ = ready.send(false);
                 } else {
                     let _ = ready.send(true);
                 }
             },
             CoreResourceMsg::RevokeDedicatedWorkerProcess(worker_token) => {
-                http_state
+                let revoked = http_state
                     .preloaded_resources
                     .lock()
                     .unwrap()
                     .revoke_dedicated_worker_process(worker_token);
+                for token in revoked {
+                    self.filemanager.revoke_client(BlobClient::Worker(token));
+                }
             },
             CoreResourceMsg::DedicatedWorkerNetworkMessage(..)
             | CoreResourceMsg::DedicatedWorkerProcessClosed(..) => {
@@ -1330,13 +1460,9 @@ impl CoreResourceManager {
                     .preloaded_resources
                     .lock()
                     .unwrap()
-                    .blob_owner(client)
+                    .blob_owner_for_origin(client, msg.origin())
                     .cloned();
-                if let Some(owner) = owner
-                    && msg.origin().is_some_and(|origin| {
-                        *origin == owner.origin || (!origin.is_tuple() && !owner.origin.is_tuple())
-                    })
-                {
+                if let Some(owner) = owner {
                     self.filemanager.for_client(client, &owner).handle(msg);
                 } else {
                     self.filemanager.deny(msg);

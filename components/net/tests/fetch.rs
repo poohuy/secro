@@ -1294,6 +1294,139 @@ fn test_fetch_blocked_nosniff() {
     }
 }
 
+#[test]
+fn blocked_worker_script_response_does_not_record_policy() {
+    use net_traits::request::{
+        InsecureRequestsPolicy, NetworkWorkerToken, Origin as RequestOrigin, RequestClient,
+    };
+    use servo_base::id::TEST_PIPELINE_ID;
+
+    static BLOCKED_MESSAGE: &[u8] = b"/* blocked worker script */";
+    static VALID_MESSAGE: &[u8] = b"/* valid worker script */";
+    let handler =
+        move |request: HyperRequest<Incoming>,
+              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+            if request.uri().path() == "/valid.js" {
+                response
+                    .headers_mut()
+                    .typed_insert(ContentType::from(mime::TEXT_JAVASCRIPT));
+                response.headers_mut().insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static("connect-src *"),
+                );
+                *response.body_mut() = make_body(VALID_MESSAGE.to_vec());
+            } else {
+                response
+                    .headers_mut()
+                    .typed_insert(ContentType::from(mime::TEXT_PLAIN));
+                response.headers_mut().insert(
+                    HeaderName::from_static("x-content-type-options"),
+                    HeaderValue::from_static("nosniff"),
+                );
+                response.headers_mut().insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static("connect-src *"),
+                );
+                *response.body_mut() = make_body(BLOCKED_MESSAGE.to_vec());
+            }
+        };
+    let (server, server_url) = make_server(handler);
+    let document_url = (*server_url).clone();
+    let blocked_worker_url = document_url.clone();
+    let valid_worker_url = document_url.join("valid.js").unwrap();
+
+    let make_request =
+        |worker_url: &ServoUrl, worker_token: NetworkWorkerToken, destination: Destination| {
+            let origin = document_url.origin();
+            let site = net_traits::pub_domains::Site::from_origin(&origin);
+            let client = RequestClient {
+                network_worker_token: Some(worker_token),
+                network_document_token: None,
+                network_worker_context_token: None,
+                network_creator_worker_token: None,
+                preloaded_resources: Default::default(),
+                policy_container: Default::default(),
+                origin: RequestOrigin::Origin(origin.clone()),
+                is_nested_browsing_context: false,
+                insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+                upgrade_insecure_navigations_set: Default::default(),
+                has_trustworthy_ancestor_origin: false,
+                network_partition_key: Some(site),
+            };
+            let mut request = RequestBuilder::new(
+                Some(TEST_WEBVIEW_ID),
+                UrlWithBlobClaim::for_url(worker_url.clone()).unwrap(),
+                Referrer::NoReferrer,
+            )
+            .origin(origin)
+            .client(client)
+            .pipeline_id(Some(TEST_PIPELINE_ID))
+            .mode(RequestMode::SameOrigin)
+            .destination(destination)
+            .build();
+            request.require_network_client = true;
+            request
+        };
+
+    let mut blocked_context = new_fetch_context(None, None, None);
+    let (_document_token, blocked_worker_token) = blocked_context
+        .preloaded_resources
+        .lock()
+        .unwrap()
+        .register_test_document_worker_pair(&document_url, &blocked_worker_url)
+        .expect("register test document and process worker");
+    let blocked = fetch_with_context(
+        make_request(
+            &blocked_worker_url,
+            blocked_worker_token,
+            Destination::Worker,
+        ),
+        &mut blocked_context,
+    );
+    assert!(blocked.is_network_error());
+    assert!(matches!(
+        blocked.get_network_error(),
+        Some(NetworkError::Nosniff)
+    ));
+    let blocked_probe = fetch_with_context(
+        make_request(&blocked_worker_url, blocked_worker_token, Destination::None),
+        &mut blocked_context,
+    );
+    assert!(
+        blocked_probe.is_network_error(),
+        "a blocked worker script response must not record process worker policy"
+    );
+
+    // Positive control: a valid JavaScript response must record the worker
+    // policy and authorize the same probe shape for that worker token.
+    let mut valid_context = new_fetch_context(None, None, None);
+    let (_valid_document_token, valid_worker_token) = valid_context
+        .preloaded_resources
+        .lock()
+        .unwrap()
+        .register_test_document_worker_pair(&document_url, &valid_worker_url)
+        .expect("register positive-control document and process worker");
+    let valid = fetch_with_context(
+        make_request(&valid_worker_url, valid_worker_token, Destination::Worker),
+        &mut valid_context,
+    );
+    assert!(
+        !valid.is_network_error(),
+        "valid worker script must load: {:?}",
+        valid.get_network_error()
+    );
+    let valid_probe = fetch_with_context(
+        make_request(&valid_worker_url, valid_worker_token, Destination::None),
+        &mut valid_context,
+    );
+    server.close();
+    assert!(
+        !valid_probe.is_network_error(),
+        "recorded worker policy must authorize the Destination::None probe: {:?}",
+        valid_probe.get_network_error()
+    );
+}
+
 fn setup_server_and_fetch(message: &'static [u8], redirect_cap: u32) -> Response {
     let handler =
         move |request: HyperRequest<Incoming>,

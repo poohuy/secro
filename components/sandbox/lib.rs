@@ -160,37 +160,39 @@ pub fn activate_in_child(profile: &SandboxProfile) -> std::io::Result<()> {
     platform::activate_in_child(profile)
 }
 
-/// Closes every inherited file descriptor above stdio in a forked child.
+/// Closes inherited file descriptors above stdio during content-process startup.
 ///
-/// This is intended for a Unix `CommandExt::pre_exec` hook, so it only uses
-/// async-signal-safe primitives and fails closed on errors. Secro content
-/// processes receive their bootstrap token through argv and create IPC
-/// sockets after `exec`, so no inherited descriptor is required. Closing
-/// descriptors above stdio before `exec` prevents an embedder or browser
-/// process from accidentally leaking a writable file, pipe, or pre-opened
-/// AF_UNIX datagram socket into the sandboxed content process.
+/// Call this after `exec` and before connecting the bootstrap IPC channel or
+/// activating the sandbox. Secro content processes receive their bootstrap
+/// token through argv and create IPC sockets after `exec`, so no inherited
+/// descriptor is required. Only descriptors that survived `exec` (those
+/// without close-on-exec) are closed; descriptors opened by the dynamic loader
+/// or runtime with `FD_CLOEXEC` are left intact. This prevents an embedder or
+/// browser process from accidentally leaking a writable file, pipe, or
+/// pre-opened AF_UNIX datagram socket into the sandboxed content process.
+///
+/// This must not be installed as a `pre_exec` hook on a `std::process::Command`:
+/// closing the CLOEXEC-filtered range there can still interfere with the
+/// command's internal error pipe on some platforms and break `exec` error
+/// reporting. Calling it from the child startup path keeps `Command::spawn`
+/// error handling intact and fails closed on syscall errors.
 #[cfg(unix)]
 pub fn close_inherited_fds() -> std::io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd"
+    ))]
     {
-        // Linux 5.9+ / Android 16+ kernels provide close_range(2). Sandboxed
-        // content requires Linux 6.7+ or Android 16+, so this is the fast and
-        // complete path; fall back to a bounded close loop only on ENOSYS.
-        let result = unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) };
-        if result == 0 {
-            return Ok(());
-        }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ENOSYS) {
-            return Err(error);
-        }
-        close_fd_range_loop()
+        close_inherited_fds_impl()
     }
-    #[cfg(target_os = "macos")]
-    {
-        close_fd_range_loop()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd"
+    )))]
     {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -199,28 +201,84 @@ pub fn close_inherited_fds() -> std::io::Result<()> {
     }
 }
 
-/// Installs [`close_inherited_fds`] as a `pre_exec` hook on a Unix
-/// [`std::process::Command`](std::process::Command).
-///
-/// This encapsulates the `CommandExt::pre_exec` unsafe contract in one place
-/// so callers (such as the constellation content-process spawner) do not need
-/// an `unsafe` block.
-#[cfg(unix)]
-pub fn close_inherited_fds_on_spawn(command: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt;
-    // SAFETY: `close_inherited_fds` only calls async-signal-safe close/close_range
-    // primitives, uses no allocation or locks, and returns an error so the
-    // child exec fails closed if closing descriptors fails.
-    unsafe {
-        command.pre_exec(close_inherited_fds);
+#[cfg(all(
+    unix,
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd"
+    )
+))]
+fn close_inherited_fds_impl() -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let fd_dir = "/proc/self/fd";
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    let fd_dir = "/dev/fd";
+
+    match std::fs::read_dir(fd_dir) {
+        Ok(entries) => {
+            let mut fds = Vec::new();
+            for entry in entries {
+                let entry = entry?;
+                if let Ok(fd) = entry.file_name().to_string_lossy().parse::<i32>() && fd > 2 {
+                    fds.push(fd);
+                }
+            }
+            fds.sort_unstable();
+            fds.dedup();
+            for fd in fds {
+                close_if_inherited(fd)?;
+            }
+            Ok(())
+        },
+        Err(_) => close_fd_range_loop_fallback(),
     }
 }
 
 #[cfg(all(
     unix,
-    any(target_os = "linux", target_os = "android", target_os = "macos")
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd"
+    )
 ))]
-fn close_fd_range_loop() -> std::io::Result<()> {
+fn close_if_inherited(fd: i32) -> std::io::Result<()> {
+    // SAFETY: `fcntl` with `F_GETFD` only inspects the descriptor flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EBADF) {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    if flags & libc::FD_CLOEXEC != 0 {
+        return Ok(());
+    }
+    // SAFETY: closing an inherited descriptor that survived exec; EBADF for a
+    // concurrently closed descriptor is benign.
+    if unsafe { libc::close(fd) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EBADF) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    unix,
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd"
+    )
+))]
+fn close_fd_range_loop_fallback() -> std::io::Result<()> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -229,21 +287,23 @@ fn close_fd_range_loop() -> std::io::Result<()> {
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // macOS caps open files per process at kern.maxfilesperproc (61440 by
-    // default), and Linux only reaches this fallback on kernels without
-    // close_range(2); 65536 covers the default descriptor tables while
-    // keeping the pre-exec loop bounded.
-    let max_fd = if limit.rlim_cur == libc::RLIM_INFINITY {
-        65_536
-    } else {
-        limit.rlim_cur.min(65_536)
-    } as i32;
-    for fd in 3..max_fd {
-        // SAFETY: closing every descriptor above stdio; EBADF for unused fds is
-        // intentionally ignored.
-        unsafe {
-            libc::close(fd);
-        }
+    if limit.rlim_cur == libc::RLIM_INFINITY {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "RLIMIT_NOFILE is unbounded while the descriptor directory is unavailable",
+        ));
+    }
+    let max_fd = i32::try_from(limit.rlim_cur)
+        .ok()
+        .filter(|max_fd| *max_fd <= 1_048_576)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "RLIMIT_NOFILE is too large to scan without a descriptor directory",
+            )
+        })?;
+    for fd in 3..=max_fd {
+        close_if_inherited(fd)?;
     }
     Ok(())
 }

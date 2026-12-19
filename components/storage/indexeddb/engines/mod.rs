@@ -24,8 +24,8 @@ pub struct KvsOperation {
 pub struct KvsTransaction {
     /// Unique id of the IndexedDB transaction this batch belongs to.
     pub txn_id: u64,
-    // Mode could be used by a more optimal implementation of transactions
-    // that has different allocated threadpools for reading and writing
+    /// Read-only batches run concurrently on the shared pool; write batches are
+    /// serialized by the manager and retain their SQLite connection between batches.
     pub mode: IndexedDBTxnMode,
     pub requests: VecDeque<KvsOperation>,
 }
@@ -43,9 +43,6 @@ pub trait KvsEngine: MallocSizeOf {
     fn delete_store(&self, store_name: &str) -> Result<(), Self::Error>;
 
     fn rename_store(&self, store_name: &str, new_name: &str) -> Result<(), Self::Error>;
-
-    #[expect(dead_code)]
-    fn close_store(&self, store_name: &str) -> Result<(), Self::Error>;
 
     fn process_transaction(
         &self,

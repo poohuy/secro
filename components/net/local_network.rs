@@ -339,6 +339,10 @@ pub(crate) async fn prepare(
                 .client
                 .as_ref()
                 .and_then(|client| client.network_document_token),
+            network_worker_token: request
+                .client
+                .as_ref()
+                .and_then(|client| client.network_worker_token),
             webview,
             pipeline,
             request: request.id,

@@ -3323,10 +3323,27 @@ where
             let Some(origin) = self.committed_document_origin(access.pipeline) else {
                 return;
             };
+            let worker_authorized = if access.document_token.is_some() {
+                access.matches_document(pipeline.network_document_token, origin)
+            } else {
+                let Some(worker_token) = access.network_worker_token else {
+                    return;
+                };
+                #[cfg(feature = "multiprocess")]
+                let live_process_worker = self.dedicated_worker_hosts.values().any(|host| {
+                    host.process.worker_token() == worker_token &&
+                        host.webview_id == id &&
+                        host.pipeline_id == access.pipeline
+                });
+                #[cfg(not(feature = "multiprocess"))]
+                let live_process_worker = false;
+                access.matches_process_dedicated_worker(worker_token, origin) &&
+                    live_process_worker
+            };
             if pipeline.webview_id != id
                 || pipeline.event_loop.is_private() != access.private_profile
                 || self.get_activity(access.pipeline) != DocumentActivity::FullyActive
-                || !access.matches_document(pipeline.network_document_token, origin)
+                || !worker_authorized
             {
                 return;
             }

@@ -35,7 +35,7 @@ use std::slice;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::thread;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tempfile::{Builder, TempDir};
 use thiserror::Error;
 
@@ -179,7 +179,13 @@ impl OsIpcReceiver {
 
     #[allow(clippy::type_complexity)]
     pub fn try_recv_timeout(&self, duration: Duration) -> Result<IpcMessage, UnixError> {
-        recv(self.fd.get(), BlockingMode::Timeout(duration))
+        if duration.is_zero() {
+            return recv(self.fd.get(), BlockingMode::Nonblocking);
+        }
+        match Instant::now().checked_add(duration) {
+            Some(deadline) => recv(self.fd.get(), BlockingMode::Deadline(deadline)),
+            None => recv(self.fd.get(), BlockingMode::Blocking),
+        }
     }
 }
 
@@ -267,6 +273,26 @@ impl OsIpcSender {
         channels: Vec<OsIpcChannel>,
         shared_memory_regions: Vec<OsIpcSharedMemory>,
     ) -> Result<(), UnixError> {
+        self.send_until_impl(data, channels, shared_memory_regions, None)
+    }
+
+    pub fn send_until(
+        &self,
+        data: &[u8],
+        channels: Vec<OsIpcChannel>,
+        shared_memory_regions: Vec<OsIpcSharedMemory>,
+        deadline: Instant,
+    ) -> Result<(), UnixError> {
+        self.send_until_impl(data, channels, shared_memory_regions, Some(deadline))
+    }
+
+    fn send_until_impl(
+        &self,
+        data: &[u8],
+        channels: Vec<OsIpcChannel>,
+        shared_memory_regions: Vec<OsIpcSharedMemory>,
+        deadline: Option<Instant>,
+    ) -> Result<(), UnixError> {
         let mut fds = Vec::new();
         for channel in channels.iter() {
             fds.push(channel.fd());
@@ -286,6 +312,7 @@ impl OsIpcSender {
             fds: &[c_int],
             data_buffer: &[u8],
             len: usize,
+            deadline: Option<Instant>,
         ) -> Result<(), UnixError> {
             assert!(fds.len() <= MAX_FDS_IN_CMSG as usize);
 
@@ -293,7 +320,7 @@ impl OsIpcSender {
             fragment_size =
                 mem::size_of_val(&fragment_size) + mem::size_of_val(&len) + data_buffer.len();
 
-            let result = unsafe {
+            unsafe {
                 let cmsg_length = mem::size_of_val(fds) as c_uint;
                 let (cmsg_buffer, cmsg_space) = if cmsg_length > 0 {
                     let cmsg_buffer =
@@ -337,34 +364,87 @@ impl OsIpcSender {
                 ];
 
                 let msghdr = new_msghdr(&mut iovec, cmsg_buffer, cmsg_space as MsgControlLen);
-                let result = sendmsg(sender_fd, &msghdr, MSG_EOR);
-                libc::free(cmsg_buffer as *mut c_void);
-                result
-            };
-
-            if result > 0 {
-                assert_eq!(fragment_size, result.try_into().unwrap());
-                Ok(())
-            } else {
-                Err(UnixError::last())
+                loop {
+                    let flags = MSG_EOR
+                        | if deadline.is_some() {
+                            libc::MSG_DONTWAIT
+                        } else {
+                            0
+                        };
+                    let result = sendmsg(sender_fd, &msghdr, flags);
+                    if result > 0 {
+                        assert_eq!(fragment_size, result.try_into().unwrap());
+                        libc::free(cmsg_buffer as *mut c_void);
+                        return Ok(());
+                    }
+                    let error = UnixError::last();
+                    let Some(deadline) = deadline else {
+                        libc::free(cmsg_buffer as *mut c_void);
+                        return Err(error);
+                    };
+                    match error {
+                        UnixError::Errno(code) if code == libc::EINTR => continue,
+                        UnixError::Errno(code)
+                            if code == libc::EAGAIN || code == libc::EWOULDBLOCK =>
+                        {
+                            match wait_writable_until(sender_fd, deadline) {
+                                Ok(true) => continue,
+                                Ok(false) => {
+                                    libc::free(cmsg_buffer as *mut c_void);
+                                    return Err(UnixError::Errno(libc::ETIMEDOUT));
+                                },
+                                Err(error) => {
+                                    libc::free(cmsg_buffer as *mut c_void);
+                                    return Err(error);
+                                },
+                            }
+                        },
+                        _ => {
+                            libc::free(cmsg_buffer as *mut c_void);
+                            return Err(error);
+                        },
+                    }
+                }
             }
         }
 
-        fn send_followup_fragment(sender_fd: c_int, data_buffer: &[u8]) -> Result<(), UnixError> {
-            let result = unsafe {
-                libc::send(
-                    sender_fd,
-                    data_buffer.as_ptr() as *const c_void,
-                    data_buffer.len(),
-                    0,
-                )
-            };
+        fn send_followup_fragment(
+            sender_fd: c_int,
+            data_buffer: &[u8],
+            deadline: Option<Instant>,
+        ) -> Result<(), UnixError> {
+            loop {
+                let result = unsafe {
+                    let flags = if deadline.is_some() {
+                        libc::MSG_DONTWAIT
+                    } else {
+                        0
+                    };
+                    libc::send(
+                        sender_fd,
+                        data_buffer.as_ptr() as *const c_void,
+                        data_buffer.len(),
+                        flags,
+                    )
+                };
 
-            if result > 0 {
-                assert_eq!(data_buffer.len(), result.try_into().unwrap());
-                Ok(())
-            } else {
-                Err(UnixError::last())
+                if result > 0 {
+                    assert_eq!(data_buffer.len(), result.try_into().unwrap());
+                    return Ok(());
+                }
+                let error = UnixError::last();
+                let Some(deadline) = deadline else {
+                    return Err(error);
+                };
+                match error {
+                    UnixError::Errno(code) if code == libc::EINTR => continue,
+                    UnixError::Errno(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
+                        if !wait_writable_until(sender_fd, deadline)? {
+                            return Err(UnixError::Errno(libc::ETIMEDOUT));
+                        }
+                    },
+                    _ => return Err(error),
+                }
             }
         }
 
@@ -393,7 +473,7 @@ impl OsIpcSender {
 
         // If the message is small enough, try sending it in a single fragment.
         if data.len() <= Self::get_max_fragment_size() {
-            match send_first_fragment(self.fd.0, &fds[..], data, data.len()) {
+            match send_first_fragment(self.fd.0, &fds[..], data, data.len(), deadline) {
                 Ok(_) => return Ok(()),
                 Err(error) => {
                     // ENOBUFS means the kernel failed to allocate a buffer large enough
@@ -433,7 +513,13 @@ impl OsIpcSender {
 
                 // This fragment always uses the full allowable buffer size.
                 end_byte_position = Self::first_fragment_size(sendbuf_size);
-                send_first_fragment(self.fd.0, &fds[..], &data[..end_byte_position], data.len())
+                send_first_fragment(
+                    self.fd.0,
+                    &fds[..],
+                    &data[..end_byte_position],
+                    data.len(),
+                    deadline,
+                )
             } else {
                 // Followup fragment. No header; but offset by amount of data already sent.
 
@@ -441,7 +527,11 @@ impl OsIpcSender {
                     byte_position + Self::fragment_size(sendbuf_size),
                     data.len(),
                 );
-                send_followup_fragment(dedicated_tx.fd.0, &data[byte_position..end_byte_position])
+                send_followup_fragment(
+                    dedicated_tx.fd.0,
+                    &data[byte_position..end_byte_position],
+                    deadline,
+                )
             };
 
             if let Err(error) = result {
@@ -690,6 +780,9 @@ pub struct OsIpcOneShotServer {
     // The directory is automatically deleted (along with the socket inside it)
     // when this field is dropped.
     _temp_dir: TempDir,
+
+    // Accepted connection that has not yet delivered its first message.
+    connected: Option<OsIpcReceiver>,
 }
 
 impl Drop for OsIpcOneShotServer {
@@ -732,6 +825,7 @@ impl OsIpcOneShotServer {
                 OsIpcOneShotServer {
                     fd: fd.into_raw_fd(),
                     _temp_dir: temp_dir,
+                    connected: None,
                 },
                 path_string.to_string(),
             ))
@@ -739,7 +833,11 @@ impl OsIpcOneShotServer {
     }
 
     #[allow(clippy::type_complexity)]
-    pub fn accept(self) -> Result<(OsIpcReceiver, IpcMessage), UnixError> {
+    pub fn accept(mut self) -> Result<(OsIpcReceiver, IpcMessage), UnixError> {
+        if let Some(receiver) = self.connected.take() {
+            let ipc_message = receiver.recv()?;
+            return Ok((receiver, ipc_message));
+        }
         unsafe {
             let sockaddr: *mut sockaddr = ptr::null_mut();
             let sockaddr_len: *mut socklen_t = ptr::null_mut();
@@ -754,6 +852,154 @@ impl OsIpcOneShotServer {
             Ok((receiver, ipc_message))
         }
     }
+
+    fn accept_connection_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Option<OsIpcReceiver>, UnixError> {
+        loop {
+            let Some(revents) = poll_fd_until(self.fd, libc::POLLIN, deadline)? else {
+                return Ok(None);
+            };
+            if revents & libc::POLLIN == 0 {
+                return Err(UnixError::IoError(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "bootstrap listener is no longer accepting connections",
+                )));
+            }
+            unsafe {
+                let flags = libc::fcntl(self.fd, libc::F_GETFL);
+                if flags < 0 {
+                    return Err(UnixError::last());
+                }
+                if libc::fcntl(self.fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                    return Err(UnixError::last());
+                }
+                let client_fd = libc::accept(self.fd, ptr::null_mut(), ptr::null_mut());
+                let accept_error = if client_fd < 0 {
+                    Some(UnixError::last())
+                } else {
+                    None
+                };
+                if libc::fcntl(self.fd, libc::F_SETFL, flags) < 0 {
+                    if client_fd >= 0 {
+                        let _ = libc::close(client_fd);
+                    }
+                    return Err(UnixError::last());
+                }
+                if client_fd >= 0 {
+                    let receiver = OsIpcReceiver::from_fd(client_fd);
+                    make_socket_lingering(client_fd)?;
+                    return Ok(Some(receiver));
+                }
+                match accept_error.expect("accept error") {
+                    UnixError::Errno(code) if code == libc::EINTR => continue,
+                    UnixError::Errno(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
+                        continue;
+                    },
+                    error => return Err(error),
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn accept_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<(OsIpcReceiver, IpcMessage)>, UnixError> {
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return Ok(None);
+        };
+        if self.connected.is_none() {
+            let connected = self.accept_connection_until(deadline)?;
+            if connected.is_none() {
+                return Ok(None);
+            }
+            self.connected = connected;
+        }
+        let fd = self
+            .connected
+            .as_ref()
+            .expect("accepted bootstrap connection")
+            .fd
+            .get();
+        let Some(revents) = poll_fd_until(fd, libc::POLLIN | libc::POLLRDHUP, deadline)? else {
+            // Keep the accepted connection for the next call: the peer may just
+            // not have sent its first message yet. Closing it here would drop a
+            // healthy bootstrap connection when callers poll in short slices.
+            return Ok(None);
+        };
+        if revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLRDHUP) == 0 {
+            return Ok(None);
+        }
+        let receiver = self
+            .connected
+            .take()
+            .expect("accepted bootstrap connection");
+        match recv(receiver.fd.get(), BlockingMode::Deadline(deadline)) {
+            Ok(ipc_message) => Ok(Some((receiver, ipc_message))),
+            Err(UnixError::Errno(code)) if code == EAGAIN || code == EWOULDBLOCK => {
+                // Data was readable, but the complete first message did not
+                // arrive before this call's deadline. Discard the stalled
+                // connection so the listener stays usable.
+                Ok(None)
+            },
+            Err(UnixError::PartialMessageTimeout) => {
+                // The connection already delivered part of a first message
+                // whose state cannot be resumed after this call returns.
+                Ok(None)
+            },
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn poll_fd_until(
+    fd: RawFd,
+    events: libc::c_short,
+    deadline: Instant,
+) -> Result<Option<libc::c_short>, UnixError> {
+    loop {
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        let expired = remaining.is_zero();
+        // Once the deadline has passed, still perform a non-blocking poll so
+        // already ready data is not missed before reporting a timeout.
+        let timeout_ms = if expired {
+            0
+        } else {
+            remaining.as_millis().clamp(1, c_int::MAX as u128) as c_int
+        };
+        let mut poll_fd = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+        if result > 0 {
+            if poll_fd.revents & libc::POLLNVAL != 0 {
+                return Err(UnixError::Errno(libc::EBADF));
+            }
+            return Ok(Some(poll_fd.revents));
+        }
+        if result == 0 {
+            if expired || Instant::now() >= deadline {
+                return Ok(None);
+            }
+            continue;
+        }
+        let error = UnixError::last();
+        if matches!(error, UnixError::Errno(libc::EINTR)) {
+            continue;
+        }
+        return Err(error);
+    }
+}
+
+fn wait_writable_until(fd: RawFd, deadline: Instant) -> Result<bool, UnixError> {
+    Ok(poll_fd_until(fd, libc::POLLOUT, deadline)?
+        .is_some_and(|revents| revents & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR) != 0))
 }
 
 // Make sure that the kernel doesn't return errors to readers if there's still data left after we
@@ -977,6 +1223,7 @@ pub enum UnixError {
     Errno(c_int),
     ChannelClosed,
     IoError(io::Error),
+    PartialMessageTimeout,
 }
 
 impl UnixError {
@@ -1007,6 +1254,9 @@ impl fmt::Display for UnixError {
             },
             UnixError::ChannelClosed => write!(fmt, "All senders for this socket closed"),
             UnixError::IoError(e) => write!(fmt, "{e}"),
+            UnixError::PartialMessageTimeout => {
+                write!(fmt, "fragmented IPC message timed out after a partial read")
+            },
         }
     }
 }
@@ -1017,6 +1267,10 @@ impl From<UnixError> for io::Error {
             UnixError::Errno(errno) => io::Error::from_raw_os_error(errno),
             UnixError::ChannelClosed => io::Error::new(io::ErrorKind::ConnectionReset, unix_error),
             UnixError::IoError(e) => e,
+            UnixError::PartialMessageTimeout => io::Error::new(
+                io::ErrorKind::TimedOut,
+                "fragmented IPC message timed out after a partial read",
+            ),
         }
     }
 }
@@ -1050,11 +1304,15 @@ impl From<io::Error> for UnixError {
 enum BlockingMode {
     Blocking,
     Nonblocking,
-    Timeout(Duration),
+    Deadline(Instant),
+}
+
+fn invalid_message(message: &'static str) -> UnixError {
+    UnixError::IoError(io::Error::new(io::ErrorKind::InvalidData, message))
 }
 
 #[allow(clippy::uninit_vec, clippy::type_complexity)]
-fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError> {
+fn recv(fd: c_int, mut blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError> {
     let (mut channels, mut shared_memory_regions) = (Vec::new(), Vec::new());
 
     // First fragments begins with a header recording the total data length.
@@ -1063,6 +1321,8 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
     // or need to receive additional fragments -- and if so, how much.
     let mut total_size = 0usize;
     let mut main_data_buffer;
+    let header_len = mem::size_of::<usize>() * 2;
+    let max_first_fragment = header_len.saturating_add(OsIpcSender::get_max_fragment_size());
     unsafe {
         // Allocate a buffer without initialising the memory.
         main_data_buffer = Vec::with_capacity(OsIpcSender::get_max_fragment_size());
@@ -1071,8 +1331,6 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
         let mut fragment_size: usize = 0;
 
         let mut bytes_read: usize = 0;
-
-        let mut blocking_mode = blocking_mode;
 
         loop {
             let mut iovec = [
@@ -1106,9 +1364,18 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
 
             let mut cmsg = UnixCmsg::new(iovec)?;
 
-            bytes_read += cmsg.recv(fd, blocking_mode).inspect_err(|_| {
-                assert_eq!(bytes_read, 0);
-            })?;
+            let read = match cmsg.recv(fd, blocking_mode) {
+                Ok(read) => read,
+                Err(UnixError::Errno(code))
+                    if matches!(blocking_mode, BlockingMode::Deadline(_))
+                        && (code == EAGAIN || code == EWOULDBLOCK)
+                        && bytes_read > 0 =>
+                {
+                    return Err(UnixError::PartialMessageTimeout);
+                },
+                Err(error) => return Err(error),
+            };
+            bytes_read += read;
 
             let cmsg_fds = CMSG_DATA(cmsg.cmsg_buffer) as *const c_int;
             let cmsg_length = cmsg.msghdr.msg_controllen;
@@ -1129,16 +1396,35 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
                 shared_memory_regions.push(OsIpcSharedMemory::from_fd(fd));
             }
 
-            if bytes_read >= mem::size_of_val(&fragment_size) && bytes_read == fragment_size {
+            if bytes_read >= mem::size_of::<usize>() {
+                if fragment_size < header_len
+                    || fragment_size > max_first_fragment
+                    || bytes_read > fragment_size
+                {
+                    return Err(invalid_message("invalid IPC first fragment size"));
+                }
+            }
+            if bytes_read >= header_len && total_size > crate::MAX_MESSAGE_SIZE {
+                return Err(invalid_message("IPC message exceeds the maximum size"));
+            }
+            if bytes_read >= mem::size_of::<usize>() && bytes_read == fragment_size {
+                let payload_len = bytes_read - header_len;
+                if total_size < payload_len {
+                    return Err(invalid_message(
+                        "IPC message total size is smaller than its first fragment",
+                    ));
+                }
                 break;
             }
 
-            // Block on subsequent reads, to avoid returning mid-fragment
-            blocking_mode = BlockingMode::Blocking;
+            // Block on subsequent reads to avoid returning mid-fragment, except
+            // under an accept deadline which must cover every fragment.
+            if matches!(blocking_mode, BlockingMode::Nonblocking) {
+                blocking_mode = BlockingMode::Blocking;
+            }
         }
 
-        main_data_buffer
-            .set_len(bytes_read - mem::size_of_val(&fragment_size) - mem::size_of_val(&total_size));
+        main_data_buffer.set_len(bytes_read - header_len);
     }
 
     if total_size == main_data_buffer.len() {
@@ -1154,43 +1440,96 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
     //
     // The initial fragment carries the receive end of a dedicated channel
     // through which all the remaining fragments will be coming in.
-    let dedicated_rx = channels.pop().unwrap().to_receiver();
+    let Some(mut dedicated_channel) = channels.pop() else {
+        return Err(invalid_message(
+            "fragmented IPC message is missing its transport channel",
+        ));
+    };
+    let dedicated_rx = dedicated_channel.to_receiver();
+    let max_fragment = OsIpcSender::fragment_size(*SYSTEM_SENDBUF_SIZE);
 
-    // Extend the buffer to hold the entire message, without initialising the memory.
-    let len = main_data_buffer.len();
-    main_data_buffer.reserve_exact(total_size - len);
-
-    // Receive followup fragments directly into the main buffer.
+    // Receive followup fragments directly into the main buffer, growing the
+    // allocation only as fragments actually arrive.
     while main_data_buffer.len() < total_size {
         let write_pos = main_data_buffer.len();
-        let end_pos = cmp::min(
-            write_pos + OsIpcSender::fragment_size(*SYSTEM_SENDBUF_SIZE),
-            total_size,
-        );
-        let result = unsafe {
+        let end_pos = cmp::min(write_pos.saturating_add(max_fragment), total_size);
+        main_data_buffer
+            .try_reserve_exact(end_pos - write_pos)
+            .map_err(|_| invalid_message("IPC message allocation failed"))?;
+        let fd = dedicated_rx.fd.get();
+        let deadline = match blocking_mode {
+            BlockingMode::Deadline(deadline) => Some(deadline),
+            _ => None,
+        };
+        unsafe {
             assert!(end_pos <= main_data_buffer.capacity());
             main_data_buffer.set_len(end_pos);
-
-            // Integer underflow could make the following code unsound...
-            assert!(end_pos >= write_pos);
-
-            // Note: we always use blocking mode for followup fragments,
-            // to make sure that once we start receiving a multi-fragment message,
-            // we don't abort in the middle of it...
-            let result = libc::recv(
-                dedicated_rx.fd.get(),
-                main_data_buffer[write_pos..].as_mut_ptr() as *mut c_void,
-                end_pos - write_pos,
-                0,
-            );
-            main_data_buffer.set_len(write_pos + cmp::max(result, 0) as usize);
-            result
-        };
-
-        match result.cmp(&0) {
-            cmp::Ordering::Greater => continue,
-            cmp::Ordering::Equal => return Err(UnixError::ChannelClosed),
-            cmp::Ordering::Less => return Err(UnixError::last()),
+        }
+        loop {
+            if let Some(deadline) = deadline {
+                let poll_result = poll_fd_until(fd, libc::POLLIN, deadline);
+                match poll_result {
+                    Ok(Some(revents))
+                        if revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 => {},
+                    Ok(Some(_)) => continue,
+                    Ok(None) => {
+                        unsafe {
+                            main_data_buffer.set_len(write_pos);
+                        }
+                        return Err(UnixError::PartialMessageTimeout);
+                    },
+                    Err(error) => {
+                        unsafe {
+                            main_data_buffer.set_len(write_pos);
+                        }
+                        return Err(error);
+                    },
+                }
+            }
+            let result = unsafe {
+                let flags = if deadline.is_some() {
+                    libc::MSG_DONTWAIT
+                } else {
+                    0
+                };
+                libc::recv(
+                    fd,
+                    main_data_buffer[write_pos..].as_mut_ptr() as *mut c_void,
+                    end_pos - write_pos,
+                    flags,
+                )
+            };
+            if result > 0 {
+                unsafe {
+                    main_data_buffer.set_len(write_pos + result as usize);
+                }
+                break;
+            }
+            if result == 0 {
+                unsafe {
+                    main_data_buffer.set_len(write_pos);
+                }
+                return Err(UnixError::ChannelClosed);
+            }
+            let error = UnixError::last();
+            if deadline.is_none() {
+                unsafe {
+                    main_data_buffer.set_len(write_pos);
+                }
+                return Err(error);
+            }
+            match error {
+                UnixError::Errno(code) if code == libc::EINTR => continue,
+                UnixError::Errno(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
+                    continue;
+                },
+                error => {
+                    unsafe {
+                        main_data_buffer.set_len(write_pos);
+                    }
+                    return Err(error);
+                },
+            }
         }
     }
 
@@ -1260,33 +1599,41 @@ impl UnixCmsg {
     }
 
     unsafe fn recv(&mut self, fd: c_int, blocking_mode: BlockingMode) -> Result<usize, UnixError> {
-        match blocking_mode {
-            BlockingMode::Nonblocking => {
-                if libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) < 0 {
-                    return Err(UnixError::last());
-                }
-            },
-            BlockingMode::Timeout(duration) => {
+        if let BlockingMode::Deadline(deadline) = blocking_mode {
+            loop {
                 let events = libc::POLLIN | libc::POLLPRI | libc::POLLRDHUP;
-
-                let mut fd = [libc::pollfd {
-                    fd,
-                    events,
-                    revents: 0,
-                }];
-                let result = libc::poll(
-                    fd.as_mut_ptr(),
-                    fd.len() as _,
-                    duration.as_millis().try_into().unwrap_or(-1),
-                );
-
-                match result.cmp(&0) {
-                    cmp::Ordering::Equal => return Err(UnixError::Errno(EAGAIN)),
-                    cmp::Ordering::Less => return Err(UnixError::last()),
-                    cmp::Ordering::Greater => {},
+                let poll_result = poll_fd_until(fd, events, deadline);
+                match poll_result {
+                    Ok(Some(revents)) if revents & libc::POLLNVAL != 0 => {
+                        return Err(UnixError::Errno(libc::EBADF));
+                    },
+                    Ok(Some(_)) => {},
+                    Ok(None) => return Err(UnixError::Errno(EAGAIN)),
+                    Err(error) => return Err(error),
                 }
-            },
-            BlockingMode::Blocking => {},
+                let result = recvmsg(fd, &mut self.msghdr, RECVMSG_FLAGS | libc::MSG_DONTWAIT);
+                match result.cmp(&0) {
+                    cmp::Ordering::Equal => return Err(UnixError::ChannelClosed),
+                    cmp::Ordering::Greater => return Ok(result as usize),
+                    cmp::Ordering::Less => {
+                        let error = UnixError::last();
+                        match error {
+                            UnixError::Errno(code) if code == libc::EINTR => continue,
+                            UnixError::Errno(code)
+                                if code == libc::EAGAIN || code == libc::EWOULDBLOCK =>
+                            {
+                                continue;
+                            },
+                            error => return Err(error),
+                        }
+                    },
+                }
+            }
+        }
+        if let BlockingMode::Nonblocking = blocking_mode {
+            if libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) < 0 {
+                return Err(UnixError::last());
+            }
         }
 
         let result = recvmsg(fd, &mut self.msghdr, RECVMSG_FLAGS);
@@ -1317,5 +1664,92 @@ fn is_socket(fd: c_int) -> bool {
             return false;
         }
         (st.assume_init().st_mode & S_IFMT) == S_IFSOCK
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TryRecvError;
+
+    #[test]
+    fn accept_with_timeout_survives_client_send_delay() {
+        let (mut server, name) = crate::ipc::IpcOneShotServer::<u32>::new().unwrap();
+        let client = thread::spawn(move || {
+            let connection = crate::ipc::IpcSender::<u32>::connect(name).unwrap();
+            thread::sleep(Duration::from_millis(75));
+            connection.send(42).unwrap();
+            thread::sleep(Duration::from_millis(50));
+        });
+        let started = Instant::now();
+        let (receiver, value) = loop {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "accept_with_timeout did not accept a delayed client message"
+            );
+            match server
+                .accept_with_timeout(Duration::from_millis(25))
+                .unwrap()
+            {
+                Some(accepted) => break accepted,
+                None => continue,
+            }
+        };
+        assert_eq!(value, 42);
+        drop(receiver);
+        client.join().unwrap();
+    }
+
+    #[test]
+    fn try_recv_timeout_after_partial_fragmented_message_is_not_empty() {
+        let (main_tx, main_rx) = channel().unwrap();
+        let (_dedicated_tx, dedicated_rx) = channel().unwrap();
+        let max_fragment = OsIpcSender::get_max_fragment_size();
+        let total_size = max_fragment + 1024;
+        let payload_len = 64;
+        let header_len = 2 * mem::size_of::<usize>();
+        let fragment_size = header_len + payload_len;
+        let mut first_fragment = Vec::new();
+        first_fragment.extend_from_slice(&fragment_size.to_ne_bytes());
+        first_fragment.extend_from_slice(&total_size.to_ne_bytes());
+        first_fragment.extend_from_slice(&vec![7u8; payload_len]);
+
+        unsafe {
+            let cmsg_length = mem::size_of::<c_int>() as c_uint;
+            let mut cmsg_space = vec![0u8; CMSG_SPACE(cmsg_length) as usize];
+            let mut iov = iovec {
+                iov_base: first_fragment.as_ptr() as *mut c_void,
+                iov_len: first_fragment.len(),
+            };
+            let mut msghdr: msghdr = mem::zeroed();
+            msghdr.msg_iov = &mut iov;
+            msghdr.msg_iovlen = 1 as IovLen;
+            msghdr.msg_control = cmsg_space.as_mut_ptr() as *mut c_void;
+            msghdr.msg_controllen = cmsg_space.len() as MsgControlLen;
+            let cmsg = cmsg_space.as_mut_ptr() as *mut cmsghdr;
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = CMSG_LEN(cmsg_length) as MsgControlLen;
+            ptr::write_unaligned(CMSG_DATA(cmsg) as *mut c_int, dedicated_rx.fd.get());
+            let sent = sendmsg(main_tx.fd.0, &msghdr, 0);
+            assert_eq!(sent, first_fragment.len() as isize);
+        }
+
+        // The first fragment carried the dedicated channel, but the remaining
+        // > max_fragment bytes are delayed past the receive timeout.
+        let result = main_rx.try_recv_timeout(Duration::from_millis(50));
+        match result {
+            Err(error @ UnixError::PartialMessageTimeout) => match TryRecvError::from(error) {
+                TryRecvError::IpcError(crate::IpcError::Io(error)) => {
+                    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error:?}");
+                },
+                other => panic!(
+                    "a timeout after a partial fragmented read must map to Io(TimedOut): {other:?}"
+                ),
+            },
+            other => panic!(
+                "a timeout after a partial fragmented read must not be reported as Empty: {other:?}"
+            ),
+        }
     }
 }

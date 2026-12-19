@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::thread;
 
 use log::{debug, error, trace, warn};
-use malloc_size_of::MallocSizeOf;
+use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
 use profile_traits::generic_callback::GenericCallback;
 use profile_traits::mem::{
@@ -89,6 +89,18 @@ struct KeyGeneratorSnapshot {
     current_number: i64,
 }
 
+struct PendingCommitCallback {
+    callback: GenericCallback<TxnCompleteMsg>,
+    origin: WebStorageArea,
+    db_name: String,
+}
+
+impl MallocSizeOf for PendingCommitCallback {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.callback.size_of(ops) + self.origin.size_of(ops) + self.db_name.size_of(ops)
+    }
+}
+
 #[derive(MallocSizeOf)]
 struct TxnScopeStore {
     name: String,
@@ -98,6 +110,9 @@ struct TxnScopeStore {
 #[derive(MallocSizeOf)]
 struct TxnInfo {
     owner: PipelineId,
+    /// Connection that created this transaction, when it is not an upgrade
+    /// transaction. Used to wait for/abort a closing connection's transactions.
+    connection: Option<Uuid>,
     created_seq: u64,
     mode: IndexedDBTxnMode,
     scope: Vec<TxnScopeStore>,
@@ -128,7 +143,7 @@ struct IndexedDBEnvironment<E: KvsEngine> {
     running_readonly: HashSet<u64>,
     handled_next_unhandled_request_id: FxHashMap<u64, u64>,
     handled_pending: FxHashMap<u64, HashSet<u64>>,
-    pending_commit_callbacks: FxHashMap<u64, Vec<GenericCallback<TxnCompleteMsg>>>,
+    pending_commit_callbacks: FxHashMap<u64, Vec<PendingCommitCallback>>,
     pending_abort_callbacks: FxHashMap<u64, Vec<GenericCallback<TxnCompleteMsg>>>,
     /// Transactions paused after `CreateIndex` while script extracts index keys
     /// from existing records and sends a `PopulateIndex` operation.
@@ -139,6 +154,8 @@ struct IndexedDBEnvironment<E: KvsEngine> {
     /// Transactions whose `TransactionFinished` arrived while an engine batch
     /// was still running; cleaned up at `EngineTxnBatchComplete`.
     pending_finish_transactions: FxHashSet<u64>,
+    /// Set when the manager is shutting down; prevents starting new batches.
+    shutting_down: bool,
 }
 
 impl<E: KvsEngine> IndexedDBEnvironment<E> {
@@ -162,6 +179,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
             awaiting_index_backfill: FxHashSet::default(),
             active_write_txn: None,
             pending_finish_transactions: FxHashSet::default(),
+            shutting_down: false,
         }
     }
 
@@ -200,6 +218,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
             txn,
             TxnInfo {
                 owner,
+                connection: None,
                 created_seq,
                 mode: mode.clone(),
                 scope,
@@ -217,6 +236,18 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
                 requests: VecDeque::new(),
                 mode,
             });
+    }
+
+    fn set_transaction_connection(&mut self, txn: u64, connection: Uuid) {
+        if let Some(info) = self.txn_info.get_mut(&txn) {
+            info.connection = Some(connection);
+        }
+    }
+
+    fn connection_has_live_transactions(&self, connection: Uuid) -> bool {
+        self.txn_info
+            .values()
+            .any(|info| info.connection == Some(connection))
     }
 
     fn scopes_overlap(a: &TxnInfo, b: &TxnInfo) -> bool {
@@ -349,6 +380,9 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
 
     /// <https://w3c.github.io/IndexedDB/#transaction-scheduling>
     fn schedule_transactions(&mut self, origin: WebStorageArea, db_name: &str) {
+        if self.shutting_down {
+            return;
+        }
         let readonly_len = self.queued_readonly.len();
         for _ in 0..readonly_len {
             let Some(txn) = self.queued_readonly.pop_front() else {
@@ -586,8 +620,9 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
                         "Failed to send IndexedDBCommand::EngineTxnBatchComplete: {:?}",
                         err
                     );
-                    // TODO: Prevent backend/manager shutdown while a transaction batch is
-                    // running so completion notification cannot be dropped in normal flow.
+                    // The manager defers Exit until active batches complete, so this
+                    // only occurs if the manager port was disconnected unexpectedly
+                    // (for example during process teardown).
                 }
 
                 // We have a sender if the transaction is started manually, and they
@@ -652,17 +687,39 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
         &mut self,
         txn: u64,
         callback: GenericCallback<TxnCompleteMsg>,
+        origin: WebStorageArea,
+        db_name: String,
     ) {
         self.pending_commit_callbacks
             .entry(txn)
             .or_default()
-            .push(callback);
+            .push(PendingCommitCallback {
+                callback,
+                origin,
+                db_name,
+            });
     }
 
-    fn take_pending_commit_callbacks(&mut self, txn: u64) -> Vec<GenericCallback<TxnCompleteMsg>> {
+    fn take_pending_commit_callbacks(&mut self, txn: u64) -> Vec<PendingCommitCallback> {
         self.pending_commit_callbacks
             .remove(&txn)
             .unwrap_or_default()
+    }
+
+    fn pending_commit_candidates(&self) -> Vec<u64> {
+        let mut candidates: Vec<(u64, u64)> = self
+            .pending_commit_callbacks
+            .keys()
+            .filter_map(|txn| {
+                let info = self.txn_info.get(txn)?;
+                if !info.live || !self.can_commit_now(*txn) {
+                    return None;
+                }
+                Some((*txn, info.created_seq))
+            })
+            .collect();
+        candidates.sort_by_key(|(_, created_seq)| *created_seq);
+        candidates.into_iter().map(|(txn, _)| txn).collect()
     }
 
     fn maybe_commit_candidates(&self) -> Vec<u64> {
@@ -690,7 +747,9 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
                 info.live = false;
             }
             if let Some(transaction) = self.transactions.get_mut(&txn) {
-                transaction.requests.clear();
+                for request in transaction.requests.drain(..) {
+                    request.operation.notify_error(BackendError::Abort);
+                }
             }
             self.queued_readonly.retain(|queued| *queued != txn);
             self.queued_readwrite.retain(|queued| *queued != txn);
@@ -725,7 +784,19 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
         self.running_readonly.remove(&txn);
         self.handled_next_unhandled_request_id.remove(&txn);
         self.handled_pending.remove(&txn);
-        self.pending_commit_callbacks.remove(&txn);
+        let commit_result = if committed {
+            Ok(())
+        } else {
+            Err(BackendError::Abort)
+        };
+        for pending in self.pending_commit_callbacks.remove(&txn).unwrap_or_default() {
+            let _ = pending.callback.send(TxnCompleteMsg {
+                origin: pending.origin.origin,
+                db_name: pending.db_name,
+                txn,
+                result: commit_result.clone(),
+            });
+        }
         self.pending_abort_callbacks.remove(&txn);
     }
 
@@ -776,7 +847,11 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
 
         // Keep scheduling metadata until script reports TransactionFinished.
         // https://w3c.github.io/IndexedDB/#transaction-lifetime
-        self.transactions.remove(&txn);
+        if let Some(transaction) = self.transactions.remove(&txn) {
+            for request in transaction.requests {
+                request.operation.notify_error(BackendError::Abort);
+            }
+        }
         self.queued_readonly.retain(|queued| *queued != txn);
         self.queued_readwrite.retain(|queued| *queued != txn);
         self.queued_readonly_set.remove(&txn);
@@ -787,7 +862,14 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
         self.running_readonly.remove(&txn);
         self.handled_next_unhandled_request_id.remove(&txn);
         self.handled_pending.remove(&txn);
-        self.pending_commit_callbacks.remove(&txn);
+        for pending in self.pending_commit_callbacks.remove(&txn).unwrap_or_default() {
+            let _ = pending.callback.send(TxnCompleteMsg {
+                origin: pending.origin.origin,
+                db_name: pending.db_name,
+                txn,
+                result: Err(BackendError::Abort),
+            });
+        }
     }
 
     fn commit_engine_transaction(&mut self, txn: u64) -> BackendResult<()> {
@@ -1078,11 +1160,28 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
             .get(&transaction)
             .is_some_and(|info| info.owner_revoked);
 
-        for callback in self
-            .take_pending_commit_callbacks(transaction)
-            .into_iter()
-            .chain(abort_callbacks)
-        {
+        for pending in self.take_pending_commit_callbacks(transaction) {
+            let message = TxnCompleteMsg {
+                origin: pending.origin.origin,
+                db_name: pending.db_name,
+                txn: transaction,
+                result: Err(BackendError::Abort),
+            };
+            if pending.callback.send(message).is_err() {
+                if owner_revoked {
+                    debug!(
+                        "Dropping deferred abort completion for revoked \
+                        database '{database_name}' transaction {transaction}.",
+                    );
+                } else {
+                    error!(
+                        "Failed to send deferred abort completion for \
+                        database '{database_name}' transaction {transaction}.",
+                    );
+                }
+            }
+        }
+        for callback in abort_callbacks {
             if callback.send(message()).is_err() {
                 if owner_revoked {
                     debug!(
@@ -1201,17 +1300,25 @@ enum OpenRequest {
     },
     Delete {
         owner: PipelineId,
-        /// The callback used to send a result to script.
-        sender: GenericCallback<BackendResult<u64>>,
+        /// The callback used to send results and events to script.
+        sender: GenericCallback<ConnectionMsg>,
 
         _origin: WebStorageArea,
 
         /// The name of the database.
-        /// Note: will be used when the full spec is implemented.
         db_name: String,
 
         /// <https://w3c.github.io/IndexedDB/#request-processed-flag>
         processed: bool,
+
+        /// Whether versionchange(null) events were already queued for open connections.
+        connections_notified: bool,
+        /// Whether the blocked event was already dispatched for this request.
+        blocked_sent: bool,
+        /// Connections that must close before deletion can proceed.
+        pending_close: HashSet<Uuid>,
+        /// Connections whose versionchange event has not finished firing yet.
+        pending_versionchange: HashSet<Uuid>,
 
         id: Uuid,
 
@@ -1241,15 +1348,7 @@ impl OpenRequest {
                 id,
                 proxy_map: _,
             } => id,
-            OpenRequest::Delete {
-                owner: _,
-                sender: _,
-                _origin: _,
-                db_name: _,
-                processed: _,
-                proxy_map: _,
-                id,
-            } => id,
+            OpenRequest::Delete { id, .. } => id,
         };
         *id
     }
@@ -1268,15 +1367,7 @@ impl OpenRequest {
                 id: _,
                 proxy_map: _,
             } => true,
-            OpenRequest::Delete {
-                owner: _,
-                sender: _,
-                _origin: _,
-                db_name: _,
-                processed: _,
-                proxy_map: _,
-                id: _,
-            } => false,
+            OpenRequest::Delete { .. } => false,
         }
     }
 
@@ -1302,14 +1393,11 @@ impl OpenRequest {
                     !pending_versionchange.is_empty()
             },
             OpenRequest::Delete {
-                owner: _,
-                sender: _,
-                _origin: _,
-                db_name: _,
                 processed,
-                id: _,
-                proxy_map: _,
-            } => !processed,
+                pending_close,
+                pending_versionchange,
+                ..
+            } => !processed || !pending_close.is_empty() || !pending_versionchange.is_empty(),
         }
     }
 
@@ -1344,12 +1432,19 @@ impl OpenRequest {
                 owner: _,
                 sender,
                 _origin: _,
-                db_name: _,
+                db_name,
                 processed: _,
-                id: _,
-                proxy_map: _,
+                id,
+                ..
             } => {
-                if sender.send(Err(BackendError::DbNotFound)).is_err() {
+                if sender
+                    .send(ConnectionMsg::DatabaseError {
+                        name: db_name.clone(),
+                        id: *id,
+                        error: BackendError::DbNotFound,
+                    })
+                    .is_err()
+                {
                     error!("Failed to send result of database delete to script.");
                 };
                 None
@@ -1372,6 +1467,8 @@ struct Connection {
     owner: PipelineId,
     /// <https://w3c.github.io/IndexedDB/#connection-close-pending-flag>
     close_pending: bool,
+    /// Whether a forced close must fire a `close` event once transactions end.
+    forced_close: bool,
 
     /// The callback used to send a result to script.
     sender: GenericCallback<ConnectionMsg>,
@@ -1384,10 +1481,9 @@ struct IndexedDBManager {
     databases: HashMap<IndexedDBDescription, IndexedDBEnvironment<SqliteEngine>>,
     thread_pool: Arc<ThreadPool>,
 
-    /// A global counter to produce unique transaction ids.
-    /// TODO: remove once db connections lifecyle is managed.
-    /// A global counter is only necessary because of how deleting a db currently
-    /// does not wait for connection to close and transactions to finish.
+    /// A global monotonic counter for unique transaction ids. Ids are never
+    /// reused across databases, closed connections, or deleted/recreated
+    /// databases, so a stale command can never alias a newer transaction.
     serial_number_counter: u64,
 
     /// <https://w3c.github.io/IndexedDB/#connection-queue>
@@ -1395,6 +1491,15 @@ struct IndexedDBManager {
 
     /// <https://w3c.github.io/IndexedDB/#connection>
     connections: HashMap<IndexedDBDescription, HashMap<Uuid, Connection>>,
+
+    /// Exit acknowledgements deferred until active engine batches finish, so
+    /// their completion notifications are delivered before the manager stops.
+    pending_exits: Vec<GenericSender<()>>,
+
+    /// Upgrade aborts waiting for the upgrade transaction's engine batch to end
+    /// before restoring the previous version/object stores (or deleting a
+    /// newly-created database).
+    pending_upgrade_reverts: HashMap<IndexedDBDescription, (VersionUpgrade, StorageProxyMap)>,
 }
 
 impl IndexedDBManager {
@@ -1414,15 +1519,29 @@ impl IndexedDBManager {
             serial_number_counter: 0,
             connection_queues: Default::default(),
             connections: Default::default(),
+            pending_exits: Vec::new(),
+            pending_upgrade_reverts: Default::default(),
         }
+    }
+
+    fn has_active_batches(&self) -> bool {
+        self.databases.values().any(|db| {
+            db.running_readwrite.is_some() || !db.running_readonly.is_empty()
+        })
     }
 }
 
 impl IndexedDBManager {
     fn start(&mut self) {
         loop {
-            // FIXME:(arihant2math) No message *most likely* means that
-            // the ipc sender has been dropped, so we break the look
+            if !self.pending_exits.is_empty() && !self.has_active_batches() {
+                for sender in self.pending_exits.drain(..) {
+                    let _ = sender.send(());
+                }
+                break;
+            }
+            // `Disconnected` means all senders were dropped; this is the normal
+            // shutdown path for the storage thread.
             let message = match self.port.recv() {
                 Ok(msg) => msg,
                 Err(ReceiveError::Disconnected) => {
@@ -1437,8 +1556,15 @@ impl IndexedDBManager {
             match message {
                 IndexedDBCommand::Revoke(owner) => self.revoke_document(owner),
                 IndexedDBCommand::Exit(sender) => {
-                    let _ = sender.send(());
-                    break;
+                    if self.has_active_batches() {
+                        for db in self.databases.values_mut() {
+                            db.shutting_down = true;
+                        }
+                        self.pending_exits.push(sender);
+                    } else {
+                        let _ = sender.send(());
+                        break;
+                    }
                 },
                 IndexedDBCommand::Document(owner, request)
                     if !self.owns_request(owner, &request) =>
@@ -1471,6 +1597,7 @@ impl IndexedDBManager {
                     db_name,
                     txn,
                 } => {
+                    let shutting_down = !self.pending_exits.is_empty();
                     let should_notify = self
                         .get_database_mut(origin.clone(), db_name.clone())
                         .is_some_and(|db| {
@@ -1502,18 +1629,31 @@ impl IndexedDBManager {
                             }
 
                             // If more requests were queued while this batch was running,
-                            // schedule again now.
-                            db.schedule_transactions(origin.clone(), &db_name);
+                            // schedule again now, unless the manager is shutting down.
+                            if !shutting_down {
+                                db.schedule_transactions(origin.clone(), &db_name);
+                            }
                             !pending_finish && db.can_notify_txn_maybe_commit(txn)
                         });
 
                     if should_notify {
                         self.handle_txn_maybe_commit(origin.clone(), db_name.clone(), txn);
                     }
-                    self.maybe_resume_pending_upgrade(IndexedDBDescription {
+                    let key = IndexedDBDescription {
                         origin,
                         name: db_name,
-                    });
+                    };
+                    self.maybe_resume_pending_upgrade_reverts(&key);
+                    self.maybe_close_pending_connections(&key);
+                    self.maybe_resume_pending_upgrade(key.clone());
+                    self.maybe_resume_pending_delete(key.clone());
+                    self.resume_pending_commits(&key);
+                    if !self.pending_exits.is_empty() && !self.has_active_batches() {
+                        for sender in self.pending_exits.drain(..) {
+                            let _ = sender.send(());
+                        }
+                        break;
+                    }
                 },
                 IndexedDBCommand::CollectMemoryReport(sender) => {
                     let reports = self.collect_memory_reports();
@@ -1557,9 +1697,8 @@ impl IndexedDBManager {
             return;
         };
         for connection in connections.values() {
-            if connection.close_pending {
-                continue;
-            }
+            // Existing transactions on a close-pending connection may still
+            // commit; their completion is required before the connection closes.
             let _ = connection.sender.send(ConnectionMsg::TxnMaybeCommit {
                 db_name: db_name.clone(),
                 txn,
@@ -1597,11 +1736,12 @@ impl IndexedDBManager {
             }
             result
         };
-        for callback in callbacks {
-            if callback
+        for pending in callbacks {
+            if pending
+                .callback
                 .send(TxnCompleteMsg {
-                    origin: origin.origin.clone(),
-                    db_name: db_name.clone(),
+                    origin: pending.origin.origin,
+                    db_name: pending.db_name,
                     txn,
                     result: result.clone(),
                 })
@@ -1689,6 +1829,8 @@ impl IndexedDBManager {
             if let Some(db) = self.databases.get_mut(&key) {
                 db.finish_transaction(txn);
             }
+            self.maybe_close_pending_connections(&key);
+            self.resume_pending_commits(&key);
 
             self.advance_connection_queue(key);
             return;
@@ -1721,25 +1863,46 @@ impl IndexedDBManager {
         if let Some(db) = self.databases.get_mut(&key) {
             db.finish_transaction(txn);
         }
+        self.maybe_resume_pending_upgrade_reverts(&key);
+        self.resume_pending_commits(&key);
     }
 
     /// Run the next open request in the queue.
     fn advance_connection_queue(&mut self, key: IndexedDBDescription) {
         loop {
-            let is_open = {
+            // Wait for a deferred aborted-upgrade rollback to finish before
+            // processing the next request for this database.
+            if self.pending_upgrade_reverts.contains_key(&key) {
+                return;
+            }
+            let (front_id, is_open) = {
                 let Some(queue) = self.connection_queues.get_mut(&key) else {
                     return;
                 };
                 if queue.is_empty() {
                     return;
                 }
-                queue.front().expect("Queue is not empty.").is_open()
+                let front = queue.front().expect("Queue is not empty.");
+                (front.get_id(), front.is_open())
             };
 
             if is_open {
                 self.open_database(key.clone());
             } else {
                 self.delete_database(key.clone());
+            }
+
+            // `open_database`/`delete_database` may prune the front and re-enter
+            // this method to advance to the next request. In that case this frame
+            // must not prune again: the nested advance already owns the queue
+            // (and may have stopped at the deferred-upgrade guard).
+            let front_unchanged = self
+                .connection_queues
+                .get(&key)
+                .and_then(|queue| queue.front())
+                .is_some_and(|request| request.get_id() == front_id);
+            if !front_unchanged {
+                break;
             }
 
             let was_pruned = self.maybe_remove_front_from_queue(&key);
@@ -1808,6 +1971,26 @@ impl IndexedDBManager {
         upgrade: &VersionUpgrade,
         proxy_map: &StorageProxyMap,
     ) {
+        if let Some(db) = self.databases.get_mut(key) {
+            db.finish_transaction(upgrade.transaction);
+        }
+        if self.database_has_live_transactions(key) {
+            // The upgrade transaction's engine batch is still running; defer
+            // version/store restoration until the batch finishes.
+            self.pending_upgrade_reverts
+                .entry(key.clone())
+                .or_insert_with(|| (upgrade.clone(), proxy_map.clone()));
+            return;
+        }
+        self.apply_aborted_upgrade_revert(key, upgrade, proxy_map);
+    }
+
+    fn apply_aborted_upgrade_revert(
+        &mut self,
+        key: &IndexedDBDescription,
+        upgrade: &VersionUpgrade,
+        proxy_map: &StorageProxyMap,
+    ) {
         if upgrade.old == 0 {
             if let Some(db) = self.databases.remove(key) {
                 // Note: ensure db is dropped before deleting directory,
@@ -1831,7 +2014,6 @@ impl IndexedDBManager {
         let Some(db) = self.databases.get_mut(key) else {
             return debug_assert!(false, "Db should have been created");
         };
-        db.finish_transaction(upgrade.transaction);
         let res = db.set_version(upgrade.old);
         debug_assert!(res.is_ok(), "Setting a db version should not fail.");
 
@@ -1840,6 +2022,29 @@ impl IndexedDBManager {
         // database was newly created.
         let res = db.restore_object_stores(&upgrade.object_stores);
         debug_assert!(res.is_ok(), "Restoring object stores should not fail.");
+    }
+
+    fn maybe_resume_pending_upgrade_reverts(&mut self, key: &IndexedDBDescription) {
+        if !self.pending_upgrade_reverts.contains_key(key) ||
+            self.database_has_live_transactions(key)
+        {
+            return;
+        }
+        if let Some((upgrade, proxy_map)) = self.pending_upgrade_reverts.remove(key) {
+            self.apply_aborted_upgrade_revert(key, &upgrade, &proxy_map);
+            self.advance_connection_queue(key.clone());
+        }
+    }
+
+    fn resume_pending_commits(&mut self, key: &IndexedDBDescription) {
+        let candidates = self
+            .databases
+            .get(key)
+            .map(|db| db.pending_commit_candidates())
+            .unwrap_or_default();
+        for txn in candidates {
+            self.handle_txn_maybe_commit(key.origin.clone(), key.name.clone(), txn);
+        }
     }
 
     /// Aborting the current upgrade for an origin.
@@ -1894,9 +2099,7 @@ impl IndexedDBManager {
                 name: name.clone(),
                 origin: origin.clone(),
             };
-            for id in ids.iter() {
-                self.remove_connection(&key, id);
-            }
+            let mut aborted_request_ids = Vec::new();
             let (front_removed, queue_has_remaining) = {
                 let Some(queue) = self.connection_queues.get_mut(&key) else {
                     continue;
@@ -1906,6 +2109,7 @@ impl IndexedDBManager {
                     .is_some_and(|open_request| ids.contains(&open_request.get_id()));
                 queue.retain_mut(|open_request| {
                     if ids.contains(&open_request.get_id()) {
+                        aborted_request_ids.push(open_request.get_id());
                         let upgrade = open_request.abort();
                         if upgrade_to_revert.is_none() &&
                             let Some(upgrade) = upgrade
@@ -1923,9 +2127,15 @@ impl IndexedDBManager {
                 }
                 (front_removed, !is_empty)
             };
+            // Only remove connections for requests that were actually aborted
+            // here; established connections wait for their own CloseDatabase.
+            for id in aborted_request_ids {
+                self.remove_connection(&key, &id);
+            }
             if let Some(upgrade) = upgrade_to_revert {
                 self.revert_aborted_upgrade(&key, &upgrade, &proxy_map);
             }
+            self.resume_pending_commits(&key);
             if front_removed && queue_has_remaining {
                 self.advance_connection_queue(key);
             }
@@ -1965,8 +2175,7 @@ impl IndexedDBManager {
 
         // Step 3: Wait until all previous requests in queue have been processed.
         if should_continue {
-            self.open_database(key.clone());
-            self.maybe_remove_front_from_queue(&key);
+            self.advance_connection_queue(key.clone());
         }
     }
 
@@ -2059,6 +2268,7 @@ impl IndexedDBManager {
             IndexedDBTxnMode::Versionchange,
             scope.clone(),
         );
+        db.set_transaction_connection(transaction, *id);
 
         // Step 5: Set transaction’s state to inactive.
         // Step 6: Start transaction.
@@ -2161,75 +2371,111 @@ impl IndexedDBManager {
             name: name.clone(),
             origin,
         };
-        let (can_upgrade, version) = {
+        let mut can_upgrade = false;
+        let mut upgrade_version = None;
+        let mut maybe_delete = false;
+        {
             let Some(queue) = self.connection_queues.get_mut(&key) else {
                 return debug_assert!(false, "A connection queue should exist.");
             };
             let Some(open_request) = queue.front_mut() else {
                 return debug_assert!(false, "An open request should be in the queue.");
             };
-            let OpenRequest::Open {
-                owner: _,
-                sender,
-                db_name: _,
-                version,
-                id,
-                pending_upgrade: _,
-                processed: _,
-                pending_versionchange,
-                pending_close,
-                proxy_map: _,
-            } = open_request
-            else {
-                return debug_assert!(
-                    false,
-                    "An request to open a connection should be in the queue."
-                );
-            };
-            debug_assert!(
-                pending_versionchange.contains(&from_id),
-                "The open request should be pending on the versionchange event for the connection sending the message."
-            );
-
-            pending_versionchange.remove(&from_id);
-
-            // Step 10.3: Wait for all of the events to be fired.
-            if !pending_versionchange.is_empty() {
-                return;
+            match open_request {
+                OpenRequest::Delete {
+                    sender,
+                    processed,
+                    pending_close,
+                    pending_versionchange,
+                    blocked_sent,
+                    id,
+                    ..
+                } => {
+                    if *processed || !pending_versionchange.remove(&from_id) {
+                        return;
+                    }
+                    // Step 7: Wait for all versionchange events to be fired.
+                    if !pending_versionchange.is_empty() {
+                        return;
+                    }
+                    // Step 8: If connections are still open, fire blocked with null
+                    // newVersion once.
+                    if !pending_close.is_empty() {
+                        if !*blocked_sent {
+                            *blocked_sent = true;
+                            if sender
+                                .send(ConnectionMsg::Blocked {
+                                    name,
+                                    id: *id,
+                                    version: None,
+                                    old_version,
+                                })
+                                .is_err()
+                            {
+                                debug!("Script exit during indexeddb database delete");
+                            }
+                        }
+                        return;
+                    }
+                    maybe_delete = true;
+                },
+                OpenRequest::Open {
+                    sender,
+                    version,
+                    id,
+                    pending_versionchange,
+                    pending_close,
+                    ..
+                } => {
+                    debug_assert!(
+                        pending_versionchange.contains(&from_id),
+                        "The open request should be pending on the versionchange event for the connection sending the message."
+                    );
+                    if !pending_versionchange.remove(&from_id) {
+                        return;
+                    }
+                    // Step 10.3: Wait for all of the events to be fired.
+                    if !pending_versionchange.is_empty() {
+                        return;
+                    }
+                    let Some(version) = *version else {
+                        return debug_assert!(
+                            false,
+                            "An upgrade version should have been determined by now."
+                        );
+                    };
+                    // Step 10.4: Fire blocked while connections are still open.
+                    if !pending_close.is_empty() {
+                        if sender
+                            .send(ConnectionMsg::Blocked {
+                                name,
+                                id: *id,
+                                version: Some(version),
+                                old_version,
+                            })
+                            .is_err()
+                        {
+                            debug!("Script exit during indexeddb database open");
+                        }
+                        return;
+                    }
+                    can_upgrade = true;
+                    upgrade_version = Some(version);
+                },
             }
-
-            let Some(version) = *version else {
-                return debug_assert!(
-                    false,
-                    "An upgrade version should have been determined by now."
-                );
-            };
-
-            // Step 10.4: If any of the connections in openConnections are still not closed,
-            // queue a database task to fire a version change event named blocked
-            // at request with db’s version and version.
-            if !pending_close.is_empty() &&
-                sender
-                    .send(ConnectionMsg::Blocked {
-                        name,
-                        id: *id,
-                        version,
-                        old_version,
-                    })
-                    .is_err()
-            {
-                return debug!("Script exit during indexeddb database open");
-            }
-
-            (pending_close.is_empty(), version)
-        };
-
+        }
+        if maybe_delete {
+            self.maybe_resume_pending_delete(key);
+            return;
+        }
         // Step 10.5: Wait until all connections in openConnections are closed.
         // Note: if we still need to wait, the algorithm will continue in the handling of the close message.
         if can_upgrade && !self.database_has_live_transactions(&key) {
             // Step 10.6: Run upgrade a database using connection, version and request.
+            let Some(version) = upgrade_version else {
+                return;
+            };
             self.upgrade_database(key.clone(), version);
-
             let was_pruned = self.maybe_remove_front_from_queue(&key);
             if was_pruned {
                 self.advance_connection_queue(key);
@@ -2292,6 +2538,7 @@ impl IndexedDBManager {
                     }) {
                         debug!("Script exit during indexeddb database open {:?}", e);
                     }
+                    *processed = true;
                     return;
                 };
                 let (path, created) = match response {
@@ -2304,6 +2551,7 @@ impl IndexedDBManager {
                         }) {
                             debug!("Script exit during indexeddb database open {:?}", e);
                         }
+                        *processed = true;
                         return;
                     },
                 };
@@ -2324,7 +2572,9 @@ impl IndexedDBManager {
                     },
                 };
                 let created_db_path = engine.created_db_path();
-                let db = IndexedDBEnvironment::new(engine, self.manager_sender.clone());
+                let shutting_down = !self.pending_exits.is_empty();
+                let mut db = IndexedDBEnvironment::new(engine, self.manager_sender.clone());
+                db.shutting_down = shutting_down;
                 let db_version = match db.version() {
                     Ok(version) => version,
                     Err(err) => {
@@ -2401,6 +2651,7 @@ impl IndexedDBManager {
         let connection = Connection {
             owner: *owner,
             close_pending: false,
+            forced_close: false,
             sender: sender.clone(),
         };
         let entry = self.connections.entry(key.clone()).or_default();
@@ -2412,25 +2663,33 @@ impl IndexedDBManager {
             // except connection, associated with db.
             let open_connections = entry
                 .iter_mut()
-                .filter(|(other_id, conn)| !conn.close_pending && *other_id != id);
+                .filter(|(other_id, _conn)| *other_id != id);
+            let mut dead_connections = Vec::new();
             for (id_to_close, conn) in open_connections {
-                // Step 10.2: For each entry of openConnections
-                // queue a database task to fire a version change event
-                // named versionchange at entry with db’s version and version.
-                if conn
-                    .sender
-                    .send(ConnectionMsg::VersionChange {
-                        name: db_name.clone(),
-                        id: *id_to_close,
-                        version,
-                        old_version: db_version,
-                    })
-                    .is_err()
-                {
-                    error!("Failed to send ConnectionMsg::Connection to script.");
-                };
+                if !conn.close_pending {
+                    // Step 10.2: For each entry of openConnections
+                    // queue a database task to fire a version change event
+                    // named versionchange at entry with db’s version and version.
+                    if conn
+                        .sender
+                        .send(ConnectionMsg::VersionChange {
+                            name: db_name.clone(),
+                            id: *id_to_close,
+                            version: Some(version),
+                            old_version: db_version,
+                        })
+                        .is_err()
+                    {
+                        error!("Failed to send ConnectionMsg::VersionChange to script.");
+                        dead_connections.push(*id_to_close);
+                        continue;
+                    }
+                    pending_versionchange.insert(*id_to_close);
+                }
                 pending_close.insert(*id_to_close);
-                pending_versionchange.insert(*id_to_close);
+            }
+            for dead_id in dead_connections {
+                entry.remove(&dead_id);
             }
             if !pending_close.is_empty() {
                 // Step 10.3: Wait for all of the events to be fired.
@@ -2473,7 +2732,7 @@ impl IndexedDBManager {
         key: IndexedDBDescription,
         id: Uuid,
         proxy_map: StorageProxyMap,
-        sender: GenericCallback<BackendResult<u64>>,
+        sender: GenericCallback<ConnectionMsg>,
     ) {
         let open_request = OpenRequest::Delete {
             owner,
@@ -2481,6 +2740,10 @@ impl IndexedDBManager {
             _origin: key.origin.clone(),
             db_name: key.name.clone(),
             processed: false,
+            connections_notified: false,
+            blocked_sent: false,
+            pending_close: Default::default(),
+            pending_versionchange: Default::default(),
             proxy_map,
             id,
         };
@@ -2496,107 +2759,376 @@ impl IndexedDBManager {
 
         // Step 3: Wait until all previous requests in queue have been processed.
         if should_continue {
-            self.delete_database(key.clone());
-            self.maybe_remove_front_from_queue(&key);
+            self.advance_connection_queue(key.clone());
         }
     }
 
     /// <https://www.w3.org/TR/IndexedDB/#delete-a-database>
     fn delete_database(&mut self, key: IndexedDBDescription) {
-        let Some(queue) = self.connection_queues.get_mut(&key) else {
-            return debug_assert!(false, "A connection queue should exist.");
-        };
-        let Some(open_request) = queue.front_mut() else {
-            return debug_assert!(false, "An open request should be in the queue.");
-        };
-        let OpenRequest::Delete {
-            owner: _,
-            sender,
-            _origin: _,
+        let (
+            request_id,
+            request_sender,
+            notified,
+            pending_close_empty,
+            pending_versionchange_empty,
             db_name,
-            processed,
-            id: _,
-            proxy_map,
-        } = open_request
-        else {
-            return debug_assert!(
-                false,
-                "An request to open a connection should be in the queue."
-            );
-        };
-
-        // Step 4: Let db be the database named name in storageKey, if one exists. Otherwise, return 0 (zero).
-        let version = if let Some(db) = self.databases.remove(&key) {
-            // Step 5: Let openConnections be the set of all connections associated with db.
-            // Step6: For each entry of openConnections that does not have its close pending flag set to true,
-            // queue a database task to fire a version change event named versionchange
-            // at entry with db’s version and null.
-            // Step 7: Wait for all of the events to be fired.
-            // Step 8: If any of the connections in openConnections are still not closed,
-            // queue a database task to fire a version change event
-            // named blocked at request with db’s version and null.
-            // Step 9: Wait until all connections in openConnections are closed.
-            // TODO: implement connections.
-
-            // Step 10: Let version be db’s version.
-            let res = db.version();
-            let Ok(version) = res else {
-                *processed = true;
-                if sender
-                    .send(BackendResult::Err(BackendError::DbErr(
-                        res.unwrap_err().to_string(),
-                    )))
-                    .is_err()
-                {
-                    debug!("Script went away during pending database delete.");
-                }
-                return;
+        ) = {
+            let Some(queue) = self.connection_queues.get_mut(&key) else {
+                return debug_assert!(false, "A connection queue should exist.");
             };
-
-            // Note: ensure db is dropped before deleting directory,
-            // to get around windows file locks.
-            drop(db);
-
-            // Step 11: Delete db.
-            // If this fails for any reason,
-            // return an appropriate error (e.g. a QuotaExceededError, or an "UnknownError" DOMException).
-            let Ok(response) = proxy_map
-                .handle
-                .delete_database(proxy_map.bottle_id, db_name.clone())
-                .recv()
+            let Some(open_request) = queue.front_mut() else {
+                return debug_assert!(false, "An open request should be in the queue.");
+            };
+            let OpenRequest::Delete {
+                sender,
+                db_name,
+                processed,
+                connections_notified,
+                pending_close,
+                pending_versionchange,
+                id,
+                ..
+            } = open_request
             else {
-                if sender
-                    .send(BackendResult::Err(BackendError::DbErr(
-                        "Failed to communicate with client storage.".to_string(),
-                    )))
-                    .is_err()
-                {
-                    debug!("Script went away during pending database delete.");
-                }
-                return;
+                return debug_assert!(
+                    false,
+                    "An request to open a connection should be in the queue."
+                );
             };
-            if let Err(err) = response {
-                if sender
-                    .send(BackendResult::Err(BackendError::DbErr(format!(
-                        "Client storage error: {err:?}"
-                    ))))
-                    .is_err()
-                {
-                    debug!("Script went away during pending database delete.");
-                }
+            if *processed {
                 return;
             }
-            version
+            (
+                *id,
+                sender.clone(),
+                *connections_notified,
+                pending_close.is_empty(),
+                pending_versionchange.is_empty(),
+                db_name.clone(),
+            )
+        };
+
+        if !notified {
+            // Step 4: Let db be the database named name in storageKey.
+            // Step 5/6: Notify all open connections with versionchange(null).
+            let db_version = match self.databases.get(&key) {
+                Some(db) => match db.version() {
+                    Ok(version) => version,
+                    Err(error) => {
+                        if let Some(queue) = self.connection_queues.get_mut(&key) &&
+                            let Some(OpenRequest::Delete { processed, .. }) = queue.front_mut()
+                        {
+                            *processed = true;
+                        }
+                        let _ = request_sender.send(ConnectionMsg::DatabaseError {
+                            name: db_name,
+                            id: request_id,
+                            error: backend_error_from_sqlite_error(error),
+                        });
+                        return;
+                    },
+                },
+                None => 0,
+            };
+
+            let connections: Vec<(Uuid, bool, GenericCallback<ConnectionMsg>)> = self
+                .connections
+                .get(&key)
+                .map(|connections| {
+                    connections
+                        .iter()
+                        .map(|(id, connection)| {
+                            (*id, connection.close_pending, connection.sender.clone())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut pending_close = HashSet::new();
+            let mut pending_versionchange = HashSet::new();
+            for (connection_id, close_pending, connection_sender) in connections {
+                if !close_pending {
+                    if connection_sender
+                        .send(ConnectionMsg::VersionChange {
+                            name: key.name.clone(),
+                            id: connection_id,
+                            version: None,
+                            old_version: db_version,
+                        })
+                        .is_err()
+                    {
+                        // Script is gone; treat this connection as closed.
+                        self.remove_connection(&key, &connection_id);
+                        continue;
+                    }
+                    pending_versionchange.insert(connection_id);
+                }
+                pending_close.insert(connection_id);
+            }
+
+            let blocked_now = pending_versionchange.is_empty() && !pending_close.is_empty();
+            if let Some(queue) = self.connection_queues.get_mut(&key) &&
+                let Some(OpenRequest::Delete {
+                    connections_notified,
+                    blocked_sent,
+                    pending_close: request_pending_close,
+                    pending_versionchange: request_pending_versionchange,
+                    ..
+                }) = queue.front_mut()
+            {
+                *connections_notified = true;
+                *request_pending_close = pending_close.clone();
+                *request_pending_versionchange = pending_versionchange.clone();
+                if blocked_now {
+                    *blocked_sent = true;
+                }
+            }
+
+            // Step 8: Fire blocked once if no versionchange event remains pending
+            // but connections are still open.
+            if blocked_now &&
+                request_sender
+                    .send(ConnectionMsg::Blocked {
+                        name: key.name.clone(),
+                        id: request_id,
+                        version: None,
+                        old_version: db_version,
+                    })
+                    .is_err()
+            {
+                debug!("Script went away during pending database delete.");
+            }
+
+            // Step 9: Wait until all connections are closed; finish now when none
+            // need to be waited on.
+            if pending_close.is_empty() && pending_versionchange.is_empty() {
+                self.finish_delete_database(key);
+            }
+            return;
+        }
+
+        if pending_close_empty && pending_versionchange_empty {
+            self.finish_delete_database(key);
+        }
+    }
+
+    fn finish_delete_database(&mut self, key: IndexedDBDescription) {
+        if self.database_has_live_transactions(&key) {
+            return;
+        }
+        let (sender, db_name, request_id, proxy_map) = {
+            let Some(queue) = self.connection_queues.get_mut(&key) else {
+                return debug_assert!(false, "A connection queue should exist.");
+            };
+            let Some(front) = queue.front_mut() else {
+                return debug_assert!(false, "An open request should be in the queue.");
+            };
+            let OpenRequest::Delete {
+                sender,
+                db_name,
+                processed,
+                connections_notified,
+                pending_close,
+                pending_versionchange,
+                proxy_map,
+                id,
+                ..
+            } = front
+            else {
+                return debug_assert!(
+                    false,
+                    "An request to open a connection should be in the queue."
+                );
+            };
+            if *processed ||
+                !*connections_notified ||
+                !pending_close.is_empty() ||
+                !pending_versionchange.is_empty()
+            {
+                return;
+            }
+            *processed = true;
+            (sender.clone(), db_name.clone(), *id, proxy_map.clone())
+        };
+
+        // Step 10: Let version be db’s version.
+        // Step 11: Delete db.
+        let version = if let Some(db) = self.databases.remove(&key) {
+            let version = match db.version() {
+                Ok(version) => version,
+                Err(error) => {
+                    let _ = sender.send(ConnectionMsg::DatabaseError {
+                        name: db_name,
+                        id: request_id,
+                        error: backend_error_from_sqlite_error(error),
+                    });
+                    return;
+                },
+            };
+            // Ensure db is dropped before deleting its directory (Windows file locks).
+            drop(db);
+            let response = proxy_map
+                .handle
+                .delete_database(proxy_map.bottle_id, db_name.clone())
+                .recv();
+            match response {
+                Ok(Ok(())) => version,
+                Ok(Err(err)) => {
+                    let _ = sender.send(ConnectionMsg::DatabaseError {
+                        name: db_name,
+                        id: request_id,
+                        error: BackendError::DbErr(format!("Client storage error: {err:?}")),
+                    });
+                    return;
+                },
+                Err(_) => {
+                    let _ = sender.send(ConnectionMsg::DatabaseError {
+                        name: db_name,
+                        id: request_id,
+                        error: BackendError::DbErr(
+                            "Failed to communicate with client storage.".to_string(),
+                        ),
+                    });
+                    return;
+                },
+            }
         } else {
             0
         };
 
-        // step 12: Return version.
-        if sender.send(BackendResult::Ok(version)).is_err() {
+        // Step 12: Return version.
+        if sender
+            .send(ConnectionMsg::DeleteSuccess {
+                name: db_name,
+                id: request_id,
+                version,
+            })
+            .is_err()
+        {
             debug!("Script went away during pending database delete.");
         }
+    }
 
-        *processed = true;
+    fn maybe_resume_pending_delete(&mut self, key: IndexedDBDescription) {
+        let ready = {
+            let Some(queue) = self.connection_queues.get(&key) else {
+                return;
+            };
+            matches!(
+                queue.front(),
+                Some(OpenRequest::Delete {
+                    processed: false,
+                    connections_notified: true,
+                    pending_close,
+                    pending_versionchange,
+                    ..
+                }) if pending_close.is_empty() && pending_versionchange.is_empty()
+            )
+        };
+        if !ready {
+            return;
+        }
+        self.finish_delete_database(key.clone());
+        let was_pruned = self.maybe_remove_front_from_queue(&key);
+        if was_pruned {
+            self.advance_connection_queue(key);
+        }
+    }
+
+    /// Close connections whose close-pending transactions have all completed.
+    fn maybe_close_pending_connections(&mut self, key: &IndexedDBDescription) {
+        let closable: Vec<(Uuid, bool, GenericCallback<ConnectionMsg>)> = self
+            .connections
+            .get(key)
+            .map(|connections| {
+                let db = self.databases.get(key);
+                connections
+                    .iter()
+                    .filter(|(id, connection)| {
+                        connection.close_pending &&
+                            !db.is_some_and(|db| db.connection_has_live_transactions(**id))
+                    })
+                    .map(|(id, connection)| {
+                        (*id, connection.forced_close, connection.sender.clone())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if closable.is_empty() {
+            return;
+        }
+
+        for (id, forced, sender) in closable {
+            self.remove_connection(key, &id);
+            if let Some(queue) = self.connection_queues.get_mut(key) &&
+                let Some(front) = queue.front_mut()
+            {
+                match front {
+                    OpenRequest::Open {
+                        pending_close,
+                        pending_versionchange,
+                        ..
+                    } |
+                    OpenRequest::Delete {
+                        pending_close,
+                        pending_versionchange,
+                        ..
+                    } => {
+                        pending_close.remove(&id);
+                        pending_versionchange.remove(&id);
+                    },
+                }
+            }
+            let _ = sender.send(ConnectionMsg::Close {
+                name: key.name.clone(),
+                id,
+                forced,
+            });
+        }
+
+        self.maybe_resume_pending_upgrade(key.clone());
+        self.maybe_resume_pending_delete(key.clone());
+    }
+
+    /// Abort every live transaction created on a forcibly closed connection.
+    fn abort_connection_transactions(&mut self, key: &IndexedDBDescription, connection: Uuid) {
+        let Some(db) = self.databases.get_mut(key) else {
+            return;
+        };
+        let txns: Vec<u64> = db
+            .txn_info
+            .iter()
+            .filter(|(_, info)| info.connection == Some(connection))
+            .map(|(txn, _)| *txn)
+            .collect();
+        if txns.is_empty() {
+            return;
+        }
+        // Script will not send TransactionFinished for transactions aborted by
+        // a forced close; reuse the revoked-owner cleanup path.
+        for txn in &txns {
+            if let Some(info) = db.txn_info.get_mut(txn) {
+                info.owner_revoked = true;
+            }
+        }
+        for txn in txns {
+            if db.txn_info.get(&txn).is_some_and(|info| info.committed) {
+                db.finish_transaction(txn);
+                continue;
+            }
+            let running =
+                db.running_readwrite == Some(txn) || db.running_readonly.contains(&txn);
+            if !db.transactions.contains_key(&txn) && !running {
+                db.finish_transaction(txn);
+                continue;
+            }
+            db.pending_abort_callbacks.entry(txn).or_default();
+            if !running {
+                db.abort(&key.origin, &key.name, txn);
+            }
+        }
+        db.schedule_transactions(key.origin.clone(), &key.name);
     }
 
     /// Whether any transaction on this database is still live and may own an
@@ -2653,83 +3185,40 @@ impl IndexedDBManager {
     }
 
     /// <https://w3c.github.io/IndexedDB/#closing-connection>
-    fn close_database(&mut self, origin: WebStorageArea, id: Uuid, name: String) {
-        // Step 1: Set connection’s close pending flag to true.
-        // TODO: seems like a script only flag.
-
-        // Step 2: If the forced flag is true,
-        // then for each transaction created using connection
-        // run abort a transaction with transaction and newly created "AbortError" DOMException.
-        // Step 3: Wait for all transactions created using connection to complete.
-        // Once they are complete, connection is closed.
-        // TODO: transaction lifecycle.
-
-        // Step 4: If the forced flag is true, then fire an event named close at connection.
-        // TODO: implement, probably only on the script side of things.
-
-        // Note: below we are continuing
-        // <https://w3c.github.io/IndexedDB/#open-a-database-connection>
-        // in the case that an open request is waiting for connections to close.
+    fn close_database(&mut self, origin: WebStorageArea, id: Uuid, name: String, forced: bool) {
         let key = IndexedDBDescription { origin, name };
-        let (can_upgrade, version) = {
-            self.remove_connection(&key, &id);
 
-            let Some(queue) = self.connection_queues.get_mut(&key) else {
-                return;
-            };
-            let Some(open_request) = queue.front_mut() else {
-                return;
-            };
-            if let OpenRequest::Open {
-                owner: _,
-                sender: _,
-                db_name: _,
-                version,
-                id: _,
-                processed: _,
-                pending_upgrade,
-                pending_versionchange,
-                pending_close,
-                proxy_map: _,
-            } = open_request
-            {
-                pending_close.remove(&id);
-                pending_versionchange.remove(&id);
-                (
-                    // Note: need to exclude requests that have already started upgrading.
-                    pending_close.is_empty() &&
-                        pending_versionchange.is_empty() &&
-                        !pending_upgrade.is_some(),
-                    *version,
-                )
-            } else {
-                (false, None)
+        // Step 1: Set connection’s close pending flag to true.
+        let Some(connection) = self
+            .connections
+            .get_mut(&key)
+            .and_then(|connections| connections.get_mut(&id))
+        else {
+            // The connection may already have been closed by revocation or
+            // upgrade abort handling; still abort transactions for a forced close.
+            if forced {
+                self.abort_connection_transactions(&key, id);
             }
+            self.maybe_resume_pending_upgrade_reverts(&key);
+            self.maybe_close_pending_connections(&key);
+            self.resume_pending_commits(&key);
+            return debug!("Connection already removed.");
         };
+        connection.close_pending = true;
+        connection.forced_close |= forced;
 
-        // <https://w3c.github.io/IndexedDB/#open-a-database-connection>
-        // Step 10.3: Wait for all of the events to be fired.
-        // Step 10.5: Wait until all connections in openConnections are closed.
-        // Note: both conditions must be checked here,
-        // because that is the condition enabling the upgrade to proceed.
-        if can_upgrade {
-            // Step 10.6: Run upgrade a database using connection, version and request.
-            let Some(version) = version else {
-                return debug_assert!(
-                    false,
-                    "An upgrade version should have been determined by now."
-                );
-            };
-            if self.database_has_live_transactions(&key) {
-                return;
-            }
-            self.upgrade_database(key.clone(), version);
-
-            let was_pruned = self.maybe_remove_front_from_queue(&key);
-            if was_pruned {
-                self.advance_connection_queue(key);
-            }
+        // Step 2: If the forced flag is true, abort every transaction created
+        // using this connection.
+        if forced {
+            self.abort_connection_transactions(&key, id);
         }
+
+        // Step 3/4: Wait for this connection's transactions to finish, then close
+        // it and fire `close` if the close was forced. Also resume any queued
+        // upgrade or delete operation that was waiting on this connection.
+        self.maybe_resume_pending_upgrade_reverts(&key);
+        self.maybe_close_pending_connections(&key);
+        self.resume_pending_commits(&key);
     }
 
     fn owns_request(
@@ -2787,23 +3276,39 @@ impl IndexedDBManager {
                             OpenRequest::Open {owner: opened_by, pending_upgrade: Some(upgrade), ..}
                             if *opened_by == owner && upgrade.transaction == *txn))
                 },
-                Op::CloseDatabase(origin, id, name) => owns_connection(origin, name, id),
+                Op::CloseDatabase(origin, id, name, _) => owns_connection(origin, name, id),
                 Op::NotifyEndOfVersionChange {origin, id, name, ..} => {
                     owns_connection(origin, name, id) && self.connection_queues.get(&key(origin, name))
                         .and_then(|queue| queue.front())
-                        .is_some_and(|request| matches!(request,
-                            OpenRequest::Open {pending_versionchange, ..} if pending_versionchange.contains(id)))
+                        .is_some_and(|request| match request {
+                            OpenRequest::Open {pending_versionchange, .. } |
+                            OpenRequest::Delete {pending_versionchange, .. } => {
+                                pending_versionchange.contains(id)
+                            },
+                        })
                 },
                 Op::CreateTransaction {connection, origin, db_name, mode, ..} => {
                     *mode != IndexedDBTxnMode::Versionchange && owns_connection(origin, db_name, connection)
                 },
                 Op::AbortPendingUpgrades { origin, pending_upgrades } => {
+                    // Ignore ids that no longer exist (the script-side request map
+                    // may be stale), but never allow aborting another owner's
+                    // connection or queued request.
                     pending_upgrades.iter().all(|(name, ids)| {
-                        let queue = self.connection_queues.get(&key(origin, name));
+                        let db_key = key(origin, name);
+                        let queue = self.connection_queues.get(&db_key);
                         ids.iter().all(|id| {
-                            owns_connection(origin, name, id) || queue.is_some_and(|requests| {
-                                requests.iter().any(|r| r.owner() == owner && r.get_id() == *id)
-                            })
+                            let connection_ok = self
+                                .connections
+                                .get(&db_key)
+                                .and_then(|connections| connections.get(id))
+                                .is_none_or(|connection| connection.owner == owner);
+                            let request_ok = queue
+                                .and_then(|requests| {
+                                    requests.iter().find(|request| request.get_id() == *id)
+                                })
+                                .is_none_or(|request| request.owner() == owner);
+                            connection_ok && request_ok
                         })
                     })
                 },
@@ -2848,14 +3353,23 @@ impl IndexedDBManager {
             })
             .collect();
         for (key, id) in open {
-            self.close_database(key.origin, id, key.name);
+            self.close_database(key.origin, id, key.name, false);
         }
         for (key, db) in &mut self.databases {
             db.revoke_owner_transactions(owner, &key.origin, &key.name);
         }
-        let database_keys: Vec<IndexedDBDescription> = self.databases.keys().cloned().collect();
-        for key in database_keys {
-            self.maybe_resume_pending_upgrade(key);
+        let mut keys: Vec<IndexedDBDescription> = self.databases.keys().cloned().collect();
+        for key in self.connections.keys() {
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+        for key in keys {
+            self.maybe_resume_pending_upgrade_reverts(&key);
+            self.maybe_close_pending_connections(&key);
+            self.maybe_resume_pending_upgrade(key.clone());
+            self.maybe_resume_pending_delete(key.clone());
+            self.resume_pending_commits(&key);
         }
     }
 
@@ -2911,8 +3425,8 @@ impl IndexedDBManager {
                     debug!("Couldn't send SyncOperation::GetDatabases reply.");
                 }
             },
-            SyncOperation::CloseDatabase(origin, id, db_name) => {
-                self.close_database(origin, id, db_name);
+            SyncOperation::CloseDatabase(origin, id, db_name, forced) => {
+                self.close_database(origin, id, db_name, forced);
             },
             SyncOperation::OpenDatabase(sender, origin, db_name, version, id) => {
                 let proxy_map = match self
@@ -2963,7 +3477,11 @@ impl IndexedDBManager {
                 {
                     Ok(map) => map,
                     Err(e) => {
-                        let _ = callback.send(Err(e.into()));
+                        let _ = callback.send(ConnectionMsg::DatabaseError {
+                            name: db_name,
+                            id,
+                            error: e.into(),
+                        });
                         return;
                     },
                 };
@@ -2974,18 +3492,30 @@ impl IndexedDBManager {
                 self.start_delete_database(owner, idb_description, id, proxy_map, callback);
             },
             SyncOperation::GetObjectStore(sender, origin, db_name, store_name) => {
-                // FIXME:(arihant2math) Should we error out more aggressively here?
-                let result = self.get_database(origin, db_name).map(|db| {
-                    let key_generator_current_number = db.key_generator_current_number(&store_name);
-                    IndexedDBObjectStore {
-                        key_path: db.key_path(&store_name),
-                        has_key_generator: key_generator_current_number.is_some(),
-                        key_generator_current_number,
-                        indexes: db.indexes(&store_name).unwrap_or_default(),
-                        name: store_name,
-                    }
-                });
-                let _ = sender.send(result.ok_or(BackendError::DbNotFound));
+                let result = self
+                    .get_database(origin, db_name)
+                    .ok_or(BackendError::DbNotFound)
+                    .and_then(|db| {
+                        let store_names = db
+                            .object_store_names()
+                            .map_err(BackendError::DbErr)?;
+                        if !store_names.iter().any(|name| name == &store_name) {
+                            return Err(BackendError::StoreNotFound);
+                        }
+                        let indexes = db
+                            .indexes(&store_name)
+                            .map_err(BackendError::DbErr)?;
+                        let key_generator_current_number =
+                            db.key_generator_current_number(&store_name);
+                        Ok(IndexedDBObjectStore {
+                            key_path: db.key_path(&store_name),
+                            has_key_generator: key_generator_current_number.is_some(),
+                            key_generator_current_number,
+                            indexes,
+                            name: store_name,
+                        })
+                    });
+                let _ = sender.send(result);
             },
             SyncOperation::Commit(callback, origin, db_name, txn) => {
                 // https://w3c.github.io/IndexedDB/#commit-a-transaction
@@ -3010,7 +3540,12 @@ impl IndexedDBManager {
                             );
                         }
                     } else {
-                        db.queue_pending_commit_callback(txn, callback);
+                        db.queue_pending_commit_callback(
+                            txn,
+                            callback,
+                            origin.clone(),
+                            db_name.clone(),
+                        );
                     }
                     db.schedule_transactions(origin, &db_name);
                 } else if callback
@@ -3080,13 +3615,18 @@ impl IndexedDBManager {
                 for candidate in maybe_commit_txns {
                     self.handle_txn_maybe_commit(origin.clone(), db_name.clone(), candidate);
                 }
-                self.maybe_resume_pending_upgrade(IndexedDBDescription {
+                let key = IndexedDBDescription {
                     origin,
                     name: db_name,
-                });
+                };
+                self.maybe_resume_pending_upgrade_reverts(&key);
+                self.maybe_close_pending_connections(&key);
+                self.maybe_resume_pending_upgrade(key.clone());
+                self.maybe_resume_pending_delete(key.clone());
+                self.resume_pending_commits(&key);
             },
             SyncOperation::CreateTransaction {
-                connection: _,
+                connection,
                 sender,
                 origin,
                 db_name,
@@ -3097,10 +3637,21 @@ impl IndexedDBManager {
                     origin: origin.clone(),
                     name: db_name.clone(),
                 };
+                // A close-pending connection cannot create new transactions.
+                let close_pending = self
+                    .connections
+                    .get(&key)
+                    .and_then(|connections| connections.get(&connection))
+                    .is_none_or(|connection| connection.close_pending);
+                if close_pending {
+                    let _ = sender.send(Err(BackendError::Abort));
+                    return;
+                }
                 if let Some(db) = self.databases.get_mut(&key) {
                     let transaction_id = self.serial_number_counter;
                     self.serial_number_counter += 1;
                     db.register_transaction(owner, transaction_id, mode, scope);
+                    db.set_transaction_connection(transaction_id, connection);
                     db.schedule_transactions(origin, &db_name);
                     let _ = sender.send(Ok(transaction_id));
                 } else {
@@ -3186,9 +3737,9 @@ mod tests {
     use servo_base::threadpool::ThreadPool;
     use servo_url::ImmutableOrigin;
     use storage_traits::indexeddb::{
-        AsyncOperation, AsyncReadWriteOperation, AsyncSchemaOperation, BackendResult,
+        AsyncOperation, AsyncReadWriteOperation, AsyncSchemaOperation, BackendError, BackendResult,
         IndexBackfillChunk, IndexedDBCommand, IndexedDBKeyType, IndexedDBTxnMode, KeyPath,
-        PutItemResult,
+        PutItemResult, TxnCompleteMsg,
     };
     use url::Host;
 
@@ -3273,6 +3824,18 @@ mod tests {
         env.abort_transaction(1);
 
         assert_eq!(env.key_generator_current_number("books"), Some(1));
+    }
+
+    fn callback_channel<T>() -> (GenericReceiver<T>, GenericCallback<T>)
+    where
+        T: for<'de> Deserialize<'de> + Serialize + Send + Sync,
+    {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let callback = GenericCallback::new(move |result| {
+            let _ = sender.send(result.unwrap());
+        })
+        .unwrap();
+        (receiver, callback)
     }
 
     fn environment_for_cleanup_test() -> (
@@ -3472,6 +4035,25 @@ mod tests {
     }
 
     #[test]
+    fn test_transaction_tracks_connection_for_close_lifecycle() {
+        let (mut env, _origin, _dir) = environment_for_cleanup_test();
+        env.create_object_store("books", None, false).unwrap();
+        let connection = uuid::Uuid::new_v4();
+        let other_connection = uuid::Uuid::new_v4();
+        env.register_transaction(
+            servo_base::id::TEST_PIPELINE_ID,
+            1,
+            IndexedDBTxnMode::Readwrite,
+            vec!["books".to_string()],
+        );
+        env.set_transaction_connection(1, connection);
+        assert!(env.connection_has_live_transactions(connection));
+        assert!(!env.connection_has_live_transactions(other_connection));
+        env.finish_transaction(1);
+        assert!(!env.connection_has_live_transactions(connection));
+    }
+
+    #[test]
     fn test_finish_transaction_rolls_back_uncommitted_transaction() {
         let (mut env, _origin, _dir) = environment_for_cleanup_test();
         env.create_object_store("books", None, true).unwrap();
@@ -3491,17 +4073,6 @@ mod tests {
 
     #[test]
     fn test_create_index_backfill_barrier_and_batch_order() {
-        fn callback_channel<T>() -> (GenericReceiver<T>, GenericCallback<T>)
-        where
-            T: for<'de> Deserialize<'de> + Serialize + Send + Sync,
-        {
-            let (sender, receiver) = generic_channel::channel().unwrap();
-            let callback = GenericCallback::new(move |result| {
-                let _ = sender.send(result.unwrap());
-            })
-            .unwrap();
-            (receiver, callback)
-        }
         let base_dir = tempfile::tempdir().expect("Failed to create temp dir");
         let description = IndexedDBDescription {
             name: "test_db".to_string(),
@@ -3606,5 +4177,126 @@ mod tests {
         env.commit_engine_transaction(1).unwrap();
         env.finish_transaction(1);
         assert_eq!(env.active_write_txn, None);
+    }
+
+    #[test]
+    fn test_abort_transaction_sends_abort_to_pending_commit_callbacks() {
+        let (mut env, origin, _dir) = environment_for_cleanup_test();
+        env.create_object_store("books", None, false).unwrap();
+        env.register_transaction(
+            servo_base::id::TEST_PIPELINE_ID,
+            1,
+            IndexedDBTxnMode::Readwrite,
+            vec!["books".to_string()],
+        );
+        let (rx, callback) = callback_channel::<TxnCompleteMsg>();
+        env.queue_pending_commit_callback(1, callback, origin.clone(), "test_db".to_string());
+        env.abort_transaction(1);
+        let message = rx.recv().unwrap();
+        assert_eq!(message.txn, 1);
+        assert_eq!(message.db_name, "test_db");
+        assert_eq!(message.origin, origin.origin);
+        assert_eq!(message.result, Err(BackendError::Abort));
+        assert!(env.pending_commit_callbacks.is_empty());
+    }
+
+    #[test]
+    fn test_finish_transaction_sends_ok_to_pending_commit_callbacks_when_committed() {
+        let (mut env, origin, _dir) = environment_for_cleanup_test();
+        env.create_object_store("books", None, false).unwrap();
+        env.register_transaction(
+            servo_base::id::TEST_PIPELINE_ID,
+            1,
+            IndexedDBTxnMode::Readwrite,
+            vec!["books".to_string()],
+        );
+        let (rx, callback) = callback_channel::<TxnCompleteMsg>();
+        env.queue_pending_commit_callback(1, callback, origin.clone(), "test_db".to_string());
+        env.commit_engine_transaction(1).unwrap();
+        env.finish_transaction(1);
+        let message = rx.recv().unwrap();
+        assert_eq!(message.txn, 1);
+        assert_eq!(message.db_name, "test_db");
+        assert_eq!(message.origin, origin.origin);
+        assert!(message.result.is_ok());
+        assert!(env.pending_commit_callbacks.is_empty());
+        assert!(env.txn_info.is_empty());
+        assert!(env.transactions.is_empty());
+    }
+
+    #[test]
+    fn test_deferred_abort_drains_pending_commit_callbacks_once() {
+        let (mut env, origin, _dir) = environment_for_cleanup_test();
+        env.create_object_store("books", None, false).unwrap();
+        env.register_transaction(
+            servo_base::id::TEST_PIPELINE_ID,
+            1,
+            IndexedDBTxnMode::Readwrite,
+            vec!["books".to_string()],
+        );
+        env.pending_abort_callbacks.entry(1).or_default();
+        let (rx, callback) = callback_channel::<TxnCompleteMsg>();
+        env.queue_pending_commit_callback(1, callback, origin.clone(), "test_db".to_string());
+        assert!(env.abort(&origin, "test_db", 1));
+        let message = rx.recv().unwrap();
+        assert_eq!(message.txn, 1);
+        assert_eq!(message.result, Err(BackendError::Abort));
+        assert!(rx.try_recv().is_err());
+        assert!(env.pending_commit_callbacks.is_empty());
+    }
+
+    #[test]
+    fn test_close_lifecycle_waits_for_aborted_transaction_finish() {
+        let (mut env, _origin, _dir) = environment_for_cleanup_test();
+        env.create_object_store("books", None, false).unwrap();
+        let connection = uuid::Uuid::new_v4();
+        env.register_transaction(
+            servo_base::id::TEST_PIPELINE_ID,
+            1,
+            IndexedDBTxnMode::Readwrite,
+            vec!["books".to_string()],
+        );
+        env.set_transaction_connection(1, connection);
+        env.abort_transaction(1);
+        assert!(env.connection_has_live_transactions(connection));
+        env.finish_transaction(1);
+        assert!(!env.connection_has_live_transactions(connection));
+
+        // Transactions without a connection (upgrade transactions) must not be
+        // attributed to arbitrary connections.
+        env.register_transaction(
+            servo_base::id::TEST_PIPELINE_ID,
+            2,
+            IndexedDBTxnMode::Versionchange,
+            vec!["books".to_string()],
+        );
+        assert!(!env.connection_has_live_transactions(uuid::Uuid::new_v4()));
+        env.finish_transaction(2);
+    }
+
+    #[test]
+    fn test_running_transaction_finish_defers_close_cleanup() {
+        let (mut env, _origin, _dir) = environment_for_cleanup_test();
+        env.create_object_store("books", None, false).unwrap();
+        let connection = uuid::Uuid::new_v4();
+        env.register_transaction(
+            servo_base::id::TEST_PIPELINE_ID,
+            1,
+            IndexedDBTxnMode::Readwrite,
+            vec!["books".to_string()],
+        );
+        env.set_transaction_connection(1, connection);
+        env.running_readwrite = Some(1);
+        env.finish_transaction(1);
+        assert!(env.pending_finish_transactions.contains(&1));
+        assert!(env.txn_info.get(&1).is_some_and(|info| !info.live));
+        assert!(env.connection_has_live_transactions(connection));
+        assert!(!env.can_notify_txn_maybe_commit(1));
+
+        env.running_readwrite = None;
+        env.finish_transaction(1);
+        assert!(!env.connection_has_live_transactions(connection));
+        assert!(env.txn_info.is_empty());
+        assert!(env.transactions.is_empty());
     }
 }

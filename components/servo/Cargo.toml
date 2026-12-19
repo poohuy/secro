@@ -224,6 +224,7 @@ rustls = { workspace = true, default-features = false }
 servo = { path = ".", features = ["testbinding", "tracing", "webgl"] }
 tempfile = { workspace = true }
 tracing = { workspace = true }
+tungstenite = { workspace = true }
 winit = { workspace = true }
 
 [lints]

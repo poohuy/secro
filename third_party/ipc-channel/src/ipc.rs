@@ -21,7 +21,7 @@ use std::fmt::{self, Debug, Formatter};
 use std::io;
 use std::marker::PhantomData;
 use std::ops::Deref;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct OutgoingAttachments {
@@ -255,6 +255,12 @@ where
     /// exceeds the duration that your operating system can represent in milliseconds, this may
     /// block forever. At the time of writing, the smallest duration that may trigger this behavior
     /// is over 24 days.
+    ///
+    /// On Unix, a timeout after part of a fragmented message was already consumed
+    /// returns `TryRecvError::IpcError` with `io::ErrorKind::TimedOut` instead of
+    /// `Empty`, because that message can no longer be completed. On Windows, a
+    /// timeout after part of a big-data message was consumed returns the same
+    /// timeout error.
     pub fn try_recv_timeout(&self, duration: Duration) -> Result<T, TryRecvError> {
         self.os_receiver
             .try_recv_timeout(duration)?
@@ -354,6 +360,26 @@ where
 
     /// Send data across the channel to the receiver.
     pub fn send(&self, data: T) -> Result<(), IpcError> {
+        self.send_until_impl(data, None)
+    }
+
+    /// Send data across the channel, waiting at most `timeout` for the
+    /// transport to accept the whole message.
+    ///
+    /// A timeout closes no receiver, but a partially written fragmented
+    /// message has already been started on the wire and the caller must stop
+    /// using the channel after a timeout.
+    pub fn send_with_timeout(&self, data: T, timeout: Duration) -> Result<(), IpcError> {
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return Err(IpcError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPC send timeout is too large",
+            )));
+        };
+        self.send_until_impl(data, Some(deadline))
+    }
+
+    fn send_until_impl(&self, data: T, deadline: Option<Instant>) -> Result<(), IpcError> {
         let _scope = AttachmentScope::enter(&OUTGOING, OutgoingAttachments::default());
         // Serializers may send another message reentrantly; only reuse the
         // thread-local buffer when it is not already borrowed.
@@ -365,9 +391,19 @@ where
             let result = (|| -> Result<(), IpcError> {
                 postcard::to_io(&data, &mut *bytes).map_err(SerDeError)?;
                 let attachments = OUTGOING.take().expect("active message");
-                Ok(self
-                    .os_sender
-                    .send(&bytes, attachments.channels, attachments.memory)?)
+                match deadline {
+                    Some(deadline) => self.os_sender.send_until(
+                        &bytes,
+                        attachments.channels,
+                        attachments.memory,
+                        deadline,
+                    )?,
+                    None => {
+                        self.os_sender
+                            .send(&bytes, attachments.channels, attachments.memory)?
+                    },
+                }
+                Ok(())
             })();
             bytes.fill(0);
             bytes.clear();
@@ -381,9 +417,17 @@ where
         }
         let mut bytes = postcard::to_stdvec(&data).map_err(SerDeError)?;
         let attachments = OUTGOING.take().expect("active message");
-        let result = self
-            .os_sender
-            .send(&bytes, attachments.channels, attachments.memory);
+        let result = match deadline {
+            Some(deadline) => self.os_sender.send_until(
+                &bytes,
+                attachments.channels,
+                attachments.memory,
+                deadline,
+            ),
+            None => self
+                .os_sender
+                .send(&bytes, attachments.channels, attachments.memory),
+        };
         bytes.fill(0);
         Ok(result?)
     }
@@ -956,6 +1000,34 @@ where
             },
             ipc_message.to()?,
         ))
+    }
+
+    /// Wait up to `timeout` for the client connection and its complete first
+    /// message, including any fragmented parts.
+    ///
+    /// Returns `Ok(None)` on timeout while keeping the one-shot server usable.
+    /// An accepted connection that has not delivered any first-message bytes is
+    /// retained across calls, so polling in short slices does not discard a
+    /// healthy client. A connection that stalls after starting its first
+    /// message cannot block the caller; Unix discards that stalled connection
+    /// so a later call accepts a fresh connection, while Windows retains any
+    /// partially received in-band bytes for the next call and discards an
+    /// incomplete big-data message. Once `Some` is returned the server is
+    /// consumed and must not be reused.
+    pub fn accept_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<(IpcReceiver<T>, T)>, IpcError> {
+        let Some((os_receiver, ipc_message)) = self.os_server.accept_with_timeout(timeout)? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            IpcReceiver {
+                os_receiver,
+                phantom: PhantomData,
+            },
+            ipc_message.to()?,
+        )))
     }
 }
 

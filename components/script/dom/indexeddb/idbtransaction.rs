@@ -89,8 +89,10 @@ pub struct IDBTransaction {
     next_unhandled_request_id: Cell<u64>,
     handled_pending: DomRefCell<HashSet<u64>>,
 
-    // An unique identifier, used to commit and revert this transaction
-    // FIXME:(rasviitanen) Replace this with a channel
+    /// Unique backend transaction id used by the storage protocol to address
+    /// requests, commits, aborts, and completion notifications for this
+    /// transaction. It is an id rather than a channel because every command
+    /// carries the transaction id across the script/storage IPC boundary.
     serial_number: u64,
 }
 
@@ -330,8 +332,10 @@ impl IDBTransaction {
             .dom_manipulation_task_source()
             .to_sendable();
 
-        // TODO: Reuse a shared transaction callback path (similar to IDBFactory
-        // connection callbacks) instead of creating one per transaction operation.
+        // This callback is created once per transaction lifecycle: `attempt_commit`
+        // is guarded by `commit_started` and the callback is invoked at most once
+        // (immediately or after deferred commit). It cannot be shared across
+        // transactions because it captures this transaction's trusted handle.
         let callback = GenericCallback::new(move |message: Result<TxnCompleteMsg, SendError>| {
             let this = this.clone();
             let task_source = task_source.clone();

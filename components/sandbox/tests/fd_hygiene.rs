@@ -29,8 +29,8 @@ fn close_inherited_fds_closes_inherited_descriptors() {
         unsafe { libc::close(pipe[0]) };
         INHERITED_FD
     };
-    // dup2 clears FD_CLOEXEC; explicitly clear it as well so the pipe would
-    // survive exec without the pre_exec hygiene hook.
+    // dup2 clears FD_CLOEXEC; explicitly clear it as well so the pipe survives
+    // exec and must be closed by the child startup hygiene call.
     assert_eq!(
         unsafe { libc::fcntl(inherited_fd, libc::F_SETFD, 0) },
         0,
@@ -47,10 +47,6 @@ fn close_inherited_fds_closes_inherited_descriptors() {
             "--test-threads=1",
         ])
         .env(CHILD_ENV, inherited_fd.to_string());
-    unsafe {
-        use std::os::unix::process::CommandExt;
-        command.pre_exec(servo_sandbox::close_inherited_fds);
-    }
     let output = command.output().expect("run fd hygiene child probe");
     unsafe {
         libc::close(inherited_fd);
@@ -76,6 +72,21 @@ fn close_inherited_fds_child_probe() {
         return;
     };
     let fd: libc::c_int = fd_text.parse().expect("parse inherited fd");
+    // Keep a descriptor opened after exec with FD_CLOEXEC set; startup hygiene
+    // must leave it intact while closing the inherited non-CLOEXEC pipe.
+    let mut cloexec_pipe = [-1; 2];
+    if unsafe { libc::pipe(cloexec_pipe.as_mut_ptr()) } != 0 {
+        eprintln!("failed to create post-exec pipe");
+        std::process::exit(1);
+    }
+    if unsafe { libc::fcntl(cloexec_pipe[0], libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        eprintln!("failed to set FD_CLOEXEC on post-exec pipe");
+        std::process::exit(1);
+    }
+    if let Err(error) = servo_sandbox::close_inherited_fds() {
+        eprintln!("close_inherited_fds failed: {error}");
+        std::process::exit(1);
+    }
     let result = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     if result != -1 {
         eprintln!("inherited fd {fd} is still open");
@@ -85,6 +96,14 @@ fn close_inherited_fds_child_probe() {
     if error.raw_os_error() != Some(libc::EBADF) {
         eprintln!("unexpected fcntl error for inherited fd {fd}: {error}");
         std::process::exit(1);
+    }
+    if unsafe { libc::fcntl(cloexec_pipe[0], libc::F_GETFD) } < 0 {
+        eprintln!("post-exec FD_CLOEXEC descriptor was closed");
+        std::process::exit(1);
+    }
+    unsafe {
+        libc::close(cloexec_pipe[0]);
+        libc::close(cloexec_pipe[1]);
     }
     println!("{OK_MARKER}");
     std::process::exit(0);

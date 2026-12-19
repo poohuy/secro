@@ -41,8 +41,22 @@ use crate::dom::indexeddb::idbcursor::{IterationParam, iterate_cursor_step};
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
-use crate::dom::indexeddb::key::key_type_to_jsval;
+use crate::dom::indexeddb::key::{
+    key_type_to_jsval, map_backend_request_error_to_dom_error,
+};
 use crate::realms::enter_auto_realm;
+
+fn request_result_from_message<T>(
+    message: Result<BackendResult<T>, SendError>,
+) -> BackendResult<T> {
+    match message {
+        Ok(result) => result,
+        // The backend dropped the request callback (for example after an abort
+        // or shutdown); surface it as an AbortError instead of panicking the
+        // script thread.
+        Err(_) => Err(BackendError::Abort),
+    }
+}
 
 #[derive(Clone)]
 struct RequestListener {
@@ -170,8 +184,20 @@ impl RequestListener {
         let cx: &mut JSContext = &mut realm;
         rooted!(&in(cx) let mut answer = UndefinedValue());
 
-        if let Ok(data) = result {
-            match data {
+        let data = match result {
+            Ok(data) => data,
+            Err(error) => {
+                Self::handle_async_request_error(
+                    &global,
+                    cx,
+                    request,
+                    map_backend_request_error_to_dom_error(error),
+                    self.request_id,
+                );
+                return;
+            },
+        };
+        match data {
                 IdbResult::Key(key) => key_type_to_jsval(cx, &key, answer.handle_mut()),
                 IdbResult::Keys(keys) => {
                     rooted!(&in(cx) let mut array = vec![JSVal::default(); keys.len()]);
@@ -262,63 +288,52 @@ impl RequestListener {
                 },
             }
 
-            // Substep 3.1: Set the result of request to answer.
-            request.set_result(answer.handle());
+        // Substep 3.1: Set the result of request to answer.
+        request.set_result(answer.handle());
 
-            // Substep 3.2: Set the error of request to undefined
-            request.set_error(cx, None);
+        // Substep 3.2: Set the error of request to undefined
+        request.set_error(cx, None);
 
-            // https://w3c.github.io/IndexedDB/#fire-success-event
-            // Step 1: Let event be the result of creating an event using Event.
-            // Step 2: Set event’s type attribute to "success".
-            // Step 3: Set event’s bubbles and cancelable attributes to false.
-            let event = Event::new(
-                cx,
-                &global,
-                Atom::from("success"),
-                EventBubbles::DoesNotBubble,
-                EventCancelable::NotCancelable,
-            );
+        // https://w3c.github.io/IndexedDB/#fire-success-event
+        // Step 1: Let event be the result of creating an event using Event.
+        // Step 2: Set event’s type attribute to "success".
+        // Step 3: Set event’s bubbles and cancelable attributes to false.
+        let event = Event::new(
+            cx,
+            &global,
+            Atom::from("success"),
+            EventBubbles::DoesNotBubble,
+            EventCancelable::NotCancelable,
+        );
 
-            // Step 5: Let legacyOutputDidListenersThrowFlag be initially false.
-            let did_listeners_throw = Cell::new(false);
-            // Step 6: If transaction’s state is inactive, then set transaction’s state to active.
-            if transaction.is_inactive() {
-                transaction.set_active_flag(true);
-            }
-            // Step 7: Dispatch event at request with legacyOutputDidListenersThrowFlag.
-            event
-                .upcast::<Event>()
-                .fire_with_legacy_output_did_listeners_throw(
-                    cx,
-                    request.upcast(),
-                    &did_listeners_throw,
-                );
-            // Step 8: If transaction’s state is active, then:
-            if transaction.is_active() {
-                // Step 8.1: Set transaction’s state to inactive.
-                transaction.set_active_flag(false);
-                // Step 8.2: If legacyOutputDidListenersThrowFlag is true, then run abort a
-                // transaction with transaction and a newly created "AbortError" DOMException.
-                if did_listeners_throw.get() {
-                    transaction.initiate_abort(cx, Error::Abort(None));
-                    transaction.request_backend_abort();
-                }
-            }
-            transaction.request_finished();
-
-            Self::send_request_handled(cx, &transaction, self.request_id);
-        } else {
-            // FIXME:(arihant2math) dispatch correct error
-            // Substep 2
-            Self::handle_async_request_error(
-                &global,
-                cx,
-                request,
-                Error::Data(None),
-                self.request_id,
-            );
+        // Step 5: Let legacyOutputDidListenersThrowFlag be initially false.
+        let did_listeners_throw = Cell::new(false);
+        // Step 6: If transaction’s state is inactive, then set transaction’s state to active.
+        if transaction.is_inactive() {
+            transaction.set_active_flag(true);
         }
+        // Step 7: Dispatch event at request with legacyOutputDidListenersThrowFlag.
+        event
+            .upcast::<Event>()
+            .fire_with_legacy_output_did_listeners_throw(
+                cx,
+                request.upcast(),
+                &did_listeners_throw,
+            );
+        // Step 8: If transaction’s state is active, then:
+        if transaction.is_active() {
+            // Step 8.1: Set transaction’s state to inactive.
+            transaction.set_active_flag(false);
+            // Step 8.2: If legacyOutputDidListenersThrowFlag is true, then run abort a
+            // transaction with transaction and a newly created "AbortError" DOMException.
+            if did_listeners_throw.get() {
+                transaction.initiate_abort(cx, Error::Abort(None));
+                transaction.request_backend_abort();
+            }
+        }
+        transaction.request_finished();
+
+        Self::send_request_handled(cx, &transaction, self.request_id);
     }
 
     // https://www.w3.org/TR/IndexedDB-3/#async-execute-request
@@ -523,9 +538,10 @@ impl IDBRequest {
         let closure = move |message: Result<BackendResult<T>, SendError>| {
             let response_listener = response_listener.clone();
             task_source.queue(task!(request_callback: move |cx| {
+                let result = request_result_from_message(message);
                 response_listener.handle_async_request_finished(
                     cx,
-                    message.expect("Could not unwrap message").inspect_err(|e| {
+                    result.inspect_err(|e| {
                         if let BackendError::DbErr(e) = e {
                             error!("Error in IndexedDB operation: {}", e);
                         }
@@ -624,4 +640,23 @@ impl IDBRequestMethods<crate::DomTypeHolder> for IDBRequest {
 
     // https://www.w3.org/TR/IndexedDB-3/#dom-idbrequest-onerror
     event_handler!(error, GetOnerror, SetOnerror);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropped_request_callback_maps_to_abort_error() {
+        let (sender, receiver) =
+            servo_base::generic_channel::channel::<BackendResult<()>>().unwrap();
+        drop(receiver);
+        let message = sender.send(Err(BackendError::Abort)).unwrap_err();
+        let error = request_result_from_message::<()>(Err(message))
+            .expect_err("dropped callback must surface an error");
+        assert!(matches!(
+            map_backend_request_error_to_dom_error(error),
+            Error::Abort(None)
+        ));
+    }
 }

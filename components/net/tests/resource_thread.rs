@@ -1837,12 +1837,16 @@ fn clear_private_session_discards_only_private_network_state() {
 
 #[test]
 fn dedicated_worker_process_channel_binds_token_and_rejects_foreign_tokens() {
-    use net_traits::blob_url_store::UrlWithBlobClaim;
+    use net_traits::blob_url_store::{BlobBuf, UrlWithBlobClaim};
+    use net_traits::filemanager_thread::{
+        BlobClient, FileManagerThreadError, FileManagerThreadMsg, ReadFileProgress, RelativePos,
+    };
     use net_traits::request::{
         CredentialsMode, DedicatedWorkerCreator, Destination, InsecureRequestsPolicy,
         NetworkDocumentToken, NetworkWorkerToken, Origin, ParserMetadata, Referrer, RequestBuilder,
         RequestClient, RequestMode,
     };
+    use net_traits::{BlobTokenRevocationRequest, WebSocketDomAction, WebSocketNetworkEvent};
     use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
     use servo_url::ServoUrl;
 
@@ -2077,6 +2081,285 @@ fn dedicated_worker_process_channel_binds_token_and_rejects_foreign_tokens() {
         ),
     ));
 
+    // Process-bound worker Blob/FileManager messages are authorized on the
+    // worker's own dedicated channel and can promote, claim and read bytes.
+    let blob_id = uuid::Uuid::new_v4();
+    worker_sender
+        .send(CoreResourceMsg::ClientFileManager(
+            BlobClient::Worker(worker_token),
+            FileManagerThreadMsg::PromoteMemory(
+                blob_id,
+                BlobBuf {
+                    filename: None,
+                    type_string: "text/plain".into(),
+                    size: 5,
+                    bytes: b"hello".to_vec(),
+                },
+                true,
+                origin.clone(),
+            ),
+        ))
+        .unwrap();
+    let (token_tx, token_rx) = generic_channel::channel().unwrap();
+    worker_sender
+        .send(CoreResourceMsg::ClientFileManager(
+            BlobClient::Worker(worker_token),
+            FileManagerThreadMsg::GetTokenForFile(blob_id, origin.clone(), token_tx),
+        ))
+        .unwrap();
+    let token_reply = token_rx
+        .try_recv_timeout(Duration::from_secs(15))
+        .ok()
+        .expect("worker blob claim reply timed out");
+    let blob_token = token_reply
+        .token
+        .expect("process-bound worker must claim its blob URL");
+    token_reply
+        .revoke_sender
+        .send(CoreResourceMsg::RevokeTokenForFile(
+            BlobTokenRevocationRequest {
+                blob_id,
+                token: blob_token,
+            },
+        ))
+        .unwrap();
+    let (read_tx, read_rx) = profile_traits::generic_callback::GenericCallback::new_blocking(
+        ProfilerChan(None),
+    )
+    .unwrap();
+    worker_sender
+        .send(CoreResourceMsg::ClientFileManager(
+            BlobClient::Worker(worker_token),
+            FileManagerThreadMsg::ReadFile(read_tx, blob_id, origin.clone()),
+        ))
+        .unwrap();
+    let read_rx = read_rx.into_inner();
+    let mut bytes = Vec::new();
+    loop {
+        match read_rx
+            .try_recv_timeout(Duration::from_secs(15))
+            .ok()
+            .expect("worker blob read timed out")
+            .expect("process-bound worker blob read must succeed")
+        {
+            ReadFileProgress::Meta(blob_buf) => bytes.extend_from_slice(&blob_buf.bytes),
+            ReadFileProgress::Partial(chunk) => bytes.extend_from_slice(&chunk),
+            ReadFileProgress::EOF => break,
+        }
+    }
+    assert_eq!(bytes, b"hello");
+
+    // The remaining bounded blob operations (slice, activate, decrement and
+    // revoke) are also accepted for the worker's own BlobClient.
+    let (slice_tx, slice_rx) = generic_channel::channel().unwrap();
+    worker_sender
+        .send(CoreResourceMsg::ClientFileManager(
+            BlobClient::Worker(worker_token),
+            FileManagerThreadMsg::AddSlicedURLEntry(
+                blob_id,
+                RelativePos::full_range(),
+                slice_tx,
+                origin.clone(),
+            ),
+        ))
+        .unwrap();
+    let slice_id = slice_rx
+        .try_recv_timeout(Duration::from_secs(15))
+        .ok()
+        .expect("sliced blob reply timed out")
+        .expect("process-bound worker slice must be allowed");
+    let (activate_tx, activate_rx) = generic_channel::channel().unwrap();
+    worker_sender
+        .send(CoreResourceMsg::ClientFileManager(
+            BlobClient::Worker(worker_token),
+            FileManagerThreadMsg::ActivateBlobURL(slice_id, activate_tx, origin.clone()),
+        ))
+        .unwrap();
+    assert!(
+        activate_rx
+            .try_recv_timeout(Duration::from_secs(15))
+            .ok()
+            .expect("blob activation reply timed out")
+            .is_ok()
+    );
+    let (dec_tx, dec_rx) = generic_channel::channel().unwrap();
+    worker_sender
+        .send(CoreResourceMsg::ClientFileManager(
+            BlobClient::Worker(worker_token),
+            FileManagerThreadMsg::DecRef(slice_id, origin.clone(), dec_tx),
+        ))
+        .unwrap();
+    assert!(
+        dec_rx
+            .try_recv_timeout(Duration::from_secs(15))
+            .ok()
+            .expect("blob decrement reply timed out")
+            .is_ok()
+    );
+    let (revoke_tx, revoke_rx) = generic_channel::channel().unwrap();
+    worker_sender
+        .send(CoreResourceMsg::ClientFileManager(
+            BlobClient::Worker(worker_token),
+            FileManagerThreadMsg::RevokeBlobURL(slice_id, origin.clone(), revoke_tx),
+        ))
+        .unwrap();
+    assert!(
+        revoke_rx
+            .try_recv_timeout(Duration::from_secs(15))
+            .ok()
+            .expect("blob revoke reply timed out")
+            .is_ok()
+    );
+
+    // A foreign BlobClient on the same worker channel is denied with a reply
+    // instead of being silently dropped.
+    let (denied_tx, denied_rx) = profile_traits::generic_callback::GenericCallback::new_blocking(
+        ProfilerChan(None),
+    )
+    .unwrap();
+    worker_sender
+        .send(CoreResourceMsg::ClientFileManager(
+            BlobClient::Worker(NetworkWorkerToken::issue()),
+            FileManagerThreadMsg::ReadFile(denied_tx, blob_id, origin.clone()),
+        ))
+        .unwrap();
+    let denied = denied_rx
+        .into_inner()
+        .try_recv_timeout(Duration::from_secs(15))
+        .ok()
+        .expect("denied worker blob read timed out");
+    assert!(matches!(
+        denied,
+        Err(FileManagerThreadError::BlobURLStoreError(_))
+    ));
+
+    // A process-bound worker blob client cannot be used on the shared content
+    // port either, and receives a denial reply there as well.
+    let (content_tx, content_rx) = profile_traits::generic_callback::GenericCallback::new_blocking(
+        ProfilerChan(None),
+    )
+    .unwrap();
+    net.content
+        .core_thread
+        .send(CoreResourceMsg::ClientFileManager(
+            BlobClient::Worker(worker_token),
+            FileManagerThreadMsg::ReadFile(content_tx, blob_id, origin.clone()),
+        ))
+        .unwrap();
+    let content_denied = content_rx
+        .into_inner()
+        .try_recv_timeout(Duration::from_secs(15))
+        .ok()
+        .expect("denied content-port blob read timed out");
+    assert!(matches!(
+        content_denied,
+        Err(FileManagerThreadError::BlobURLStoreError(_))
+    ));
+
+    // A matching WebSocket handshake from the process-bound worker channel
+    // succeeds after its policy is recorded.
+    let ws_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    ws_listener.set_nonblocking(true).unwrap();
+    let ws_host = ws_listener.local_addr().unwrap().to_string();
+    let ws_url = ServoUrl::parse(&format!("ws://{ws_host}/ws")).unwrap();
+    let ws_server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let stream = loop {
+            match ws_listener.accept() {
+                Ok((stream, _)) => break Some(stream),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock &&
+                        std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                },
+                Err(_) => break None,
+            }
+        };
+        if let Some(stream) = stream {
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            let _ = socket.send(tungstenite::Message::Text("ready".into()));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let (successful_ws_tx, successful_ws_rx) = crossbeam_channel::unbounded();
+    let successful_ws_sender =
+        profile_traits::generic_callback::GenericCallback::new(move |event| {
+            let _ = successful_ws_tx.send(event.unwrap());
+        })
+        .unwrap();
+    let (_successful_ws_action, successful_ws_action_receiver) =
+        generic_channel::lazy_callback::<WebSocketDomAction>();
+    let successful_ws_request = RequestBuilder::new(
+        Some(TEST_WEBVIEW_ID),
+        UrlWithBlobClaim::from_url_without_having_claimed_blob(ws_url.clone()),
+        Referrer::NoReferrer,
+    )
+    .origin(origin.clone())
+    .client(make_client(Some(worker_token), None))
+    .pipeline_id(Some(TEST_PIPELINE_ID))
+    .mode(RequestMode::WebSocket {
+        protocols: vec![],
+        original_url: ws_url,
+    });
+    worker_sender
+        .send(Fetch(
+            Box::new(successful_ws_request),
+            FetchChannels::WebSocket {
+                event_sender: successful_ws_sender,
+                action_receiver: successful_ws_action_receiver,
+            },
+        ))
+        .unwrap();
+    assert!(matches!(
+        successful_ws_rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap(),
+        WebSocketNetworkEvent::ConnectionEstablished { .. }
+    ));
+    ws_server.join().unwrap();
+
+    // Rejected WebSocket handshakes on the worker channel deliver a Fail event
+    // so the DOM WebSocket can fail instead of staying in CONNECTING forever.
+    let (ws_events_tx, ws_events_rx) = crossbeam_channel::unbounded();
+    let ws_event_sender =
+        profile_traits::generic_callback::GenericCallback::new(move |event| {
+            let _ = ws_events_tx.send(event.unwrap());
+        })
+        .unwrap();
+    let (_ws_action, ws_action_receiver) =
+        generic_channel::lazy_callback::<WebSocketDomAction>();
+    let ws_target = base.join("/ws").unwrap();
+    let ws_request = RequestBuilder::new(
+        Some(TEST_WEBVIEW_ID),
+        UrlWithBlobClaim::from_url_without_having_claimed_blob(ws_target),
+        Referrer::NoReferrer,
+    )
+    .origin(origin.clone())
+    .client(make_client(Some(worker_token), None))
+    .pipeline_id(Some(TEST_PIPELINE_ID))
+    .mode(RequestMode::WebSocket {
+        protocols: vec![],
+        original_url: base.join("/mismatched-ws").unwrap(),
+    });
+    worker_sender
+        .send(Fetch(
+            Box::new(ws_request),
+            FetchChannels::WebSocket {
+                event_sender: ws_event_sender,
+                action_receiver: ws_action_receiver,
+            },
+        ))
+        .unwrap();
+    assert!(matches!(
+        ws_events_rx.recv_timeout(Duration::from_secs(15)).unwrap(),
+        WebSocketNetworkEvent::Fail
+    ));
+
     // A different worker process cannot use the token either.
     assert!(!fetch_result(
         &other_sender,
@@ -2182,6 +2465,21 @@ fn dedicated_worker_process_channel_binds_token_and_rejects_foreign_tokens() {
             base.join("/revoked.js").unwrap(),
         ),
     ));
+    let (token_tx, token_rx) = generic_channel::channel().unwrap();
+    worker_sender
+        .send(CoreResourceMsg::ClientFileManager(
+            BlobClient::Worker(worker_token),
+            FileManagerThreadMsg::GetTokenForFile(blob_id, origin.clone(), token_tx),
+        ))
+        .unwrap();
+    assert!(
+        token_rx
+            .try_recv_timeout(Duration::from_secs(15))
+            .ok()
+            .expect("revoked worker token reply timed out")
+            .token
+            .is_none()
+    );
 
     let (finished, done) = generic_channel::oneshot().unwrap();
     net.browser

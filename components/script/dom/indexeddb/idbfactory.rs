@@ -31,6 +31,7 @@ use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::indexeddb::idbopendbrequest::IDBOpenDBRequest;
+use crate::dom::indexeddb::idbversionchangeevent::IDBVersionChangeEvent;
 use crate::dom::indexeddb::key::{convert_value_to_key, map_backend_error_to_dom_error};
 use crate::dom::promise::Promise;
 use crate::dom::types::IDBTransaction;
@@ -43,9 +44,9 @@ pub(crate) struct DBName(pub(crate) String);
 pub struct IDBFactory {
     reflector_: Reflector,
     /// <https://www.w3.org/TR/IndexedDB-3/#connection>
-    /// The connections opened through this factory.
-    /// We store the open request, which contains the connection.
-    /// TODO: remove when we are sure they are not needed anymore.
+    /// Open/delete requests tracked by database name and request id. Requests keep
+    /// their connection once opened; the map is also used for versionchange,
+    /// blocked, and forced-close messages from the storage backend.
     connections:
         DomRefCell<HashMapTracedValues<DBName, HashMapTracedValues<Uuid, Dom<IDBOpenDBRequest>>>>,
 
@@ -231,6 +232,17 @@ impl IDBFactory {
         callback
     }
 
+    fn remove_request(&self, name: &str, request_id: &Uuid) {
+        let key = DBName(name.to_string());
+        let mut pending = self.connections.borrow_mut();
+        if let Some(entry) = pending.get_mut(&key) {
+            entry.remove(request_id);
+            if entry.is_empty() {
+                pending.remove(&key);
+            }
+        }
+    }
+
     fn get_request(&self, name: String, request_id: &Uuid) -> Option<DomRoot<IDBOpenDBRequest>> {
         let name = DBName(name);
         let mut pending = self.connections.borrow_mut();
@@ -341,10 +353,19 @@ impl IDBFactory {
                         "There should be a request to handle ConnectionMsg::VersionChange."
                     );
                 };
-                let connection = request.connection();
-
-                // Step 10.2: fire a version change event named versionchange at entry with db’s version and version.
-                connection.dispatch_versionchange(cx, old_version, Some(version));
+                if let Some(connection) = request.pending_connection() {
+                    // Step 10.2: fire a version change event named versionchange at entry with db’s version and version.
+                    connection.dispatch_versionchange(cx, old_version, version);
+                } else {
+                    let _ = IDBVersionChangeEvent::fire_version_change_event(
+                        cx,
+                        &global,
+                        request.upcast(),
+                        Atom::from("versionchange"),
+                        old_version,
+                        version,
+                    );
+                }
 
                 // Step 10.3: Wait for all of the events to be fired.
                 // Note: backend is at this step; sending a message to continue algo there.
@@ -371,12 +392,33 @@ impl IDBFactory {
                 let Some(request) = self.get_request(name, &id) else {
                     return debug_assert!(
                         false,
-                        "There should be a request to handle ConnectionMsg::VersionChange."
+                        "There should be a request to handle ConnectionMsg::Blocked."
                     );
                 };
 
                 // Step 10.4: fire a version change event named blocked at request with db’s version and version.
-                request.dispatch_blocked(cx, old_version, Some(version));
+                request.dispatch_blocked(cx, old_version, version);
+            },
+            ConnectionMsg::Close { name, id, forced } => {
+                let Some(request) = self.get_request(name.clone(), &id) else {
+                    return debug_assert!(
+                        false,
+                        "There should be a request to handle ConnectionMsg::Close."
+                    );
+                };
+                if forced {
+                    if let Some(connection) = request.pending_connection() {
+                        connection.dispatch_close(cx);
+                    } else {
+                        debug!("Forced close for connection without database object: {name}");
+                    }
+                }
+                drop(request);
+                self.remove_request(&name, &id);
+            },
+            ConnectionMsg::DeleteSuccess { .. } => {
+                // Deletion results are delivered directly to IDBOpenDBRequest's callback.
+                debug!("Unexpected ConnectionMsg::DeleteSuccess in factory callback");
             },
             ConnectionMsg::TxnMaybeCommit { db_name, txn } => {
                 let factory = Trusted::new(self);
@@ -417,6 +459,7 @@ impl IDBFactory {
             };
             request.as_rooted()
         };
+        self.remove_request(&name.0, &request_id);
         let global = request.global();
 
         // Step 5.3.1.1: Set request’s result to undefined.

@@ -729,14 +729,6 @@ pub async fn main_fetch(
     if recursive_flag {
         return response;
     }
-    if is_worker_script_destination(fetch_params.request.destination) {
-        context
-            .preloaded_resources
-            .lock()
-            .unwrap()
-            .record_worker_script_response(&fetch_params.request, &response);
-    }
-
     // reborrow request to avoid double mutable borrow
     let request = &mut fetch_params.request;
 
@@ -947,6 +939,17 @@ pub async fn main_fetch(
 
     if !bind_navigation(target, request, &response, context).await {
         return Response::network_error(NetworkError::LoadCancelled);
+    }
+
+    // Record worker-script policy only for the final non-error response, after
+    // all response-blocking filters (nosniff, MIME, mixed content, CSP) have
+    // replaced blocked responses with network errors.
+    if is_worker_script_destination(request.destination) {
+        context
+            .preloaded_resources
+            .lock()
+            .unwrap()
+            .record_worker_script_response(request, &response);
     }
 
     // Step 20.
@@ -1256,6 +1259,30 @@ pub fn should_request_be_blocked_due_to_a_bad_port(url: &ServoUrl) -> bool {
     false
 }
 
+fn request_url_is_potentially_trustworthy(
+    request: &Request,
+    protocol_registry: &ProtocolRegistry,
+) -> bool {
+    let url = request.current_url();
+    if is_url_potentially_trustworthy(protocol_registry, &url) {
+        return true;
+    }
+    // A blob URL created by a secure data: worker has an opaque origin that
+    // cannot be serialized as trustworthy in the blob URL itself. Its
+    // browser-issued blob claim carries the worker origin, including the
+    // secure-context data-worker flag, so consult it before blocking the
+    // fetch as mixed content.
+    if url.scheme() != "blob" || request.url_list.len() != 1 {
+        return false;
+    }
+    let claim = request.current_url_with_blob_claim();
+    claim.has_consistent_claim() &&
+        claim.token().is_some_and(|token| {
+            token.origin.is_potentially_trustworthy() ||
+                token.origin.is_for_data_worker_from_secure_context()
+        })
+}
+
 /// <https://w3c.github.io/webappsec-mixed-content/#should-block-fetch>
 pub fn should_request_be_blocked_as_mixed_content(
     request: &Request,
@@ -1271,7 +1298,7 @@ pub fn should_request_be_blocked_as_mixed_content(
     }
 
     // 1.2. request’s URL is a potentially trustworthy URL.
-    if is_url_potentially_trustworthy(protocol_registry, &request.current_url()) {
+    if request_url_is_potentially_trustworthy(request, protocol_registry) {
         return false;
     }
 
@@ -1312,10 +1339,15 @@ pub fn should_response_be_blocked_as_mixed_content(
     }
 
     // 1.2. response’s url is a potentially trustworthy URL.
-    if response
-        .actual_response()
-        .url()
+    let response_url = response.actual_response().url();
+    if response_url
         .is_some_and(|response_url| is_url_potentially_trustworthy(protocol_registry, response_url))
+    {
+        return false;
+    }
+    if response_url.is_some_and(|response_url| {
+        response_url.scheme() == "blob" && *response_url == request.current_url()
+    }) && request_url_is_potentially_trustworthy(request, protocol_registry)
     {
         return false;
     }
@@ -1672,6 +1704,90 @@ mod policy_request_tests {
         assert!(!should_response_be_blocked_as_mixed_content(
             &secure_nested,
             &https_response,
+            &protocols
+        ));
+    }
+
+    #[test]
+    fn secure_data_worker_blob_claim_is_potentially_trustworthy() {
+        use net_traits::blob_url_store::{
+            BlobToken, BlobTokenCommunicator, TokenSerializationGuard,
+        };
+        use net_traits::request::{
+            InsecureRequestsPolicy, Origin as RequestOrigin, Referrer, RequestClient,
+        };
+        use net_traits::{ResourceFetchTiming, ResourceTimingType};
+        use servo_url::ImmutableOrigin;
+        use uuid::Uuid;
+
+        let protocols = ProtocolRegistry::default();
+        let creator = ServoUrl::parse("https://secure.test/page").unwrap();
+        let request_origin = creator.origin();
+        let site = net_traits::pub_domains::Site::from_origin(&request_origin);
+        let client = RequestClient {
+            network_worker_token: None,
+            network_document_token: None,
+            network_worker_context_token: None,
+            network_creator_worker_token: None,
+            preloaded_resources: Default::default(),
+            policy_container: Default::default(),
+            origin: RequestOrigin::Origin(request_origin.clone()),
+            is_nested_browsing_context: false,
+            insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+            upgrade_insecure_navigations_set: Default::default(),
+            has_trustworthy_ancestor_origin: false,
+            network_partition_key: Some(site),
+        };
+        let make_blob_request = |claim_origin: ImmutableOrigin| {
+            let file_id = Uuid::new_v4();
+            let blob_url = ServoUrl::parse(&format!("blob:null/{file_id}")).unwrap();
+            let token = BlobToken {
+                token: Uuid::new_v4(),
+                file_id,
+                disowned: false,
+                origin: claim_origin,
+                communicator: BlobTokenCommunicator::stub_for_testing(),
+            };
+            let request = RequestBuilder::new(
+                None,
+                UrlWithBlobClaim::new(blob_url.clone(), Some(TokenSerializationGuard::new(token))),
+                Referrer::NoReferrer,
+            )
+            .origin(request_origin.clone())
+            .client(client.clone())
+            .destination(Destination::None)
+            .build();
+            (request, blob_url)
+        };
+
+        let (secure_request, secure_url) =
+            make_blob_request(ImmutableOrigin::new_opaque_data_url_worker());
+        assert!(!should_request_be_blocked_as_mixed_content(
+            &secure_request,
+            &protocols
+        ));
+        let secure_response = Response::new(
+            secure_url,
+            ResourceFetchTiming::new(ResourceTimingType::Resource),
+        );
+        assert!(!should_response_be_blocked_as_mixed_content(
+            &secure_request,
+            &secure_response,
+            &protocols
+        ));
+
+        let (insecure_request, insecure_url) = make_blob_request(ImmutableOrigin::new_opaque());
+        assert!(should_request_be_blocked_as_mixed_content(
+            &insecure_request,
+            &protocols
+        ));
+        let insecure_response = Response::new(
+            insecure_url,
+            ResourceFetchTiming::new(ResourceTimingType::Resource),
+        );
+        assert!(should_response_be_blocked_as_mixed_content(
+            &insecure_request,
+            &insecure_response,
             &protocols
         ));
     }

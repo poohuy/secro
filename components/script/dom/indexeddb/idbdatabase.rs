@@ -24,6 +24,7 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::domstringlist::DOMStringList;
+use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::indexeddb::idbobjectstore::{IDBObjectStore, IDBObjectStoreAbortState};
@@ -194,21 +195,35 @@ impl IDBDatabase {
     }
 
     /// <https://w3c.github.io/IndexedDB/#close-a-database-connection>
-    pub(crate) fn close_a_database_connection(&self, _forced: bool) {
+    pub(crate) fn close_a_database_connection(&self, forced: bool) {
         // Step 1: Set connection’s close pending flag to true.
         self.close_pending.set(true);
 
-        // Note: rest of the steps run in the storage backend.
-        // TODO: `_forced` either needs to be used here or passed to the backend.
+        // Steps 2-4 (abort transactions on forced close, wait for transactions,
+        // and fire the close event for forced closes) run in the storage backend.
         let operation = SyncOperation::CloseDatabase(
             self.global().origin().immutable().clone(),
             self.id,
             self.name.to_string(),
+            forced,
         );
         let _ = self
             .global()
             .script_to_constellation_chan()
             .send_indexeddb(IndexedDBThreadMsg::Sync(operation));
+    }
+
+    /// Fire the `close` event after a forced close completed.
+    pub(crate) fn dispatch_close(&self, cx: &mut JSContext) {
+        let global = self.global();
+        let event = Event::new(
+            cx,
+            &global,
+            Atom::from("close"),
+            EventBubbles::DoesNotBubble,
+            EventCancelable::NotCancelable,
+        );
+        event.fire(cx, self.upcast());
     }
 }
 
@@ -415,8 +430,12 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
             .borrow_mut()
             .retain(|store_name| *store_name != *name);
 
-        // Step 6
-        // FIXME:(arihant2math) Remove from index set ...
+        // Step 6: There is no separate script-side index set to remove here.
+        // Store deletion is represented by removing the name from
+        // `object_store_names` (which `verify_not_deleted` checks); indexes are
+        // dropped by the backend DeleteObjectStore operation. The transaction
+        // keeps the cached store handle so an aborted upgrade can restore its
+        // metadata via `restore_metadata_after_abort`.
 
         // Step 7
         let operation = AsyncSchemaOperation::DeleteObjectStore {

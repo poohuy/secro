@@ -18,7 +18,6 @@ use crate::ipc::IpcMessage;
 use libc::{self, c_char, c_uint, c_void, size_t};
 use rand::{self, RngExt};
 use std::cell::Cell;
-use std::convert::TryInto;
 use std::ffi::CString;
 use std::fmt::{self, Debug, Formatter};
 use std::io;
@@ -27,7 +26,7 @@ use std::ops::{Deref, Range};
 use std::ptr;
 use std::slice;
 use std::sync::{OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 mod mach_sys;
@@ -106,6 +105,7 @@ const MACH_RCV_TIMED_OUT: kern_return_t = 0x10004003;
 const MACH_RCV_TIMEOUT: i32 = 0x100;
 const MACH_RCV_TOO_LARGE: kern_return_t = 0x10004004;
 const MACH_SEND_INTERRUPTED: kern_return_t = 0x10000007;
+const MACH_SEND_TIMEOUT: i32 = 0x00000010;
 const MACH_SEND_INVALID_DATA: kern_return_t = 0x10000002;
 const MACH_SEND_INVALID_DEST: kern_return_t = 0x10000003;
 const MACH_SEND_INVALID_HEADER: kern_return_t = 0x10000010;
@@ -479,7 +479,27 @@ impl OsIpcSender {
         &self,
         data: &[u8],
         ports: Vec<OsIpcChannel>,
+        shared_memory_regions: Vec<OsIpcSharedMemory>,
+    ) -> Result<(), MachError> {
+        self.send_until_impl(data, ports, shared_memory_regions, None)
+    }
+
+    pub fn send_until(
+        &self,
+        data: &[u8],
+        ports: Vec<OsIpcChannel>,
+        shared_memory_regions: Vec<OsIpcSharedMemory>,
+        deadline: Instant,
+    ) -> Result<(), MachError> {
+        self.send_until_impl(data, ports, shared_memory_regions, Some(deadline))
+    }
+
+    fn send_until_impl(
+        &self,
+        data: &[u8],
+        ports: Vec<OsIpcChannel>,
         mut shared_memory_regions: Vec<OsIpcSharedMemory>,
+        deadline: Option<Instant>,
     ) -> Result<(), MachError> {
         let mut data = SendData::from(data);
         if let Some(data) = data.take_shared_memory() {
@@ -542,13 +562,28 @@ impl OsIpcSender {
                 ptr::copy_nonoverlapping(data.as_ptr(), data_dest, data_size);
             }
 
+            let (send_option, send_timeout) = match deadline {
+                None => (MACH_SEND_MSG, MACH_MSG_TIMEOUT_NONE),
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        libc::free(message as *mut _);
+                        return Err(MachError::SendTimedOut);
+                    }
+                    let remaining_ms = deadline
+                        .saturating_duration_since(now)
+                        .as_millis()
+                        .clamp(1, u32::MAX as u128) as u32;
+                    (MACH_SEND_MSG | MACH_SEND_TIMEOUT, remaining_ms)
+                },
+            };
             let os_result = mach_sys::mach_msg(
                 message as *mut _,
-                MACH_SEND_MSG,
+                send_option,
                 (*message).header.msgh_size,
                 0,
                 MACH_PORT_NULL,
-                MACH_MSG_TIMEOUT_NONE,
+                send_timeout,
                 MACH_PORT_NULL,
             );
             libc::free(message as *mut _);
@@ -561,7 +596,7 @@ impl OsIpcSender {
                         *max_inline_size = inline_len;
                     }
                 }
-                return self.send(inline_data, ports, shared_memory_regions);
+                return self.send_until_impl(inline_data, ports, shared_memory_regions, deadline);
             }
             if os_result != MACH_MSG_SUCCESS {
                 return Err(MachError::from(os_result));
@@ -735,11 +770,10 @@ fn select(
         let (flags, timeout) = match blocking_mode {
             BlockingMode::Blocking => (MACH_RCV_MSG | MACH_RCV_LARGE, MACH_MSG_TIMEOUT_NONE),
             BlockingMode::Nonblocking => (MACH_RCV_MSG | MACH_RCV_LARGE | MACH_RCV_TIMEOUT, 0),
-            BlockingMode::Timeout(duration) => duration
-                .as_millis()
-                .try_into()
-                .map(|ms| (MACH_RCV_MSG | MACH_RCV_LARGE | MACH_RCV_TIMEOUT, ms))
-                .unwrap_or((MACH_RCV_MSG | MACH_RCV_LARGE, MACH_MSG_TIMEOUT_NONE)),
+            BlockingMode::Timeout(duration) => {
+                let ms = duration.as_millis().min(u32::MAX as u128) as u32;
+                (MACH_RCV_MSG | MACH_RCV_LARGE | MACH_RCV_TIMEOUT, ms)
+            },
         };
         match mach_sys::mach_msg(
             message as *mut _,
@@ -873,7 +907,10 @@ fn parse_message(message: &[u8]) -> Option<ParsedMessage> {
                 // SAFETY: the descriptor is made of integers.
                 let port: mach_msg_port_descriptor_t = unsafe { read_at(message, offset) }?;
                 let disposition = port.disposition();
-                if !matches!(disposition, MACH_MSG_TYPE_MOVE_SEND | MACH_MSG_TYPE_MOVE_RECEIVE) {
+                if !matches!(
+                    disposition,
+                    MACH_MSG_TYPE_MOVE_SEND | MACH_MSG_TYPE_MOVE_RECEIVE
+                ) {
                     return None;
                 }
                 port_names.push((port.name, disposition));
@@ -1033,6 +1070,30 @@ impl OsIpcOneShotServer {
     pub fn accept(self) -> Result<(OsIpcReceiver, IpcMessage), MachError> {
         let ipc_message = self.receiver.recv()?;
         Ok((self.receiver.consume(), ipc_message))
+    }
+
+    pub fn accept_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<(OsIpcReceiver, IpcMessage)>, MachError> {
+        let Some(deadline) = std::time::Instant::now().checked_add(timeout) else {
+            return Ok(None);
+        };
+        loop {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match self.receiver.try_recv_timeout(remaining) {
+                Ok(ipc_message) => {
+                    return Ok(Some((self.receiver.consume(), ipc_message)));
+                },
+                Err(MachError::RcvTimedOut) => return Ok(None),
+                Err(MachError::RcvInterrupted) => continue,
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
 

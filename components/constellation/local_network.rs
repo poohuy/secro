@@ -93,7 +93,9 @@ impl LocalNetworkPermissions {
 
 #[test]
 fn only_the_document_that_received_the_token_can_claim_its_origin() {
-    use net_traits::request::{LocalNetworkAccess, NetworkDocumentToken, RequestId};
+    use net_traits::request::{
+        LocalNetworkAccess, NetworkDocumentToken, RequestId,
+    };
     use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
     use servo_url::ServoUrl;
     let token = NetworkDocumentToken::issue();
@@ -108,6 +110,7 @@ fn only_the_document_that_received_the_token_can_claim_its_origin() {
         webview: TEST_WEBVIEW_ID,
         pipeline: TEST_PIPELINE_ID,
         document_token: Some(token),
+        network_worker_token: None,
         initiator: Some(origin.clone()),
         destination: another.clone(),
         private_profile: false,
@@ -120,6 +123,42 @@ fn only_the_document_that_received_the_token_can_claim_its_origin() {
     assert!(!request.matches_document(Some(NetworkDocumentToken::issue()), &origin));
     request.document_token = None;
     assert!(!request.matches_document(None, &origin));
+}
+
+#[test]
+fn process_dedicated_worker_requires_its_worker_token_and_origin() {
+    use net_traits::request::{LocalNetworkAccess, NetworkWorkerToken, RequestId};
+    use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
+    use servo_url::ServoUrl;
+
+    let origin = ServoUrl::parse("https://shop.example")
+        .expect("valid test URL")
+        .origin();
+    let another = ServoUrl::parse("https://other.example")
+        .expect("valid test URL")
+        .origin();
+    let worker_token = NetworkWorkerToken::issue();
+    let mut request = LocalNetworkAccess {
+        request: RequestId::default(),
+        webview: TEST_WEBVIEW_ID,
+        pipeline: TEST_PIPELINE_ID,
+        document_token: None,
+        network_worker_token: Some(worker_token),
+        initiator: Some(origin.clone()),
+        destination: another.clone(),
+        private_profile: false,
+        proxy_dns: false,
+        first_hop: true,
+        peers: vec![],
+    };
+    assert!(request.matches_process_dedicated_worker(worker_token, &origin));
+    assert!(!request.matches_process_dedicated_worker(NetworkWorkerToken::issue(), &origin));
+    assert!(!request.matches_process_dedicated_worker(worker_token, &another));
+    request.document_token = Some(net_traits::request::NetworkDocumentToken::issue());
+    assert!(!request.matches_process_dedicated_worker(worker_token, &origin));
+    request.document_token = None;
+    request.network_worker_token = None;
+    assert!(!request.matches_process_dedicated_worker(worker_token, &origin));
 }
 
 #[test]
@@ -143,6 +182,7 @@ fn certificate_retry_requires_the_original_first_hop_and_all_approved_peers() {
         webview: TEST_WEBVIEW_ID,
         pipeline: TEST_PIPELINE_ID,
         document_token: None,
+        network_worker_token: None,
         initiator: None,
         destination: url.origin(),
         private_profile: false,

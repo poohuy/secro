@@ -15,7 +15,7 @@ use net_traits::request::{
 };
 use net_traits::response::Response;
 use net_traits::{NetworkError, ResourceFetchTimingContainer};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::id::{PipelineId, WebViewId};
 use tokio::sync::oneshot;
 
@@ -301,6 +301,8 @@ struct DedicatedWorkerContext {
     /// Whether this worker runs in its own content process and holds a
     /// browser-issued network token bound to a dedicated network channel.
     process_bound: bool,
+    /// Whether the worker global has an opaque origin (a `data:` worker script).
+    opaque_origin: bool,
     security: WorkerSecurityPolicy,
 }
 
@@ -315,6 +317,34 @@ fn request_matches_worker_page(
 ) -> bool {
     webview.is_none_or(|webview| request.target_webview_id == Some(webview))
         && pipeline.is_none_or(|pipeline| request.pipeline_id == Some(pipeline))
+}
+
+fn client_origin_allowed(
+    owner: &NetworkClientContext,
+    origin: Option<&servo_url::ImmutableOrigin>,
+) -> bool {
+    origin.is_some_and(|origin| {
+        *origin == owner.origin || (!origin.is_tuple() && !owner.origin.is_tuple())
+    })
+}
+
+fn process_worker_origin_allowed(
+    worker: &DedicatedWorkerContext,
+    origin: Option<&servo_url::ImmutableOrigin>,
+) -> bool {
+    let Some(origin) = origin else {
+        return false;
+    };
+    if worker.opaque_origin {
+        // Opaque origin identity is a per-worker UUID and FileManager entries
+        // are additionally bound to the owner partition and this worker's
+        // BlobClient::Worker(channel_token), so accepting an opaque origin for
+        // a data: worker does not share blobs between workers. Tuple-origin
+        // workers still require exact origin equality.
+        !origin.is_tuple()
+    } else {
+        client_origin_allowed(&worker.client, Some(origin))
+    }
 }
 
 fn creator_uses_worker(creator: DedicatedWorkerCreator, token: NetworkWorkerToken) -> bool {
@@ -621,9 +651,11 @@ impl DocumentPreloads {
         &mut self,
         token: NetworkDocumentToken,
         context: Option<NetworkDocumentContext>,
-    ) {
-        if self.documents.get(&token) != context.as_ref() {
-            self.revoke(token);
+    ) -> (bool, Vec<NetworkWorkerToken>) {
+        let mut revoked = Vec::new();
+        let changed = self.documents.get(&token) != context.as_ref();
+        if changed {
+            revoked = self.revoke(token);
             if let Some(context) = context {
                 if let Some(scope) = context
                     .file_navigation
@@ -634,6 +666,7 @@ impl DocumentPreloads {
                 self.documents.insert(token, context);
             }
         }
+        (changed, revoked)
     }
 
     pub(crate) fn prepare_file_navigation(
@@ -845,7 +878,41 @@ impl DocumentPreloads {
         use net_traits::filemanager_thread::BlobClient;
         match client {
             BlobClient::Document(token) => self.documents.get(&token).map(|d| &d.client),
-            BlobClient::Worker(token) => self.workers.get(&token),
+            BlobClient::Worker(token) => self.workers.get(&token).or_else(|| {
+                self.dedicated_workers
+                    .get(&token)
+                    .filter(|worker| worker.process_bound)
+                    .map(|worker| &worker.client)
+            }),
+            BlobClient::Unbound => None,
+        }
+    }
+
+    pub(crate) fn blob_owner_for_origin(
+        &self,
+        client: net_traits::filemanager_thread::BlobClient,
+        origin: Option<&servo_url::ImmutableOrigin>,
+    ) -> Option<&NetworkClientContext> {
+        use net_traits::filemanager_thread::BlobClient;
+        match client {
+            BlobClient::Document(token) => self
+                .documents
+                .get(&token)
+                .filter(|document| client_origin_allowed(&document.client, origin))
+                .map(|document| &document.client),
+            BlobClient::Worker(token) => self
+                .workers
+                .get(&token)
+                .filter(|manager| client_origin_allowed(manager, origin))
+                .or_else(|| {
+                    self.dedicated_workers
+                        .get(&token)
+                        .filter(|worker| {
+                            worker.process_bound &&
+                                process_worker_origin_allowed(worker, origin)
+                        })
+                        .map(|worker| &worker.client)
+                }),
             BlobClient::Unbound => None,
         }
     }
@@ -1211,6 +1278,7 @@ impl DocumentPreloads {
                 insecure_requests_policy,
             )
         };
+        let opaque_origin = final_url.scheme() == "data";
         self.dedicated_workers.insert(
             worker_token,
             DedicatedWorkerContext {
@@ -1219,6 +1287,7 @@ impl DocumentPreloads {
                 webview: Some(document_context.webview),
                 pipeline: Some(document_context.pipeline),
                 process_bound: false,
+                opaque_origin,
                 security: WorkerSecurityPolicy {
                     policy_container,
                     insecure_requests_policy,
@@ -1561,6 +1630,7 @@ impl DocumentPreloads {
                     net_traits::request::InsecureRequestsPolicy::Upgrade;
             }
         }
+        let opaque_origin = final_url.scheme() == "data";
         security.referrer_source = Some(final_url);
         self.expected_dedicated_workers.remove(&worker_token);
         self.dedicated_workers.insert(
@@ -1571,6 +1641,7 @@ impl DocumentPreloads {
                 webview: expected.webview,
                 pipeline: expected.pipeline,
                 process_bound: true,
+                opaque_origin,
                 security,
             },
         );
@@ -1647,39 +1718,120 @@ impl DocumentPreloads {
         true
     }
 
+    #[cfg(feature = "test-util")]
+    pub fn register_test_document_worker_pair(
+        &mut self,
+        document_url: &servo_url::ServoUrl,
+        worker_url: &servo_url::ServoUrl,
+    ) -> Option<(NetworkDocumentToken, NetworkWorkerToken)> {
+        use net_traits::policy_container::PolicyContainer;
+        use net_traits::request::InsecureRequestsPolicy;
+        use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
+
+        let origin = document_url.origin();
+        let site = net_traits::pub_domains::Site::from_origin(&origin);
+        let document_token = NetworkDocumentToken::issue();
+        let worker_token = NetworkWorkerToken::issue();
+        self.set_document(
+            document_token,
+            Some(NetworkDocumentContext {
+                file_navigation: None,
+                internal_document_url: None,
+                allows_browser_internals: false,
+                webview: TEST_WEBVIEW_ID,
+                pipeline: TEST_PIPELINE_ID,
+                client: NetworkClientContext {
+                    origin,
+                    top_level_site: site,
+                    cross_site: false,
+                },
+                policy_container: PolicyContainer::default(),
+                insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+                has_trustworthy_ancestor_origin: true,
+                is_nested_browsing_context: false,
+                referrer_source: Some(document_url.clone()),
+            }),
+        );
+        if self.register_dedicated_worker_process(
+            worker_token,
+            DedicatedWorkerCreator::Document(document_token),
+            worker_url,
+        ) {
+            Some((document_token, worker_token))
+        } else {
+            self.set_document(document_token, None);
+            None
+        }
+    }
+
     pub(crate) fn is_dedicated_worker_process_token(&self, token: NetworkWorkerToken) -> bool {
         self.dedicated_worker_process_tokens.contains_key(&token)
     }
 
-    pub(crate) fn revoke_dedicated_worker_process(&mut self, token: NetworkWorkerToken) {
-        self.dedicated_worker_process_tokens.remove(&token);
-        self.expected_dedicated_workers.remove(&token);
-        self.dedicated_workers.remove(&token);
-        self.revoke_dedicated_process_children(token);
+    pub(crate) fn revoke_dedicated_worker_process(
+        &mut self,
+        token: NetworkWorkerToken,
+    ) -> Vec<NetworkWorkerToken> {
+        self.revoke_dedicated_process_children(token)
     }
 
-    fn revoke_dedicated_process_children(&mut self, token: NetworkWorkerToken) {
-        loop {
-            let mut removed = Vec::new();
+    fn revoke_dedicated_process_children(
+        &mut self,
+        token: NetworkWorkerToken,
+    ) -> Vec<NetworkWorkerToken> {
+        self.revoke_dedicated_process_tokens([token])
+    }
+
+    fn revoke_dedicated_process_tokens(
+        &mut self,
+        roots: impl IntoIterator<Item = NetworkWorkerToken>,
+    ) -> Vec<NetworkWorkerToken> {
+        // Walk the creator graph breadth-first to a fixed point. A single scan
+        // against the original token would only revoke direct children and
+        // leave grandchildren holding live process-bound network tokens.
+        let mut frontier: Vec<NetworkWorkerToken> = roots.into_iter().collect();
+        let mut visited = FxHashSet::default();
+        let mut revoked = Vec::new();
+        while let Some(current) = frontier.pop() {
+            if !visited.insert(current) {
+                continue;
+            }
+            let mut was_registered = self
+                .dedicated_worker_process_tokens
+                .remove(&current)
+                .is_some();
+            was_registered |= self.expected_dedicated_workers.remove(&current).is_some();
+            was_registered |= self.dedicated_workers.remove(&current).is_some();
+            if was_registered {
+                revoked.push(current);
+            }
+            let mut children = Vec::new();
             for (worker_token, expected) in &self.expected_dedicated_workers {
-                if creator_uses_worker(expected.creator, token) {
-                    removed.push(*worker_token);
+                if !visited.contains(worker_token) &&
+                    creator_uses_worker(expected.creator, current)
+                {
+                    children.push(*worker_token);
                 }
             }
             for (worker_token, worker) in &self.dedicated_workers {
-                if creator_uses_worker(worker.creator, token) {
-                    removed.push(*worker_token);
+                if !visited.contains(worker_token) &&
+                    creator_uses_worker(worker.creator, current)
+                {
+                    children.push(*worker_token);
                 }
             }
-            if removed.is_empty() {
-                break;
+            for (worker_token, creator) in &self.dedicated_worker_process_tokens {
+                if !visited.contains(worker_token) && creator_uses_worker(*creator, current) {
+                    children.push(*worker_token);
+                }
             }
-            for worker_token in removed {
-                self.dedicated_worker_process_tokens.remove(&worker_token);
-                self.expected_dedicated_workers.remove(&worker_token);
-                self.dedicated_workers.remove(&worker_token);
+            for child in children {
+                if !visited.contains(&child) {
+                    frontier.push(child);
+                }
             }
         }
+        revoked
     }
 
     pub(crate) fn authorize_worker_process_message(
@@ -1687,6 +1839,9 @@ impl DocumentPreloads {
         channel_token: NetworkWorkerToken,
         message: &mut net_traits::CoreResourceMsg,
     ) -> bool {
+        use net_traits::filemanager_thread::{BlobClient, FileManagerThreadMsg};
+        use net_traits::{CoreResourceMsg, FetchChannels};
+
         if !self
             .dedicated_worker_process_tokens
             .contains_key(&channel_token)
@@ -1694,7 +1849,7 @@ impl DocumentPreloads {
             return false;
         }
         match message {
-            net_traits::CoreResourceMsg::Fetch(request, channels) => {
+            CoreResourceMsg::Fetch(request, channels) => {
                 let Some(client) = request.client.as_ref() else {
                     return false;
                 };
@@ -1706,35 +1861,90 @@ impl DocumentPreloads {
                     return false;
                 }
                 if let Some(expected) = self.expected_dedicated_workers.get(&channel_token) {
-                    let requested_url = request.url.url();
-                    if request.destination != Destination::Worker
-                        || !urls_match_ignoring_fragment(&requested_url, &expected.script_url)
-                        || expected
-                            .webview
-                            .is_some_and(|webview| request.target_webview_id != Some(webview))
-                        || expected
-                            .pipeline
-                            .is_some_and(|pipeline| request.pipeline_id != Some(pipeline))
-                    {
+                    if !matches!(channels, FetchChannels::ResponseMsg(_, None)) {
                         return false;
                     }
-                } else if !self
+                    let requested_url = request.url.url();
+                    return request.destination == Destination::Worker &&
+                        request.method == http::Method::GET &&
+                        request.body.is_none() &&
+                        urls_match_ignoring_fragment(&requested_url, &expected.script_url) &&
+                        !expected
+                            .webview
+                            .is_some_and(|webview| request.target_webview_id != Some(webview)) &&
+                        !expected
+                            .pipeline
+                            .is_some_and(|pipeline| request.pipeline_id != Some(pipeline));
+                }
+                let Some(worker) = self
                     .dedicated_workers
                     .get(&channel_token)
-                    .is_some_and(|worker| worker.process_bound)
-                    || (request.destination == Destination::Worker &&
-                        request.mode != net_traits::request::RequestMode::CorsMode)
-                {
-                    // Module worker dependencies keep Destination::Worker but use
-                    // CORS mode; they remain bounded by the recorded process-bound
-                    // worker policy and CSP. Post-record SameOrigin worker-script
-                    // fetches stay rejected.
+                    .filter(|worker| worker.process_bound)
+                else {
+                    return false;
+                };
+                match channels {
+                    FetchChannels::ResponseMsg(_, None) => {
+                        // Module worker dependencies keep Destination::Worker but use
+                        // CORS mode; they remain bounded by the recorded process-bound
+                        // worker policy and CSP. Post-record SameOrigin worker-script
+                        // fetches stay rejected.
+                        !(request.destination == Destination::Worker &&
+                            request.mode != net_traits::request::RequestMode::CorsMode)
+                    },
+                    FetchChannels::WebSocket { .. } => {
+                        // WebSocket handshakes are allowed only for a live
+                        // process-bound worker after its response policy is
+                        // recorded, bound to the same page with a consistent
+                        // ws/wss URL.
+                        let net_traits::request::RequestMode::WebSocket {
+                            original_url,
+                            ..
+                        } = &request.mode
+                        else {
+                            return false;
+                        };
+                        let requested_url = request.url.url();
+                        requested_url == *original_url &&
+                            requested_url.fragment().is_none() &&
+                            matches!(requested_url.scheme(), "ws" | "wss") &&
+                            request.destination == Destination::None &&
+                            worker.webview.is_none_or(|webview| {
+                                request.target_webview_id == Some(webview)
+                            }) &&
+                            worker.pipeline.is_none_or(|pipeline| {
+                                request.pipeline_id == Some(pipeline)
+                            })
+                    },
+                    FetchChannels::Prefetch | FetchChannels::ResponseMsg(_, Some(_)) => false,
+                }
+            },
+            CoreResourceMsg::ClientFileManager(client, msg) => {
+                let Some(worker) = self
+                    .dedicated_workers
+                    .get(&channel_token)
+                    .filter(|worker| worker.process_bound)
+                else {
+                    return false;
+                };
+                if *client != BlobClient::Worker(channel_token) {
                     return false;
                 }
-                matches!(channels, net_traits::FetchChannels::ResponseMsg(_, None))
+                if !process_worker_origin_allowed(worker, msg.origin()) {
+                    return false;
+                }
+                matches!(
+                    msg,
+                    FileManagerThreadMsg::ReadFile(..) |
+                        FileManagerThreadMsg::PromoteMemory(..) |
+                        FileManagerThreadMsg::AddSlicedURLEntry(..) |
+                        FileManagerThreadMsg::DecRef(..) |
+                        FileManagerThreadMsg::ActivateBlobURL(..) |
+                        FileManagerThreadMsg::RevokeBlobURL(..) |
+                        FileManagerThreadMsg::GetTokenForFile(..)
+                )
             },
-            net_traits::CoreResourceMsg::Cancel(_)
-            | net_traits::CoreResourceMsg::SetResponseBackpressure(..) => true,
+            CoreResourceMsg::Cancel(_) | CoreResourceMsg::SetResponseBackpressure(..) => true,
             _ => false,
         }
     }
@@ -1891,47 +2101,42 @@ impl DocumentPreloads {
         &mut self,
         token: NetworkWorkerToken,
         context: Option<NetworkClientContext>,
-    ) {
-        if self.workers.get(&token) != context.as_ref() {
+    ) -> Vec<NetworkWorkerToken> {
+        let mut revoked = Vec::new();
+        if context.is_none() || self.workers.get(&token) != context.as_ref() {
             self.worker_navigations
                 .retain(|_, (worker, _, _)| *worker != token);
+            let removed_worker_contexts: Vec<_> = self
+                .manager_workers
+                .iter()
+                .filter(|(_, worker)| worker.manager == token)
+                .map(|(context, _)| *context)
+                .collect();
             self.manager_workers
                 .retain(|_, worker| worker.manager != token);
+            let removed_expected_contexts: Vec<_> = self
+                .expected_manager_workers
+                .iter()
+                .filter(|(_, expected)| expected.manager == token)
+                .map(|(context, _)| *context)
+                .collect();
             self.expected_manager_workers
                 .retain(|_, expected| expected.manager != token);
-            self.dedicated_workers.remove(&token);
-            let revoked_dedicated: Vec<_> = self
-                .dedicated_workers
-                .iter()
-                .filter(|(_, worker)| {
-                    matches!(worker.creator, DedicatedWorkerCreator::Manager { manager, .. } if manager == token)
-                })
-                .map(|(worker_token, _)| *worker_token)
-                .collect();
-            for worker_token in revoked_dedicated {
-                self.dedicated_workers.remove(&worker_token);
-                self.dedicated_worker_process_tokens.remove(&worker_token);
-                self.revoke_dedicated_process_children(worker_token);
-            }
-            let revoked_expected: Vec<_> = self
-                .expected_dedicated_workers
-                .iter()
-                .filter(|(_, expected)| {
-                    matches!(expected.creator, DedicatedWorkerCreator::Manager { manager, .. } if manager == token)
-                })
-                .map(|(worker_token, _)| *worker_token)
-                .collect();
-            for worker_token in revoked_expected {
-                self.expected_dedicated_workers.remove(&worker_token);
-                self.dedicated_worker_process_tokens.remove(&worker_token);
-                self.revoke_dedicated_process_children(worker_token);
-            }
+            let mut roots = vec![token];
+            roots.extend(removed_worker_contexts.iter().copied());
+            roots.extend(removed_expected_contexts.iter().copied());
+            revoked = self.revoke_dedicated_process_tokens(roots);
+            revoked.extend(removed_worker_contexts);
+            revoked.extend(removed_expected_contexts);
+            let mut seen = FxHashSet::default();
+            revoked.retain(|revoked_token| seen.insert(*revoked_token));
         }
         if let Some(context) = context {
             self.workers.insert(token, context);
         } else {
             self.workers.remove(&token);
         }
+        revoked
     }
 
     pub(crate) fn register(&mut self, request: &Request) -> Option<oneshot::Sender<Response>> {
@@ -1989,37 +2194,108 @@ impl DocumentPreloads {
         Some(slot.remove().response)
     }
 
-    pub(crate) fn revoke(&mut self, token: NetworkDocumentToken) {
+    pub(crate) fn clear_all(
+        &mut self,
+    ) -> (Vec<NetworkDocumentToken>, Vec<NetworkWorkerToken>) {
+        let mut documents = FxHashSet::default();
+        documents.extend(self.documents.keys().copied());
+        documents.extend(self.controllers.keys().copied());
+        documents.extend(self.file_documents.keys().copied());
+        let mut workers = FxHashSet::default();
+        workers.extend(self.workers.keys().copied());
+        workers.extend(self.manager_workers.keys().copied());
+        workers.extend(self.manager_workers.values().map(|context| context.manager));
+        workers.extend(self.expected_manager_workers.keys().copied());
+        workers.extend(
+            self.expected_manager_workers
+                .values()
+                .map(|expected| expected.manager),
+        );
+        workers.extend(self.dedicated_worker_process_tokens.keys().copied());
+        workers.extend(self.expected_dedicated_workers.keys().copied());
+        workers.extend(self.dedicated_workers.keys().copied());
+        for creator in self
+            .dedicated_workers
+            .values()
+            .map(|worker| worker.creator)
+            .chain(
+                self.expected_dedicated_workers
+                    .values()
+                    .map(|worker| worker.creator),
+            )
+            .chain(self.dedicated_worker_process_tokens.values().copied())
+        {
+            match creator {
+                DedicatedWorkerCreator::Worker(token) => {
+                    workers.insert(token);
+                },
+                DedicatedWorkerCreator::Manager { manager, context } => {
+                    workers.insert(manager);
+                    workers.insert(context);
+                },
+                DedicatedWorkerCreator::Document(token) => {
+                    documents.insert(token);
+                },
+            }
+        }
+        self.documents.clear();
+        self.workers.clear();
+        self.dedicated_workers.clear();
+        self.dedicated_worker_process_tokens.clear();
+        self.expected_dedicated_workers.clear();
+        self.manager_workers.clear();
+        self.expected_manager_workers.clear();
+        self.worker_navigations.clear();
+        self.file_navigations.clear();
+        self.file_documents.clear();
+        self.controllers.clear();
+        self.entries.clear();
+        (
+            documents.into_iter().collect(),
+            workers.into_iter().collect(),
+        )
+    }
+
+    pub(crate) fn revoke(&mut self, token: NetworkDocumentToken) -> Vec<NetworkWorkerToken> {
         self.file_documents.remove(&token);
         self.controllers.remove(&token);
-        let revoked_dedicated: Vec<_> = self
-            .dedicated_workers
-            .iter()
-            .filter(|(_, worker)| {
-                matches!(worker.creator, DedicatedWorkerCreator::Document(document) if document == token)
-            })
-            .map(|(worker_token, _)| *worker_token)
-            .collect();
-        for worker_token in revoked_dedicated {
-            self.dedicated_workers.remove(&worker_token);
-            self.dedicated_worker_process_tokens.remove(&worker_token);
-            self.revoke_dedicated_process_children(worker_token);
+        let mut direct = FxHashSet::default();
+        for (worker_token, worker) in &self.dedicated_workers {
+            if matches!(
+                worker.creator,
+                DedicatedWorkerCreator::Document(document) if document == token
+            ) {
+                direct.insert(*worker_token);
+            }
         }
-        let revoked_expected: Vec<_> = self
-            .expected_dedicated_workers
-            .iter()
-            .filter(|(_, expected)| {
-                matches!(expected.creator, DedicatedWorkerCreator::Document(document) if document == token)
-            })
-            .map(|(worker_token, _)| *worker_token)
-            .collect();
-        for worker_token in revoked_expected {
-            self.expected_dedicated_workers.remove(&worker_token);
-            self.dedicated_worker_process_tokens.remove(&worker_token);
-            self.revoke_dedicated_process_children(worker_token);
+        for (worker_token, expected) in &self.expected_dedicated_workers {
+            if matches!(
+                expected.creator,
+                DedicatedWorkerCreator::Document(document) if document == token
+            ) {
+                direct.insert(*worker_token);
+            }
+        }
+        for (worker_token, creator) in &self.dedicated_worker_process_tokens {
+            if matches!(
+                *creator,
+                DedicatedWorkerCreator::Document(document) if document == token
+            ) {
+                direct.insert(*worker_token);
+            }
+        }
+        let mut revoked = Vec::new();
+        let mut seen = FxHashSet::default();
+        for worker_token in direct {
+            for revoked_token in self.revoke_dedicated_process_children(worker_token) {
+                if seen.insert(revoked_token) {
+                    revoked.push(revoked_token);
+                }
+            }
         }
         self.documents.remove(&token);
         self.entries.retain(|_, entry| entry.document != token);
+        revoked
     }
 }
 
@@ -3531,7 +3807,8 @@ mod dedicated_worker_process_tests {
     fn dedicated_worker_process_token_is_bound_to_creator_and_channel() {
         use http::header::{HeaderMap, HeaderValue};
         use net_traits::ReferrerPolicy;
-        use net_traits::blob_url_store::UrlWithBlobClaim;
+        use net_traits::blob_url_store::{BlobBuf, UrlWithBlobClaim};
+        use net_traits::filemanager_thread::{BlobClient, FileManagerThreadMsg};
         use net_traits::policy_container::{PolicyContainer, parse_csp_list_from_metadata};
         use net_traits::request::{
             DedicatedWorkerCreator, Destination, Origin as RequestOrigin, RequestMode,
@@ -3540,7 +3817,9 @@ mod dedicated_worker_process_tests {
             CoreResourceMsg, FetchChannels, FetchResponseMsg, ResourceFetchTiming,
             ResourceTimingType,
         };
+        use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
         use servo_base::generic_channel::GenericCallback;
+        use uuid::Uuid;
 
         let document = ServoUrl::parse("https://docs.example/page").unwrap();
         let origin = document.origin();
@@ -3699,6 +3978,85 @@ mod dedicated_worker_process_tests {
             worker_url.clone(),
         );
         assert!(store.authorize_worker_process_message(worker_token, &mut message));
+
+        let mut post_message = make_message(
+            worker_client.clone(),
+            Destination::Worker,
+            worker_url.clone(),
+        );
+        if let CoreResourceMsg::Fetch(request, _) = &mut post_message {
+            request.method = http::Method::POST;
+        }
+        assert!(!store.authorize_worker_process_message(worker_token, &mut post_message));
+
+        let mut body_message = make_message(
+            worker_client.clone(),
+            Destination::Worker,
+            worker_url.clone(),
+        );
+        let (body_sender, _body_receiver) =
+            ipc_channel::ipc::channel::<net_traits::request::BodyChunkRequest>().unwrap();
+        if let CoreResourceMsg::Fetch(request, _) = &mut body_message {
+            request.body = Some(net_traits::request::RequestBody::new(
+                body_sender,
+                net_traits::request::BodySource::Object,
+                Some(0),
+            ));
+        }
+        assert!(!store.authorize_worker_process_message(worker_token, &mut body_message));
+
+        let ws_url = ServoUrl::parse("wss://docs.example/socket").unwrap();
+        let make_websocket = |client: RequestClient, webview_id: Option<servo_base::id::WebViewId>| {
+            let event_sender = ProfileGenericCallback::<net_traits::WebSocketNetworkEvent>::new(
+                |_| {},
+            )
+            .unwrap();
+            let (_action, action_receiver) =
+                servo_base::generic_channel::lazy_callback::<net_traits::WebSocketDomAction>();
+            let builder = RequestBuilder::new(
+                webview_id,
+                UrlWithBlobClaim::from_url_without_having_claimed_blob(ws_url.clone()),
+                Referrer::NoReferrer,
+            )
+            .origin(origin.clone())
+            .client(client)
+            .pipeline_id(Some(TEST_PIPELINE_ID))
+            .mode(RequestMode::WebSocket {
+                protocols: vec![],
+                original_url: ws_url.clone(),
+            });
+            CoreResourceMsg::Fetch(
+                Box::new(builder),
+                FetchChannels::WebSocket {
+                    event_sender,
+                    action_receiver,
+                },
+            )
+        };
+        let make_promote = |blob_id: Uuid, client: BlobClient, msg_origin: servo_url::ImmutableOrigin| {
+            CoreResourceMsg::ClientFileManager(
+                client,
+                FileManagerThreadMsg::PromoteMemory(
+                    blob_id,
+                    BlobBuf {
+                        filename: None,
+                        type_string: "text/plain".into(),
+                        size: 1,
+                        bytes: vec![b'x'],
+                    },
+                    true,
+                    msg_origin,
+                ),
+            )
+        };
+        // Before the worker response policy is recorded, WebSocket and
+        // FileManager messages are rejected on the worker channel.
+        let mut pending_ws = make_websocket(worker_client.clone(), Some(TEST_WEBVIEW_ID));
+        assert!(!store.authorize_worker_process_message(worker_token, &mut pending_ws));
+        let mut pending_promote =
+            make_promote(Uuid::new_v4(), BlobClient::Worker(worker_token), origin.clone());
+        assert!(!store.authorize_worker_process_message(worker_token, &mut pending_promote));
+        assert!(store.blob_owner(BlobClient::Worker(worker_token)).is_none());
         let mut wrong_channel = make_message(
             worker_client.clone(),
             Destination::Worker,
@@ -3808,6 +4166,92 @@ mod dedicated_worker_process_tests {
         );
         assert!(store.authorize_worker_process_message(worker_token, &mut recorded_script));
 
+        // Once the process-bound response policy is recorded, the worker
+        // channel accepts its own Blob/FileManager operations and WebSocket
+        // handshakes, while foreign clients, origins, pages and channels stay
+        // rejected.
+        assert_eq!(
+            store
+                .blob_owner(BlobClient::Worker(worker_token))
+                .map(|owner| &owner.origin),
+            Some(&origin)
+        );
+        let blob_id = Uuid::new_v4();
+        let mut promote =
+            make_promote(blob_id, BlobClient::Worker(worker_token), origin.clone());
+        assert!(store.authorize_worker_process_message(worker_token, &mut promote));
+        let mut wrong_blob_owner =
+            make_promote(blob_id, BlobClient::Worker(NetworkWorkerToken::issue()), origin.clone());
+        assert!(!store.authorize_worker_process_message(worker_token, &mut wrong_blob_owner));
+        let wrong_origin = ServoUrl::parse("https://evil.example/").unwrap().origin();
+        let mut wrong_blob_origin =
+            make_promote(blob_id, BlobClient::Worker(worker_token), wrong_origin);
+        assert!(!store.authorize_worker_process_message(worker_token, &mut wrong_blob_origin));
+        let data_url =
+            ServoUrl::parse("data:application/javascript,postMessage('data')").unwrap();
+        let data_token = NetworkWorkerToken::issue();
+        assert!(store.register_dedicated_worker_process(
+            data_token,
+            DedicatedWorkerCreator::Document(document_token),
+            &data_url,
+        ));
+        let mut data_client = worker_client.clone();
+        data_client.network_worker_token = Some(data_token);
+        let mut data_script = make_request(data_client, Destination::Worker, data_url.clone());
+        assert!(store.authorize_network_request(&mut data_script));
+        let data_response = Response::new(
+            data_url.clone(),
+            ResourceFetchTiming::new(ResourceTimingType::Navigation),
+        );
+        store.record_worker_script_response(&data_script, &data_response);
+        let opaque_origin = servo_url::ImmutableOrigin::new_opaque();
+        assert!(store
+            .blob_owner_for_origin(BlobClient::Worker(data_token), Some(&opaque_origin))
+            .is_some());
+        assert!(store
+            .blob_owner_for_origin(BlobClient::Worker(data_token), Some(&origin))
+            .is_none());
+        let mut data_promote =
+            make_promote(Uuid::new_v4(), BlobClient::Worker(data_token), opaque_origin);
+        assert!(store.authorize_worker_process_message(data_token, &mut data_promote));
+        let mut data_tuple_promote =
+            make_promote(Uuid::new_v4(), BlobClient::Worker(data_token), origin.clone());
+        assert!(!store.authorize_worker_process_message(data_token, &mut data_tuple_promote));
+        let mut websocket = make_websocket(worker_client.clone(), Some(TEST_WEBVIEW_ID));
+        assert!(store.authorize_worker_process_message(worker_token, &mut websocket));
+        let mut wrong_ws_page = make_websocket(worker_client.clone(), None);
+        assert!(!store.authorize_worker_process_message(worker_token, &mut wrong_ws_page));
+        let mut wrong_ws_channel = make_websocket(worker_client.clone(), Some(TEST_WEBVIEW_ID));
+        assert!(!store.authorize_worker_process_message(
+            NetworkWorkerToken::issue(),
+            &mut wrong_ws_channel
+        ));
+        let wrong_original_url = ServoUrl::parse("wss://docs.example/other").unwrap();
+        let mismatch_builder = RequestBuilder::new(
+            Some(TEST_WEBVIEW_ID),
+            UrlWithBlobClaim::from_url_without_having_claimed_blob(ws_url.clone()),
+            Referrer::NoReferrer,
+        )
+        .origin(origin.clone())
+        .client(worker_client.clone())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .mode(RequestMode::WebSocket {
+            protocols: vec![],
+            original_url: wrong_original_url,
+        });
+        let mismatch_sender =
+            ProfileGenericCallback::<net_traits::WebSocketNetworkEvent>::new(|_| {}).unwrap();
+        let (_mismatch_action, mismatch_receiver) =
+            servo_base::generic_channel::lazy_callback::<net_traits::WebSocketDomAction>();
+        let mut mismatched_ws = CoreResourceMsg::Fetch(
+            Box::new(mismatch_builder),
+            FetchChannels::WebSocket {
+                event_sender: mismatch_sender,
+                action_receiver: mismatch_receiver,
+            },
+        );
+        assert!(!store.authorize_worker_process_message(worker_token, &mut mismatched_ws));
+
         let mut probe = make_request(
             worker_client.clone(),
             Destination::None,
@@ -3834,7 +4278,8 @@ mod dedicated_worker_process_tests {
         store.revoke_dedicated_worker_process(explicit_token);
         assert!(!store.is_dedicated_worker_process_token(explicit_token));
 
-        store.revoke(document_token);
+        let revoked = store.revoke(document_token);
+        assert!(revoked.contains(&worker_token));
         assert!(!store.is_dedicated_worker_process_token(worker_token));
         let mut revoked = make_request(
             worker_client,
@@ -4018,6 +4463,50 @@ mod dedicated_worker_process_tests {
         assert!(csp.contains("connect-src 'self'"), "{csp}");
         assert!(csp.contains("connect-src 'none'"), "{csp}");
         assert_eq!(probe.referrer, Referrer::ReferrerUrl(child_url));
+
+        let grandchild_url = ServoUrl::parse("https://docs.example/grandchild.js").unwrap();
+        let grandchild_token = NetworkWorkerToken::issue();
+        assert!(store.register_dedicated_worker_process(
+            grandchild_token,
+            DedicatedWorkerCreator::Worker(child_token),
+            &grandchild_url,
+        ));
+        let mut grandchild_client = probe.client.clone().expect("probe client");
+        grandchild_client.network_worker_token = Some(grandchild_token);
+        let mut grandchild_script =
+            make_request(grandchild_client, Destination::Worker, grandchild_url.clone());
+        assert!(store.authorize_network_request(&mut grandchild_script));
+        let mut grandchild_response = Response::new(
+            grandchild_url.clone(),
+            ResourceFetchTiming::new(ResourceTimingType::Navigation),
+        );
+        grandchild_response.headers.insert(
+            "content-security-policy",
+            HeaderValue::from_static("connect-src 'self'"),
+        );
+        store.record_worker_script_response(&grandchild_script, &grandchild_response);
+        let great_grandchild_token = NetworkWorkerToken::issue();
+        assert!(store.register_dedicated_worker_process(
+            great_grandchild_token,
+            DedicatedWorkerCreator::Worker(grandchild_token),
+            &ServoUrl::parse("https://docs.example/great-grandchild.js").unwrap(),
+        ));
+
+        let revoked = store.set_worker(manager_token, None);
+        for token in [
+            local_token,
+            child_token,
+            grandchild_token,
+            great_grandchild_token,
+        ] {
+            assert!(revoked.contains(&token));
+        }
+        assert!(!store.is_dedicated_worker_process_token(local_token));
+        assert!(!store.is_dedicated_worker_process_token(child_token));
+        assert!(!store.is_dedicated_worker_process_token(grandchild_token));
+        assert!(!store.is_dedicated_worker_process_token(great_grandchild_token));
+        assert!(store.expected_dedicated_workers.is_empty());
+        assert!(store.dedicated_workers.is_empty());
     }
 
     #[test]
@@ -4186,8 +4675,43 @@ mod dedicated_worker_process_tests {
             DedicatedWorkerCreator::Worker(parent_token),
             &child_url,
         ));
+        let mut second_child_script =
+            make_request(second_child_token, Destination::Worker, child_url.clone());
+        assert!(store.authorize_network_request(&mut second_child_script));
+        let mut second_child_response = Response::new(
+            child_url.clone(),
+            ResourceFetchTiming::new(ResourceTimingType::Navigation),
+        );
+        second_child_response.headers.insert(
+            "content-security-policy",
+            HeaderValue::from_static("connect-src 'self'"),
+        );
+        store.record_worker_script_response(&second_child_script, &second_child_response);
+        let second_grandchild_token = NetworkWorkerToken::issue();
+        assert!(store.register_dedicated_worker_process(
+            second_grandchild_token,
+            DedicatedWorkerCreator::Worker(second_child_token),
+            &grandchild_url,
+        ));
         store.revoke_dedicated_worker_process(parent_token);
         assert!(!store.is_dedicated_worker_process_token(parent_token));
         assert!(!store.is_dedicated_worker_process_token(second_child_token));
+        assert!(!store.is_dedicated_worker_process_token(second_grandchild_token));
+        assert!(
+            !store
+                .expected_dedicated_workers
+                .contains_key(&second_grandchild_token)
+        );
+        assert!(
+            !store
+                .dedicated_workers
+                .contains_key(&second_grandchild_token)
+        );
+        let mut orphan = make_request(
+            second_grandchild_token,
+            Destination::None,
+            ServoUrl::parse("https://evil.example/orphan").unwrap(),
+        );
+        assert!(!store.authorize_network_request(&mut orphan));
     }
 }

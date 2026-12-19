@@ -17,7 +17,9 @@ use uuid::Uuid;
 
 use crate::webstorage_thread::WebStorageArea;
 
-// TODO Box<dyn Error> is not serializable, fix needs to be found
+/// Serialized backend error string. `Box<dyn Error>` is neither cloneable nor
+/// serializable across the storage IPC boundary, so backend errors are
+/// converted to strings before being sent to script.
 pub type DbError = String;
 /// A DbResult wraps any part of a call that has to reach into the backend (in this case sqlite.rs)
 /// These errors could be anything, depending on the backend
@@ -82,10 +84,11 @@ pub enum IndexedDBTxnMode {
 pub enum IndexedDBKeyType {
     Number(f64),
     String(String),
+    /// Binary key bytes. Script converts these to and from `ArrayBuffer`
+    /// values according to the IndexedDB key conversion algorithm.
     Binary(Vec<u8>),
     Date(f64),
     Array(Vec<IndexedDBKeyType>),
-    // FIXME:(arihant2math) implment ArrayBuffer
 }
 
 /// <https://www.w3.org/TR/IndexedDB-3/#compare-two-keys>
@@ -139,16 +142,31 @@ impl PartialOrd for IndexedDBKeyType {
             (IndexedDBKeyType::Date(_), IndexedDBKeyType::Number(_)) => Some(Ordering::Greater),
             // Step 10: If tb is date and ta is number, return -1.
             (IndexedDBKeyType::Number(_), IndexedDBKeyType::Date(_)) => Some(Ordering::Less),
-            // Step 11 skipped
-            // TODO: Likely a tiny bit wrong (use js number comparison)
-            (IndexedDBKeyType::Number(a), IndexedDBKeyType::Number(b)) => a.partial_cmp(b),
-            // TODO: Likely a tiny bit wrong (use js string comparison)
-            (IndexedDBKeyType::String(a), IndexedDBKeyType::String(b)) => a.partial_cmp(b),
-            // TODO: Likely a little wrong (use js binary comparison)
-            (IndexedDBKeyType::Binary(a), IndexedDBKeyType::Binary(b)) => a.partial_cmp(b),
+            // ECMAScript numeric comparison: valid keys never contain NaN,
+            // and `partial_cmp` treats -0.0 and 0.0 as equal.
+            (IndexedDBKeyType::Number(a), IndexedDBKeyType::Number(b)) |
             (IndexedDBKeyType::Date(a), IndexedDBKeyType::Date(b)) => a.partial_cmp(b),
-            // TODO: Probably also wrong (the items in a and b should be compared, double check against the spec)
-            (IndexedDBKeyType::Array(a), IndexedDBKeyType::Array(b)) => a.partial_cmp(b),
+            // ECMAScript string comparison compares UTF-16 code units, which
+            // differs from Rust's UTF-8 code point ordering for supplementary
+            // characters (e.g. U+10000 < U+E000 in UTF-16, but not by code point).
+            (IndexedDBKeyType::String(a), IndexedDBKeyType::String(b)) => {
+                Some(a.encode_utf16().cmp(b.encode_utf16()))
+            },
+            // Binary keys are compared lexicographically by byte.
+            (IndexedDBKeyType::Binary(a), IndexedDBKeyType::Binary(b)) => {
+                Some(a.as_slice().cmp(b.as_slice()))
+            },
+            // Arrays are compared lexicographically; if all shared elements are
+            // equal, the shorter array is less than the longer one.
+            (IndexedDBKeyType::Array(a), IndexedDBKeyType::Array(b)) => {
+                for (left, right) in a.iter().zip(b.iter()) {
+                    match left.partial_cmp(right) {
+                        Some(Ordering::Equal) => {},
+                        other => return other,
+                    }
+                }
+                Some(a.len().cmp(&b.len()))
+            },
             // No catch-all is used, rust ensures that all variants are handled
         }
     }
@@ -542,21 +560,36 @@ pub enum ConnectionMsg {
         // Step 3. Set transaction’s scope to connection’s object store set.
         object_store_names: Vec<String>,
     },
-    /// A `versionchange` event should be fired for a connection.
+    /// A `versionchange` event should be fired for a connection or delete request.
     VersionChange {
-        /// The id of the connection.
+        /// The id of the connection or request.
         id: Uuid,
-        /// The name of the connection.
+        /// The name of the connection or request.
         name: String,
-        version: u64,
+        /// The requested new version, or `None` for database deletion.
+        version: Option<u64>,
         old_version: u64,
     },
-    /// A `blocked` event should be fired for a connection.
+    /// A `blocked` event should be fired for an open or delete request.
     Blocked {
         name: String,
         id: Uuid,
-        version: u64,
+        /// The requested new version, or `None` for database deletion.
+        version: Option<u64>,
         old_version: u64,
+    },
+    /// A connection closed. If `forced` is true, fire a `close` event at the
+    /// connection; in all cases the script can release its request entry.
+    Close {
+        name: String,
+        id: Uuid,
+        forced: bool,
+    },
+    /// Database deletion completed successfully.
+    DeleteSuccess {
+        name: String,
+        id: Uuid,
+        version: u64,
     },
     /// A backend error related to the database occurred.
     DatabaseError {
@@ -645,6 +678,7 @@ pub enum SyncOperation<K = ImmutableOrigin> {
         K,
         Uuid,
         String, // Database
+        bool,   // Forced close
     ),
 
     OpenDatabase(
@@ -662,7 +696,7 @@ pub enum SyncOperation<K = ImmutableOrigin> {
 
     /// Deletes the database
     DeleteDatabase(
-        GenericCallback<BackendResult<u64>>,
+        GenericCallback<ConnectionMsg>,
         K,
         // Database name.
         String,
@@ -751,7 +785,7 @@ impl IndexedDBThreadMsg {
                 },
                 Op::Commit(reply, _, db, txn) => Op::Commit(reply, area, db, txn),
                 Op::Abort(reply, _, db, txn) => Op::Abort(reply, area, db, txn),
-                Op::CloseDatabase(_, id, db) => Op::CloseDatabase(area, id, db),
+                Op::CloseDatabase(_, id, db, forced) => Op::CloseDatabase(area, id, db, forced),
                 Op::OpenDatabase(reply, _, db, version, id) => {
                     Op::OpenDatabase(reply, area, db, version, id)
                 },
@@ -867,8 +901,8 @@ impl<K> IndexedDBThreadMsg<K> {
                 Op::GetObjectStore(reply, ..) => {
                     let _ = reply.send(Err(err));
                 },
-                Op::DeleteDatabase(reply, ..) => {
-                    let _ = reply.send(Err(err));
+                Op::DeleteDatabase(reply, _, name, id) => {
+                    let _ = reply.send(ConnectionMsg::DatabaseError { name, id, error: err });
                 },
                 Op::OpenDatabase(reply, _, name, _, id) => {
                     let _ = reply.send(ConnectionMsg::AbortError { name, id });
@@ -905,5 +939,37 @@ mod test {
         let full_range = IndexedDBKeyRange::new(None, None, false, false);
         assert!(!full_range.is_singleton());
         assert!(full_range.as_singleton().is_none());
+    }
+
+    #[test]
+    fn test_key_type_ordering() {
+        use IndexedDBKeyType::{Array, Binary, Date, Number, String};
+
+        // Type precedence: number < date < string < binary < array.
+        assert!(Number(10.0) < Date(0.0));
+        assert!(Date(10.0) < String(std::string::String::new()));
+        assert!(String("zzz".into()) < Binary(Vec::new()));
+        assert!(Binary(vec![255]) < Array(Vec::new()));
+
+        // Number and date comparisons follow numeric ordering; -0 == +0.
+        assert_eq!(Number(-0.0).partial_cmp(&Number(0.0)), Some(Ordering::Equal));
+        assert!(Number(1.0) < Number(2.0));
+        assert!(Date(1.0) < Date(2.0));
+
+        // UTF-16 code unit order: U+10000 starts with 0xD800 < U+E000.
+        assert!(String("\u{10000}".into()) < String("\u{E000}".into()));
+        assert!(String("a".into()) < String("aa".into()));
+
+        // Binary lexicographic order.
+        assert!(Binary(vec![1, 2]) < Binary(vec![1, 2, 0]));
+        assert!(Binary(vec![1, 2]) < Binary(vec![1, 3]));
+
+        // Array lexicographic order with recursive key comparison and length tie-break.
+        assert!(Array(vec![Number(1.0)]) < Array(vec![Number(1.0), Number(0.0)]));
+        assert!(Array(vec![Number(1.0), Number(2.0)]) < Array(vec![Number(2.0)]));
+        assert_eq!(
+            Array(vec![String("a".into())]).partial_cmp(&Array(vec![String("a".into())])),
+            Some(Ordering::Equal)
+        );
     }
 }

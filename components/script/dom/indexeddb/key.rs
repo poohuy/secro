@@ -511,6 +511,8 @@ pub fn convert_value_to_key_range(
 
 pub(crate) fn map_backend_error_to_dom_error(error: BackendError) -> Error {
     match error {
+        BackendError::Abort => Error::Abort(None),
+        BackendError::DbNotFound | BackendError::StoreNotFound => Error::NotFound(None),
         BackendError::QuotaExceeded => Error::QuotaExceeded {
             quota: None,
             requested: None,
@@ -519,7 +521,23 @@ pub(crate) fn map_backend_error_to_dom_error(error: BackendError) -> Error {
         BackendError::DbErr(details) => {
             Error::Operation(Some(format!("IndexedDB open failed: {details}")))
         },
-        other => Error::Operation(Some(format!("IndexedDB open failed: {other:?}"))),
+    }
+}
+
+/// Map a backend error surfaced by an IndexedDB request operation to the
+/// corresponding DOMException, without reusing the database-open wording.
+pub(crate) fn map_backend_request_error_to_dom_error(error: BackendError) -> Error {
+    match error {
+        BackendError::Abort => Error::Abort(None),
+        BackendError::DbNotFound | BackendError::StoreNotFound => Error::NotFound(None),
+        BackendError::ConstraintError => Error::Constraint(None),
+        BackendError::QuotaExceeded => Error::QuotaExceeded {
+            quota: None,
+            requested: None,
+        },
+        BackendError::DbErr(details) => {
+            Error::Operation(Some(format!("IndexedDB request failed: {details}")))
+        },
     }
 }
 
@@ -528,6 +546,76 @@ pub(crate) fn map_backend_error_to_dom_error(error: BackendError) -> Error {
 pub(crate) enum EvaluationResult {
     Success,
     Failure,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_error_mapper_uses_dom_exception_names() {
+        assert!(matches!(
+            map_backend_error_to_dom_error(BackendError::Abort),
+            Error::Abort(None)
+        ));
+        assert!(matches!(
+            map_backend_error_to_dom_error(BackendError::DbNotFound),
+            Error::NotFound(None)
+        ));
+        assert!(matches!(
+            map_backend_error_to_dom_error(BackendError::StoreNotFound),
+            Error::NotFound(None)
+        ));
+        assert!(matches!(
+            map_backend_error_to_dom_error(BackendError::ConstraintError),
+            Error::Constraint(None)
+        ));
+        assert!(matches!(
+            map_backend_error_to_dom_error(BackendError::QuotaExceeded),
+            Error::QuotaExceeded {
+                quota: None,
+                requested: None
+            }
+        ));
+        assert!(matches!(
+            map_backend_error_to_dom_error(BackendError::DbErr("disk".into())),
+            Error::Operation(Some(message)) if message.contains("open failed") && message.contains("disk")
+        ));
+    }
+
+    #[test]
+    fn request_error_mapper_uses_dom_exception_names() {
+        assert!(matches!(
+            map_backend_request_error_to_dom_error(BackendError::Abort),
+            Error::Abort(None)
+        ));
+        assert!(matches!(
+            map_backend_request_error_to_dom_error(BackendError::DbNotFound),
+            Error::NotFound(None)
+        ));
+        assert!(matches!(
+            map_backend_request_error_to_dom_error(BackendError::StoreNotFound),
+            Error::NotFound(None)
+        ));
+        assert!(matches!(
+            map_backend_request_error_to_dom_error(BackendError::ConstraintError),
+            Error::Constraint(None)
+        ));
+        assert!(matches!(
+            map_backend_request_error_to_dom_error(BackendError::QuotaExceeded),
+            Error::QuotaExceeded {
+                quota: None,
+                requested: None
+            }
+        ));
+        assert!(matches!(
+            map_backend_request_error_to_dom_error(BackendError::DbErr("disk".into())),
+            Error::Operation(Some(message))
+                if message.contains("request failed") &&
+                    !message.contains("open failed") &&
+                    message.contains("disk")
+        ));
+    }
 }
 
 #[expect(unsafe_code)]

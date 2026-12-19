@@ -9,8 +9,11 @@ use js::jsval::UndefinedValue;
 use js::rust::HandleValue;
 use profile_traits::generic_callback::GenericCallback;
 use script_bindings::reflector::reflect_dom_object;
+use servo_base::generic_channel::SendError;
 use servo_url::origin::ImmutableOrigin;
-use storage_traits::indexeddb::{BackendResult, IndexedDBThreadMsg, SyncOperation};
+use storage_traits::indexeddb::{
+    BackendError, BackendResult, ConnectionMsg, IndexedDBThreadMsg, SyncOperation,
+};
 use stylo_atoms::Atom;
 use uuid::Uuid;
 
@@ -28,8 +31,14 @@ use crate::dom::indexeddb::idbdatabase::IDBDatabase;
 use crate::dom::indexeddb::idbrequest::IDBRequest;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
 use crate::dom::indexeddb::idbversionchangeevent::IDBVersionChangeEvent;
-use crate::dom::indexeddb::key::map_backend_error_to_dom_error;
+use crate::dom::indexeddb::key::map_backend_request_error_to_dom_error;
 use crate::realms::enter_auto_realm;
+
+fn delete_callback_result(
+    message: Result<ConnectionMsg, SendError>,
+) -> BackendResult<ConnectionMsg> {
+    message.map_err(|_| BackendError::Abort)
+}
 
 #[derive(Clone)]
 struct OpenRequestListener {
@@ -37,6 +46,58 @@ struct OpenRequestListener {
 }
 
 impl OpenRequestListener {
+    /// Handle connection lifecycle messages addressed to a database delete request.
+    fn handle_delete_message(&self, cx: &mut JSContext, message: ConnectionMsg) {
+        let open_request = self.open_request.root();
+        let global = open_request.global();
+        match message {
+            ConnectionMsg::VersionChange {
+                id,
+                name,
+                version,
+                old_version,
+            } => {
+                let _ = IDBVersionChangeEvent::fire_version_change_event(
+                    cx,
+                    &global,
+                    open_request.upcast(),
+                    Atom::from("versionchange"),
+                    old_version,
+                    version,
+                );
+                let operation = SyncOperation::NotifyEndOfVersionChange {
+                    id,
+                    name,
+                    old_version,
+                    origin: global.origin().immutable().clone(),
+                };
+                if global
+                    .script_to_constellation_chan()
+                    .send_indexeddb(IndexedDBThreadMsg::Sync(operation))
+                    .is_err()
+                {
+                    error!("Failed to send SyncOperation::NotifyEndOfVersionChange.");
+                }
+            },
+            ConnectionMsg::Blocked {
+                old_version,
+                version,
+                ..
+            } => {
+                open_request.dispatch_blocked(cx, old_version, version);
+            },
+            ConnectionMsg::DeleteSuccess { version, .. } => {
+                self.handle_delete_db(cx, Ok(version));
+            },
+            ConnectionMsg::DatabaseError { error, .. } => {
+                self.handle_delete_db(cx, Err(error));
+            },
+            other => {
+                warn!("Unexpected message while deleting database: {:?}", other);
+            },
+        }
+    }
+
     /// The continuation of the parallel steps of
     /// <https://www.w3.org/TR/IndexedDB/#dom-idbfactory-deletedatabase>
     fn handle_delete_db(&self, cx: &mut JSContext, result: BackendResult<u64>) {
@@ -83,7 +144,7 @@ impl OpenRequestListener {
                 // set request’s done flag to true,
                 // and fire an event named error at request
                 // with its bubbles and cancelable attributes initialized to true.
-                let error = map_backend_error_to_dom_error(err);
+                let error = map_backend_request_error_to_dom_error(err);
                 open_request.set_error(cx, Some(error));
                 let event = Event::new(
                     cx,
@@ -123,12 +184,6 @@ impl IDBOpenDBRequest {
 
     pub(crate) fn get_id(&self) -> Uuid {
         self.id
-    }
-
-    pub(crate) fn connection(&self) -> DomRoot<IDBDatabase> {
-        self.pending_connection
-            .get()
-            .expect("A connection should exist for the db.")
     }
 
     pub(crate) fn get_or_init_connection(
@@ -245,8 +300,12 @@ impl IDBOpenDBRequest {
         };
         let callback = GenericCallback::new(move |message| {
             let response_listener = response_listener.clone();
+            let result = delete_callback_result(message);
             task_source.queue(task!(request_callback: move |cx| {
-                response_listener.handle_delete_db(cx, message.unwrap());
+                match result {
+                    Ok(message) => response_listener.handle_delete_message(cx, message),
+                    Err(error) => response_listener.handle_delete_db(cx, Err(error)),
+                }
             }))
         })
         .expect("Could not create delete database callback");
@@ -331,4 +390,23 @@ impl IDBOpenDBRequestMethods<crate::DomTypeHolder> for IDBOpenDBRequest {
 
     // https://www.w3.org/TR/IndexedDB-3/#dom-idbopendbrequest-onupgradeneeded
     event_handler!(upgradeneeded, GetOnupgradeneeded, SetOnupgradeneeded);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropped_delete_callback_maps_to_abort_error() {
+        let (sender, receiver) =
+            servo_base::generic_channel::channel::<BackendResult<ConnectionMsg>>().unwrap();
+        drop(receiver);
+        let message = sender.send(Err(BackendError::Abort)).unwrap_err();
+        let error = delete_callback_result(Err(message))
+            .expect_err("dropped delete callback must surface an error");
+        assert!(matches!(
+            map_backend_request_error_to_dom_error(error),
+            Error::Abort(None)
+        ));
+    }
 }

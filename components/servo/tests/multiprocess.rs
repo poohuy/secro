@@ -18,7 +18,8 @@ use common::{ServoTest, WebViewDelegateImpl, evaluate_javascript};
 use embedder_traits::WebResourceResponse;
 use http::{HeaderValue, StatusCode, header};
 use servo::{
-    JSValue, WebResourceLoad, WebView, WebViewBuilder, WebViewDelegate, run_content_process,
+    JSValue, PermissionRequest, WebResourceLoad, WebView, WebViewBuilder, WebViewDelegate,
+    run_content_process,
 };
 use servo_config::{opts, prefs};
 
@@ -146,7 +147,14 @@ fn dedicated_worker_process_isolation() {
             })
     });
 
-    struct WorkerProcessDelegate;
+    let ws_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    ws_listener.set_nonblocking(true).unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let loopback_origin = format!("http://127.0.0.1:{ws_port}");
+
+    struct WorkerProcessDelegate {
+        loopback_origin: String,
+    }
     impl WebViewDelegate for WorkerProcessDelegate {
         fn load_web_resource(&self, _: WebView, load: WebResourceLoad) {
             let url = load.request().url.clone().into_url();
@@ -232,11 +240,154 @@ fetch('/probe').then(
                 ),
                 "/module-dep.js" => ("application/javascript", "export const value = 7;", None),
                 "/imported.js" => ("application/javascript", "var importedValue = 42;", None),
+                "/data" => (
+                    "text/html",
+                    r#"<!doctype html>
+<title>wait</title>
+<script>
+setTimeout(() => {
+    const mainKeys = ['blob', 'url', 'file', 'ws'];
+    const dataKeys = ['blob', 'url', 'file'];
+    const main = {};
+    const data = {};
+    const report = () => {
+        if (mainKeys.every(key => main[key] !== undefined) &&
+            dataKeys.every(key => data[key] !== undefined)) {
+            document.title = 'data:' +
+                mainKeys.map(key => main[key]).join('|') +
+                '|data:' +
+                dataKeys.map(key => data[key]).join('|');
+        } else if ([...mainKeys, ...dataKeys].some(key => main[key] !== undefined || data[key] !== undefined)) {
+            document.title = 'data-progress:' +
+                mainKeys.map(key => main[key] === undefined ? '?' : main[key]).join('|') +
+                '|data:' +
+                dataKeys.map(key => data[key] === undefined ? '?' : data[key]).join('|');
+        }
+    };
+    const onMessage = target => event => {
+        const result = event.data;
+        if (!result || typeof result !== 'object') {
+            document.title = 'data-error:unexpected-message';
+            return;
+        }
+        Object.assign(target, result);
+        report();
+    };
+    try {
+        const worker = new Worker('/data-worker.js');
+        worker.onmessage = onMessage(main);
+        worker.onerror = event => { document.title = 'data-error:' + (event.message || 'worker-error'); };
+        const dataSource = [
+            '(async () => {',
+            'const results = {};',
+            'const withTimeout = (promise, label) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(\'timeout:\' + label)), 10000))]);',
+            'const errorText = error => \'error:\' + (error && (error.message || error.name));',
+            'const report = () => postMessage({...results});',
+            'try { results.blob = await withTimeout(new Blob([\'data-blob\'], {type: \'text/plain\'}).text(), \'data-blob\'); } catch (error) { results.blob = errorText(error); }',
+            'report();',
+            'try {',
+            'const url = URL.createObjectURL(new Blob([\'data-url\'], {type: \'text/plain\'}));',
+            'try {',
+            'const response = await withTimeout(fetch(url), \'data-url-fetch\');',
+            'const text = await withTimeout(response.text(), \'data-url-read\');',
+            'results.url = text === \'data-url\' ? text : \'bad:\' + response.status + \':\' + text + \':\' + url;',
+            '} finally { URL.revokeObjectURL(url); }',
+            '} catch (error) { results.url = errorText(error); }',
+            'report();',
+            'try {',
+            'const file = new File([\'data-file\'], \'d.txt\', {type: \'text/plain\'});',
+            'const fileText = await withTimeout(file.text(), \'data-file-text\');',
+            'const sliceText = await withTimeout(new Promise((resolve, reject) => {',
+            'const reader = new FileReader();',
+            'reader.onload = () => resolve(reader.result);',
+            'reader.onerror = () => reject(reader.error || new Error(\'file read failed\'));',
+            'reader.readAsText(file.slice(0, 4));',
+            '}), \'data-file-slice\');',
+            'results.file = fileText + \'/\' + sliceText;',
+            '} catch (error) { results.file = errorText(error); }',
+            'report();',
+            '})();',
+        ].join('\n');
+        const dataWorker = new Worker('data:application/javascript,' + encodeURIComponent(dataSource));
+        dataWorker.onmessage = onMessage(data);
+        dataWorker.onerror = event => { document.title = 'data-error:data-worker:' + (event.message || 'worker-error'); };
+    } catch (error) {
+        document.title = 'data-error:' + (error && (error.message || error.name));
+    }
+}, 200);
+</script>"#,
+                    None,
+                ),
+                "/data-worker.js" => (
+                    "application/javascript",
+                    r#"(async () => {
+    const results = {};
+    const withTimeout = (promise, label) => Promise.race([
+        promise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout:' + label)), 10000)),
+    ]);
+    const errorText = error => 'error:' + (error && (error.message || error.name));
+    const report = () => postMessage({...results});
+    try {
+        results.blob = await withTimeout(
+            new Blob(['blob-text'], {type: 'text/plain'}).text(),
+            'blob-text',
+        );
+    } catch (error) {
+        results.blob = errorText(error);
+    }
+    report();
+    try {
+        const url = URL.createObjectURL(new Blob(['blob-url'], {type: 'text/plain'}));
+        try {
+            const response = await withTimeout(fetch(url), 'blob-fetch');
+            const text = await withTimeout(response.text(), 'blob-read');
+            results.url = text === 'blob-url' ? text : 'bad:' + response.status + ':' + text + ':' + url;
+        } finally {
+            URL.revokeObjectURL(url);
+        }
+    } catch (error) {
+        results.url = errorText(error);
+    }
+    report();
+    try {
+        const file = new File(['file-bytes'], 'f.txt', {type: 'text/plain'});
+        const fileText = await withTimeout(file.text(), 'file-text');
+        const sliceText = await withTimeout(new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => reject(reader.error || new Error('file read failed'));
+            reader.readAsText(file.slice(0, 4));
+        }), 'file-slice');
+        results.file = fileText + '/' + sliceText;
+    } catch (error) {
+        results.file = errorText(error);
+    }
+    report();
+    try {
+        results.ws = await withTimeout(new Promise(resolve => {
+            const socket = new WebSocket('ws://' + self.location.host + '/ws');
+            socket.onmessage = event => {
+                const value = event.data;
+                socket.close();
+                resolve(value);
+            };
+            socket.onerror = () => resolve('error');
+            socket.onclose = event => resolve('closed:' + event.code);
+        }), 'websocket');
+    } catch (error) {
+        results.ws = errorText(error);
+    }
+    report();
+})();"#,
+                    None,
+                ),
                 "/probe" => ("text/plain", "ok", None),
+                "/favicon.ico" => ("image/x-icon", "", None),
                 _ => {
-                    let mut response = WebResourceResponse::new(url);
-                    response.status_code = StatusCode::NOT_FOUND;
-                    load.intercept(response).finish();
+                    // Blob fetches and WebSocket handshakes must reach the
+                    // network stack rather than being answered by the test
+                    // embedder with a synthetic 404.
                     return;
                 },
             };
@@ -258,11 +409,23 @@ fetch('/probe').then(
             stream.send_body_data(body.as_bytes().to_vec());
             stream.finish();
         }
+
+        fn request_permission(&self, _: WebView, request: PermissionRequest) {
+            if request.requesting_origin() == Some(self.loopback_origin.as_str()) &&
+                request.local_network_message().is_some()
+            {
+                request.allow();
+            } else {
+                request.deny();
+            }
+        }
     }
 
-    let delegate = Rc::new(WorkerProcessDelegate);
+    let delegate = Rc::new(WorkerProcessDelegate {
+        loopback_origin,
+    });
     let view = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
-        .delegate(delegate)
+        .delegate(delegate.clone())
         .url("https://wtest.test/page".parse().unwrap())
         .build();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -278,6 +441,48 @@ fetch('/probe').then(
         view.page_title().as_deref(),
         Some("worker:ok:42:200|blocked:TypeError|pong:ping|nested:blocked:TypeError|ok:7:200")
     );
+
+    let ws_server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            match ws_listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    if let Ok(mut socket) = tungstenite::accept(stream) {
+                        let _ = socket.send(tungstenite::Message::Text("ws-ok".into()));
+                        std::thread::sleep(Duration::from_millis(100));
+                        return;
+                    }
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                },
+                Err(_) => return,
+            }
+        }
+    });
+    let data_view = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate)
+        .url(format!("http://127.0.0.1:{ws_port}/data").parse().unwrap())
+        .build();
+    data_view.show();
+    data_view.set_focused(true);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    servo_test.spin(|| {
+        let title = data_view.page_title();
+        !title
+            .as_deref()
+            .is_some_and(|title| title.starts_with("data:") || title.starts_with("data-error:")) &&
+            Instant::now() < deadline
+    });
+    assert_eq!(
+        data_view.page_title().as_deref(),
+        Some("data:blob-text|blob-url|file-bytes/file|ws-ok|data:data-blob|data-url|data-file/data")
+    );
+    ws_server.join().unwrap();
 }
 
 #[cfg(target_os = "macos")]
@@ -290,10 +495,13 @@ fn check_content_process(token: String) {
     let marker = std::env::current_dir()
         .expect("test working directory")
         .join(PRIVATE_MARKER);
-    assert_eq!(
-        std::fs::read(&marker).expect("baseline marker access"),
-        b"private"
-    );
+    let Ok(baseline) = std::fs::read(&marker) else {
+        // Ordinary multiprocess scenarios also launch this harness as a
+        // content process without the Seatbelt marker working directory.
+        run_content_process(token);
+        return;
+    };
+    assert_eq!(baseline, b"private");
     let pid = std::process::id();
     println!("seatbelt-started {pid}");
 
@@ -402,10 +610,10 @@ fn main() {
         return;
     }
 
-    if args
-        .iter()
-        .any(|arg| arg == "--run-dedicated-worker-isolation")
-    {
+    if args.iter().any(|arg| {
+        arg == "--run-dedicated-worker-isolation" ||
+            arg == "test_dedicated_worker_process_isolation"
+    }) {
         dedicated_worker_process_isolation();
         return;
     }
